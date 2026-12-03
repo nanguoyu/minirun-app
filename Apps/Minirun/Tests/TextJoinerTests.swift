@@ -54,7 +54,17 @@ final class TextJoinerTests: XCTestCase {
         ("Tests/MinirunRunnersTests", ["swift"], nil),
         ("Tools/public_release/templates", ["md", "yml"], nil),
     ]
-    static let singleFiles = ["Apps/Minirun/DESIGN.md", "README.md"]
+    /// The public export is this tree without the design record and without
+    /// the release templates: it carries the README they were rendered into,
+    /// and the manifest the exporter writes at its root is what marks it.
+    static var isPublicExport: Bool {
+        FileManager.default.fileExists(
+            atPath: repositoryRoot.appendingPathComponent("PUBLIC_SOURCE_MANIFEST.json").path)
+    }
+    static let designRecord = "Apps/Minirun/DESIGN.md"
+    static var singleFiles: [String] {
+        isPublicExport ? ["README.md"] : [designRecord, "README.md"]
+    }
     /// The public repository's ruleset requires a status check by this job's
     /// exact name, so the name changes together with that ruleset or not at all.
     static let requiredCheckName = "Tools/public_release/templates/.github/workflows/ci.yml"
@@ -107,15 +117,18 @@ final class TextJoinerTests: XCTestCase {
         let files = Self.files()
         let root = Self.repositoryRoot.path + "/"
         // The scan has to be reading the product, or a moved directory would
-        // make it pass by reading nothing.
-        for expected in [
+        // make it pass by reading nothing. The last two exist only where the
+        // export is made from, so the exported tree is not asked for them.
+        var expectations = [
             "Apps/Minirun/Sources/DesignSystem/Components/Instruments.swift",
             "Apps/Minirun/Sources/Screens/ModelDetailView.swift",
             "Sources/MinirunKit/Runner/RunnerFacade.swift",
             "Sources/MinirunRunners/K3DecodeRunner.swift",
-            "Tools/public_release/templates/README.md",
-            "Apps/Minirun/DESIGN.md",
-        ] {
+        ]
+        if !Self.isPublicExport {
+            expectations += ["Tools/public_release/templates/README.md", Self.designRecord]
+        }
+        for expected in expectations {
             XCTAssertTrue(
                 files.contains { $0.standardizedFileURL.path == root + expected }, "the scan missed \(expected)")
         }
