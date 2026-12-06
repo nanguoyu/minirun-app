@@ -266,18 +266,17 @@ public actor DownloadManager: DownloadManaging {
 
         let present = keptFiles(plan, pathsByFile: validated.pathsByFile).completeBytes
         let required = validated.totalBytes - present
-        try Self.validateCapacityArithmetic(
-            requiredBytes: required, headroomBytes: options.freeSpaceHeadroomBytes)
+        let headroom = options.freeSpaceHeadroomBytes(for: FreeSpace(info))
+        try Self.validateCapacityArithmetic(requiredBytes: required, headroomBytes: headroom)
 
         if info.pathExists && !info.pathIsWritable {
             refusals.append(
                 .destinationNotWritable(
                     path: info.resolvedPath, reason: "the filesystem reports it as not writable"))
         }
-        switch storage.canHold(
-            bytes: required, at: destination.directory,
-            headroomBytes: options.freeSpaceHeadroomBytes)
-        {
+        let verdict = storage.canHold(
+            bytes: required, at: destination.directory, headroomBytes: headroom)
+        switch verdict {
         case .fits:
             break
         case .refused(let error):
@@ -291,7 +290,7 @@ public actor DownloadManager: DownloadManaging {
             storage: StorageInfoSnapshot(info),
             requiredBytes: required,
             alreadyPresentBytes: present,
-            headroomBytes: options.freeSpaceHeadroomBytes,
+            headroomBytes: headroom,
             dependableFreeBytes: info.volumeAvailableBytes,
             fits: refusals.isEmpty,
             refusals: refusals,

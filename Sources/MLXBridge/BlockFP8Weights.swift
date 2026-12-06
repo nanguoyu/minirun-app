@@ -1,5 +1,33 @@
 import Foundation
 import MLX
+import StorageCore
+
+/// Receives the seconds one block-FP8 scale grid took to expand into the
+/// operand MLX reads. A phase accounting implements it; MLXBridge only reports.
+public protocol BlockFP8ScaleExpansionObserver: AnyObject, Sendable {
+    func recordScaleExpansion(nanoseconds: UInt64)
+}
+
+/// Who is told about scale expansions on the current thread or task.
+///
+/// Task-local rather than a parameter, because the loaders that build
+/// ``BlockFP8Weights`` sit between the run's accounting and this type and a
+/// new parameter on each would change their signatures for an instrument. A
+/// caller binds it around the loads it wants measured:
+///
+/// ```swift
+/// try BlockFP8ScaleExpansion.$observer.withValue(accounting) { try loadBlock() }
+/// ```
+///
+/// Unbound, the expansion takes no clock reading at all.
+///
+/// ``scratch`` is bound the same way, by the run that owns the buffer the grids
+/// are expanded into. Unbound, each expansion gets an allocation of its own
+/// that is freed when MLX has copied it, and nothing is kept.
+public enum BlockFP8ScaleExpansion {
+    @TaskLocal public static var observer: (any BlockFP8ScaleExpansionObserver)? = nil
+    @TaskLocal public static var scratch: ScaleExpansionScratch? = nil
+}
 
 /// Named failures at the boundary between a V4 block-FP8 container and MLX.
 ///
@@ -113,14 +141,9 @@ public struct BlockFP8Weights {
                 expected: geometry.compactScaleBytes)
         }
         try Self.validateFiniteWeights(packedBytes)
-        let expanded = try Self.expandScales(
-            compactScaleBytes,
-            scaleRows: geometry.scaleRows,
-            scaleColumns: geometry.scaleColumns,
-            scaleBlockRows: scaleBlockRows,
-            repetitionsPerBlockColumn: geometry.repetitionsPerBlockColumn,
-            outputColumns: geometry.expandedScaleColumns,
-            outputByteCount: geometry.expandedScaleBytes)
+        let expandedScales = try Self.expandedScaleArray(
+            compactScaleBytes, geometry: geometry, scaleBlockRows: scaleBlockRows,
+            outFeatures: outFeatures, inFeatures: inFeatures)
 
         // Copy the little-endian byte image into aligned UInt32 storage. This
         // is a type reinterpretation, not a repack: byte 0 remains byte 0.
@@ -131,15 +154,13 @@ public struct BlockFP8Weights {
 
         self.init(
             packed: MLXArray(words).reshaped([outFeatures, inFeatures / 4]),
-            expandedScales: MLXArray(expanded).reshaped([
-                outFeatures, inFeatures / Self.mlxGroupSize,
-            ]),
+            expandedScales: expandedScales,
             outFeatures: outFeatures,
             inFeatures: inFeatures,
             scaleBlockRows: scaleBlockRows,
             scaleBlockColumns: scaleBlockColumns,
             compactScaleBytes: geometry.compactScaleBytes,
-            expandedScaleBytes: expanded.count)
+            expandedScaleBytes: geometry.expandedScaleBytes)
     }
 
     /// Adopt the packed matrix without copying it; copy and expand only scales.
@@ -182,14 +203,9 @@ public struct BlockFP8Weights {
             try validateFiniteWeights(
                 UnsafeRawBufferPointer(start: packedPointer, count: packedByteCount))
         }
-        let expanded = try expandScales(
-            compactScaleBytes,
-            scaleRows: geometry.scaleRows,
-            scaleColumns: geometry.scaleColumns,
-            scaleBlockRows: scaleBlockRows,
-            repetitionsPerBlockColumn: geometry.repetitionsPerBlockColumn,
-            outputColumns: geometry.expandedScaleColumns,
-            outputByteCount: geometry.expandedScaleBytes)
+        let expandedScales = try expandedScaleArray(
+            compactScaleBytes, geometry: geometry, scaleBlockRows: scaleBlockRows,
+            outFeatures: outFeatures, inFeatures: inFeatures)
 
         // There are no throwing operations after ownership moves into MLX.
         let packed = MLXArray(
@@ -199,15 +215,13 @@ public struct BlockFP8Weights {
             finalizer: finalizer)
         return BlockFP8Weights(
             packed: packed,
-            expandedScales: MLXArray(expanded).reshaped([
-                outFeatures, inFeatures / Self.mlxGroupSize,
-            ]),
+            expandedScales: expandedScales,
             outFeatures: outFeatures,
             inFeatures: inFeatures,
             scaleBlockRows: scaleBlockRows,
             scaleBlockColumns: scaleBlockColumns,
             compactScaleBytes: geometry.compactScaleBytes,
-            expandedScaleBytes: expanded.count)
+            expandedScaleBytes: geometry.expandedScaleBytes)
     }
 
     private init(
@@ -263,6 +277,16 @@ public struct BlockFP8Weights {
             scaleBlockColumns: scaleBlockColumns,
             compactScaleBytes: compact.partialValue,
             expandedScaleBytes: expanded.partialValue)
+    }
+
+    /// The bytes one matrix's expanded grid occupies: one exponent per row per
+    /// ``mlxGroupSize`` columns. What ``expandedScaleBytes`` will be for a
+    /// matrix of this shape, so a planner can price the widest grid from a
+    /// manifest before any matrix is loaded. Nil when it overflows `Int`.
+    public static func expandedScaleByteCount(outFeatures: Int, inFeatures: Int) -> Int? {
+        guard outFeatures > 0, inFeatures > 0 else { return nil }
+        let product = outFeatures.multipliedReportingOverflow(by: inFeatures / mlxGroupSize)
+        return product.overflow ? nil : product.partialValue
     }
 
     private struct Geometry {
@@ -377,6 +401,54 @@ public struct BlockFP8Weights {
         }
     }
 
+    /// The expanded grid as the MLX array a matmul reads, timed for whoever
+    /// ``BlockFP8ScaleExpansion/observer`` names on this thread.
+    ///
+    /// The bracket is the expansion *and* MLX's copy of its result, because
+    /// both exist only to turn the compact grid into this operand.
+    ///
+    /// The grid is expanded into a host scratch that the run's
+    /// ``ScaleExpansionScratch`` (``BlockFP8ScaleExpansion/scratch``) lends for
+    /// this call alone, and `MLXArray` copies it into MLX's own storage before
+    /// its initializer returns. So the scratch is free again when this function
+    /// returns, and the next matrix reuses it rather than allocating,
+    /// zero-filling and faulting in a fresh one. With no scratch bound the grid
+    /// is expanded into an allocation of its own, uninitialised, that is freed
+    /// as soon as MLX has copied it. The expansion
+    /// writes every byte it hands over, so nothing of the previous matrix can
+    /// reach this one. The array is created in its final shape; the old path's
+    /// lazy reshape of a flat copy described the same bytes.
+    private static func expandedScaleArray(
+        _ compact: UnsafeRawBufferPointer,
+        geometry: Geometry,
+        scaleBlockRows: Int,
+        outFeatures: Int,
+        inFeatures: Int
+    ) throws -> MLXArray {
+        let observer = BlockFP8ScaleExpansion.observer
+        let started = observer == nil ? 0 : MonotonicClock.now()
+        defer {
+            observer?.recordScaleExpansion(nanoseconds: MonotonicClock.now() &- started)
+        }
+        return try ScaleExpansionScratch.withBuffer(
+            BlockFP8ScaleExpansion.scratch, byteCount: geometry.expandedScaleBytes
+        ) { (destination: UnsafeMutableRawBufferPointer) throws -> MLXArray in
+            try expandScales(
+                compact,
+                scaleRows: geometry.scaleRows,
+                scaleColumns: geometry.scaleColumns,
+                scaleBlockRows: scaleBlockRows,
+                repetitionsPerBlockColumn: geometry.repetitionsPerBlockColumn,
+                outputColumns: geometry.expandedScaleColumns,
+                into: destination)
+            return MLXArray(
+                UnsafeRawBufferPointer(destination).bindMemory(to: UInt8.self),
+                [outFeatures, inFeatures / mlxGroupSize])
+        }
+    }
+
+    /// The expanded grid as a Swift array. The reference form the tests and
+    /// benchmarks call; the loaders go through ``expandedScaleArray``.
     static func expandScales(
         _ compact: UnsafeRawBufferPointer,
         scaleRows: Int,
@@ -386,6 +458,36 @@ public struct BlockFP8Weights {
         outputColumns: Int,
         outputByteCount: Int
     ) throws -> [UInt8] {
+        try [UInt8](unsafeUninitializedCapacity: outputByteCount) { buffer, initialized in
+            try expandScales(
+                compact,
+                scaleRows: scaleRows,
+                scaleColumns: scaleColumns,
+                scaleBlockRows: scaleBlockRows,
+                repetitionsPerBlockColumn: repetitionsPerBlockColumn,
+                outputColumns: outputColumns,
+                into: UnsafeMutableRawBufferPointer(buffer))
+            initialized = outputByteCount
+        }
+    }
+
+    /// Expand into `destination`, which must be exactly one expanded grid.
+    ///
+    /// Every byte of `destination` is written: each block row's first row
+    /// stores `scaleColumns x repetitionsPerBlockColumn == outputColumns`
+    /// values, and the doubling copies fill its other `scaleBlockRows - 1`
+    /// rows, over `scaleRows` block rows. So `destination` needs no zero fill
+    /// first, and the guard below refuses any geometry for which that sum is
+    /// not the whole buffer. Nothing is written before every check passes.
+    static func expandScales(
+        _ compact: UnsafeRawBufferPointer,
+        scaleRows: Int,
+        scaleColumns: Int,
+        scaleBlockRows: Int,
+        repetitionsPerBlockColumn: Int,
+        outputColumns: Int,
+        into destination: UnsafeMutableRawBufferPointer
+    ) throws {
         let source = compact.bindMemory(to: UInt8.self)
         for (offset, byte) in source.enumerated() where byte == 0xff {
             throw BlockFP8BridgeError.nonFiniteScale(byteOffset: offset)
@@ -397,42 +499,186 @@ public struct BlockFP8Weights {
         guard scaleRows > 0, scaleColumns > 0, scaleBlockRows > 0,
             repetitionsPerBlockColumn > 0,
             scaleColumns * repetitionsPerBlockColumn == outputColumns,
-            scaleRows * scaleBlockRows * outputColumns == outputByteCount,
-            source.count == scaleRows * scaleColumns
+            scaleRows * scaleBlockRows * outputColumns == destination.count,
+            source.count == scaleRows * scaleColumns,
+            let base = destination.baseAddress
         else {
             throw BlockFP8BridgeError.invalidGeometry(
                 "scale grid expansion parameters do not describe one whole grid")
         }
 
-        var expanded = [UInt8](repeating: 0, count: outputByteCount)
-        expanded.withUnsafeMutableBufferPointer { destination in
-            let output = destination.baseAddress!
-            for blockRow in 0..<scaleRows {
-                // Every row inside a V4 block carries the same scales, so the
-                // block's first row is the whole pattern. Writing it costs
-                // `outputColumns` stores rather than `scaleBlockRows ×
-                // outputColumns`.
-                let block = output + blockRow * scaleBlockRows * outputColumns
-                for blockColumn in 0..<scaleColumns {
-                    let value = source[blockRow * scaleColumns + blockColumn]
-                    let start = blockColumn * repetitionsPerBlockColumn
-                    for repetition in 0..<repetitionsPerBlockColumn {
-                        block[start + repetition] = value
-                    }
-                }
-                // The block's rows are contiguous, so the remaining ones are
-                // filled by doubling what is already written: ⌈log2(128)⌉ = 7
-                // copies per block instead of a store per element.
-                var filled = 1
-                while filled < scaleBlockRows {
-                    let rows = min(filled, scaleBlockRows - filled)
-                    (block + filled * outputColumns).update(
-                        from: block, count: rows * outputColumns)
-                    filled += rows
+        let output = base.bindMemory(to: UInt8.self, capacity: destination.count)
+        for blockRow in 0..<scaleRows {
+            // Every row inside a V4 block carries the same scales, so the
+            // block's first row is the whole pattern. Writing it costs
+            // `outputColumns` stores rather than `scaleBlockRows ×
+            // outputColumns`.
+            let block = output + blockRow * scaleBlockRows * outputColumns
+            for blockColumn in 0..<scaleColumns {
+                let value = source[blockRow * scaleColumns + blockColumn]
+                let start = blockColumn * repetitionsPerBlockColumn
+                for repetition in 0..<repetitionsPerBlockColumn {
+                    block[start + repetition] = value
                 }
             }
+            // The block's rows are contiguous, so the remaining ones are
+            // filled by doubling what is already written: ⌈log2(128)⌉ = 7
+            // copies per block instead of a store per element.
+            var filled = 1
+            while filled < scaleBlockRows {
+                let rows = min(filled, scaleBlockRows - filled)
+                (block + filled * outputColumns).update(
+                    from: block, count: rows * outputColumns)
+                filled += rows
+            }
         }
-        return expanded
+    }
+}
+
+/// The host buffer scale grids are expanded into before MLX copies them.
+///
+/// ## The lifetime rule
+///
+/// ``withBuffer(byteCount:_:)`` lends the buffer to one caller for the
+/// duration of its closure, and the closure hands it to an `MLXArray`
+/// initializer that copies it (`mlx_array_new_data`, mlx 0.31.4). So when the
+/// closure returns nothing refers to the buffer and the next expansion may
+/// write over it. A second caller while it is lent, from another thread, gets
+/// an allocation of its own that is not kept; nothing waits.
+///
+/// One buffer is retained, as wide as the widest grid expanded so far and
+/// never wider than ``retainedLimitBytes``, which the owner states when it
+/// creates the scratch. A V4.1 run states its artifact's widest grid,
+/// `engram.wkv`'s `[25600, 6144]` at one scale per 32 columns, 4,915,200 B,
+/// and prices exactly that in its memory plan. A grid wider than the limit is
+/// expanded into an allocation that is not kept. The limit is checked every
+/// time the buffer is kept, so a retained buffer above it stops the process
+/// rather than growing a term the plan did not price.
+///
+/// The scratch belongs to a run, not to the process: the run binds it as
+/// ``BlockFP8ScaleExpansion/scratch`` around its loads and calls ``release()``
+/// when it finishes, so nothing is kept between runs.
+public final class ScaleExpansionScratch: @unchecked Sendable {
+    /// The most this scratch keeps between expansions.
+    public let retainedLimitBytes: Int
+
+    private let lock = NSLock()
+    private var retained: UnsafeMutableRawBufferPointer?
+    private var lent = false
+    private var released = false
+    /// Expansions that had to allocate, and expansions that reused the buffer.
+    public private(set) var allocations = 0
+    public private(set) var reuses = 0
+    /// The widest buffer this scratch has kept, since it was created.
+    private var peakRetained = 0
+    /// Fill a reused buffer with ``poisonByte`` before lending it. Off in a
+    /// run; the poison test switches it on.
+    var poisonsReuse = false
+    static let poisonByte: UInt8 = 0xA5
+
+    public init(retainedLimitBytes: Int) {
+        precondition(retainedLimitBytes >= 0, "a scratch cannot keep a negative width")
+        self.retainedLimitBytes = retainedLimitBytes
+    }
+
+    deinit { retained?.deallocate() }
+
+    /// Bytes kept between expansions now: the retained buffer, or zero.
+    public var retainedBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return retained?.count ?? 0
+    }
+
+    /// The most this scratch has kept at once. Never above
+    /// ``retainedLimitBytes``.
+    public var peakRetainedBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peakRetained
+    }
+
+    /// Drop the retained buffer, and keep nothing from now on: every later
+    /// expansion allocates for itself. A lease that is out when this is
+    /// called frees its buffer when it returns.
+    public func release() {
+        lock.lock()
+        released = true
+        // A lent buffer is the lease's to free: its `defer` sees `released`.
+        let dropped = lent ? nil : retained
+        retained = nil
+        lock.unlock()
+        dropped?.deallocate()
+    }
+
+    /// Lend `body` a buffer of exactly `byteCount` bytes from `scratch`, or,
+    /// with no scratch, from an allocation of its own that is freed when
+    /// `body` returns.
+    static func withBuffer<R>(
+        _ scratch: ScaleExpansionScratch?, byteCount: Int,
+        _ body: (UnsafeMutableRawBufferPointer) throws -> R
+    ) rethrows -> R {
+        if let scratch { return try scratch.withBuffer(byteCount: byteCount, body) }
+        let buffer = UnsafeMutableRawBufferPointer.allocate(
+            byteCount: Swift.max(1, byteCount), alignment: 16)
+        defer { buffer.deallocate() }
+        return try body(UnsafeMutableRawBufferPointer(rebasing: buffer[0..<byteCount]))
+    }
+
+    func withBuffer<R>(
+        byteCount: Int, _ body: (UnsafeMutableRawBufferPointer) throws -> R
+    ) rethrows -> R {
+        lock.lock()
+        let buffer: UnsafeMutableRawBufferPointer
+        let keeps: Bool
+        let poison: Bool
+        if !lent, !released, let held = retained, held.count >= byteCount {
+            buffer = held
+            keeps = true
+            poison = poisonsReuse
+            lent = true
+            reuses += 1
+        } else if !lent, !released, byteCount <= retainedLimitBytes {
+            // Too narrow or not yet allocated: replace it, so the retained
+            // buffer is the widest grid expanded so far.
+            retained?.deallocate()
+            retained = nil
+            buffer = .allocate(byteCount: Swift.max(1, byteCount), alignment: 16)
+            keeps = true
+            poison = false
+            lent = true
+            allocations += 1
+        } else {
+            buffer = .allocate(byteCount: Swift.max(1, byteCount), alignment: 16)
+            keeps = false
+            poison = false
+            allocations += 1
+        }
+        lock.unlock()
+        if poison, let base = buffer.baseAddress {
+            _ = memset(base, Int32(Self.poisonByte), buffer.count)
+        }
+        defer {
+            if keeps {
+                lock.lock()
+                lent = false
+                if released {
+                    lock.unlock()
+                    buffer.deallocate()
+                } else {
+                    precondition(
+                        buffer.count <= retainedLimitBytes,
+                        "the scale scratch kept \(buffer.count) bytes against a stated "
+                            + "\(retainedLimitBytes)")
+                    retained = buffer
+                    peakRetained = Swift.max(peakRetained, buffer.count)
+                    lock.unlock()
+                }
+            } else {
+                buffer.deallocate()
+            }
+        }
+        return try body(UnsafeMutableRawBufferPointer(rebasing: buffer[0..<byteCount]))
     }
 }
 

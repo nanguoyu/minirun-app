@@ -68,6 +68,67 @@ enum DownloadDestinationCapacity {
     }
 }
 
+/// A chosen folder named the way Files names it, not by its container path.
+///
+/// On an iPhone or iPad a folder picked under "On My iPhone" resolves to
+/// `/private/var/mobile/Containers/Shared/AppGroup/<uuid>/File Provider Storage/...`,
+/// one in the App's own Documents to its data container, and one on a drive to
+/// `.../com.apple.filesystems.userfsd/<drive>/...`. Each is shown from the
+/// place Files names: "On My iPhone/Models", "On My iPhone/Minirun/Models",
+/// "K3NVME/Models". A path that matches none of them is shown as it is.
+enum FolderLocationPresentation {
+    static func displayPath(
+        for url: URL, device: String, appName: String = "Minirun",
+        ownContainer: URL? = StorageManager.processContainer
+    ) -> String {
+        let parts = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        func joined(_ head: String, _ tail: ArraySlice<String>) -> String {
+            ([head] + tail).joined(separator: "/")
+        }
+        if let index = parts.firstIndex(of: "File Provider Storage"), index >= 2,
+            parts[index - 2] == "AppGroup"
+        {
+            return joined("On My \(device)", parts[(index + 1)...])
+        }
+        if let index = parts.firstIndex(of: "com.apple.filesystems.userfsd"),
+            index + 1 < parts.count
+        {
+            return joined(parts[index + 1], parts[(index + 2)...])
+        }
+        if let ownContainer {
+            let root = ownContainer.resolvingSymlinksInPath().standardizedFileURL
+                .appendingPathComponent("Documents").pathComponents
+            if parts.count >= root.count, Array(parts.prefix(root.count)) == root {
+                return joined("On My \(device)/\(appName)", parts[root.count...])
+            }
+        }
+        return url.path
+    }
+}
+
+#if DEBUG
+    /// Review seams for the Destination sheet, so a UI test can reach the
+    /// state after a folder is chosen without driving the system picker.
+    ///
+    /// `-MinirunReviewDestination <path>` takes `<path>` as if it had been
+    /// picked; `-MinirunReviewFreeBytes <n>` decides capacity as if the
+    /// folder were on the device's own storage with `<n>` bytes free, which
+    /// is how the "not enough free space" card is reached on a simulator with
+    /// a roomy disk. Debug only.
+    enum DestinationReviewOverride {
+        static var destinationPath: String? {
+            MinirunLaunchArguments.value(
+                for: "-MinirunReviewDestination", in: ProcessInfo.processInfo.arguments)
+        }
+
+        static var freeBytes: Int64? {
+            MinirunLaunchArguments.value(
+                for: "-MinirunReviewFreeBytes", in: ProcessInfo.processInfo.arguments
+            ).flatMap { Int64($0) }
+        }
+    }
+#endif
+
 /// Where the bytes go.
 ///
 /// Every refusal here is named and carries its numbers: a read-only volume says
@@ -208,6 +269,11 @@ struct DestinationPicker: View {
             if let preferredStartingDirectory {
                 selected = volume(containing: preferredStartingDirectory)
             }
+            #if DEBUG
+                if let path = DestinationReviewOverride.destinationPath {
+                    acceptPickedFolder(URL(fileURLWithPath: path, isDirectory: true))
+                }
+            #endif
         }
         .onDisappear {
             destinationSelection.cancel()
@@ -227,9 +293,8 @@ struct DestinationPicker: View {
                     (entry?.descriptor.payloadFileCount ?? 0)
                         + (entry?.descriptor.metadataFileCount ?? 0)))
             MetricRow(
-                label: "free-space headroom",
-                value: MRFormat.bytesDecimal(options.freeSpaceHeadroomBytes),
-                detail: "kept clear on top of the artifact")
+                label: "kept free",
+                value: MRFormat.bytesDecimal(keptFreeBytes, precision: 1))
             if let entry, !model.hasVerifiedRuntime(for: entry.id) {
                 NamedErrorCard(
                     headline: "This version cannot use this model in chat.",
@@ -256,7 +321,7 @@ struct DestinationPicker: View {
                     VolumeRow(
                         volume: volume,
                         requiredBytes: requiredBytes(on: volume),
-                        headroomBytes: options.freeSpaceHeadroomBytes,
+                        headroomBytes: options.freeSpaceHeadroomBytes(for: volume.space),
                         capacityVerdict: capacityVerdict(for: volume),
                         isSelected: selected?.mountPath == volume.mountPath)
                 }
@@ -295,9 +360,7 @@ struct DestinationPicker: View {
                 .font(MRType.caption)
                 .foregroundStyle(MRColor.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(
-                "Choosing a folder grants access but does not start the download. Review the "
-                    + "destination and press Start download when ready.")
+            Text("Nothing downloads until you press Start download.")
                 .font(MRType.caption)
                 .foregroundStyle(MRColor.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -391,16 +454,50 @@ struct DestinationPicker: View {
         return pendingDestinationVerdict.isFit
     }
 
-    /// Capacity is a fact about the volume, and the artifact folder does not
-    /// exist yet, so the verdict is always taken against the parent.
+    /// What the download leaves free where it is going: on the chosen
+    /// folder's volume, else on the selected volume, else on this device's own
+    /// storage. The same figure the verdicts below decide with.
+    private var keptFreeBytes: UInt64 {
+        if let space = pendingDestinationSpace {
+            return options.freeSpaceHeadroomBytes(for: space)
+        }
+        if let selected { return options.freeSpaceHeadroomBytes(for: selected.space) }
+        return options.freeSpaceHeadroomBytes(onDeviceStorage: true)
+    }
+
+    /// The volume behind the chosen folder. Capacity is a fact about the
+    /// volume, and the artifact folder does not exist yet, so it is read at
+    /// the parent.
+    private var pendingDestinationSpace: FreeSpace? {
+        guard let pendingDestination = destinationSelection.destination else { return nil }
+        #if DEBUG
+            if let free = DestinationReviewOverride.freeBytes {
+                return FreeSpace(
+                    optimisticBytes: free, dependableBytes: free, totalBytes: nil,
+                    volumeName: nil, isReadOnly: false, isRemovable: false, isInternal: true)
+            }
+        #endif
+        return model.storage.freeSpace(at: layout?.parent ?? pendingDestination.directory)
+    }
+
     private var pendingDestinationVerdict: SpaceVerdict {
-        guard let pendingDestination = destinationSelection.destination else {
+        guard let pendingDestination = destinationSelection.destination,
+            let space = pendingDestinationSpace
+        else {
             return .unknown(reason: "Choose a destination folder first.")
         }
+        let headroom = options.freeSpaceHeadroomBytes(for: space)
+        #if DEBUG
+            if DestinationReviewOverride.freeBytes != nil {
+                return StorageManager.verdict(
+                    bytes: requiredBytes, headroomBytes: headroom, space: space,
+                    path: pendingDestination.directory.path)
+            }
+        #endif
         return model.storage.canHold(
             bytes: requiredBytes,
             at: layout?.parent ?? pendingDestination.directory,
-            headroomBytes: options.freeSpaceHeadroomBytes)
+            headroomBytes: headroom)
     }
 
     private func confirmation(
@@ -409,16 +506,16 @@ struct DestinationPicker: View {
         Panel(title: "Ready to start") {
             MetricRow(
                 label: "chosen folder",
-                value: destination.directory.lastPathComponent.isEmpty
-                    ? destination.directory.path : destination.directory.lastPathComponent,
-                detail: destination.directory.path)
+                value: folderName(destination.directory),
+                detail: location(destination.directory) == folderName(destination.directory)
+                    ? nil : location(destination.directory))
             if let layout {
                 MetricRow(
                     label: "model folder", value: layout.subfolderName,
                     detail: layout.state == .absent
                         ? "created inside the folder you chose"
                         : "already there; this transfer reuses it")
-                Text(layout.previewSentence)
+                Text(previewSentence(layout))
                     .font(MRType.caption)
                     .foregroundStyle(MRColor.secondary)
                     .textSelection(.enabled)
@@ -456,10 +553,19 @@ struct DestinationPicker: View {
                     label: "space after download",
                     value: MRFormat.bytesDecimal(spare),
                     valueColor: MRColor.ok)
+            case .refused(.insufficientFreeSpace(let need, let headroom, let available, _)):
+                NamedErrorCard(
+                    headline: FreeSpaceRefusalCopy.headline,
+                    message: FreeSpaceRefusalCopy.message(
+                        needBytes: need, headroomBytes: headroom, availableBytes: available,
+                        device: MinirunDeviceClass.current.displayName,
+                        onDevice: pendingDestinationSpace?.isOnDeviceStorage ?? true),
+                    namedError: nil,
+                    tone: .refuse)
             case .refused(let error):
                 NamedErrorCard(
-                    headline: "This folder does not have enough writable space.",
-                    message: "Choose another destination before starting.",
+                    headline: "This folder cannot take the download.",
+                    message: "Choose another folder before starting.",
                     namedError: error.description,
                     tone: .refuse)
             case .unknown(let reason):
@@ -472,10 +578,44 @@ struct DestinationPicker: View {
         }
     }
 
+    /// The name Files shows for the folder (`localizedName`, which carries a
+    /// file provider's own display name), else its last path component.
+    private func folderName(_ url: URL) -> String {
+        if let name = try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName,
+            !name.isEmpty, name != "File Provider Storage"
+        {
+            return name
+        }
+        if url.lastPathComponent == "File Provider Storage" {
+            return "On My \(MinirunDeviceClass.current.displayName)"
+        }
+        return url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+    }
+
+    /// Where the folder is, as a person would look for it. A Mac's paths are
+    /// already that; an iPhone's container paths are not.
+    private func location(_ url: URL) -> String {
+        #if os(macOS)
+            return url.path
+        #else
+            return FolderLocationPresentation.displayPath(
+                for: url, device: MinirunDeviceClass.current.displayName)
+        #endif
+    }
+
+    private func previewSentence(_ layout: DownloadDestinationLayout) -> String {
+        #if os(macOS)
+            return layout.previewSentence
+        #else
+            return ArtifactFolderPolicy.previewPrefix + location(layout.directory)
+        #endif
+    }
+
     private func capacityVerdict(for volume: VolumeDescriptor) -> SpaceVerdict {
         DownloadDestinationCapacity.verdict(
             for: volume, requiredBytes: requiredBytes(on: volume),
-            headroomBytes: options.freeSpaceHeadroomBytes, storage: model.storage)
+            headroomBytes: options.freeSpaceHeadroomBytes(for: volume.space),
+            storage: model.storage)
     }
 
     private func handlePick(_ result: Result<[URL], Error>) {

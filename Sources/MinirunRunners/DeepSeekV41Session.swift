@@ -24,6 +24,15 @@ import StorageCore
 /// - `writeTo`: where the state goes, at the cadence `checkpoint` names. The
 ///   last generated token has not been fed back; the next turn's prompt
 ///   continues with it.
+/// - `laterTurns`: how a later turn's ids go in
+///   (``DeepSeekV41LaterTurnShape``). The product's default is `block`: the
+///   turn's ids as one block at their offset, in the memory plan's passes
+///   (ADR 0023, amendment of 2026-12-05). The gate and its tooling state
+///   `oneIDPerPass`, ADR 0023's canonical shape.
+/// - `laterTurnBlocks`: in the block shape, each later turn's ids as prompt
+///   positions, from the end-of-sentence id that closes the previous answer to
+///   the end of the turn's generation prefix. A replay rebuilds the same
+///   blocks from them. Empty: whatever follows the state is the turn's block.
 public struct DeepSeekV41SessionOptions: Sendable, Equatable {
     /// When the state is written.
     public enum Checkpoint: String, Codable, Sendable {
@@ -50,15 +59,59 @@ public struct DeepSeekV41SessionOptions: Sendable, Equatable {
     public var writeTo: URL?
     public var firstTurnTokenCount: Int?
     public var checkpoint: Checkpoint
+    public var laterTurns: DeepSeekV41LaterTurnShape
+    public var laterTurnBlocks: [Range<Int>]
 
     public init(
         restoreFrom: URL? = nil, writeTo: URL? = nil, firstTurnTokenCount: Int? = nil,
-        checkpoint: Checkpoint = .platformDefault
+        checkpoint: Checkpoint = .platformDefault,
+        laterTurns: DeepSeekV41LaterTurnShape = .block,
+        laterTurnBlocks: [Range<Int>] = []
     ) {
         self.restoreFrom = restoreFrom
         self.writeTo = writeTo
         self.firstTurnTokenCount = firstTurnTokenCount
         self.checkpoint = checkpoint
+        self.laterTurns = laterTurns
+        self.laterTurnBlocks = laterTurnBlocks
+    }
+}
+
+extension DeepSeekV41SessionOptions {
+    /// Each later user turn's ids, as prompt positions, from the transcript
+    /// alone: from the last id of the encoding of everything before the turn,
+    /// which ends with the end-of-sentence id that closes the previous answer,
+    /// to the end of the encoding through the turn, which ends with its
+    /// generation prefix. Consecutive user messages are one turn, as the chat
+    /// encoding merges them.
+    ///
+    /// The previous answer's last generated id is never fed while it is
+    /// generated, so a continued turn's first new id is that closing id when
+    /// the model closed its answer; when the answer was cut at its limit, the
+    /// answer's own last id comes first and goes one pass, as it would have.
+    ///
+    /// - Parameters:
+    ///   - isUser: one entry per message, in order: whether it is the user's.
+    ///   - encodedLength: the encoded length of the first `n` messages.
+    public static func laterTurnBlocks(
+        isUser: [Bool], encodedLength: (_ messages: Int) throws -> Int
+    ) rethrows -> [Range<Int>] {
+        guard let firstUser = isUser.firstIndex(of: true) else { return [] }
+        var blocks = [Range<Int>]()
+        var index = firstUser + 1
+        while index < isUser.count {
+            guard isUser[index], !isUser[index - 1] else {
+                index += 1
+                continue
+            }
+            var last = index
+            while last + 1 < isUser.count, isUser[last + 1] { last += 1 }
+            let start = try encodedLength(index) - 1
+            let end = try encodedLength(last + 1)
+            if start >= 0, end > start { blocks.append(start..<end) }
+            index = last + 1
+        }
+        return blocks
     }
 }
 
@@ -82,8 +135,24 @@ public struct DeepSeekV41SessionRecord: Codable, Sendable, Equatable {
     public var firstBlockTokens: Int?
     public var reusedPositions: Int?
     public var newTokens: Int?
-    /// One-id passes a replay ran after its first block.
+    /// Passes a replay ran after its first block.
     public var replayedPasses: Int?
+    /// The shape this run's later-turn ids went in: `one-id` or `block`.
+    /// Absent in a record from before 2026-12-05, when every later id went
+    /// one pass each.
+    public var laterTurns: DeepSeekV41LaterTurnShape?
+    /// The later turns this run took as one block each, by first position
+    /// and length; absent when it took none.
+    public var laterBlocks: [Block]?
+    /// Every pass from the first prompt id this run fed to its first
+    /// generated token: the first block's, one per single id, and each later
+    /// block's.
+    public var promptPasses: Int?
+
+    public struct Block: Codable, Sendable, Equatable {
+        public let start: Int
+        public let tokens: Int
+    }
     public var fallbackReason: String?
     public var restoreSeconds: Double?
     public var checkpoint: DeepSeekV41SessionOptions.Checkpoint?
@@ -100,9 +169,21 @@ public struct DeepSeekV41SessionRecord: Codable, Sendable, Equatable {
 
     public init() {}
 
-    mutating func record(_ schedule: DeepSeekV41PromptSchedule, statedFirstTurn: Bool) {
+    mutating func record(
+        _ schedule: DeepSeekV41PromptSchedule, statedFirstTurn: Bool, passTokens: Int
+    ) {
         firstBlockTokens = schedule.block.isEmpty ? nil : schedule.block.count
         fallbackReason = schedule.fallbackReason
+        laterTurns = schedule.laterTurns
+        var position = schedule.startPosition
+        var blocks = [Block]()
+        for group in schedule.groups {
+            if group.count > 1 { blocks.append(Block(start: position, tokens: group.count)) }
+            position += group.count
+        }
+        laterBlocks = blocks.isEmpty ? nil : blocks
+        let all = schedule.passCount(passTokens: passTokens)
+        promptPasses = all
         switch schedule.path {
         case .continued(let reused):
             path = .continued
@@ -110,7 +191,8 @@ public struct DeepSeekV41SessionRecord: Codable, Sendable, Equatable {
             newTokens = schedule.passes.count
         case .replayed:
             path = .replayed
-            replayedPasses = schedule.passes.count
+            let pass = Swift.max(1, passTokens)
+            replayedPasses = all - (schedule.block.count + pass - 1) / pass
         case .firstTurn:
             path = statedFirstTurn ? .firstTurn : .fullPrefill
         }

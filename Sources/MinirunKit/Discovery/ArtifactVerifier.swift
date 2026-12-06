@@ -301,12 +301,39 @@ public actor ArtifactVerifier {
         guard let model = artifact.model else {
             throw ArtifactVerificationError.unidentifiedArtifact(rootPath: artifact.rootPath)
         }
-        guard let descriptor = catalog.descriptor(model), let repo = descriptor.source.repo else {
+        // The publication this container answers to: the listed one, or a
+        // retained one whose release the container's own index states (an
+        // original V4.1 copy after the listing moved to 1017), at the commit
+        // the root's stored record names.
+        guard
+            let answering = catalog.publication(
+                for: model, index: artifact.index, ledger: ledger, rootPath: artifact.rootPath),
+            let repo = answering.source.repo
+        else {
             throw ArtifactVerificationError.noPublishedDigests(model)
         }
 
         let completeTree = try await tree.completeTree(in: repo)
         let published = completeTree.files
+        // A retained publication at a commit after its pin (a card-only commit)
+        // publishes a card of another size, so its counts come from that
+        // commit's own tree, and only when its payload is the retained
+        // release's, file for file and byte for byte in total.
+        let descriptor: ModelDescriptor
+        if let retained = catalog.retainedPublication(for: model, index: artifact.index),
+            repo.revision != retained.pinnedRevision
+        {
+            guard let derived = retained.descriptor(from: published, at: repo) else {
+                throw ArtifactVerificationError.publishedTreeMismatch(
+                    model: model,
+                    reason:
+                        "\(repo.repoID) at \(repo.revision) does not publish the payload of "
+                        + retained.descriptor.displayName)
+            }
+            descriptor = derived
+        } else {
+            descriptor = answering
+        }
         // `completeTree` has already reconciled the paginated digest table
         // against the pinned repository-info sibling set. Descriptor totals
         // are a second consistency check, never the tree's completeness
@@ -426,6 +453,7 @@ public actor ArtifactVerifier {
                 published: published, selected: selected,
                 persistentVolume: persistentVolume, rootIdentity: rootIdentity)
         }
+
         var carriedForwardCount = 0
         var digestedCount = 0
         var matched: [ArtifactVerifiedFile] = []
@@ -534,8 +562,8 @@ public actor ArtifactVerifier {
 
             do {
                 digestedCount += 1
-                let digest = try await digestOffActor(
-                    descriptor: descriptor, file: file)
+                let digest: FileDigest
+                digest = try await digestOffActor(descriptor: descriptor, file: file)
                 let after = try ArtifactFilesystemEvidence.identity(
                     of: descriptor, path: file.path, expectedDirectory: false)
                 guard after == before else {
@@ -733,7 +761,11 @@ public actor ArtifactVerifier {
         root: URL,
         rootedAt authority: ArtifactVerificationRoot?
     ) async throws -> ArtifactVerificationRecord {
-        guard let descriptor = catalog.descriptor(proof.model),
+        // The pinned publication the container's release answers to. A
+        // transfer is planned from the listing, so a retained release only
+        // arrives here from a transfer started before the listing moved, and
+        // the repository guard below then sends it to an explicit pass.
+        guard let descriptor = catalog.publication(for: proof.model, index: index),
             let repo = descriptor.source.repo
         else {
             throw ArtifactDownloadEvidenceError.noPublishedDigests(proof.model)

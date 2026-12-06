@@ -19,6 +19,9 @@ struct ConversationView: View {
     @State private var showingSettingsSheet = false
     #if os(iOS)
         @State private var settingsSheetDetent: PresentationDetent = .large
+        /// `.sideBySide` only inside a regular-width iPad window wide enough
+        /// for the inspector; the phone always gets `.sheets`.
+        @Environment(\.conversationPanelPresentation) private var panelPresentation
     #endif
     @State private var pendingFullVerification: DiscoveredArtifact?
     @State private var transcriptFollowsLatest = true
@@ -60,10 +63,45 @@ struct ConversationView: View {
         #else
             // A conversation that asks for automatic instruments gets them
             // when the turn starts. On iPhone they use a sheet rather than
-            // covering the transcript permanently.
+            // covering the transcript permanently; an iPad wide enough for
+            // the inspector opens it on Instruments, as the Mac does.
             .onChange(of: isRunning) { _, running in
                 if running, conversation?.settings.telemetryDensity == .cockpit {
-                    showingCockpitSheet = true
+                    if isSideBySide {
+                        model.conversationPanel = .instruments
+                    } else {
+                        showingCockpitSheet = true
+                    }
+                }
+            }
+            // No `.inspector` here. This view is also the phone's pushed
+            // destination, and an inspector attached to a pushed view on a
+            // compact width hosts its content beside the transcript even while
+            // it is closed: its "Chat settings" title replaced the chat's own
+            // and the page could come up with nothing but a back button. The
+            // regular-width Chats root, the only place with room for the
+            // column, attaches it (`RegularChatsRoot`).
+            // The keyboard commands name a panel. Where there is no inspector
+            // to show it in, the same command opens the matching sheet.
+            .onChange(of: model.conversationPanel) { _, panel in
+                guard !isSideBySide, let panel else { return }
+                model.conversationPanel = nil
+                switch panel {
+                case .chatSettings: showChatSettings()
+                case .instruments: showingCockpitSheet = true
+                }
+            }
+            // A sheet opened in portrait moves into the column once the window
+            // has room for it, rather than standing over a layout that already
+            // has an Instruments tab beside the chat.
+            .onChange(of: panelPresentation) { _, presentation in
+                guard presentation == .sideBySide else { return }
+                if showingCockpitSheet {
+                    showingCockpitSheet = false
+                    model.conversationPanel = .instruments
+                } else if showingSettingsSheet {
+                    showingSettingsSheet = false
+                    model.conversationPanel = .chatSettings
                 }
             }
         #endif
@@ -71,9 +109,20 @@ struct ConversationView: View {
         .sheet(isPresented: $showingSettingsSheet) {
             NavigationStack {
                 ConversationSettingsView(conversationID: conversationID)
+                    #if os(iOS)
+                        // The sheet's title, owned by the sheet. The same view
+                        // fills the Mac's and the iPad's panel column, where a
+                        // title of its own would name the conversation's page.
+                        // Inline, because a large title spent the first third
+                        // of a 6.1-inch screen restating the button that
+                        // opened it.
+                        .navigationTitle("Chat settings")
+                        .navigationBarTitleDisplayMode(.inline)
+                    #endif
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Done") { showingSettingsSheet = false }
+                                .accessibilityIdentifier("chat-settings-done")
                         }
                     }
             }
@@ -172,6 +221,13 @@ struct ConversationView: View {
             // place: the right-hand panel, chosen from the "..." menu.
             Divider()
             composer(conversation)
+                #if os(iOS)
+                    // The transcript's own measure. On a phone this is wider
+                    // than the screen and changes nothing; in a full-width
+                    // iPad window it keeps the field under the text it answers.
+                    .frame(maxWidth: IPadWorkspaceLayout.readableColumnWidth)
+                    .frame(maxWidth: .infinity)
+                #endif
         }
     }
 
@@ -435,7 +491,9 @@ struct ConversationView: View {
         }
         .padding(composerPadding)
         .background(Color.clear)
-        .onAppear { composerFocused = true }
+        .onAppear {
+            if model.visualReviewNotice == nil { composerFocused = true }
+        }
     }
 
     private var composerPadding: CGFloat {
@@ -518,16 +576,43 @@ struct ConversationView: View {
         #if os(macOS)
             model.conversationPanel = .chatSettings
         #else
-            settingsSheetDetent = .large
-            showingSettingsSheet = true
+            if isSideBySide {
+                model.conversationPanel = .chatSettings
+            } else {
+                settingsSheetDetent = .large
+                showingSettingsSheet = true
+            }
         #endif
     }
 
     #if os(iOS)
+        private var isSideBySide: Bool { panelPresentation == .sideBySide }
+
         @ToolbarContentBuilder private var toolbar: some ToolbarContent {
             if conversation != nil {
-                ToolbarItem(placement: .primaryAction) { panelMenu }
+                ToolbarItem(placement: .primaryAction) {
+                    if isSideBySide { panelToggle } else { panelMenu }
+                }
             }
+        }
+
+        /// The iPad's inspector toggle: the Mac's symbol, in the bar the
+        /// platform draws. No frame of its own, for the reason `panelMenu`
+        /// gives.
+        private var panelToggle: some View {
+            Button {
+                model.conversationPanel = model.conversationPanel == nil ? .chatSettings : nil
+            } label: {
+                Image(systemName: ConversationPanelToggleStyle.symbolName)
+            }
+            .help(
+                model.conversationPanel == nil
+                    ? ConversationPanelToggleStyle.showHelp
+                    : ConversationPanelToggleStyle.hideHelp)
+            .accessibilityLabel(
+                model.conversationPanel == nil
+                    ? "show chat controls and instruments"
+                    : "hide chat controls and instruments")
         }
     #endif
 
@@ -540,6 +625,7 @@ struct ConversationView: View {
             } label: {
                 Label("Chat settings", systemImage: "slider.horizontal.3")
             }
+            .accessibilityIdentifier("panel-chat-settings")
             Button {
                 showingCockpitSheet = true
             } label: {
@@ -547,6 +633,7 @@ struct ConversationView: View {
                     "Instruments",
                     systemImage: "gauge.with.dots.needle.bottom.50percent")
             }
+            .accessibilityIdentifier("panel-instruments")
         } label: {
             // No frame. This menu lives in the phone's navigation bar, whose
             // glass capsule already supplies the 44-point target and its own
@@ -558,23 +645,20 @@ struct ConversationView: View {
         .menuIndicator(.hidden)
         .help("Choose what the panel shows")
         .accessibilityLabel("panel menu")
+        .accessibilityIdentifier("conversation-panel-menu")
     }
 
     /// On the Mac the settings live in the panel, which is where the operator
     /// can watch the dial and the transcript at once; on the phone they are a
     /// sheet.
     private func openSettings() {
-        #if os(macOS)
-            model.conversationPanel = .chatSettings
-        #else
-            settingsSheetDetent = .large
-            showingSettingsSheet = true
-        #endif
+        showChatSettings()
     }
 
     private var cockpitSheet: some View {
         NavigationStack {
-            InstrumentPanelView(snapshot: snapshot)
+            InstrumentPanelView(
+                snapshot: snapshot, runRecord: model.latestRunRecord(for: conversationID))
                 .navigationTitle("Instruments")
                 #if os(iOS)
                     .navigationBarTitleDisplayMode(.inline)
@@ -592,6 +676,7 @@ struct ConversationView: View {
                     #endif
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { showingCockpitSheet = false }
+                            .accessibilityIdentifier("instruments-done")
                     }
                 }
         }
@@ -690,9 +775,11 @@ struct ConversationComposerBar: View {
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .keyboardShortcut(".", modifiers: .command)
                 .disabled(isStopping)
                 .accessibilityLabel(isStopping ? "stopping this turn" : "stop this turn")
+                .accessibilityIdentifier("composer-stop")
             } else {
                 Button(action: onSend) {
                     Image(systemName: "arrow.up.circle.fill")
@@ -704,9 +791,11 @@ struct ConversationComposerBar: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .hoverEffect(.highlight)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!canSend)
                 .accessibilityLabel("send")
+                .accessibilityIdentifier("composer-send")
             }
         }
     #endif
@@ -781,6 +870,7 @@ struct ConversationComposerBar: View {
             .font(MRType.body)
             .lineLimit(fieldLineLimit)
             .accessibilityLabel("message")
+            .accessibilityIdentifier("composer-field")
             .disabled(isInputDisabled)
         if let focus {
             field.focused(focus)
@@ -1068,9 +1158,11 @@ struct StreamingText: View {
 }
 
 /// The assistant turn being produced right now: the streamed text, and before
-/// the first token the line that says what the run is doing. A replayed
-/// conversation says so there, in a sentence; every other prompt pass shows
-/// its phase and block.
+/// the first token the line that says what the run is doing. While the prompt
+/// is read in that line is a sentence (``RunSnapshot/readingSentence``): the
+/// message being read, in parts when it takes several passes, or the
+/// conversation being restored. Only a phase before that, such as a runner's
+/// preparation, shows its own name and detail.
 struct PendingTurnView: View {
     let snapshot: RunSnapshot
     let isRunning: Bool
@@ -1087,12 +1179,14 @@ struct PendingTurnView: View {
                         ?? snapshot.tokens.map { $0.text ?? "‹\($0.tokenID)›" }.joined(),
                     caretActive: isRunning)
                 .lineSpacing(5)
-                if snapshot.tokens.isEmpty, let sentence = snapshot.replaySentence {
+                if snapshot.tokens.isEmpty, let sentence = snapshot.readingSentence {
                     Text(sentence)
                         .font(MRType.micro)
                         .foregroundStyle(MRColor.tertiary)
                         .animation(nil, value: sentence)
-                        .accessibilityIdentifier("conversation.replay")
+                        .accessibilityIdentifier(
+                            snapshot.replaySentence == nil
+                                ? "conversation.reading" : "conversation.replay")
                 } else if snapshot.tokens.isEmpty, let phase = snapshot.phase {
                     Text("\(phase.name) — \(phase.detail)")
                         .font(MRType.micro)
@@ -1120,7 +1214,7 @@ struct PendingTurnView: View {
         .accessibilityLabel("assistant turn in progress")
         .accessibilityValue(
             snapshot.tokens.isEmpty
-                ? (snapshot.replaySentence ?? "no tokens yet")
+                ? (snapshot.readingSentence ?? "no tokens yet")
                 : MRAnswerMarkdown.spokenText(
                     snapshot.generatedText
                         ?? snapshot.tokens.map { $0.text ?? "token \($0.tokenID)" }.joined()))

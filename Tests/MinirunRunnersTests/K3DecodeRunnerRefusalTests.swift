@@ -73,8 +73,8 @@ final class K3DecodeRunnerRefusalTests: XCTestCase {
     }
 
     /// The historical device scenario remains a one-token record. The product
-    /// runner cannot borrow it for a 64-token chat whose second pass retains the
-    /// full rolling state.
+    /// runner cannot borrow it for a multi-token chat whose second pass retains
+    /// the full rolling state.
     func testTheFlagshipProductFloorIsSeparateFromTheOneTokenScenario() throws {
         let flagship = K3DecodeRunner()
         XCTAssertEqual(K3DecodeScenario.defaultBudgetBytes, 5_800_000_000)
@@ -101,13 +101,16 @@ final class K3DecodeRunnerRefusalTests: XCTestCase {
         let mac = K3ProductMemoryBudget.macOSProductPolicy
         XCTAssertEqual(mac.minimumBudgetBytes, 8_000_000_000)
         XCTAssertEqual(mac.runtimeAndAllocatorReserveBytes, 2_100_000_000)
-        XCTAssertEqual(mac.maximumNewTokens, 64)
+        XCTAssertEqual(mac.maximumNewTokens, 1_048_576)
+        XCTAssertEqual(mac.defaultNewTokens, 64)
         XCTAssertFalse(mac.isExperimental)
 
         let phone = K3ProductMemoryBudget.iOSExperimentalPolicy
         XCTAssertEqual(phone.minimumBudgetBytes, 5_800_000_000)
         XCTAssertEqual(phone.runtimeAndAllocatorReserveBytes, 500_000_000)
-        XCTAssertEqual(phone.maximumNewTokens, 2)
+        XCTAssertEqual(phone.runtimeReserveCoversNewTokens, 2)
+        XCTAssertEqual(phone.longerReplyReserveBytes, mac.runtimeAndAllocatorReserveBytes)
+        XCTAssertEqual(phone.maximumNewTokens, 1_048_576)
         XCTAssertTrue(phone.isExperimental)
 
         let state = try K3GenerationStateMemory(config: K3DecodeScenario.flagshipConfig())

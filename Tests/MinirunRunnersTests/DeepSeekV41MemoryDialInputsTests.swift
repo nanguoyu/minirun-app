@@ -159,7 +159,10 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
         var read = [UInt64]()
         var resident = [UInt64]()
         var widestSlot: UInt64 = 0
-        for unit in index.blockUnits {
+        var widestGrid: UInt64 = 0
+        var parts = [DeepSeekV4MemoryDial.RoutedExpertPart]()
+        var expertReads: UInt64 = 0
+        for (ordinal, unit) in index.blockUnits.enumerated() {
             let census = try DeepSeekV41MemoryDialInputs.blockCensus(
                 manifestData: try Data(
                     contentsOf: container.appendingPathComponent(unit.id)
@@ -168,7 +171,22 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
             read.append(census.readBytesPerPass)
             resident.append(census.pinnedResidentBytes)
             widestSlot = max(widestSlot, census.widestExpertSlotBytes)
+            widestGrid = max(widestGrid, census.widestExpandedScaleGridBytes)
+            let priced = try XCTUnwrap(
+                DeepSeekV41MemoryDialInputs.routedExpertParts(
+                    block: ordinal, census: census, expertsPerToken: 6,
+                    maximumBufferBytes: nil))
+            parts += priced.parts
+            expertReads += priced.readBytesPerToken
         }
+        // The whole-projection rungs the container's own manifests price are
+        // the published ones the catalog draws before a copy is read.
+        let published = DeepSeekV41MemoryDialInputs.publishedRoutedExpertParts(
+            maximumBufferBytes: nil)
+        XCTAssertEqual(parts, published.parts)
+        XCTAssertEqual(expertReads, published.readBytesPerToken)
+        XCTAssertEqual(parts.map(\.residentBytes).reduce(0, +), 288_777_830_400)
+        XCTAssertEqual(widestGrid, 4_915_200, "engram.wkv, [25600, 6144]")
         let globals = try DeepSeekV41MemoryDialInputs.globals(
             manifestData: try Data(
                 contentsOf: container.appendingPathComponent(index.globalUnit.id)
@@ -190,15 +208,21 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
         let census = try DeepSeekV4MemoryDial.Census(
             layerReadBytes: read, layerResidentBytes: resident, globals: globals,
             expertBytesPerToken: 0)
+        // The catalog entry's floor terms (`CatalogFixtures.deepSeekV41MeasuredLadder`):
+        // the pinned envelope, the pool, the saturated cache, the pin margin and
+        // the host buffers a run keeps between reads.
         let floor = WorkingSetFloor(
-            widestResidentLayerBytes: DeepSeekV41ProductMemoryBudget.transientExecutionBytes,
+            widestResidentLayerBytes: DeepSeekV41ProductMemoryBudget.macOSProductPolicy
+                .pinnedTransientExecutionBytes,
             expertPoolBytes: widestSlot * 20,
             workingReserveBytes: 536_870_912
-                + DeepSeekV41MemoryDialInputs.statedPinMarginBytes)
+                + DeepSeekV41MemoryDialInputs.statedPinMarginBytes
+                + DeepSeekV41MemoryDialInputs.publishedRetainedHostBytes(
+                    policy: DeepSeekV41ProductMemoryBudget.macOSProductPolicy))
         XCTAssertEqual(
             DeepSeekV41MemoryDialInputs.budgetThatPinsEverything(
                 census: census, floor: floor),
-            14_860_526_016,
+            14_934_376_896,
             "Balanced on this owner's Mac, from the catalog entry's floor terms")
 
         // And the floor `inspect` actually prices, which differs from the one
@@ -210,23 +234,31 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
                 contentsOf: container.appendingPathComponent(index.argumentsFile)),
             huggingFaceJSON: try Data(
                 contentsOf: container.appendingPathComponent(index.configurationFile)))
+        let retained = try DeepSeekV41MemoryDialInputs.ladderRetainedHostMemory(
+            config: config, entryBytes: widestSlot, scaleGridBytes: widestGrid,
+            policy: DeepSeekV41ProductMemoryBudget.macOSProductPolicy)
+        XCTAssertEqual(retained.totalBytes, 73_850_880)
         let priced = try DeepSeekV41ProductMemoryBudget.plan(
             declaredBudgetBytes: .max, config: config,
-            promptTokenCount: DeepSeekV41ProductMemoryBudget.maximumPromptTokens,
-            maximumNewTokens: DeepSeekV41ProductMemoryBudget.maximumNewTokens,
+            promptTokenCount: DeepSeekV41ProductMemoryBudget.currentPolicy.floorPromptTokens,
+            maximumNewTokens: DeepSeekV41ProductMemoryBudget.currentPolicy.floorNewTokens,
             expertPoolBytes: widestSlot * 20,
             mlxCacheBytes: DeepSeekV41EffectiveKnobs.maximumDefaultMLXCacheBytes,
-            pinnedDeterministicBytes: 0, enforcesProductLimits: false)
-        let measuredFloor = try XCTUnwrap(DeepSeekV41MemoryDialInputs.floor(pricing: priced))
+            pinnedDeterministicBytes: 0, expertTileStrideBytes: widestSlot,
+            retainedHostBytes: retained.totalBytes,
+            policy: DeepSeekV41ProductMemoryBudget.macOSProductPolicy)
+        let measuredFloor = try XCTUnwrap(
+            DeepSeekV41MemoryDialInputs.floor(
+                pricing: priced, policy: DeepSeekV41ProductMemoryBudget.macOSProductPolicy))
         let measuredBalanced = DeepSeekV41MemoryDialInputs.budgetThatPinsEverything(
             census: census, floor: measuredFloor)
         print(
             "[v41-ladder] measured floor \(measuredFloor.totalBytes) B, state "
                 + "\(priced.retainedStateBytes) + \(priced.replacementBlockStateBytes) B, "
                 + "Balanced \(measuredBalanced) B")
-        XCTAssertGreaterThan(measuredBalanced, 14_860_526_016)
+        XCTAssertGreaterThan(measuredBalanced, 14_934_376_896)
         XCTAssertLessThan(
-            measuredBalanced - 14_860_526_016, 32 << 20,
+            measuredBalanced - 14_934_376_896, 32 << 20,
             "the entry's floor may omit the bounded state; it may not omit a tier")
     }
 }

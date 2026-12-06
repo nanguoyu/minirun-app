@@ -105,10 +105,11 @@ public final class ArtifactWeightSource: K3WeightSource {
     /// after the user pressed Send.
     public static func inspectMetadataCensus(
         translated: String, config: TinyK3Config,
-        fileAccess: ModelFileAccess? = nil
+        fileAccess: ModelFileAccess? = nil,
     ) throws -> MetadataCensus {
         let loaded = try FlagshipLayerStreams.loadAll(
-            directory: translated, fileAccess: fileAccess)
+            directory: translated, fileAccess: fileAccess,
+        )
         guard loaded.count == config.numHiddenLayers else {
             throw TinyK3Error.configuration(
                 "the translated artifact has \(loaded.count) layers, the config declares "
@@ -174,6 +175,16 @@ public final class ArtifactWeightSource: K3WeightSource {
             self.embedTokens = embedTokens
             self.lmHead = lmHead
             self.final = final
+        }
+
+        /// The three files under `globals`.
+        public static func standard(in globals: String) -> GlobalFiles {
+            let root = URL(fileURLWithPath: globals)
+            let suffix = ""
+            return GlobalFiles(
+                embedTokens: root.appendingPathComponent("embed_tokens.bin" + suffix).path,
+                lmHead: root.appendingPathComponent("lm_head.bin" + suffix).path,
+                final: root.appendingPathComponent("final.bin" + suffix).path)
         }
     }
 
@@ -457,17 +468,20 @@ public final class ArtifactWeightSource: K3WeightSource {
     ///     file's length (see ``RowAddressedBlob`` and ``finalTensors``).
     ///   - configuration: read-ahead depth and its budget. The default is the
     ///     serial behaviour, so an existing call site keeps its measurements.
+    ///   - digestPolicy: whether tile reads re-hash what they load.
     public init(
         translated: String, globals: String, config: TinyK3Config,
         globalFiles: GlobalFiles? = nil,
         fileAccess: ModelFileAccess? = nil,
         configuration: Configuration = Configuration(),
-        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil
+        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil,
+        digestPolicy: TileDigestPolicy = .verifyEveryLoad
     ) throws {
         let validated = try configuration.validated()
         let access = fileAccess ?? .filesystem
         let loaded = try FlagshipLayerStreams.loadAll(
-            directory: translated, fileAccess: fileAccess)
+            directory: translated, fileAccess: fileAccess,
+            digestPolicy: digestPolicy)
         self.config = config
         self.configuration = validated
         self.streams = loaded
@@ -501,8 +515,6 @@ public final class ArtifactWeightSource: K3WeightSource {
             }
         }
         self.waitSecondsByLayer = [Double](repeating: 0, count: loaded.count)
-        // No thread at all in the serial default: the feature is off, not idle.
-        self.stager = validated.deterministicReadAhead > 0 ? DeterministicStager() : nil
 
         // The pin plan against the artifact's own byte table. The planner works
         // from a census; this is the check that the census describes *this*
@@ -552,11 +564,7 @@ public final class ArtifactWeightSource: K3WeightSource {
                 layers: validated.pinnedLayers, budgetBytes: validated.pinnedBudgetBytes)
         }
 
-        let root = URL(fileURLWithPath: globals)
-        let globalFiles = globalFiles ?? GlobalFiles(
-            embedTokens: root.appendingPathComponent("embed_tokens.bin").path,
-            lmHead: root.appendingPathComponent("lm_head.bin").path,
-            final: root.appendingPathComponent("final.bin").path)
+        let globalFiles = globalFiles ?? GlobalFiles.standard(in: globals)
         // `embed_tokens` and `lm_head` are dense row-major tables with no unit
         // padding at all, and that is checked rather than assumed: the file
         // length has to be exactly `vocab * hidden * 2`. A padded or unit-tiled
@@ -565,21 +573,29 @@ public final class ArtifactWeightSource: K3WeightSource {
             path: globalFiles.embedTokens,
             rows: config.vocabSize, cols: config.hiddenSize, dtype: .bfloat16,
             fileAccess: access,
-            successfulReadObserver: successfulReadObserver)
+            successfulReadObserver: successfulReadObserver,
+        )
         self.lmHead = try RowAddressedBlob(
             path: globalFiles.lmHead,
             rows: config.vocabSize, cols: config.hiddenSize, dtype: .bfloat16,
             fileAccess: access,
-            successfulReadObserver: successfulReadObserver)
+            successfulReadObserver: successfulReadObserver,
+        )
 
         let finals = try Self.finalTensors(
             path: globalFiles.final, hidden: config.hiddenSize, fileAccess: access,
-            successfulReadObserver: successfulReadObserver)
+            successfulReadObserver: successfulReadObserver,
+        )
         let finalPayload = UInt64(config.hiddenSize).multipliedReportingOverflow(by: 2)
         let finalTotal = finalPayload.partialValue.multipliedReportingOverflow(by: 3)
         guard !finalPayload.overflow, !finalTotal.overflow else {
             throw TinyK3Error.configuration("final tensor byte count exceeds UInt64.max")
         }
+        // No thread at all in the serial default: the feature is off, not idle.
+        // Started last, after everything above that can throw: the thread
+        // holds its stager, so a stager created by an initialiser that then
+        // threw would never be shut down and its thread would outlive the run.
+        self.stager = validated.deterministicReadAhead > 0 ? DeterministicStager() : nil
         deterministicBytesRead = finalTotal.partialValue
         // `norm.weight * proj.weight[0]`, precomputed — the form the AttnRes
         // output stage wants and the only form these two are ever used in.
@@ -736,7 +752,7 @@ public final class ArtifactWeightSource: K3WeightSource {
     /// which is exactly the file's length.
     static func finalTensors(
         path: String, hidden: Int, fileAccess: ModelFileAccess = .filesystem,
-        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil
+        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil,
     )
         throws -> (norm: MLXArray, attnResNorm: MLXArray, attnResProj: MLXArray)
     {
@@ -752,9 +768,10 @@ public final class ArtifactWeightSource: K3WeightSource {
         guard fstat(descriptor, &status) == 0 else {
             throw StorageCoreError.posix(operation: "fstat", path: path, code: errno)
         }
-        guard Int(status.st_size) == 3 * unit else {
+        let length = Int(status.st_size)
+        guard length == 3 * unit else {
             throw TinyK3Error.configuration(
-                "final.bin is \(status.st_size) bytes; three \(unit)-byte units is \(3 * unit). "
+                "final.bin is \(length) bytes; three \(unit)-byte units is \(3 * unit). "
                     + "The three-tensor reading of this file does not hold.")
         }
         func vector(_ index: Int) throws -> MLXArray {
@@ -1571,7 +1588,21 @@ final class DeterministicBlob {
         self.byTensor = grouped
     }
 
-    func close() { Darwin.close(descriptor) }
+    private let closeLock = NSLock()
+    private var isClosed = false
+
+    /// Idempotent, and run by `deinit` as well, so a blob dropped on a path
+    /// that never reaches the source's shutdown still returns its descriptor.
+    func close() {
+        closeLock.lock()
+        defer { closeLock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        Darwin.close(descriptor)
+    }
+
+    deinit { close() }
+
     func resetAccounting() {
         bytesRead = 0
         byteAccountingOverflowed = false
@@ -1617,8 +1648,9 @@ final class DeterministicBlob {
         }
 
         let total = rows * cols * elementBytes
+        let slack = 0
         let buffer = UnsafeMutableRawPointer.allocate(
-            byteCount: max(total, 1), alignment: 16)
+            byteCount: max(total + slack, 1), alignment: 16)
         var adopted = false
         defer { if !adopted { buffer.deallocate() } }
         for unit in units {
@@ -1684,7 +1716,7 @@ final class RowAddressedBlob {
     init(
         path: String, rows: Int, cols: Int, dtype: DType,
         fileAccess: ModelFileAccess = .filesystem,
-        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil
+        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil,
     ) throws {
         self.path = path
         self.rows = rows
@@ -1699,18 +1731,34 @@ final class RowAddressedBlob {
             Darwin.close(descriptor)
             throw StorageCoreError.posix(operation: "fstat", path: path, code: code)
         }
+        let length = Int(status.st_size)
         let expected = rows * cols * elementBytes
-        guard Int(status.st_size) == expected else {
+        guard length == expected else {
             Darwin.close(descriptor)
             throw TinyK3Error.configuration(
-                "\(URL(fileURLWithPath: path).lastPathComponent) is \(status.st_size) bytes; a "
+                "\(URL(fileURLWithPath: path).lastPathComponent) is \(length) bytes; a "
                     + "dense [\(rows), \(cols)] \(dtype) table is \(expected). The row-addressed "
                     + "reading of this file does not hold.")
         }
         self.descriptor = descriptor
     }
 
-    func close() { Darwin.close(descriptor) }
+    private let closeLock = NSLock()
+    private var isClosed = false
+
+    /// Idempotent. `ArtifactWeightSource.shutdown()` calls it; `deinit` calls
+    /// it too, because a source whose initialiser throws after this table was
+    /// opened (a later global that fails to read, say) never reaches its own
+    /// shutdown, and the descriptor must not outlive the table.
+    func close() {
+        closeLock.lock()
+        defer { closeLock.unlock() }
+        guard !isClosed else { return }
+        isClosed = true
+        Darwin.close(descriptor)
+    }
+
+    deinit { close() }
 
     var rowBytes: Int { cols * elementBytes }
 

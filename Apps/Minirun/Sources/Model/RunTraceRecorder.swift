@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import MinirunKit
@@ -39,13 +40,86 @@ import StorageCore
 /// number and the only one the budget is compared against: on V4.1 that is
 /// `footprint - entry`, because the run does not begin in an empty process.
 ///
+/// ## It is also the run record
+///
+/// Since format 2 a finished trace holds what an experiment record needs
+/// without the conversation: the build, the device and its OS, the model's
+/// repository and publication revision, the budget and the plan, a `token`
+/// line per token with its seconds, and an `end` line with the prefill and
+/// decode seconds, the bytes read, the peak against the budget, the sentry and
+/// the thermal trail. The Instruments panel shares a conversation's latest
+/// trace as a file (**Share run record**), which is how a record leaves a
+/// TestFlight build, whose container a Mac cannot read.
+/// `Tools/run_record/summarize_run_record.py` prints that summary;
+/// `Tools/v41_flash/read_run_trace.py` prints the samples as a table.
+///
+/// ## What it holds of the conversation
+///
+/// Token ids decode to the text, so by default a trace holds none: the prompt
+/// and the reply are there as a count and a SHA-256 of each id sequence
+/// (``digest(of:)``), which is enough to compare a run with a reference whose
+/// ids are known. Only with the development setting ``TokenIDsSetting`` on
+/// does a trace record the ids themselves, for a gate run, and its start line
+/// says which kind it is (`containsTokenIDs`). A trace never holds prompt or
+/// reply text. Deleting a conversation deletes its traces, and a launch
+/// deletes the traces of conversations that are gone. On iPhone and iPad the
+/// files are protected until the device is first unlocked after a restart
+/// (``fileProtection``).
+///
 /// ## What it is not
 ///
 /// It is not telemetry for a screen, and nothing reads it back into the app.
-/// `Tools/v41_flash/read_run_trace.py` prints it as a table. The newest
-/// ``Retention/keep`` traces are kept and older ones are deleted when a run
-/// starts, so an app container stays a thing a person can copy off a phone.
+/// The newest ``Retention/keep`` traces are kept and older ones are deleted
+/// when a run starts, so the directory stays a few megabytes.
 final class RunTraceRecorder: @unchecked Sendable {
+
+    /// The shape of the lines. A trace with no `format` on its start line is
+    /// format 1, which had no `token` lines and none of the record fields.
+    static let format = 2
+
+    /// The development setting that records token ids in run records.
+    ///
+    /// Off by default: a `UserDefaults` key, read
+    /// when each run starts. On iPhone and iPad it is the switch **Record
+    /// token ids in run records** under Minirun in the Settings app (the
+    /// App's `Settings.bundle`), so a TestFlight build can turn it on for a
+    /// gate run; on a Mac it is set from outside,
+    ///
+    /// ```sh
+    /// defaults write wang.wangdongdong.minirun \
+    ///     minirun.development.recordTokenIDsInRunRecords -bool YES
+    /// ```
+    enum TokenIDsSetting {
+        static let defaultsKey = "minirun.development.recordTokenIDsInRunRecords"
+
+        static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+            defaults.bool(forKey: defaultsKey)
+        }
+    }
+
+    /// SHA-256 of an id sequence, as lowercase hex: the ids in decimal,
+    /// joined by commas with no spaces (`8448,1997,1924`). The empty sequence
+    /// is the digest of no bytes. `Tools/run_record/summarize_run_record.py`
+    /// computes the same over a reference's ids.
+    static func digest(of ids: [Int]) -> String {
+        let text = ids.map(String.init).joined(separator: ",")
+        return SHA256.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// iOS data protection for a trace and its directory.
+    ///
+    /// `.completeUntilFirstUserAuthentication` and not `.complete`: under
+    /// `.complete` a file's key is discarded about ten seconds after the
+    /// device locks, and a run that goes on writing then (a reply that
+    /// continues in the background on an iPad, or the end line of a run the
+    /// lock stopped) would fail its next `write`, close the trace and lose the
+    /// end of the record, which is the part a stopped or killed run is
+    /// examined for. Until first unlock after a restart the files cannot be
+    /// read at all.
+    #if os(iOS)
+        static let fileProtection = FileProtectionType.completeUntilFirstUserAuthentication
+    #endif
 
     enum Retention {
         /// Traces kept on disk. Twenty is about two evenings of chats and a few
@@ -64,12 +138,23 @@ final class RunTraceRecorder: @unchecked Sendable {
         let transientExecutionBytes: UInt64
         let pinnedTransientExecutionBytes: UInt64
         let budgetOvershootAllowanceBytes: UInt64
-        let maximumPromptTokens: Int
-        let maximumNewTokens: Int
+        /// The prefill pass the policy's transient envelope holds; a longer
+        /// first block is prefilled in passes the run's plan prices. Neither
+        /// it nor the length of a conversation is a policy limit.
+        let envelopePassTokens: Int
+        /// The longest prefill pass the policy runs at any budget, absent
+        /// where the budget alone decides.
+        let maximumPassTokens: Int?
+        /// The conversation the policy's floor is priced to hold.
+        let floorPromptTokens: Int
+        let floorNewTokens: Int
         let expertPoolSlots: Int
         let headWindowRows: Int
         let boundsLiveOperands: Bool
         let isExperimental: Bool
+        /// What each pinned block adds to `pinnedTransientExecutionBytes`;
+        /// absent where the policy states none (the Mac) and in older traces.
+        var pinnedTransientBytesPerBlock: UInt64? = nil
     }
 
     struct PinPlanLine: Codable, Equatable {
@@ -77,10 +162,60 @@ final class RunTraceRecorder: @unchecked Sendable {
         let pinnedLayerCount: Int
         let pinsOutputHead: Bool
         let workingFloorBytes: UInt64
+        /// The budget the plan was made for. Format 2.
+        var budgetBytes: UInt64? = nil
+    }
+
+    /// What the run ran on. Format 2.
+    struct DeviceLine: Codable, Equatable {
+        /// `hw.machine` on iPhone and iPad (`iPhone17,1`), `hw.model` on a Mac
+        /// (`Mac15,9`): the identifier that names the hardware.
+        let model: String?
+        let physicalMemoryBytes: UInt64
+        let osName: String
+        let osVersion: String
+        let osBuild: String?
+
+        static func current() -> DeviceLine {
+            let os = OSInfo.current()
+            #if os(iOS)
+                let model = Sysctl.string("hw.machine")
+            #else
+                let model = Sysctl.string("hw.model")
+            #endif
+            return DeviceLine(
+                model: model, physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+                osName: os.name, osVersion: os.version, osBuild: os.build)
+        }
+    }
+
+    /// The App build that wrote the trace. Format 2.
+    struct BuildLine: Codable, Equatable {
+        /// `CFBundleShortVersionString`, e.g. `0.7`.
+        let version: String?
+        /// `CFBundleVersion`, e.g. `2026120501`.
+        let build: String?
+        let gitRevision: String
+
+        static func current(bundle: Bundle = .main) -> BuildLine {
+            BuildLine(
+                version: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+                    as? String,
+                build: bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                gitRevision: BuildInfo.gitRevision)
+        }
+    }
+
+    /// The published model files the run read: the repository and the
+    /// immutable commit that full verification bound. Format 2.
+    struct PublicationLine: Codable, Equatable {
+        let repository: String
+        let revision: String
     }
 
     struct Start: Codable, Equatable {
         var kind = "start"
+        var format: Int? = RunTraceRecorder.format
         let at: Date
         let conversation: String
         let model: String
@@ -96,6 +231,47 @@ final class RunTraceRecorder: @unchecked Sendable {
         /// `os_proc_available_memory()`, where the platform has it.
         let availableBytes: UInt64?
         let gitRevision: String?
+        // Format 2: what an experiment record needs without the conversation.
+        var build: BuildLine? = nil
+        var device: DeviceLine? = nil
+        var publication: PublicationLine? = nil
+        /// The budget the chat states. `declaredBudgetBytes` is the one the run
+        /// was admitted at, and the two differ where V4.1 admission ran the
+        /// turn at a lower rung the device could fund.
+        var statedBudgetBytes: UInt64? = nil
+        /// What the dial priced the plan against: `os_proc_available_memory()`
+        /// on iPhone and iPad, physical memory on a Mac.
+        var deviceCeilingBytes: UInt64? = nil
+        /// Whether this trace records token ids: the prompt's here, and a
+        /// token's on its `token` line and the reply's on the `end` line.
+        /// False unless ``TokenIDsSetting`` was on when the run started.
+        var containsTokenIDs: Bool? = nil
+        /// ``digest(of:)`` of the prompt's ids, always.
+        var promptTokenIDsSHA256: String? = nil
+        /// The prompt as the runner received it, only when
+        /// `containsTokenIDs`.
+        var promptTokenIDs: [Int]? = nil
+    }
+
+    /// One token, as the runner produced it. Format 2.
+    ///
+    /// Its seconds, and its id only when the trace records ids; never its
+    /// text. Each line is on disk before the next pass starts, so a killed
+    /// run keeps the pace of every pass it finished.
+    struct Token: Codable, Equatable {
+        var kind = "token"
+        let index: Int
+        var id: Int? = nil
+        /// `secondsSincePreviousToken`: the wall seconds of the pass that
+        /// produced it, which for the prefill token is the prefill pass.
+        let seconds: Double
+        let prefill: Bool
+    }
+
+    struct ThermalLine: Codable, Equatable {
+        let state: String
+        let atSeconds: Double
+        let phase: String
     }
 
     struct Sample: Codable, Equatable {
@@ -130,6 +306,50 @@ final class RunTraceRecorder: @unchecked Sendable {
         let sentryChecks: UInt64?
         let sentryWorstOvershootBytes: UInt64?
         let tokens: Int
+        /// Format 2, telemetry lines only: the timer cannot see it.
+        var thermalState: String? = nil
+        /// Format 2, timer lines only: the process's pages the system holds
+        /// compressed (`task_vm_info.compressed`), part of `footprintBytes`.
+        /// Absent in traces written before 2026-12-05.
+        var compressedBytes: UInt64? = nil
+    }
+
+    /// What the runner accepted the run with: its effective knobs, among
+    /// them the dense read-ahead it holds (`deterministicReadAheadLayers`,
+    /// `readAheadReserveBytes`). Format 2, written since 2026-12-05.
+    struct Accepted: Codable, Equatable {
+        var kind = "accepted"
+        let elapsed: TimeInterval
+        let declaredBudgetBytes: UInt64
+        let knobs: RunKnobs
+    }
+
+    /// One pass's wall time as the runner attributed it: what the
+    /// Instruments panel shows for it, so a shared record carries the split
+    /// and not only the total. Format 2, written since 2026-12-05.
+    struct Pass: Codable, Equatable {
+        var kind = "pass"
+        /// 0 for the prefill pass, then the token index each decode pass
+        /// produced; absent when the runner did not number it.
+        let index: Int?
+        let prefill: Bool
+        let seconds: Double
+        /// Seconds of each term inside the pass, by the runner's term name.
+        let terms: [String: Double]
+        /// Terms reported beside the pass (work that overlapped it), absent
+        /// when there are none.
+        var beside: [String: Double]? = nil
+
+        init(_ summary: RunPhaseSummary) {
+            index = summary.passIndex
+            prefill = summary.passKind == .prefill
+            seconds = summary.passSeconds
+            terms = summary.insideTerms.reduce(into: [:]) { $0[$1.name, default: 0] += $1.seconds }
+            let outside = summary.besideTerms.reduce(into: [String: Double]()) {
+                $0[$1.name, default: 0] += $1.seconds
+            }
+            beside = outside.isEmpty ? nil : outside
+        }
     }
 
     struct End: Codable, Equatable {
@@ -141,6 +361,32 @@ final class RunTraceRecorder: @unchecked Sendable {
         let peakFootprintBytes: UInt64?
         let budgetRespected: Bool?
         let namedError: String?
+        // Format 2: the run's own figures, from its last telemetry and summary.
+        // Absent means the run did not report it, never a measured zero.
+        /// ``digest(of:)`` of the generated ids, always.
+        var tokenIDsSHA256: String? = nil
+        /// The generated ids, only when the start line's `containsTokenIDs`.
+        var tokenIDs: [Int]? = nil
+        var declaredBudgetBytes: UInt64? = nil
+        /// Present where the budget bounds what the run adds above the
+        /// footprint it started from; `peakFootprintBytes` is then on that basis.
+        var entryFootprintBytes: UInt64? = nil
+        var prefillSeconds: Double? = nil
+        var decodeSeconds: Double? = nil
+        var decodeTokens: Int? = nil
+        /// Completed decode tokens over decode seconds, prefill excluded.
+        var tokensPerSecond: Double? = nil
+        var bytesRead: UInt64? = nil
+        var prefillBytesRead: UInt64? = nil
+        /// Decode bytes over completed decode tokens, prefill excluded.
+        var bytesPerToken: UInt64? = nil
+        var sentryChecks: UInt64? = nil
+        var sentryWorstOvershootBytes: UInt64? = nil
+        var sentryAllowanceBytes: UInt64? = nil
+        var thermalState: String? = nil
+        var thermalTrail: [ThermalLine]? = nil
+        var lowPowerMode: Bool? = nil
+        var logitsDigest: String? = nil
     }
 
     // MARK: Location
@@ -177,6 +423,211 @@ final class RunTraceRecorder: @unchecked Sendable {
         return "\(conversationID.uuidString)-\(formatter.string(from: startedAt)).ndjson"
     }
 
+    /// The trace of a conversation's latest run in `directory`, or nil when
+    /// there is none.
+    ///
+    /// By name, not by modification date: within one conversation the names
+    /// differ only in a fixed-width basic-form timestamp, so the last name is
+    /// the latest start, and a trace that was still being written when an
+    /// older one was touched cannot overtake it.
+    static func latestTrace(
+        in directory: URL, conversationID: UUID, fileManager: FileManager = .default
+    ) -> URL? {
+        let prefix = conversationID.uuidString + "-"
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+            return nil
+        }
+        return names
+            .filter { $0.hasPrefix(prefix) && $0.hasSuffix(".ndjson") }
+            .max()
+            .map { directory.appendingPathComponent($0, isDirectory: false) }
+    }
+
+    // MARK: What a trace holds
+
+    /// The fields that carry token ids: the prompt's on a start line, a
+    /// token's on its token line, the reply's on the end line.
+    static let tokenIDFields = ["promptTokenIDs", "id", "tokenIDs"]
+
+    /// What a trace on disk holds of the conversation, read from its contents.
+    enum Contents: Equatable {
+        /// Every line parses and none carries a token id field.
+        case noTokenIDs
+        /// At least one line carries a token id field. `flagged` is true when
+        /// the start line says `containsTokenIDs: true`, which only a run with
+        /// ``TokenIDsSetting`` on writes.
+        case tokenIDs(flagged: Bool)
+        /// Unreadable, a line that does not parse (a write cut off by a kill,
+        /// or anything else), no start line, or a format newer than this
+        /// build's. Its contents are unknown, so it is treated as holding ids.
+        case unknown
+    }
+
+    /// Decides from the file, never from the flag alone: a trace written
+    /// before the flag existed, or one whose flag says false, holds ids when
+    /// any line carries an id field.
+    static func contents(of url: URL) -> Contents {
+        guard let data = try? Data(contentsOf: url) else { return .unknown }
+        var hasIDs = false
+        var flagged = false
+        var sawStart = false
+        for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
+            guard
+                let object = try? JSONSerialization.jsonObject(with: Data(line))
+                    as? [String: Any]
+            else { return .unknown }
+            if object["kind"] as? String == "start" {
+                sawStart = true
+                if let format = object["format"] {
+                    guard let number = format as? Int, number <= Self.format else {
+                        return .unknown
+                    }
+                }
+                flagged = object["containsTokenIDs"] as? Bool == true
+            }
+            if tokenIDFields.contains(where: { object[$0] != nil }) { hasIDs = true }
+        }
+        guard sawStart else { return .unknown }
+        return hasIDs ? .tokenIDs(flagged: flagged) : .noTokenIDs
+    }
+
+    /// Whether a trace may hold token ids. Fails closed: true unless every
+    /// line of the file was read and none carries an id field.
+    static func containsTokenIDs(_ url: URL) -> Bool {
+        contents(of: url) != .noTokenIDs
+    }
+
+    /// The upgrade from a build that recorded ids without being asked to.
+    ///
+    /// A trace that holds ids its start line does not flag as asked for (the
+    /// first format 2 build wrote them with no flag and no setting) is
+    /// rewritten without them: the id fields are removed, the digests a
+    /// current trace carries are put in their place, the flag is set to
+    /// false, and the new file replaces the old one atomically. A trace that
+    /// cannot be rewritten that way, because a line does not parse or the
+    /// file cannot be read or written, is deleted instead. A trace whose run
+    /// had the setting on keeps its ids. Run at launch, before any run can be
+    /// writing.
+    static func removeUnrequestedTokenIDs(
+        in directory: URL, fileManager: FileManager = .default
+    ) {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        for name in names where name.hasSuffix(".ndjson") {
+            let url = directory.appendingPathComponent(name, isDirectory: false)
+            switch contents(of: url) {
+            case .noTokenIDs, .tokenIDs(flagged: true):
+                continue
+            case .unknown:
+                // Unknown contents stay labelled as holding ids; only a file
+                // that held unrequested ids is changed.
+                if heldUnrequestedIDs(url) { try? fileManager.removeItem(at: url) }
+            case .tokenIDs(flagged: false):
+                if !rewriteWithoutTokenIDs(url) { try? fileManager.removeItem(at: url) }
+            }
+        }
+    }
+
+    /// For a file that does not parse whole: whether any line that does
+    /// parse carries an id field, or any line names one.
+    private static func heldUnrequestedIDs(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
+        var flagged = false
+        var held = false
+        for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
+            if let object = try? JSONSerialization.jsonObject(with: Data(line))
+                as? [String: Any]
+            {
+                if object["kind"] as? String == "start" {
+                    flagged = object["containsTokenIDs"] as? Bool == true
+                }
+                if tokenIDFields.contains(where: { object[$0] != nil }) { held = true }
+            } else if let text = String(data: Data(line), encoding: .utf8),
+                tokenIDFields.contains(where: { text.contains("\"\($0)\"") })
+            {
+                held = true
+            }
+        }
+        return held && !flagged
+    }
+
+    private static func rewriteWithoutTokenIDs(_ url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url) else { return false }
+        var output = Data()
+        for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
+            guard
+                var object = try? JSONSerialization.jsonObject(with: Data(line))
+                    as? [String: Any]
+            else { return false }
+            switch object["kind"] as? String {
+            case "start":
+                if let ids = object["promptTokenIDs"] as? [Int] {
+                    object["promptTokenIDsSHA256"] = digest(of: ids)
+                }
+                object["containsTokenIDs"] = false
+            case "end":
+                if let ids = object["tokenIDs"] as? [Int] {
+                    object["tokenIDsSHA256"] = digest(of: ids)
+                }
+            default:
+                break
+            }
+            for field in tokenIDFields { object.removeValue(forKey: field) }
+            guard
+                let encoded = try? JSONSerialization.data(
+                    withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+            else { return false }
+            output.append(encoded)
+            output.append(UInt8(ascii: "\n"))
+        }
+        #if os(iOS)
+            let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        #else
+            let options: Data.WritingOptions = [.atomic]
+        #endif
+        do {
+            try output.write(to: url, options: options)
+            return contents(of: url) == .noTokenIDs
+        } catch {
+            return false
+        }
+    }
+
+    /// Deletes every trace of one conversation, the one being written
+    /// included: a deleted chat leaves no record of its runs.
+    static func deleteTraces(
+        in directory: URL, conversationID: UUID, fileManager: FileManager = .default
+    ) {
+        removeTraces(in: directory, fileManager: fileManager) {
+            $0.hasPrefix(conversationID.uuidString + "-")
+        }
+    }
+
+    /// Deletes the traces of every conversation not in `kept`: the ones a
+    /// deletion missed, and all of them once every chat is gone.
+    static func removeOrphans(
+        in directory: URL, keeping kept: Set<UUID>, fileManager: FileManager = .default
+    ) {
+        removeTraces(in: directory, fileManager: fileManager) { name in
+            // `<UUID>-<startISO>.ndjson`; a UUID string is 36 characters.
+            guard let id = UUID(uuidString: String(name.prefix(36))) else { return true }
+            return !kept.contains(id)
+        }
+    }
+
+    private static func removeTraces(
+        in directory: URL, fileManager: FileManager, where matches: (String) -> Bool
+    ) {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        for name in names where name.hasSuffix(".ndjson") && matches(name) {
+            try? fileManager.removeItem(
+                at: directory.appendingPathComponent(name, isDirectory: false))
+        }
+    }
+
     // MARK: Lifetime
 
     private let lock = NSLock()
@@ -184,6 +635,8 @@ final class RunTraceRecorder: @unchecked Sendable {
     private let encoder: JSONEncoder
     private var isClosed = false
     let url: URL
+    /// Whether this run's lines carry token ids; see ``TokenIDsSetting``.
+    let recordsTokenIDs: Bool
 
     /// Opens a trace, after pruning the directory to ``Retention/keep``.
     ///
@@ -193,22 +646,32 @@ final class RunTraceRecorder: @unchecked Sendable {
     /// that can take down the thing it was added to diagnose.
     init?(
         directory: URL, conversationID: UUID, startedAt: Date,
+        recordsTokenIDs: Bool = false,
         fileManager: FileManager = .default
     ) {
         let url = directory.appendingPathComponent(
             Self.filename(conversationID: conversationID, startedAt: startedAt),
             isDirectory: false)
+        #if os(iOS)
+            let attributes: [FileAttributeKey: Any] = [.protectionKey: Self.fileProtection]
+        #else
+            let attributes: [FileAttributeKey: Any]? = nil
+        #endif
         do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try fileManager.createDirectory(
+                at: directory, withIntermediateDirectories: true, attributes: attributes)
             Self.prune(
                 directory: directory, keeping: Retention.keep - 1,
                 fileManager: fileManager)
-            guard fileManager.createFile(atPath: url.path, contents: nil) else { return nil }
+            guard
+                fileManager.createFile(atPath: url.path, contents: nil, attributes: attributes)
+            else { return nil }
             handle = try FileHandle(forWritingTo: url)
         } catch {
             return nil
         }
         self.url = url
+        self.recordsTokenIDs = recordsTokenIDs
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -253,6 +716,9 @@ final class RunTraceRecorder: @unchecked Sendable {
 
     func record(_ line: Start) { append(line) }
     func record(_ line: Sample) { append(line) }
+    func record(_ line: Token) { append(line) }
+    func record(_ line: Pass) { append(line) }
+    func record(_ line: Accepted) { append(line) }
 
     /// The last line, after which the handle is closed. A second call writes
     /// nothing: a run ends once, and a trace with two ends would be a trace a
@@ -352,6 +818,13 @@ final class RunTraceRecorder: @unchecked Sendable {
     private var heartbeat: DispatchSourceTimer?
     private var heartbeatStartedAt = Date()
     private var heartbeatMemory: () -> MemoryReading? = RunTraceRecorder.platformMemory
+    private var heartbeatCompressed: () -> UInt64? = RunTraceRecorder.platformCompressedBytes
+
+    /// This process's compressed pages, the default source; tests supply
+    /// their own.
+    static func platformCompressedBytes() -> UInt64? {
+        ProcessFootprint.current()?.compressedBytes
+    }
     private var heartbeatNow: () -> Date = Date.init
 
     /// Begin the heartbeat. Called when the run is submitted, not when it
@@ -363,6 +836,7 @@ final class RunTraceRecorder: @unchecked Sendable {
         startedAt: Date = Date(),
         interval: TimeInterval = Heartbeat.interval,
         memory: @escaping () -> MemoryReading? = RunTraceRecorder.platformMemory,
+        compressed: @escaping () -> UInt64? = RunTraceRecorder.platformCompressedBytes,
         now: @escaping () -> Date = Date.init
     ) {
         basisLock.lock()
@@ -373,6 +847,7 @@ final class RunTraceRecorder: @unchecked Sendable {
         basis.declaredBudgetBytes = declaredBudgetBytes
         heartbeatStartedAt = startedAt
         heartbeatMemory = memory
+        heartbeatCompressed = compressed
         heartbeatNow = now
         let timer = DispatchSource.makeTimerSource(queue: Self.heartbeatQueue)
         heartbeat = timer
@@ -423,6 +898,7 @@ final class RunTraceRecorder: @unchecked Sendable {
         basisLock.lock()
         let basis = self.basis
         let memory = heartbeatMemory
+        let compressed = heartbeatCompressed
         let now = heartbeatNow
         let startedAt = heartbeatStartedAt
         basisLock.unlock()
@@ -448,7 +924,8 @@ final class RunTraceRecorder: @unchecked Sendable {
             mlxActiveBytes: 0, mlxCacheBytes: 0,
             sentryChecks: basis.sentryChecks,
             sentryWorstOvershootBytes: basis.sentryWorstOvershootBytes,
-            tokens: basis.tokens)
+            tokens: basis.tokens,
+            compressedBytes: compressed())
         append(line)
         return line
     }
@@ -485,5 +962,16 @@ final class RunTraceRecorder: @unchecked Sendable {
             return nil
         }
         return (block, count)
+    }
+}
+
+/// A run record the Instruments panel can share: the trace file, and whether
+/// it records token ids, which its action names.
+struct RunRecordFile: Equatable {
+    let url: URL
+    let containsTokenIDs: Bool
+
+    var shareTitle: String {
+        containsTokenIDs ? "Share run record with token ids" : "Share run record"
     }
 }

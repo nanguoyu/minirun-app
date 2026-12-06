@@ -203,6 +203,28 @@ public struct K3DecodeScenario: HarnessScenario {
         return try TinyK3Config(json: try Data(contentsOf: url))
     }
 
+    /// A translated artifact, opened.
+    struct Opened {
+        let report: PublishedArtifactLayout.Report
+        let source: ArtifactWeightSource
+    }
+
+    /// Translate `artifact` into `translated` and open it.
+    static func open(
+        artifact: URL, translated: URL, config: TinyK3Config,
+        configuration: () throws -> ArtifactWeightSource.Configuration
+    ) throws -> Opened {
+        let report = try PublishedArtifactLayout.translate(
+            artifact: artifact.path, into: translated.path, config: config,
+            blobReference: .absolutePath)
+        let source = try ArtifactWeightSource(
+            translated: translated.path,
+            globals: artifact.appendingPathComponent("global").path,
+            config: config,
+            configuration: try configuration())
+        return Opened(report: report, source: source)
+    }
+
     public func run(_ context: ScenarioContext) throws -> ScenarioResult {
         let artifact = try resolveArtifact()
         // Before anything else, and on every exit path: the scope this run reads
@@ -255,32 +277,28 @@ public struct K3DecodeScenario: HarnessScenario {
         // mounts under a per-mount UUID, so links written on internal storage
         // name a path that stops being true when the drive is replugged. The
         // manifests are rewritten from the live URL on every run instead.
-        let report = try PublishedArtifactLayout.translate(
-            artifact: artifact.path, into: translated.path, config: config,
-            blobReference: .absolutePath)
-        context.log(
-            "translated: \(report.layers) layers (\(report.denseLayers) dense, "
-                + "\(report.moeLayers) MoE), \(report.experts) experts, "
-                + "\(report.symlinks) symlinks, \(ByteSize.format(UInt64(report.manifestBytes))) JSON")
-        try context.checkCancellation()
-
-        // MARK: Open
-
-        context.report(ScenarioProgress(phase: "opening", detail: "93 layer streams"))
-        // Rejects rather than clamps an undefined depth, and refuses depth 1
-        // without a budget: staged bytes are resident bytes (spec §5.3).
-        let source = try ArtifactWeightSource(
-            translated: translated.path,
-            globals: artifact.appendingPathComponent("global").path,
-            config: config,
-            configuration: pinPlan.map {
+        let opened = try Self.open(
+            artifact: artifact, translated: translated, config: config
+        ) {
+            // Rejects rather than clamps an undefined depth, and refuses depth 1
+            // without a budget: staged bytes are resident bytes (spec §5.3).
+            try pinPlan.map {
                 try ArtifactWeightSource.Configuration(
                     plan: $0, deterministicReadAhead: deterministicReadAhead)
             } ?? ArtifactWeightSource.Configuration(
                 deterministicReadAhead: deterministicReadAhead,
                 budgetBytes: deterministicReadAhead > 0 ? declaredBudgetBytes : nil,
-                reserveBytes: readAheadReserveBytes))
+                reserveBytes: readAheadReserveBytes)
+        }
+        let report = opened.report
+        let source = opened.source
+        context.log(
+            "translated: \(report.layers) layers (\(report.denseLayers) dense, "
+                + "\(report.moeLayers) MoE), \(report.experts) experts, "
+                + "\(report.symlinks) symlinks, \(ByteSize.format(UInt64(report.manifestBytes))) JSON")
+        context.report(ScenarioProgress(phase: "opening", detail: "93 layer streams"))
         defer { source.shutdown() }
+        try context.checkCancellation()
         if let pinPlan {
             context.log(
                 "memory dial: \(MemoryDialPlanner.summary(pinPlan).headline), "
@@ -515,7 +533,8 @@ public struct K3DecodeScenario: HarnessScenario {
                 layers: report.layers, denseLayers: report.denseLayers,
                 moeLayers: report.moeLayers, experts: report.experts,
                 symlinks: report.symlinks, manifestBytes: report.manifestBytes),
-            layers: layerSamples)
+            layers: layerSamples,
+        )
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

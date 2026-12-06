@@ -1,6 +1,7 @@
 import Foundation
 import MinirunKit
 import MinirunRunners
+import ModelAdapters
 
 // =============================================================================
 // MARK: - Preview catalog
@@ -17,8 +18,8 @@ import MinirunRunners
 //     payload/metadata byte counts, the payload/metadata file counts and the
 //     largest single file;
 //   * K3 product chat's platform policy: the supported Mac boundary is
-//     8,000,000,000 B, while the bounded iPhone tier uses the twice-completed
-//     5,800,000,000 B device record and a two-token ceiling; V4's measured
+//     8,000,000,000 B, while the iOS floor is the twice-completed
+//     5,800,000,000 B device record; V4's measured
 //     Apple-silicon macOS product boundary;
 //   * K3's widest deterministic layer as stored, 2,341,257,216 B, its widened
 //     4,682,514,432 B, the 2,581,886,208 B product working reserve and the
@@ -108,20 +109,15 @@ enum CatalogFixtures {
 
     #if os(iOS)
         static let k3ProductMemoryNote =
-            "On iPhone, K3 uses the verified 5.80 GB device boundary as a bounded "
-            + "experimental tier and limits each response to two generated tokens."
-        static let k3ProductTokenNote =
-            "The two-token ceiling bounds the first retained-state transition while the "
-            + "iPhone latent-cache profile is validated."
+            "On iPhone and iPad, K3's floor is the verified 5.80 GB device boundary."
     #else
         static let k3ProductMemoryNote =
             "Product chat reserves the widened layer, routed-expert pool, rolling KDA/MLA "
             + "state and allocator headroom. Its exact default floor is 7.31 GB; the "
             + "runner uses a conservative 8.00 GB boundary."
-        static let k3ProductTokenNote =
-            "Full-model timing records remain tied to the token counts they actually ran; "
-            + "the Mac product decode loop supports up to 64 generated tokens."
     #endif
+    static let k3ProductTokenNote =
+        "A response is as long as the chat's memory budget holds."
 
     // MARK: Censuses
 
@@ -257,9 +253,10 @@ enum CatalogFixtures {
     /// The product floor goes in all three places, exactly as V4's entry states
     /// its 2 GB one. The reserve carries it so the arithmetic floor is the
     /// admitted envelope rather than zero; the required minimum is the boundary
-    /// the platform policy declares; and on the Mac 3.4 GB is also the smallest
-    /// budget V4.1 is on record as having run at — the floor arm of phase 3,
-    /// which produced the same tokens as the 15 GB arm.
+    /// the platform policy declares; and on the Mac the 3.41 GB floor is also
+    /// a budget V4.1 is on record as running inside: the floor arms ran at
+    /// 3.4 GB, before the plan priced the host buffers kept between reads, and
+    /// produced the same tokens as the 15 GB arm.
     ///
     /// The entry used to state none of them, and the dial refused nothing: a
     /// V4.1 chat could be sent below the floor its own runner requires and meet
@@ -310,6 +307,11 @@ enum CatalogFixtures {
         resident[1] = 337_243_096
         read[14] = 344_010_968
         resident[14] = 353_595_608
+        // The routed experts at the published geometry: a hundred and twenty
+        // whole-projection rungs after the head, and the 4.51 GB a decode
+        // pass reads of them.
+        let experts = DeepSeekV41MemoryDialInputs.publishedRoutedExpertParts(
+            maximumBufferBytes: AppModel.residencyMaximumBufferBytes)
         let census = try! DeepSeekV4MemoryDial.Census(
             layerReadBytes: read,
             layerResidentBytes: resident,
@@ -318,7 +320,8 @@ enum CatalogFixtures {
                 headReadBytesPerToken: 1_323_827_200,
                 embeddingResidentBytes: 1_323_827_200,
                 embeddingReadBytesPerToken: 10_240),
-            expertBytesPerToken: 0)
+            expertBytesPerToken: experts.readBytesPerToken,
+            routedExpertParts: experts.parts)
         // Every term of this floor is the **platform policy's**: the pool is
         // its slot count at the published half-tile, and the pinned envelope is
         // `pinnedTransientExecutionBytes`. On a Mac they are the numbers above;
@@ -330,8 +333,13 @@ enum CatalogFixtures {
             floor: WorkingSetFloor(
                 widestResidentLayerBytes: policy.pinnedTransientExecutionBytes,
                 expertPoolBytes: expertPool,
+                // The host buffers a run at any rung keeps between reads,
+                // which `inspect` prices from the manifests; at the published
+                // geometry 73,850,880 B on the Mac and 48,783,360 B on a phone.
                 workingReserveBytes: 536_870_912
-                    + DeepSeekV41MemoryDialInputs.statedPinMarginBytes),
+                    + DeepSeekV41MemoryDialInputs.statedPinMarginBytes
+                    + DeepSeekV41MemoryDialInputs.publishedRetainedHostBytes(policy: policy),
+                transientBytesPerPinnedLayer: policy.pinnedTransientBytesPerBlock),
             expertPoolBytes: expertPool)
     }
 
@@ -521,10 +529,11 @@ enum CatalogFixtures {
     ]
 
     /// The DEBUG visual-review catalogue follows the Models product policy: it
-    /// shows every owned HF Minirun container, while the chat picker separately
-    /// admits only verified artifacts with a registered runtime.
+    /// shows every owned HF Minirun container, Qwen4's bound publication among
+    /// them, while the chat picker separately admits only verified artifacts
+    /// with a registered runtime.
     static let productPreview: [CatalogEntry] = [
-        kimiK3, deepseekV4Flash, deepseekV41Flash, minimaxH3,
+        kimiK3, deepseekV4Flash, deepseekV41Flash, minimaxH3, qwen4,
     ]
 
     static var snapshot: ModelCatalogSnapshot {
@@ -542,8 +551,51 @@ enum CatalogFixtures {
     }
 
     static func entry(_ id: ModelID) -> CatalogEntry? {
-        all.first { $0.id == id }
+        switch id {
+        case .qwen4_35BA3B: return qwen4
+        default: return all.first { $0.id == id }
+        }
     }
+
+    /// Qwen4-35B-A3B's supplemental geometry. Not in ``all``: the entry
+    /// reaches a catalogue through its binding (``Qwen4Binding``), not through
+    /// the live listing. It states no memory ladder: the dial is drawn from
+    /// the verified container's own census and configuration
+    /// (``Qwen4DialLadder``), and there is none to draw before. The figures
+    /// are the publication's at its candidate commit
+    /// (`docs/experiments/2026-12-05-qwen4-container-publish.md`); a live
+    /// entry takes them from its tree.
+    static let qwen4 = CatalogEntry(
+        descriptor: ModelDescriptor(
+            id: .qwen4_35BA3B,
+            displayName: "Qwen4 35B-A3B",
+            architecture: .qwen4MoE,
+            layout: .qwen4Container,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: Qwen4Publication.repository,
+                    revision: Qwen4Publication.revision)),
+            payloadBytes: 34_382_716_928,
+            metadataBytes: 7_326_737,
+            payloadFileCount: 167,
+            metadataFileCount: 8,
+            largestFileBytes: 12_850_503_680,
+            minimumBudgetBytes: nil,
+            runner: .decodeRunner,
+            licenseName: "Apache 2.0",
+            licenseAcknowledgementRequired: true,
+            notes: []),
+        index: ArtifactIndexSummary(
+            layers: 40, globals: 1, files: 167, bytes: 34_382_716_928,
+            sourceRepo: Qwen4Publication.repository, sourceRevision: Qwen4Publication.revision),
+        memory: MemoryProfile(
+            census: unknownGeometryCensus, expertPoolBytes: 0, workingSetReserveBytes: 0,
+            requiredMinimumBudgetBytes: nil, onRecordMinimumBudgetBytes: nil,
+            provenance: .unknown),
+        terms: WorkloadTerms(
+            deterministicBytesPerToken: 0, expertBytesPerToken: 0,
+            computeSecondsPerToken: 0, isMeasuredHere: false),
+        architectureSubtitle: "Qwen4 MoE")
 
     // MARK: Seeded record — the demonstration this product was built around
 
@@ -631,3 +683,60 @@ struct RunRecord: Equatable, Sendable, Identifiable {
         self.budgetRespected = budgetRespected
     }
 }
+
+#if DEBUG
+    extension CatalogFixtures {
+        /// Qwen4's ladder at the publication's geometry, for the review
+        /// fixture, which has a verified row but no container to read one
+        /// from: the census of design section 1.1 and the publication's text
+        /// configuration. The plan reads no quantisation, so the table's
+        /// per-module overrides are left out. `Qwen4PreviewLadderTests` holds
+        /// its rungs to the ladder built over the real configuration file.
+        static func qwen4PreviewLadder() throws -> Qwen4DialLadder {
+            Qwen4DialLadder(census: qwen4PreviewCensus, config: try qwen4PreviewConfig())
+        }
+
+        static let qwen4PreviewCensus = Qwen4ByteCensus(
+            layers: 40, expertsPerToken: 8, routedExperts: 256,
+            layerDenseBytes: 1_934_114_330 - 282, largestLayerDenseBytes: 71_564_056 - 280,
+            finalMixerBytes: 4_472_832, headBytes: 413_204_480, headTileBytes: 851_968,
+            embeddingRowBytes: 2_048 + 64 + 64, ngramPageBytes: 4_096, ngramHeads: 16,
+            routedExpertBytes: 18_119_393_280, expertBytes: 1_769_472,
+            largestExpertTileBytes: 589_824, mtpDenseBytes: 57_077_376,
+            mtpExpertBytes: 452_984_832)
+
+        static func qwen4PreviewConfig() throws -> Qwen4Config {
+            let layerTypes = (1...40).map { $0 % 4 == 0 ? "\"full_attention\"" : "\"linear_attention\"" }
+            let json = """
+                {"architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe",
+                 "tie_word_embeddings": false, "eos_token_id": [248046, 248044],
+                 "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+                 "text_config": {"attention_bias": false, "bos_token_id": 248044, "dtype": "bfloat16",
+                  "eos_token_id": 248044, "full_attention_interval": 4, "hc_count": 4,
+                  "hc_lowrank": 256, "head_dim": 256, "heads_per_ngram": 8, "hidden_act": "silu",
+                  "hidden_size": 2048, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+                  "indexer_head_dim": 128, "indexer_kv_heads": 1, "indexer_n_heads": 4,
+                  "layer_types": [\(layerTypes.joined(separator: ", "))],
+                  "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128,
+                  "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+                  "linear_value_head_dim": 128, "make_ngram_vocab_size_divisible_by": 512,
+                  "mamba_ssm_dtype": "float32", "max_position_embeddings": 1048576,
+                  "model_type": "qwen4_moe_text", "moe_intermediate_size": 512,
+                  "mtp": {"hybrid": true, "layer_types": ["full_attention"], "num_hidden_layers": 1,
+                          "rope_theta": 10000000},
+                  "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": false,
+                  "ngram_size": 3, "ngram_vocab_size_base": 10000000, "num_attention_heads": 16,
+                  "num_experts": 256, "num_experts_per_tok": 8, "num_hidden_layers": 40,
+                  "num_key_value_heads": 2, "output_gate_type": "sigmoid",
+                  "partial_rotary_factor": 0.25, "ple_conv_kernel_size": 4, "ple_embed_dim": 2048,
+                  "ple_layer_ids": [2], "rms_norm_eps": 1e-06,
+                  "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10],
+                                      "partial_rotary_factor": 0.25, "rope_theta": 10000000,
+                                      "type": "default"},
+                  "shared_expert_intermediate_size": 512, "split_ngram_parts": 128,
+                  "tie_word_embeddings": false, "vocab_size": 248320}}
+                """
+            return try Qwen4Config(json: Data(json.utf8))
+        }
+    }
+#endif

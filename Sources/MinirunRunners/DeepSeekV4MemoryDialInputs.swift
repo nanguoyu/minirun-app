@@ -85,7 +85,7 @@ public enum DeepSeekV4MemoryDialInputs {
     /// its reservation plus its pins.
     public static func floor(pricing plan: DeepSeekV4ProductMemoryPlan) -> WorkingSetFloor? {
         let reserve = UInt64Accounting.saturatingSum([
-            plan.retainedStateBytes, plan.replacementLayerStateBytes,
+            plan.lengthTransientBytes, plan.retainedStateBytes, plan.replacementLayerStateBytes,
             plan.mlxCacheBytes, statedPinMarginBytes,
         ])
         guard !reserve.didOverflow else { return nil }
@@ -115,12 +115,13 @@ public enum DeepSeekV4MemoryDialInputs {
 
     /// Read the census and price the floor for a fully verified V4 artifact.
     ///
-    /// The floor is priced at the **product ceilings** — 512 prompt tokens, 64
-    /// generated — and at the saturated MLX cache, because a ladder is a
-    /// statement about every budget rather than about one request. Pricing it
-    /// at the largest state and cache this product will ever hold is the
-    /// conservative direction: a preset chosen off this ladder is never short
-    /// of what the run then reserves.
+    /// The floor is priced at the **reference request** — 512 prompt tokens,
+    /// 64 generated, the arm that measured the transient envelope — and at the
+    /// saturated MLX cache, because a ladder is a statement about every budget
+    /// rather than about one request. A longer request is not capped by it:
+    /// the run prices its own request when it plans its pins, so a longer
+    /// conversation pins less, and one the budget cannot hold is refused with
+    /// its shortfall.
     public static func inspect(_ artifact: ArtifactReference) throws -> ArtifactProfile {
         guard let authority = artifact.runtimeAuthority else {
             throw RunError.artifactNotReady(
@@ -178,12 +179,11 @@ public enum DeepSeekV4MemoryDialInputs {
         let priced = try DeepSeekV4ProductMemoryBudget.plan(
             declaredBudgetBytes: .max,
             config: config,
-            promptTokenCount: DeepSeekV4ProductMemoryBudget.maximumPromptTokens,
-            maximumNewTokens: DeepSeekV4ProductMemoryBudget.maximumNewTokens,
+            promptTokenCount: DeepSeekV4ProductMemoryBudget.referencePromptTokens,
+            maximumNewTokens: DeepSeekV4ProductMemoryBudget.referenceNewTokens,
             expertPoolBytes: pool.partialValue,
             mlxCacheBytes: DeepSeekV4EffectiveKnobs.maximumDefaultMLXCacheBytes,
-            pinnedDeterministicBytes: 0,
-            enforcesProductLimits: false)
+            pinnedDeterministicBytes: 0)
         guard let floor = floor(pricing: priced) else {
             throw RunError.artifactNotReady(
                 "the V4 working-set floor exceeds UInt64.max")

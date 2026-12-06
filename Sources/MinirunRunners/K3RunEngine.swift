@@ -159,7 +159,7 @@ final class K3RunEngine {
         handle: RunHandleID, latch: RunCancellationLatch,
         continuation: AsyncThrowingStream<RunEvent, Error>.Continuation,
         payloadFlow: RunPayloadFlowMeter,
-        usesProductMemoryBudget: Bool
+        usesProductMemoryBudget: Bool,
     ) {
         self.request = request
         self.capabilities = capabilities
@@ -361,7 +361,8 @@ final class K3RunEngine {
             configuration: sourceConfiguration,
             successfulReadObserver: { [payloadFlow] bytes in
                 payloadFlow.recordDeterministic(bytes)
-            })
+            },
+        )
         self.source = source
         if knobs.deterministicReadAheadLayers > 0 {
             let schedule = source.readAheadSchedule()
@@ -393,6 +394,21 @@ final class K3RunEngine {
             throw TinyK3Error.configuration(
                 "the effective cache and logit-chunk working set exceeds UInt64.max")
         }
+        let minimumWithStaging = minimumWorking.partialValue
+        // The model's own position limit, when its configuration states one,
+        // bounds every request whatever the budget. A prompt of P ids and a
+        // reply of N tokens address P + N - 1 positions.
+        if let limit = config.maximumPositionCount,
+            case .tokenIDs(let promptIDs) = request.prompt
+        {
+            let positions = promptIDs.count.addingReportingOverflow(request.maximumNewTokens - 1)
+            guard !positions.overflow, positions.partialValue <= limit else {
+                throw RunError.promptNotSupported(
+                    reason: "the prompt (\(promptIDs.count) ids) and the requested reply "
+                        + "(\(request.maximumNewTokens) tokens) pass the K3 configuration's "
+                        + "\(limit) positions")
+            }
+        }
         let requiredWorkingReserve: UInt64
         if usesProductMemoryBudget {
             guard case .tokenIDs(let promptIDs) = request.prompt else {
@@ -401,18 +417,20 @@ final class K3RunEngine {
             let stateMemory = try K3GenerationStateMemory(config: config)
             let productReserve = try K3ProductMemoryBudget.workingReserveBytes(
                 state: stateMemory, promptTokenCount: promptIDs.count,
-                maximumNewTokens: request.maximumNewTokens)
+                maximumNewTokens: request.maximumNewTokens,
+            )
             // The product reserve contains the default cache/chunk allowance,
             // but an explicitly larger effective knob remains authoritative.
             // Refuse its larger requirement rather than hiding it inside the
             // product constant.
-            requiredWorkingReserve = max(productReserve, minimumWorking.partialValue)
+            requiredWorkingReserve = max(productReserve, minimumWithStaging)
             log(
                 "product state reserve: \(ByteSize.format(requiredWorkingReserve)) "
                     + "(KDA \(ByteSize.format(stateMemory.kdaBytes)), MLA "
-                    + "\(ByteSize.format(stateMemory.mlaBytesPerCachedPosition))/position)")
+                    + "\(ByteSize.format(stateMemory.mlaBytesPerCachedPosition))/position"
+                    + ")")
         } else {
-            requiredWorkingReserve = minimumWorking.partialValue
+            requiredWorkingReserve = minimumWithStaging
         }
         try source.validateRuntimePlan(
             expertPoolBytes: UInt64(backend.budgetBytes),
@@ -498,7 +516,8 @@ final class K3RunEngine {
                 "\(phaseName): token \(produced.tokenID) in "
                     + String(format: "%.1f s (layer reclamation %.3f s)", seconds, reclaimSeconds))
             recordPhaseSplit(
-                since: phaseBoundary, model: model, passIndex: pass, seconds: seconds)
+                since: phaseBoundary, model: model, passIndex: pass, seconds: seconds,
+            )
             if K3GenerationBoundary.endsResponse(
                 tokenID: produced.tokenID, vocabularySize: config.vocabSize)
             {
@@ -603,7 +622,7 @@ final class K3RunEngine {
     /// the first overlaps compute by design, the second contains several of the
     /// terms above — so neither is summed into the identity.
     private func recordPhaseSplit(
-        since earlier: PhaseBoundary?, model: K3Model, passIndex: Int, seconds: Double
+        since earlier: PhaseBoundary?, model: K3Model, passIndex: Int, seconds: Double,
     ) {
         guard let earlier, let current = phaseBoundaryReading(),
             !earlier.accountingOverflowed, !current.accountingOverflowed,
@@ -991,7 +1010,8 @@ final class K3RunEngine {
             telemetry: telemetry,
             thermalTrail: thermalTrail,
             configuration: knobs.asStrings(blobReference: effectiveBlobReference),
-            teardown: teardown)
+            teardown: teardown,
+        )
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

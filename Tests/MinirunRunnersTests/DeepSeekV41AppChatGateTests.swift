@@ -58,21 +58,29 @@ import XCTest
 /// checkpoint says is `DeepSeekV41ProductGateTests`' question and stays there.
 final class DeepSeekV41AppChatGateTests: XCTestCase {
 
-    /// The answer at inference revision 314113f8 (ADR 0022). The ids are the
-    /// phase 3 arms' eighteen and DeepSeek's own run's. The digest moved from
-    /// the `df42c109` arithmetic's `dee6d63cbd476588f2d07f65a53b00fc1570bc25aff737c2de5954cbbbaeb52c`
+    /// The answer this arm holds a container to: its own release's
+    /// ``DeepSeekV41StandingReference``. The ids are the gate; the Mac's digest
+    /// is what the run's digest is compared with and recorded against.
+    ///
+    /// For the original release, the answer at inference revision 314113f8
+    /// (ADR 0022). The ids are the phase 3 arms' eighteen and DeepSeek's own
+    /// run's. The digest moved from the `df42c109` arithmetic's
+    /// `dee6d63cbd476588f2d07f65a53b00fc1570bc25aff737c2de5954cbbbaeb52c`
     /// to `64e3fc387fd35ae77fb5b24ef4293134dedf66387c38954a5d30a3114a8f63a6`
     /// with the FP8 round trip before `wo_a` and the every-step index keys,
-    /// and to this one when `sparse_attn` took the kernel's bfloat16 weights,
-    /// rounded tile by tile (2026-11-10,
-    /// `docs/experiments/2026-11-10-v41-mac-vs-reference-divergence.md`). It is
-    /// a Minirun recording, not the reference's `e56773aa...2e53c`.
-    static let expectedTokenIDs = [
-        671, 6102, 294, 33395, 344, 2619, 56, 35393, 666, 343, 43886, 28, 982, 57, 1594, 12,
-        797, 1,
-    ]
-    static let expectedLogitsDigest =
-        "c28a895301d9df31faf844229c3e572f3f52f2052a83dde71de856ec51f9f11e"
+    /// and to the recorded one when `sparse_attn` took the kernel's bfloat16
+    /// weights, rounded tile by tile (2026-11-10,
+    /// `docs/experiments/2026-11-10-v41-mac-vs-reference-divergence.md`). It
+    /// is a Minirun recording, not the reference's `e56773aa...2e53c`.
+    ///
+    /// For 1017, the shipped release: reference job 4210780's ids, and the
+    /// digest of the one Mac floor arm of 2026-12-04. This arm runs at the
+    /// Balanced budget, which no 1017 arm has run at; the original's floor and
+    /// 15 GB arms gave one digest between them, so a different digest here is a
+    /// finding to record, not a reason to edit the table.
+    static func expectation(for release: DeepSeekV41Release) -> DeepSeekV41StandingReference? {
+        DeepSeekV41StandingReference.of(release)
+    }
 
     func testTheBudgetTheDialChoosesProducesThePhaseThreeAnswer() async throws {
         #if !arch(arm64)
@@ -115,15 +123,11 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
             // today; this arm is about a budget, and a live fetch here walks the
             // tree of every model in the storefront — which is how it earned an
             // HTTP 429 on its first attempt, from a repository that has nothing
-            // to do with V4.1. What matters is still asserted: the revision the
-            // shipped catalogue pins has to be the one the arm was told to run.
+            // to do with V4.1. What matters is still asserted: the publication
+            // this build answers the container to — the listed 1017 entry, or
+            // the retained original for an original container — has to be the
+            // one the arm was told to run.
             let catalog = ModelCatalog.bundled
-            let descriptor = try XCTUnwrap(catalog.descriptor(.deepseekV41Flash))
-            let publication = try XCTUnwrap(descriptor.source.repo)
-            XCTAssertEqual(
-                publication.revision, publicationRevision,
-                "the bundled catalogue pins a different publication than this arm names")
-
             let ledger = InMemoryVerificationLedger()
             let location = ArtifactLocator(
                 catalog: catalog, verificationLedger: ledger, maximumDepth: 0
@@ -132,6 +136,16 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
                 location.artifacts.first(where: { $0.model == .deepseekV41Flash }),
                 "the armed path does not contain a catalog-matched V4.1 artifact")
             XCTAssertEqual(discovered.index.repositories.first?.revision, sourceRevision)
+            let release = try XCTUnwrap(
+                DeepSeekV41Release.identify(discovered.index),
+                "the container states no known V4.1 release")
+            let expected = try XCTUnwrap(Self.expectation(for: release))
+            let descriptor = try XCTUnwrap(
+                catalog.publication(for: .deepseekV41Flash, index: discovered.index))
+            let publication = try XCTUnwrap(descriptor.source.repo)
+            XCTAssertEqual(
+                publication.revision, publicationRevision,
+                "this build pins a different publication than this arm names")
             XCTAssertEqual(
                 discovered.isComplete, true,
                 "this arm refuses a short or metadata-stale local tree")
@@ -176,7 +190,8 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
             // The rule `DeepSeekV41ProductRuntimeProvider.runnerScale` applies.
             let scale = DeepSeekV41DecodeRunner.Scale.stated(
                 minimumBudgetBytes: balanced,
-                maximumNewTokens: DeepSeekV41ProductMemoryBudget.maximumNewTokens)
+                maximumNewTokens: DeepSeekV41ProductMemoryBudget.replyCeiling(
+                    declaredBudgetBytes: balanced))
 
             // MARK: The chat
 
@@ -195,7 +210,7 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
                     artifact: artifact,
                     prompt: .tokenIDs(promptIDs),
                     memoryBudgetBytes: balanced,
-                    maximumNewTokens: DeepSeekV41ProductMemoryBudget.maximumNewTokens,
+                    maximumNewTokens: DeepSeekV41ProductMemoryBudget.currentPolicy.floorNewTokens,
                     workingDirectory: outputDirectory))
             var tokens: [Int] = []
             var finished: RunSummary?
@@ -213,8 +228,17 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
 
             // MARK: What it has to have produced
 
-            XCTAssertEqual(summary.tokenIDs, Self.expectedTokenIDs)
-            XCTAssertEqual(summary.logitsDigest?.hex, Self.expectedLogitsDigest)
+            // The gate is the reference ids (ADR 0021, amendment of 2026-12-04).
+            // The digest is recorded beside them: a budget is not part of the
+            // reference configuration, so a digest other than the floor arm's
+            // is a finding for the run's record, not a failure.
+            XCTAssertEqual(summary.tokenIDs, expected.tokenIDs)
+            let digest = summary.logitsDigest?.hex
+            let floorDigest = expected.minirunLogitsSHA256
+            let equalsFloor = digest != nil && digest == floorDigest
+            print(
+                "[v41-app-chat] logits digest \(digest ?? "none"); floor arm's "
+                    + "\(floorDigest ?? "none"); equal to the floor arm's: \(equalsFloor)")
             XCTAssertLessThanOrEqual(summary.peakFootprintBytes, balanced)
             XCTAssertTrue(summary.budgetRespected)
 

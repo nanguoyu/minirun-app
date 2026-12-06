@@ -101,8 +101,8 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
         let maximumRequest = try DeepSeekV4ProductMemoryBudget.plan(
             declaredBudgetBytes: DeepSeekV4ProductMemoryBudget.minimumBudgetBytes,
             config: config,
-            promptTokenCount: DeepSeekV4ProductMemoryBudget.maximumPromptTokens,
-            maximumNewTokens: DeepSeekV4ProductMemoryBudget.maximumNewTokens,
+            promptTokenCount: DeepSeekV4ProductMemoryBudget.referencePromptTokens,
+            maximumNewTokens: DeepSeekV4ProductMemoryBudget.referenceNewTokens,
             expertPoolBytes: 8_912_896, mlxCacheBytes: 0)
         XCTAssertEqual(
             maximumRequest.requiredBudgetBytes,
@@ -284,23 +284,27 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
         XCTAssertFalse(plan.accountsForDeclaredBudget)
     }
 
-    /// The stated scale states its own horizon; the product limits are the
-    /// product scale's policy and must not follow the dial.
-    func testStatedPlanningSkipsTheProductPromptAndTokenCeilings() throws {
+    /// No count caps a request any more: a long prompt and reply are priced
+    /// and refused only by the budget, with the shortfall named. The
+    /// unmeasured prefill attention bound is recorded and decides nothing.
+    func testALongRequestIsPricedAndRefusedOnlyByTheBudget() throws {
         let config = try Self.officialConfig()
-        XCTAssertThrowsError(
-            try DeepSeekV4ProductMemoryBudget.plan(
-                declaredBudgetBytes: 64 << 30,
-                config: config, promptTokenCount: 4_096, maximumNewTokens: 256,
-                expertPoolBytes: 0, mlxCacheBytes: 0))
-
-        let stated = try DeepSeekV4ProductMemoryBudget.plan(
+        let admitted = try DeepSeekV4ProductMemoryBudget.plan(
             declaredBudgetBytes: 64 << 30,
             config: config, promptTokenCount: 4_096, maximumNewTokens: 256,
-            expertPoolBytes: 0, mlxCacheBytes: 0,
-            enforcesProductLimits: false)
-        XCTAssertTrue(stated.isAdmitted)
-        XCTAssertTrue(stated.accountsForDeclaredBudget)
+            expertPoolBytes: 0, mlxCacheBytes: 0)
+        XCTAssertTrue(admitted.isAdmitted)
+        XCTAssertTrue(admitted.accountsForDeclaredBudget)
+        XCTAssertEqual(admitted.shortfallBytes, 0)
+        XCTAssertGreaterThan(admitted.lengthTransientBytes, 0)
+        XCTAssertGreaterThan(admitted.unmeasuredPrefillAttentionBoundBytes, 64 << 30)
+
+        let refused = try DeepSeekV4ProductMemoryBudget.plan(
+            declaredBudgetBytes: 64 << 30,
+            config: config, promptTokenCount: 20_000, maximumNewTokens: 256,
+            expertPoolBytes: 0, mlxCacheBytes: 0)
+        XCTAssertFalse(refused.isAdmitted)
+        XCTAssertEqual(refused.shortfallBytes, refused.requiredBudgetBytes - (64 << 30))
     }
 
     private static func officialConfig() throws -> DeepSeekV4Config {
@@ -631,7 +635,11 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
         #endif
     }
 
-    func testProductScalePublishesAndEnforcesItsMeasuredLimits() throws {
+    /// The product scale states the model's own position limit and a 64-token
+    /// default; it no longer refuses a prompt by its count. A prompt longer
+    /// than the measured 512 ids is priced by the run's plan and admitted or
+    /// refused by the budget alone.
+    func testProductScaleStatesTheModelsLimitAndNoPromptCount() throws {
         #if arch(arm64)
             let state = V4FakeState()
             let runner = DeepSeekV4DecodeRunner(
@@ -639,23 +647,30 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
             XCTAssertEqual(
                 runner.capabilities.minimumBudgetBytes,
                 DeepSeekV4ProductMemoryBudget.minimumBudgetBytes)
-            XCTAssertEqual(
-                runner.capabilities.maximumNewTokens,
-                DeepSeekV4ProductMemoryBudget.maximumNewTokens)
+            XCTAssertEqual(runner.capabilities.maximumNewTokens, 1_048_576)
+            XCTAssertEqual(runner.capabilities.defaultNewTokens, 64)
 
-            XCTAssertThrowsError(
+            XCTAssertNoThrow(
                 try runner.validate(
                     request(
-                        prompt: .tokenIDs(
-                            Array(
-                                repeating: 1,
-                                count: DeepSeekV4ProductMemoryBudget.maximumPromptTokens + 1)),
+                        prompt: .tokenIDs(Array(repeating: 1, count: 513)),
                         budgetBytes: DeepSeekV4ProductMemoryBudget.minimumBudgetBytes,
-                        maximumNewTokens: 1))) {
-                guard case RunError.promptNotSupported(let reason) = $0 else {
+                        maximumNewTokens: 65)))
+        #endif
+    }
+
+    /// A dial runner is built for one budget; a request that declares another
+    /// is refused by name rather than run under a plan it did not state.
+    func testADialRunnerRefusesARequestForAnotherBudget() throws {
+        #if arch(arm64)
+            let runner = DeepSeekV4DecodeRunner(
+                scale: .dial(budgetBytes: 8_000_000_000),
+                factory: V4FakeFactory(state: V4FakeState()))
+            XCTAssertNoThrow(try runner.validate(request(budgetBytes: 8_000_000_000)))
+            XCTAssertThrowsError(try runner.validate(request(budgetBytes: 9_000_000_000))) {
+                guard case RunError.runnerUnavailable = $0 else {
                     return XCTFail("unexpected error: \($0)")
                 }
-                XCTAssertTrue(reason.contains("at most 512"), reason)
             }
         #endif
     }
@@ -681,6 +696,29 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
                     declared: DeepSeekV4ProductMemoryBudget.minimumBudgetBytes,
                     minimum: required,
                     model: .deepseekV4Flash))
+            XCTAssertEqual(state.shutdownCount, 1)
+        #endif
+    }
+
+    /// Above the floor the App's dial scale admits against the same complete
+    /// plan: a request whose plan needs more than the budget is refused before
+    /// acceptance, naming the requirement, where the stated harness scale
+    /// would only have checked its pool and cache.
+    func testDialScaleRefusesARequestItsBudgetCannotHold() async throws {
+        #if arch(arm64)
+            let budget: UInt64 = 8_000_000_000
+            let state = V4FakeState(productMemoryRequirementBytes: budget + 1)
+            let runner = DeepSeekV4DecodeRunner(
+                scale: .dial(budgetBytes: budget), factory: V4FakeFactory(state: state))
+            let run = await DrainedRun.drain(
+                try runner.start(
+                    request(prompt: .tokenIDs([1]), budgetBytes: budget, maximumNewTokens: 1)))
+
+            XCTAssertNil(run.acceptance)
+            XCTAssertEqual(
+                run.failure as? RunError,
+                .budgetBelowMinimum(
+                    declared: budget, minimum: budget + 1, model: .deepseekV4Flash))
             XCTAssertEqual(state.shutdownCount, 1)
         #endif
     }
@@ -1274,8 +1312,7 @@ private final class V4FakeWorkload: DeepSeekV4RunWorkload {
         promptTokenCount: Int,
         maximumNewTokens: Int,
         mlxCacheBytes: UInt64,
-        pinnedDeterministicBytes: UInt64,
-        enforcesProductLimits: Bool
+        pinnedDeterministicBytes: UInt64
     ) throws -> DeepSeekV4ProductMemoryPlan {
         let exact = state.productMemoryRequirementBytes.addingReportingOverflow(
             pinnedDeterministicBytes)

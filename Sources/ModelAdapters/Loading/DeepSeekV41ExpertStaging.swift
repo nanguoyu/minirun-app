@@ -102,6 +102,59 @@ public struct DeepSeekV41ExpertStaging: Sendable, Equatable {
             })
     }
 
+    /// A block's routed experts in the order their tiles lie in the container,
+    /// cut into runs an expert-major pass reads and evaluates one at a time.
+    ///
+    /// Each distinct expert appears exactly once, ascending by tile and then
+    /// by half, so a pass that reads the runs in order walks every projection's
+    /// file forward once. A run holds at most `width` experts and, when `width`
+    /// is at least two, never splits a pair tile between two runs: both halves
+    /// of a tile travel together, so a pool that holds whole tiles reads the
+    /// pair once and never has to keep it across a run boundary. A run may
+    /// therefore come out one expert short of `width`.
+    public static func expertMajorRuns(
+        experts: [Int],
+        width: Int,
+        placement: (Int) throws -> (tile: Int, half: Int)
+    ) throws -> [[Int]] {
+        guard width >= 1 else {
+            throw DeepSeekV41Error.experts(
+                "staging: an expert-major run needs a width of at least one, got \(width)")
+        }
+        var placed = [(expert: Int, tile: Int, half: Int)]()
+        for expert in Set(experts) {
+            let (tile, half) = try placement(expert)
+            placed.append((expert, tile, half))
+        }
+        placed.sort { ($0.tile, $0.half, $0.expert) < ($1.tile, $1.half, $1.expert) }
+
+        // One group per tile, in file order. A group never grows past `width`,
+        // so at a width of one every expert is its own group and a pair is the
+        // one thing that gets split.
+        var groups = [[Int]]()
+        var lastTile: Int?
+        for entry in placed {
+            if entry.tile == lastTile, let last = groups.last, last.count < width {
+                groups[groups.count - 1].append(entry.expert)
+            } else {
+                groups.append([entry.expert])
+            }
+            lastTile = entry.tile
+        }
+
+        var runs = [[Int]]()
+        var current = [Int]()
+        for group in groups {
+            if !current.isEmpty, current.count + group.count > width {
+                runs.append(current)
+                current = []
+            }
+            current.append(contentsOf: group)
+        }
+        if !current.isEmpty { runs.append(current) }
+        return runs
+    }
+
     /// `E[distinct tiles]` for a uniform choice, as derived above.
     ///
     /// Returned as the expectation rather than a probability because it is the

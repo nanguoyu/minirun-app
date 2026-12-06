@@ -193,6 +193,15 @@ public struct DeepSeekV41GenerationState {
     /// later id went one pass each, so this number and the ids are the whole
     /// shape of the computation (ADR 0023), and a snapshot records it.
     var firstBlockTokenCount: Int
+    /// The longest pass the first block was prefilled in: the block itself
+    /// when it went in one pass, shorter when the plan's pass was. Part of the
+    /// computation's shape beside ``firstBlockTokenCount``; zero before it.
+    var prefillPassTokenCount: Int
+    /// Every later turn's block this state took at its offset, in order
+    /// (``DeepSeekV41Model/extend(tokenIDs:state:passTokens:cancellationCheck:onBlockCompleted:)``).
+    /// Every consumed id after the first block and outside these went one pass
+    /// of its own. With the first block, the whole shape of the computation.
+    var laterBlockSpans: [DeepSeekV41LaterBlock]
 
     init(
         caches: [DeepSeekV41AttentionCaches],
@@ -201,7 +210,9 @@ public struct DeepSeekV41GenerationState {
         nextPosition: Int,
         positionLimit: Int,
         consumedTokenIDs: [Int] = [],
-        firstBlockTokenCount: Int = 0
+        firstBlockTokenCount: Int = 0,
+        prefillPassTokenCount: Int? = nil,
+        laterBlockSpans: [DeepSeekV41LaterBlock] = []
     ) {
         self.caches = caches
         self.shared = shared
@@ -210,6 +221,8 @@ public struct DeepSeekV41GenerationState {
         self.positionLimit = positionLimit
         self.consumedTokenIDs = consumedTokenIDs
         self.firstBlockTokenCount = firstBlockTokenCount
+        self.prefillPassTokenCount = prefillPassTokenCount ?? firstBlockTokenCount
+        self.laterBlockSpans = laterBlockSpans
     }
 
     /// Absolute position the next decode step consumes.
@@ -221,13 +234,34 @@ public struct DeepSeekV41GenerationState {
     public var tokenIDs: [Int] { consumedTokenIDs }
     /// The length of the block the position-0 prefill took; zero before it.
     public var firstBlockTokens: Int { firstBlockTokenCount }
+    /// The longest pass that block was prefilled in; zero before it.
+    public var prefillPassTokens: Int { prefillPassTokenCount }
+    /// The later turns' blocks, in order; empty when every later id went one
+    /// pass each.
+    public var laterBlocks: [DeepSeekV41LaterBlock] { laterBlockSpans }
 
     /// Drop every retained cache. A released state is terminal.
     public mutating func release() {
         caches.removeAll(keepingCapacity: false)
         consumedTokenIDs.removeAll(keepingCapacity: false)
         firstBlockTokenCount = 0
+        prefillPassTokenCount = 0
+        laterBlockSpans.removeAll(keepingCapacity: false)
         nextPosition = 0
+    }
+}
+
+/// One later turn's block, as a state took it: `tokens` ids from position
+/// `start`, in passes of at most `passTokens`.
+public struct DeepSeekV41LaterBlock: Codable, Equatable, Sendable {
+    public let start: Int
+    public let tokens: Int
+    public let passTokens: Int
+
+    public init(start: Int, tokens: Int, passTokens: Int) {
+        self.start = start
+        self.tokens = tokens
+        self.passTokens = passTokens
     }
 }
 
@@ -329,7 +363,7 @@ public struct DeepSeekV41Step: Sendable, Equatable {
 /// ```
 ///
 /// with Engram called on the *expanded* stream before blocks 1 and 14, which is
-/// where ``DeepSeekV41DenseBlock/threading(stream:preMix:hyper:hyperGeometry:attention:moe:engram:phaseAccounting:diagnostics:)``
+/// where ``DeepSeekV41DenseBlock/threading(stream:preMix:hyper:hyperGeometry:attention:moe:engram:phaseAccounting:diagnostics:profile:)``
 /// puts it.
 ///
 /// ### Prefill is exact
@@ -360,13 +394,21 @@ public final class DeepSeekV41Model {
     private let hyperGeometry: DeepSeekV41DenseBlock.HyperGeometry
     private let expertActivation: DeepSeekV41ExpertActivation
     /// Whether the routed gather's operands are evaluated as they are built.
-    /// See ``DeepSeekV41RoutedExperts/perExpertOutputs(_:expertIDs:routingWeights:swiGLULimit:source:activation:boundsLiveOperands:diagnostics:phaseAccounting:stream:)``.
+    /// See ``DeepSeekV41RoutedExperts/perExpertOutputs(_:expertIDs:routingWeights:swiGLULimit:source:activation:boundsLiveOperands:schedule:diagnostics:phaseAccounting:stream:)``.
     private let boundsLiveOperands: Bool
+    /// How a multi-token pass walks each block's routed experts. See
+    /// ``DeepSeekV41ExpertSchedule``; a decode step is token-major either way.
+    public let expertSchedule: DeepSeekV41ExpertSchedule
     private let diagnostics: DeepSeekV4Diagnostics
     private let phaseAccounting: DeepSeekV4PhaseAccounting?
     let makeEngramIndices: (() throws -> any DeepSeekV41EngramIndexSource)?
     /// Nil in every run. See ``DeepSeekV41ForwardTrace``.
     public var trace: (any DeepSeekV41ForwardTrace)?
+    /// Nil in every run. See ``DeepSeekV41IndexObserver``.
+    public var indexObserver: (any DeepSeekV41IndexObserver)?
+    /// Nil unless a run profiles its passes (``DeepSeekV41DecodeProfile``).
+    /// Nil takes no timestamps and adds no evaluation.
+    public var profile: DeepSeekV41DecodeProfile?
     /// Backbone blocks only. The three DSpark blocks are published and named,
     /// and the text path does not run them (ADR 0017 found V4's drafter did
     /// not pay at this arm length; V4.1's is deferred for the same reason).
@@ -440,6 +482,7 @@ public final class DeepSeekV41Model {
         positionCount: Int,
         expertActivation: DeepSeekV41ExpertActivation = .referenceFP8,
         boundsLiveOperands: Bool = false,
+        expertSchedule: DeepSeekV41ExpertSchedule = .expertMajor,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         diagnostics: DeepSeekV4Diagnostics = .validating
     ) throws {
@@ -458,6 +501,7 @@ public final class DeepSeekV41Model {
         self.makeEngramIndices = engramIndices
         self.expertActivation = expertActivation
         self.boundsLiveOperands = boundsLiveOperands
+        self.expertSchedule = expertSchedule
         self.phaseAccounting = phaseAccounting
         self.diagnostics = diagnostics
         self.hyperGeometry = DeepSeekV41DenseBlock.HyperGeometry(config: config)
@@ -482,14 +526,37 @@ public final class DeepSeekV41Model {
 
     /// Prefill the whole prompt and return the first token together with the
     /// state every later decode step advances.
+    ///
+    /// - Parameter passTokens: the longest pass. A prompt longer than it is
+    ///   prefilled in passes of this many ids, the last one shorter: the
+    ///   first at position 0, each later one a block at a later position over
+    ///   the state the one before left. Nil is one pass. The memory plan
+    ///   chooses it from the budget (`DeepSeekV41ProductMemoryPlan.prefillPassTokens`),
+    ///   because what a pass holds beside the weights and the state grows
+    ///   with its length (``DeepSeekV41PassTransient``).
+    ///
+    ///   Where a pass boundary changes arithmetic: every row of a later pass
+    ///   is computed as the decode step at its position would compute it (the
+    ///   window, the compressor groups, the reachable counts and the index
+    ///   layout), while every row of the first pass is the reference's
+    ///   prefill. The two differ only in the order sparse attention meets a
+    ///   row's window slots and in the batched kernels' accumulation order,
+    ///   so passes of different lengths agree within rounding, as a prefill
+    ///   and a decode loop do; the record states the length.
+    ///   `DeepSeekV41PrefillPassTests` measures the difference.
     public func prefill(
         tokenIDs: [Int],
         decodePositionLimit: Int,
+        passTokens: Int? = nil,
         cancellationCheck: () throws -> Void = {},
         onBlockCompleted: (_ completed: Int, _ total: Int) -> Void = { _, _ in }
     ) throws -> (step: DeepSeekV41Step, state: DeepSeekV41GenerationState) {
         guard !tokenIDs.isEmpty else {
             throw DeepSeekV41Error.configuration("prefill requires at least one token")
+        }
+        let length = Swift.min(passTokens ?? tokenIDs.count, tokenIDs.count)
+        guard length >= 1 else {
+            throw DeepSeekV41Error.configuration("a prefill pass of \(length) tokens")
         }
         // Against `positionCount`, the positions this model answers for: a
         // limit past them is a run that would refuse at a rotation somewhere in
@@ -514,11 +581,18 @@ public final class DeepSeekV41Model {
             engramIndices: try makeEngramIndices?(),
             nextPosition: 0,
             positionLimit: decodePositionLimit)
-        let step = try forward(
-            tokens: tokenIDs, state: &state,
-            cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+        // Each pass reports its own blocks, as every decode pass does: the
+        // progress a caller draws is per block, and a pass walks all of them.
+        var step: DeepSeekV41Step?
+        for first in stride(from: 0, to: tokenIDs.count, by: length) {
+            let pass = Array(tokenIDs[first..<Swift.min(tokenIDs.count, first + length)])
+            step = try forward(
+                tokens: pass, state: &state, cancellationCheck: cancellationCheck,
+                onBlockCompleted: onBlockCompleted)
+        }
         state.firstBlockTokenCount = tokenIDs.count
-        return (step, state)
+        state.prefillPassTokenCount = length
+        return (step!, state)
     }
 
     /// Advance one token through every block cache.
@@ -547,6 +621,60 @@ public final class DeepSeekV41Model {
             cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
     }
 
+    /// Run a later turn's ids through a prefilled state as one block at their
+    /// offset, in passes of at most `passTokens` ids, and return the last
+    /// pass's step.
+    ///
+    /// Each pass is the same block-at-a-later-position pass a split first
+    /// block takes after its first (``prefill(tokenIDs:decodePositionLimit:passTokens:cancellationCheck:onBlockCompleted:)``):
+    /// every row is computed as the decode step at its position would compute
+    /// it, and the head reads the last row only. So the turn's last id belongs
+    /// in the block. A pass of its own would compute that row the same way and
+    /// read every block's weights once more; mlx-lm's `generate_step` holds the
+    /// last id back only because its prefill loop leaves the last token to be
+    /// the first step of its generation loop.
+    ///
+    /// Not transactional, like ``decode(tokenID:state:cancellationCheck:onBlockCompleted:)``:
+    /// a pass that throws leaves `state` partly advanced, and a caller that
+    /// cannot discard it must not call this on its only copy.
+    public func extend(
+        tokenIDs: [Int],
+        state: inout DeepSeekV41GenerationState,
+        passTokens: Int? = nil,
+        cancellationCheck: () throws -> Void = {},
+        onBlockCompleted: (_ completed: Int, _ total: Int) -> Void = { _, _ in }
+    ) throws -> DeepSeekV41Step {
+        guard !tokenIDs.isEmpty else {
+            throw DeepSeekV41Error.configuration("an extension needs at least one token")
+        }
+        try validate(tokenIDs)
+        guard state.nextPosition > 0, state.caches.count == config.numberOfLayers else {
+            throw DeepSeekV41Error.configuration("an extension requires a prefilled state")
+        }
+        guard state.nextPosition + tokenIDs.count <= state.positionLimit else {
+            throw DeepSeekV41Error.configuration(
+                "a \(tokenIDs.count)-id block at position \(state.nextPosition) exceeds this "
+                    + "run's limit \(state.positionLimit)")
+        }
+        let length = Swift.min(passTokens ?? tokenIDs.count, tokenIDs.count)
+        guard length >= 1 else {
+            throw DeepSeekV41Error.configuration("an extension pass of \(length) tokens")
+        }
+        let start = state.nextPosition
+        var step: DeepSeekV41Step?
+        for first in stride(from: 0, to: tokenIDs.count, by: length) {
+            let pass = Array(tokenIDs[first..<Swift.min(tokenIDs.count, first + length)])
+            step = try forward(
+                tokens: pass, state: &state, cancellationCheck: cancellationCheck,
+                onBlockCompleted: onBlockCompleted)
+        }
+        if tokenIDs.count > 1 {
+            state.laterBlockSpans.append(
+                DeepSeekV41LaterBlock(start: start, tokens: tokenIDs.count, passTokens: length))
+        }
+        return step!
+    }
+
     // MARK: - One pass
 
     private func forward(
@@ -562,6 +690,10 @@ public final class DeepSeekV41Model {
                 "a \(tokens.count)-token pass at position \(startPosition) exceeds this "
                     + "run's limit \(state.positionLimit)")
         }
+        let profile = self.profile
+        profile?.beginPass(tokens: tokens.count)
+        var completed = false
+        defer { if !completed { profile?.abandonPass() } }
 
         // The Engram addresses first, and the reads issued, before block 0.
         // `rows[engramOrdinal][token][column]`; the hasher advances its n-gram
@@ -585,7 +717,9 @@ public final class DeepSeekV41Model {
             engramRows = (0..<config.engramLayerIDs.count).map { ordinal in
                 hashed.map { $0[ordinal] }
             }
+            profile?.charge(.engramHash)
             try source.prefetchEngramRows(engramRows)
+            profile?.charge(.engramRead)
         }
 
         var stream = try DeepSeekV41Embedding.expandToResidualStreams(
@@ -593,7 +727,9 @@ public final class DeepSeekV41Model {
             multiplicity: config.hyperConnectionMultiplicity)
         var preMix = try DeepSeekV41HyperConnections.identityPreMix(
             tokens: tokens.count, multiplicity: config.hyperConnectionMultiplicity)
+        profile?.charge(.embedding, forcing: [stream, preMix])
         let shared = state.shared
+        shared.indexObserver = indexObserver
         trace?.beginPass(startPosition: startPosition, tokenIDs: tokens)
 
         for block in 0..<config.numberOfLayers {
@@ -602,36 +738,54 @@ public final class DeepSeekV41Model {
             trace?.recordStreamState(block: block, stream: stream, preMix: preMix)
             let engramOrdinal = config.engramLayerIDs.firstIndex(of: block)
             let caches = state.caches[block]
+            let loadStart = profile.map { _ in phaseAccounting?.snapshot }
             let result = try autoreleasepool {
                 try source.withBlock(block) { weights in
-                    try runBlock(
+                    if let profile, let earlier = loadStart ?? nil,
+                        let later = phaseAccounting?.snapshot
+                    {
+                        profile.carve(
+                            from: earlier, to: later,
+                            [(.denseAdoption, \.tileAdoptionSeconds)])
+                    }
+                    profile?.charge(.blockLoadOther)
+                    let result = try runBlock(
                         block, weights: weights, stream: stream, preMix: preMix,
                         caches: caches, shared: shared, startPosition: startPosition,
                         engramRows: engramOrdinal.map { engramRows[$0] },
                         cancellationCheck: cancellationCheck)
+                    profile?.charge(.feedForwardExpand, forcing: [result.stream, result.preMix])
+                    return result
                 }
             }
+            profile?.charge(.blockRelease)
             stream = result.stream
             preMix = result.preMix
             state.caches[block] = result.caches
             onBlockCompleted(block + 1, config.numberOfLayers)
+            profile?.charge(.blockProgress)
         }
 
         try cancellationCheck()
         trace?.recordStream(block: config.numberOfLayers, stream: stream[tokens.count - 1])
         trace?.recordStreamState(block: config.numberOfLayers, stream: stream, preMix: preMix)
-        let normalized = try DeepSeekV41Head.normalized(
-            stream: stream, preMix: preMix,
+        // Only the last token's logits are read, and the collapse and the norm
+        // are row by row, so only its row is collapsed: a pass of any length
+        // holds one row here (``DeepSeekV41PassTransient/headBytes``).
+        let lastRow = tokens.count - 1
+        let last = try DeepSeekV41Head.normalized(
+            stream: stream[lastRow..., 0..., 0...], preMix: preMix[lastRow..., 0...],
             finalNormWeight: try source.finalNormWeight(),
             normEpsilon: config.rmsNormEpsilon)
-        guard normalized.ndim == 2, normalized.shape[0] == tokens.count,
-            normalized.shape[1] == config.hiddenSize
+        guard last.ndim == 2, last.shape[0] == 1,
+            last.shape[1] == config.hiddenSize
         else {
             throw DeepSeekV41Error.configuration(
                 "the final hidden state does not match the pass and model geometry")
         }
-        let last = normalized[(tokens.count - 1)..., 0...]
         MLX.asyncEval([last])
+        profile?.charge(.finalNorm, forcing: [last])
+        let headStart = profile.map { _ in phaseAccounting?.snapshot }
         let logits = try source.logits(normalized: last)
         guard logits.ndim == 2, logits.shape[0] == 1,
             logits.shape[1] == config.vocabularySize
@@ -640,11 +794,22 @@ public final class DeepSeekV41Model {
                 "the head returned \(logits.shape) for one token of a "
                     + "\(config.vocabularySize)-entry vocabulary")
         }
+        if let profile {
+            if let earlier = headStart ?? nil, let later = phaseAccounting?.snapshot {
+                profile.carve(
+                    from: earlier, to: later, [(.headRead, \.outputHeadReadSeconds)])
+            }
+            profile.charge(.head, forcing: [logits])
+        }
         let values = logits.asType(.float32).asArray(Float.self)
+        profile?.charge(.logitsReadback)
         state.nextPosition = startPosition + tokens.count
         state.consumedTokenIDs.append(contentsOf: tokens)
         let greedy = try Self.greedyToken(in: values)
         trace?.endPass(greedyTokenID: greedy)
+        profile?.charge(.greedy)
+        profile?.endPass()
+        completed = true
         return DeepSeekV41Step(
             logits: values,
             greedyTokenID: greedy,
@@ -670,6 +835,7 @@ public final class DeepSeekV41Model {
         }
         let engram: ((MLXArray) throws -> MLXArray)?
         let trace = self.trace
+        let profile = self.profile
         if let engramRows, let engramWeights {
             engram = { [config, diagnostics, phaseAccounting] hidden in
                 let output = try DeepSeekV41Engram.apply(
@@ -719,9 +885,12 @@ public final class DeepSeekV41Model {
                     if selects, let indices = shared.topKIndices {
                         // The window entries come first in the list sparse
                         // attention reads: the whole chunk at prefill, the ring
-                        // at decode.
+                        // at decode, the ring and the pass's rows in a block at
+                        // a later position.
                         let offset =
-                            startPosition == 0 ? tokens : geometries[block].windowSize
+                            startPosition == 0
+                            ? tokens
+                            : geometries[block].windowSize + (tokens > 1 ? tokens : 0)
                         trace.recordIndexSelection(
                             block: block, indices: indices, offset: offset,
                             candidateMask: isCandidateSource ? shared.candidateMask : nil)
@@ -729,8 +898,10 @@ public final class DeepSeekV41Model {
                 }
             },
             moe: {
-                [config, expertActivation, boundsLiveOperands, diagnostics, phaseAccounting]
-                hidden in
+                [
+                    config, expertActivation, boundsLiveOperands, expertSchedule, diagnostics,
+                    phaseAccounting, profile
+                ] hidden in
                 try cancellationCheck()
                 // The whole routed sublayer is one phase bracket, and it has to
                 // be: `expertIOWaitSeconds` is measured *inside* it, and the
@@ -751,7 +922,9 @@ public final class DeepSeekV41Model {
                 // token's at a time, which is the seam
                 // `docs/experiments/2026-09-11-v41-phase2-moe.md`'s second open
                 // item asks for. A prefill of N tokens names up to 6N experts
-                // here; a decode step names six.
+                // here; a decode step names six. An expert-major prefill hands
+                // the source the same whole set as runs in file order instead
+                // (``DeepSeekV41ExpertSchedule``).
                 let selection = try measuringPhase(
                     phaseAccounting,
                     excludingGPUBoundaryFrom: phaseAccounting?
@@ -771,8 +944,17 @@ public final class DeepSeekV41Model {
                         phaseAccounting: phaseAccounting)
                 }
                 trace?.recordRouting(block: block, selection: selection)
-                try weights.experts.prefetch(
-                    Array(Set(selection.ids.flatMap { $0 })).sorted())
+                profile?.charge(.router)
+                // An expert-major pass issues its own reads, run by run in file
+                // order, and a whole-block request here would queue the first
+                // tiles by id instead and have the pool evict them before the
+                // walk reached them.
+                if selection.ids.count == 1 || expertSchedule == .tokenMajor {
+                    try weights.experts.prefetch(
+                        Array(Set(selection.ids.flatMap { $0 })).sorted())
+                }
+                profile?.charge(.expertQueue)
+                let expertStart = profile.map { _ in phaseAccounting?.snapshot }
                 let combined = try DeepSeekV41MoE.evaluate(
                     hidden,
                     selection: selection,
@@ -783,9 +965,25 @@ public final class DeepSeekV41Model {
                     sharedUp: weights.sharedUp,
                     activation: expertActivation,
                     boundsLiveOperands: boundsLiveOperands,
+                    schedule: expertSchedule,
                     diagnostics: diagnostics,
                     phaseAccounting: phaseAccounting
                 ).combined
+                if let profile {
+                    if let earlier = expertStart ?? nil, let later = phaseAccounting?.snapshot {
+                        profile.carve(
+                            from: earlier, to: later,
+                            [
+                                (.expertWait, \.expertIOWaitSeconds),
+                                (.expertCopy, \.expertStackCopySeconds),
+                                (.expertCopy, \.expertStackAllocationSeconds),
+                                (.expertOperands, \.expertOperandBuildSeconds),
+                                (.expertGatherWait, \.expertGatherComputeSeconds),
+                            ])
+                    }
+                    profile.charge(.expertHost)
+                    profile.charge(.expertProducts, forcing: [combined])
+                }
                 trace?.recordFeedForward(
                     block: block, output: combined[combined.shape[0] - 1])
                 trace?.recordFeedForwardBranch(block: block, output: combined)
@@ -794,7 +992,8 @@ public final class DeepSeekV41Model {
             },
             engram: engram,
             phaseAccounting: phaseAccounting,
-            diagnostics: diagnostics)
+            diagnostics: diagnostics,
+            profile: profile)
     }
 
     // MARK: - Helpers

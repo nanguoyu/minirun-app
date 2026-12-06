@@ -31,18 +31,30 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
     public static let knobs: Set<String> = [
         "expertReadAhead", "queueDepth", "expertPoolSlots",
         "mlxCacheLimitBytes", "logitChunkRows", "expertTileAdoption",
+        "expertSlabPool", "expertSlabSlots",
     ]
 
     public let scale: Scale
     private let factory: any DeepSeekV41RunWorkloadFactory
-    /// Whether the product scale holds a run to the policy's prompt and reply
-    /// ceilings. True for every runner the product builds; only a measurement
-    /// arm that tests the ceilings themselves turns it off, through the
-    /// internal initializer.
-    let enforcesProductTokenCeilings: Bool
-    /// Where per-position logits go; the environment's sink unless a test
-    /// names one.
+    /// Whether the first block goes in one pass whatever the plan would
+    /// take. False for every runner the product builds, whose plan takes the
+    /// longest pass its budget holds and prefills a longer block in several
+    /// (``DeepSeekV41ProductMemoryPlan/prefillPassTokens``). Only a
+    /// measurement arm that must reproduce the reference's shape (one block
+    /// at position 0) turns it on, through the internal initializer; its plan
+    /// then prices that one pass and refuses a budget that cannot hold it.
+    let prefillsFirstBlockInOnePass: Bool
+    /// Where per-position logits go: the one a test names, else the
+    /// environment's sink when ``instruments`` allows it, else none.
     let logitsDump: DeepSeekV4LogitsDump?
+    /// Whether this run may take its instruments from the process environment
+    /// (``DeepSeekV41Instruments``). `.off` for every runner the public
+    /// initializers build, which are the only ones the App can reach.
+    let instruments: DeepSeekV41Instruments
+
+    /// False for every runner the App can build: such a run reads none of the
+    /// `MINIRUN_V41_*` instrument variables (``DeepSeekV41Instruments``).
+    public var claimsEnvironmentInstruments: Bool { instruments.claimsEnvironment }
 
     public init(scale: Scale) {
         self.init(scale: scale, factory: DeepSeekV41ArtifactWorkloadFactory())
@@ -56,25 +68,33 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
 
     init(
         scale: Scale, factory: any DeepSeekV41RunWorkloadFactory,
-        enforcesProductTokenCeilings: Bool = true,
-        logitsDump: DeepSeekV4LogitsDump? = DeepSeekV41LogitsDump.shared
+        prefillsFirstBlockInOnePass: Bool = false,
+        logitsDump: DeepSeekV4LogitsDump? = nil,
+        instruments: DeepSeekV41Instruments = .off
     ) {
         self.scale = scale
         self.factory = factory
-        self.enforcesProductTokenCeilings = enforcesProductTokenCeilings
-        self.logitsDump = logitsDump
+        self.prefillsFirstBlockInOnePass = prefillsFirstBlockInOnePass
+        self.logitsDump = logitsDump ?? instruments.logitsDump()
+        self.instruments = instruments
     }
 
-    /// A product-scale or stated run with the token ceilings off, for the arm
-    /// that measures whether they can be lifted. Not reachable from the App.
+    /// A product-scale or stated run that prefills its first block in one
+    /// pass, the reference's shape, for an arm compared against a reference
+    /// run, and the measurement arms' way to allow the instruments
+    /// (`instruments: .fromEnvironment`). Not reachable from the App.
     init(
         scale: Scale, session: DeepSeekV41SessionOptions?,
-        enforcesProductTokenCeilings: Bool
+        prefillsFirstBlockInOnePass: Bool,
+        logitsDump: DeepSeekV4LogitsDump? = nil,
+        instruments: DeepSeekV41Instruments = .off
     ) {
         self.init(
             scale: scale,
-            factory: DeepSeekV41ArtifactWorkloadFactory(session: session),
-            enforcesProductTokenCeilings: enforcesProductTokenCeilings)
+            factory: DeepSeekV41ArtifactWorkloadFactory(
+                session: session, instruments: instruments),
+            prefillsFirstBlockInOnePass: prefillsFirstBlockInOnePass,
+            logitsDump: logitsDump, instruments: instruments)
     }
 
     public var capabilities: RunnerCapabilities {
@@ -86,9 +106,10 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
             maximum = maximumNewTokens
         case .product:
             minimum = DeepSeekV41ProductMemoryBudget.minimumBudgetBytes
-            maximum =
-                enforcesProductTokenCeilings
-                ? DeepSeekV41ProductMemoryBudget.maximumNewTokens : Int.max
+            // The longest reply any budget this device can declare could hold.
+            // A run is admitted by its own plan at its own budget.
+            maximum = DeepSeekV41ProductMemoryBudget.replyCeiling(
+                declaredBudgetBytes: DeepSeekV41ProductMemoryBudget.deviceMemoryBytes)
         }
         return RunnerCapabilities(
             model: .deepseekV41Flash,
@@ -96,9 +117,35 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
             supportedKnobs: Self.knobs,
             minimumBudgetBytes: minimum,
             maximumNewTokens: maximum,
+            // A new chat asks for the reply the platform's floor is priced at;
+            // the field offers up to what its budget holds.
+            defaultNewTokens: DeepSeekV41ProductMemoryBudget.currentPolicy.floorNewTokens,
             acceptsTextPrompts: false,
             requiresMLX: true,
             tokenEventGranularity: .perPass)
+    }
+
+    /// The most new tokens a turn of `promptTokenCount` ids can ask for at
+    /// this budget: the context ``DeepSeekV41ProductMemoryBudget/maximumContextPositions(declaredBudgetBytes:config:expertPoolBytes:mlxCacheBytes:pinnedDeterministicBytes:expertTileStrideBytes:retainedHostBytes:policy:gatherStacksOperands:)``
+    /// holds with the scale's default MLX cache and nothing pinned, less the
+    /// prompt. Nothing pinned at either scale, because a stated run pins only
+    /// from what its conversation leaves (`planPinnedTier` prices the
+    /// conversation first). 0 when not even one token fits.
+    public static func replyCeiling(
+        scale: Scale, declaredBudgetBytes: UInt64, config: DeepSeekV41Config,
+        promptTokenCount: Int, expertPoolBytes: UInt64, expertTileStrideBytes: UInt64,
+        retainedHostBytes: UInt64,
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget
+            .currentPolicy
+    ) throws -> Int {
+        let cache = DeepSeekV41EffectiveKnobs.defaultMLXCacheLimitBytes(
+            scale: scale, declaredBudgetBytes: declaredBudgetBytes)
+        let positions = try DeepSeekV41ProductMemoryBudget.maximumContextPositions(
+            declaredBudgetBytes: declaredBudgetBytes, config: config,
+            expertPoolBytes: expertPoolBytes, mlxCacheBytes: UInt64(max(0, cache)),
+            expertTileStrideBytes: expertTileStrideBytes,
+            retainedHostBytes: retainedHostBytes, policy: policy)
+        return max(0, positions - max(1, promptTokenCount) + 1)
     }
 
     public func validate(_ request: RunRequest) throws {
@@ -115,14 +162,6 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
             }
             if request.artifact.scope?.isReleased == true {
                 throw RunError.scopeRefused(path: request.artifact.root.path)
-            }
-            if scale == .product, enforcesProductTokenCeilings,
-                case .tokenIDs(let tokenIDs) = request.prompt,
-                tokenIDs.count > DeepSeekV41ProductMemoryBudget.maximumPromptTokens
-            {
-                throw RunError.promptNotSupported(
-                    reason: "the verified V4.1 product runtime accepts at most "
-                        + "\(DeepSeekV41ProductMemoryBudget.maximumPromptTokens) prompt tokens")
             }
             _ = try DeepSeekV41EffectiveKnobs.resolve(
                 request.knobs, scale: scale,
@@ -159,7 +198,7 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
         let engine = DeepSeekV41RunEngine(
             request: request, capabilities: capabilities, knobs: knobs,
             enforcesProductMemoryPolicy: scale == .product,
-            enforcesProductTokenCeilings: enforcesProductTokenCeilings,
+            prefillsFirstBlockInOnePass: prefillsFirstBlockInOnePass,
             handle: handle, cancellation: cancellation, factory: factory,
             logitsDump: logitsDump,
             continuation: continuation)
@@ -211,6 +250,18 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
             throw RunError.artifactNotReady(
                 "the V4.1 config, tokenizer, and unit index do not share one source revision")
         }
+        // The weights must be a release this runner's arithmetic is known to
+        // serve (ADR 0024): the configuration and tokenizer are checked above
+        // to be the container's own, and only a listed release is known to
+        // carry the original's configuration, tokenizer and tensor table.
+        guard
+            DeepSeekV41Release.identify(
+                sourceRepository: source.repoID, sourceRevision: sourceRevision) != nil
+        else {
+            throw RunError.artifactNotReady(
+                "the container's weights, \(source.repoID)@\(sourceRevision), are not a "
+                    + "known DeepSeek V4.1 release")
+        }
         let paths = Set(authority.verifiedRepositoryPaths)
         // `inference-config.json` joins V4's four. It is the file the reference
         // runner reads and the one ADR 0020 made the authority, so a tree that
@@ -253,6 +304,44 @@ struct DeepSeekV41EffectiveKnobs: Sendable, Equatable {
     /// MLX-owned arrays — V4's knob of the same name, for the term V4.1's phase
     /// 3 record measured at 11.10 s of a 66.30 s pinned decode.
     var boundsLiveOperands: Bool
+    /// How a multi-token pass walks each block's routed experts.
+    ///
+    /// Not a `RunKnobs` field, for the reason ``boundsLiveOperands`` is not:
+    /// the product runs one schedule, and the record says which. Expert-major
+    /// reads each block's union of routed experts once in file order instead
+    /// of each token's six for that token alone; decode is the same either way.
+    /// `DeepSeekV41ExpertScheduleTests` holds the two to the same ids.
+    var expertSchedule: DeepSeekV41ExpertSchedule
+    /// Whether routed experts live in a slab the gather reads in place
+    /// (``DeepSeekV41ExpertSlabPool``) instead of the copying tile pool.
+    ///
+    /// **Off** until an arm shows it wins. It moves bytes and not arithmetic,
+    /// so a slab run is held to the copying run's ids and digest.
+    var expertSlabPool: Bool = false
+    /// How many `pread`s a streamed block's dense tensor and a head window
+    /// keep in flight on the pass's thread. The expert pool's queue depth, by
+    /// the same rule on every platform: when a dense block is read the pool's
+    /// reads for the block before have been waited for, so the two depths do
+    /// not add up on the drive.
+    var denseReadDepth: Int { queueDepth }
+    /// Slots in each of the slab's three projections. Ignored, and not
+    /// recorded, when ``expertSlabPool`` is off.
+    ///
+    /// When the run states none this is the policy's floor width until the
+    /// artifact is open, and then the width the budget chose
+    /// (``DeepSeekV41ProductMemoryBudget/budgetExpertSlabSlotsPerProjection(declaredBudgetBytes:config:mlxCacheBytes:slabBytes:retainedHostBytes:policy:)``),
+    /// because what a width costs is read from the manifests.
+    var expertSlabSlotsPerProjection: Int = 0
+    /// Whether ``expertSlabSlotsPerProjection`` was stated, or follows the
+    /// declared budget. The record says which.
+    var expertSlabSlotsSource: ExpertSlabSlotsSource = .budget
+
+    enum ExpertSlabSlotsSource: String, Sendable {
+        /// The widest rung of the policy's ladder the declared budget pays for.
+        case budget
+        /// `expertSlabSlots`, which wins and is refused when it does not fit.
+        case explicit
+    }
 
     /// `w1`, `w3`, `w2` — the three projections one block reads for the same
     /// selected experts, and therefore the number of pool entries one expert
@@ -309,6 +398,11 @@ struct DeepSeekV41EffectiveKnobs: Sendable, Equatable {
     /// retained alternative whose cost is a measured number.
     static let defaultExpertTileAdoption = false
 
+    static let defaultExpertSlabPool = false
+    static var defaultExpertSlabSlotsPerProjection: Int {
+        DeepSeekV41ProductMemoryBudget.currentPolicy.expertSlabSlotsPerProjection
+    }
+
     static let maximumDefaultMLXCacheBytes: UInt64 = DeepSeekV4EffectiveKnobs
         .maximumDefaultMLXCacheBytes
 
@@ -344,7 +438,12 @@ struct DeepSeekV41EffectiveKnobs: Sendable, Equatable {
             // different run. A stated-scale harness run gets the same policy;
             // what the scale changes is the residency, not the liveness.
             boundsLiveOperands: DeepSeekV41ProductMemoryBudget.currentPolicy
-                .boundsLiveOperands)
+                .boundsLiveOperands,
+            expertSchedule: .expertMajor,
+            expertSlabPool: knobs.expertSlabPool ?? defaultExpertSlabPool,
+            expertSlabSlotsPerProjection: knobs.expertSlabSlots
+                ?? defaultExpertSlabSlotsPerProjection,
+            expertSlabSlotsSource: knobs.expertSlabSlots == nil ? .budget : .explicit)
         guard result.expertReadAhead >= 1 else {
             throw RunError.knobOutOfRange(
                 name: "expertReadAhead", value: "\(result.expertReadAhead)",
@@ -372,6 +471,29 @@ struct DeepSeekV41EffectiveKnobs: Sendable, Equatable {
                 name: "logitChunkRows", value: "\(result.logitChunkRows)",
                 allowed: ">= 1")
         }
+        // A slab is the operand, so there is nothing for adoption to adopt, and
+        // a slab width stated for a copying run would be recorded under a pool
+        // the run did not have. Both refused rather than ignored.
+        if !result.expertSlabPool, knobs.expertSlabSlots != nil {
+            throw RunError.knobOutOfRange(
+                name: "expertSlabSlots", value: "\(result.expertSlabSlotsPerProjection)",
+                allowed: "only with expertSlabPool on")
+        }
+        if result.expertSlabPool {
+            guard !result.expertTileAdoption else {
+                throw RunError.knobOutOfRange(
+                    name: "expertTileAdoption", value: "true",
+                    allowed: "false with expertSlabPool on")
+            }
+            // One routed set of one projection is leased at a time, and a
+            // read-ahead of one set needs a slot for each of its experts.
+            guard result.expertSlabSlotsPerProjection >= result.expertReadAhead else {
+                throw RunError.knobOutOfRange(
+                    name: "expertSlabSlots", value: "\(result.expertSlabSlotsPerProjection)",
+                    allowed: ">= expertReadAhead \(result.expertReadAhead), one routed set "
+                        + "of one projection")
+            }
+        }
         return result
     }
 
@@ -391,19 +513,57 @@ struct DeepSeekV41EffectiveKnobs: Sendable, Equatable {
         result.mlxCacheLimitBytes = mlxCacheLimitBytes
         result.logitChunkRows = logitChunkRows
         result.expertTileAdoption = expertTileAdoption
+        if expertSlabPool {
+            result.expertSlabPool = true
+            result.expertSlabSlots = expertSlabSlotsPerProjection
+        }
         return result
     }
 
+    /// The configuration a run record states. `expertPool` is always present,
+    /// the way `expertSchedule` is, so a record says which pool it ran on
+    /// without the reader inferring it from an absent key.
     var asStrings: [String: String] {
-        [
+        var strings = [
             "expertReadAhead": "\(expertReadAhead)",
             "queueDepth": "\(queueDepth)",
+            "denseReadDepth": "\(denseReadDepth)",
             "expertPoolSlots": "\(expertPoolSlots)",
             "mlxCacheLimitBytes": "\(mlxCacheLimitBytes)",
             "logitChunkRows": "\(logitChunkRows)",
             "expertTileAdoption": "\(expertTileAdoption)",
             "boundsLiveOperands": "\(boundsLiveOperands)",
+            "expertSchedule": expertSchedule.rawValue,
+            "expertPool": expertSlabPool ? "slab" : "copy",
         ]
+        if expertSlabPool {
+            strings["expertSlabSlotsPerProjection"] = "\(expertSlabSlotsPerProjection)"
+            strings["expertSlabSlotsSource"] = expertSlabSlotsSource.rawValue
+        }
+        return strings
+    }
+}
+
+/// What a run kept in host buffers between reads, beside what its plan priced.
+///
+/// `planned` is the term the memory plan added and the caps the pools held;
+/// `peak` is the most each pool held at once during the run (each at most its
+/// planned term, so their sum is at most the planned total); `atRelease` is
+/// what they held just before the artifact was released, nil while it is open.
+struct DeepSeekV41HostRetainedMemoryRecord: Codable, Equatable, Sendable {
+    let planned: DeepSeekV41HostRetainedMemory
+    let peak: DeepSeekV41HostRetainedMemory
+    let atRelease: DeepSeekV41HostRetainedMemory?
+
+    /// One line for the run's summary.
+    var summaryLine: String {
+        "retained host buffers: planned \(ByteSize.format(planned.totalBytes)) ("
+            + "\(planned.spareEntryBuffers) spare entries \(ByteSize.format(planned.spareEntryBytes)), "
+            + "stack \(ByteSize.format(planned.stackScratchBytes)), "
+            + "operands \(ByteSize.format(planned.operandSpareBytes)), "
+            + "scale \(ByteSize.format(planned.scaleScratchBytes))); peak "
+            + ByteSize.format(peak.totalBytes)
+            + (atRelease.map { "; at release " + ByteSize.format($0.totalBytes) } ?? "")
     }
 }
 
@@ -415,6 +575,9 @@ struct DeepSeekV41WorkloadStep: Sendable, Equatable {
 
 protocol DeepSeekV41RunWorkload: AnyObject {
     var blockCount: Int { get }
+    /// The instruments the run claimed (``DeepSeekV41Instruments``), nil when
+    /// none: every product run.
+    var instrumentRecord: DeepSeekV41InstrumentRecord? { get }
     var vocabularySize: Int { get }
     var eosTokenIDs: Set<Int> { get }
     var maximumPositionCount: Int { get }
@@ -431,7 +594,9 @@ protocol DeepSeekV41RunWorkload: AnyObject {
         maximumNewTokens: Int,
         mlxCacheBytes: UInt64,
         pinnedDeterministicBytes: UInt64,
-        enforcesProductLimits: Bool
+        firstBlockTokenCount: Int,
+        prefillPassTokens: Int?,
+        laterBlockTokenCount: Int
     ) throws -> DeepSeekV41ProductMemoryPlan
 
     /// Set the run's MLX cache ceiling and return everything the process was
@@ -444,27 +609,59 @@ protocol DeepSeekV41RunWorkload: AnyObject {
     /// admitted against a declared ceiling has to start from a floor it owns,
     /// or it is measured against somebody else's high-water mark.
     func prepareForExecution() throws
-    func installPinnedTier(blocks: Set<Int>, outputHead: Bool) throws
+    /// `residentExperts` names, per block, the projections whose every routed
+    /// expert the plan holds (``DeepSeekV4MemoryDial/RoutedExpertPart``).
+    func installPinnedTier(
+        blocks: Set<Int>, outputHead: Bool,
+        residentExperts: [Int: Set<DeepSeekV41ExpertProjection>]) throws
     var pinnedResidentBytes: UInt64 { get }
+    /// What the whole-projection expert pools reserve. Zero without any.
+    var residentExpertBytes: UInt64 { get }
+    /// The whole-projection pools' own reads and hits.
+    var residentExpertTileCounts: DeepSeekV41ExpertTileCounts { get }
     var pinnedBlockCount: Int { get }
     var pinsOutputHead: Bool { get }
     var expertTileReads: Int { get }
     var expertTileHits: Int { get }
+    /// How the copying pool came by its host buffers, for the run's log. Nil
+    /// for a workload without one.
+    var expertPoolHostBufferLine: String? { get }
+    /// The host buffers the run keeps between reads, planned and measured.
+    /// Nil for a workload without an artifact.
+    var hostRetainedMemoryRecord: DeepSeekV41HostRetainedMemoryRecord? { get }
+    /// Where the pool's reads and hits are counted from now on. Called by the
+    /// engine between passes.
+    func countExpertTiles(as phase: DeepSeekV41ExpertCountingPhase)
+    /// ``expertTileReads`` and ``expertTileHits`` counted in one phase.
+    func expertTileCounts(_ phase: DeepSeekV41ExpertCountingPhase) -> DeepSeekV41ExpertTileCounts
+    /// The slab width the artifact was opened with, or nil without a slab.
+    var expertSlabSlotsPerProjection: Int? { get }
     /// Nil unless the run was given session options.
     var sessionRecord: DeepSeekV41SessionRecord? { get }
+    /// Nil unless the run profiled its passes (`MINIRUN_V41_PROFILE`).
+    var profileRecord: DeepSeekV41DecodeProfile.Record? { get }
+    /// Read the next streamed block's dense tensors while the current one
+    /// computes, when `allowed` and the policy's envelope can lend the term
+    /// (``DeepSeekV41ProductMemoryBudget/heldDenseReadAheadBytes(_:policy:pinning:)``).
+    /// Returns the depth set, 1 or 0, and the bytes held.
+    func setDenseReadAhead(allowed: Bool, pinning: Bool) -> (depth: Int, bytes: UInt64)
 
     /// How this run's prompt reaches its first generated token (ADR 0023): a
-    /// block prefilled at position 0 and then one pass per remaining id, or one
-    /// pass per id over a state this call restored and now holds. The engine
-    /// runs the block through ``prefill(tokenIDs:decodePositionLimit:cancellationCheck:onBlockCompleted:)``
-    /// and every pass through ``decode(tokenID:cancellationCheck:onBlockCompleted:)``,
-    /// so each one is checked, sampled and budgeted like any decode pass.
+    /// block prefilled at position 0 and then the rest in the conversation's
+    /// shape, or the rest over a state this call restored and now holds. The
+    /// engine runs the block through ``prefill(tokenIDs:decodePositionLimit:passTokens:cancellationCheck:onBlockCompleted:)``,
+    /// every single id through ``decode(tokenID:cancellationCheck:onBlockCompleted:)``
+    /// and every later turn's block through ``extend(tokenIDs:passTokens:cancellationCheck:onBlockCompleted:)``,
+    /// so each pass is checked, sampled and budgeted like any decode pass.
+    /// `passTokens` is the plan's pass, which the session record counts in.
     func schedulePrompt(
-        tokenIDs: [Int], decodePositionLimit: Int
+        tokenIDs: [Int], decodePositionLimit: Int, passTokens: Int
     ) throws -> DeepSeekV41PromptSchedule
 
+    /// The block in passes of at most `passTokens` ids, the plan's
+    /// ``DeepSeekV41ProductMemoryPlan/prefillPassTokens``.
     func prefill(
-        tokenIDs: [Int], decodePositionLimit: Int,
+        tokenIDs: [Int], decodePositionLimit: Int, passTokens: Int,
         cancellationCheck: () throws -> Void,
         onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
     ) throws -> DeepSeekV41WorkloadStep
@@ -474,28 +671,61 @@ protocol DeepSeekV41RunWorkload: AnyObject {
         onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
     ) throws -> DeepSeekV41WorkloadStep
 
+    /// A later turn's ids as one block at their offset over the state the
+    /// run holds, in passes of at most `passTokens`.
+    func extend(
+        tokenIDs: [Int], passTokens: Int, cancellationCheck: () throws -> Void,
+        onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
+    ) throws -> DeepSeekV41WorkloadStep
+
     func validateTerminalBinding() throws
     func shutdown()
 }
 
 extension DeepSeekV41RunWorkload {
+    var instrumentRecord: DeepSeekV41InstrumentRecord? { nil }
     func prepareForExecution() throws {}
     var phaseMetricsSnapshot: DeepSeekV4PhaseMetrics? { nil }
     var deterministicCensus: DeepSeekV4MemoryDial.Census? { nil }
-    func installPinnedTier(blocks: Set<Int>, outputHead: Bool) throws {}
+    func installPinnedTier(
+        blocks: Set<Int>, outputHead: Bool,
+        residentExperts: [Int: Set<DeepSeekV41ExpertProjection>]
+    ) throws {}
     var pinnedResidentBytes: UInt64 { 0 }
+    var residentExpertBytes: UInt64 { 0 }
+    var residentExpertTileCounts: DeepSeekV41ExpertTileCounts { DeepSeekV41ExpertTileCounts() }
     var pinnedBlockCount: Int { 0 }
     var pinsOutputHead: Bool { false }
     var expertTileReads: Int { 0 }
     var expertTileHits: Int { 0 }
+    var expertPoolHostBufferLine: String? { nil }
+    var hostRetainedMemoryRecord: DeepSeekV41HostRetainedMemoryRecord? { nil }
+    func countExpertTiles(as phase: DeepSeekV41ExpertCountingPhase) {}
+    func expertTileCounts(
+        _ phase: DeepSeekV41ExpertCountingPhase
+    ) -> DeepSeekV41ExpertTileCounts { DeepSeekV41ExpertTileCounts() }
+    var expertSlabSlotsPerProjection: Int? { nil }
     var sessionRecord: DeepSeekV41SessionRecord? { nil }
+    var profileRecord: DeepSeekV41DecodeProfile.Record? { nil }
+    func setDenseReadAhead(allowed: Bool, pinning: Bool) -> (depth: Int, bytes: UInt64) {
+        (0, 0)
+    }
 
     /// A run that carries no conversation: the whole prompt is one block.
     func schedulePrompt(
-        tokenIDs: [Int], decodePositionLimit: Int
+        tokenIDs: [Int], decodePositionLimit: Int, passTokens: Int
     ) throws -> DeepSeekV41PromptSchedule {
         try DeepSeekV41PromptSchedule.make(
             prompt: tokenIDs, firstBlockTokens: tokenIDs.count, restored: nil)
+    }
+
+    /// A workload with no block path refuses a later block by name rather
+    /// than running it some other way.
+    func extend(
+        tokenIDs: [Int], passTokens: Int, cancellationCheck: () throws -> Void,
+        onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
+    ) throws -> DeepSeekV41WorkloadStep {
+        throw RunError.artifactNotReady("this V4.1 workload takes no later block")
     }
 }
 
@@ -509,8 +739,22 @@ extension DeepSeekV41RunWorkload {
 /// the trace says which one it was inside.
 typealias DeepSeekV41PreparationReporter = (_ step: String) -> Void
 
+extension DeepSeekV41RunWorkloadFactory {
+    var firstTurnTokenCount: Int? { nil }
+    var laterTurns: DeepSeekV41LaterTurnShape { .oneIDPerPass }
+    var laterTurnBlocks: [Range<Int>] { [] }
+}
+
 protocol DeepSeekV41RunWorkloadFactory: Sendable {
     var requiresRuntimeAuthority: Bool { get }
+    /// The first turn's length when the run carries a conversation's state;
+    /// nil when its whole prompt is one block.
+    var firstTurnTokenCount: Int? { get }
+    /// The conversation's later-turn shape and blocks
+    /// (``DeepSeekV41SessionOptions``), which the plan prices a later block
+    /// from before the state is opened.
+    var laterTurns: DeepSeekV41LaterTurnShape { get }
+    var laterTurnBlocks: [Range<Int>] { get }
 
     /// - Parameter sentry: the budget's watchman. It replaces the bare
     ///   cancellation check inside the artifact, so that a check at an

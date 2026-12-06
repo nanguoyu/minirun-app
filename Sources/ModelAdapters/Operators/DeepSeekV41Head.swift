@@ -1,3 +1,4 @@
+import Foundation
 import MLX
 
 /// `Transformer.forward`'s tail: collapse, final norm, logits.
@@ -75,10 +76,28 @@ public enum DeepSeekV41Head {
         vocabularySize: Int,
         windowRows: Int,
         boundsLiveWindows: Bool = false,
+        readsNextWindowAhead: Bool = false,
         cancellationCheck: () throws -> Void = {},
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil
     ) throws -> MLXArray {
-        try streamedLogits(
+        guard readsNextWindowAhead else {
+            return try streamedLogits(
+                normalized: normalized,
+                vocabularySize: vocabularySize,
+                windowRows: windowRows,
+                boundsLiveWindows: boundsLiveWindows,
+                cancellationCheck: cancellationCheck,
+                phaseAccounting: phaseAccounting
+            ) { first, count in
+                try artifact.loadRows(
+                    .head, first: first, count: count, cancellationCheck: cancellationCheck)
+            }
+        }
+        let reader = WindowReadAhead(vocabularySize: vocabularySize, windowRows: windowRows) {
+            first, count in try artifact.readRows(.head, first: first, count: count)
+        }
+        defer { reader.drain() }
+        return try streamedLogits(
             normalized: normalized,
             vocabularySize: vocabularySize,
             windowRows: windowRows,
@@ -86,8 +105,91 @@ public enum DeepSeekV41Head {
             cancellationCheck: cancellationCheck,
             phaseAccounting: phaseAccounting
         ) { first, count in
-            try artifact.loadRows(
-                .head, first: first, count: count, cancellationCheck: cancellationCheck)
+            try reader.window(first: first, count: count)
+        }
+    }
+
+    /// The head's windows with the next one read while the pass's thread
+    /// multiplies this one.
+    ///
+    /// ## Why
+    ///
+    /// The owner's iPad mini walked the 1.32 GB head in 2.5 s a token at both
+    /// of its presets (`docs/experiments/2026-12-05-v41-ipad-expert-wait/`),
+    /// against about 1.9 s for its bytes at the rate the same drive delivered
+    /// to a streamed block: each of the 127 windows was read, then multiplied
+    /// and waited for, with the drive idle in between. Here window `i + 1` is
+    /// in flight from the moment window `i`'s bytes are taken, so the product
+    /// and its wait sit beside a read instead of between two.
+    ///
+    /// ## What it holds, and what it changes
+    ///
+    /// One window's bytes beyond the walk without it, at most: the read in
+    /// flight. The caller turns it on only when the run's plan holds the dense
+    /// read-ahead term and that term is at least one window wide; the term is
+    /// idle during the head walk, because a pass's first block is never read
+    /// ahead. The bytes, the reads, the windows and their order are the walk's
+    /// own, and each window's array is made on the pass's thread, so the
+    /// logits are the same bits (`DeepSeekV41HeadTests`).
+    final class WindowReadAhead: @unchecked Sendable {
+        typealias Read = @Sendable (_ first: Int, _ count: Int) throws
+            -> DeepSeekV41GlobalArtifact.RowBytes
+        private let read: Read
+        private let vocabularySize: Int
+        private let windowRows: Int
+        private let queue = DispatchQueue(
+            label: "minirun.v41-head-read-ahead", qos: .userInitiated)
+        private var pending: (first: Int, count: Int, done: DispatchGroup, box: Box)?
+
+        private final class Box: @unchecked Sendable {
+            var result: Result<DeepSeekV41GlobalArtifact.RowBytes, Error>?
+        }
+
+        init(vocabularySize: Int, windowRows: Int, read: @escaping Read) {
+            self.read = read
+            self.vocabularySize = vocabularySize
+            self.windowRows = windowRows
+        }
+
+        /// Window `[first, first + count)` as an array, with the next one's
+        /// read started before this one is returned.
+        func window(first: Int, count: Int) throws -> MLXArray {
+            if pending == nil { start(first: first, count: count) }
+            guard let current = pending, current.first == first, current.count == count else {
+                throw DeepSeekV41Error.configuration(
+                    "the head walk asked for rows \(first)..<\(first + count) out of order")
+            }
+            current.done.wait()
+            pending = nil
+            let rows = try current.box.result!.get()
+            let next = first + count
+            if next < vocabularySize {
+                start(first: next, count: Swift.min(windowRows, vocabularySize - next))
+            }
+            return try DeepSeekV41GlobalArtifact.array(rows)
+        }
+
+        /// Wait for a read still in flight and free what it read: a walk that
+        /// stopped (cancelled, or a read failed) leaves nothing behind.
+        func drain() {
+            guard let current = pending else { return }
+            pending = nil
+            current.done.wait()
+            if case .success(let rows) = current.box.result { rows.discard() }
+        }
+
+        private func start(first: Int, count: Int) {
+            let done = DispatchGroup()
+            let box = Box()
+            let read = self.read
+            done.enter()
+            queue.async {
+                defer { done.leave() }
+                // The pass's thread checks for cancellation before every
+                // window; a read here runs to its end and `drain` frees it.
+                box.result = Result { try read(first, count) }
+            }
+            pending = (first, count, done, box)
         }
     }
 
@@ -146,7 +248,13 @@ public enum DeepSeekV41Head {
             // computation the caller's `eval` would force, in the same order,
             // so the logits are bit-identical — `DeepSeekV41HeadTests` holds
             // both modes to the same bits.
-            if boundsLiveWindows, let span = spans.last { MLX.eval(span) }
+            //
+            // A blocking wait, bracketed as one since 2026-12-04: until then it
+            // sat outside every bracket, so its seconds were in the pass
+            // residual and `gpuWaitCount` did not count it.
+            if boundsLiveWindows, let span = spans.last {
+                waitingForGPU(phaseAccounting, .outputHead) { MLX.eval(span) }
+            }
             first += count
         }
         return concatenated(spans, axis: -1)

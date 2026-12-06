@@ -56,6 +56,7 @@ public enum DeepSeekV41MoE {
         sharedUp: BlockFP8Weights,
         activation: DeepSeekV41ExpertActivation = .referenceFP8,
         boundsLiveOperands: Bool = false,
+        schedule: DeepSeekV41ExpertSchedule = .expertMajor,
         diagnostics: DeepSeekV4Diagnostics = .validating,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         stream: StreamOrDevice = .default
@@ -69,7 +70,7 @@ public enum DeepSeekV41MoE {
             input, selection: selection, swiGLULimit: swiGLULimit, source: source,
             sharedGate: sharedGate, sharedDown: sharedDown, sharedUp: sharedUp,
             activation: activation, boundsLiveOperands: boundsLiveOperands,
-            diagnostics: diagnostics,
+            schedule: schedule, diagnostics: diagnostics,
             phaseAccounting: phaseAccounting, stream: stream)
     }
 
@@ -86,6 +87,7 @@ public enum DeepSeekV41MoE {
         sharedUp: BlockFP8Weights,
         activation: DeepSeekV41ExpertActivation = .referenceFP8,
         boundsLiveOperands: Bool = false,
+        schedule: DeepSeekV41ExpertSchedule = .expertMajor,
         diagnostics: DeepSeekV4Diagnostics = .validating,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         stream: StreamOrDevice = .default
@@ -93,7 +95,7 @@ public enum DeepSeekV41MoE {
         let perExpert = try DeepSeekV41RoutedExperts.perExpertOutputs(
             input, expertIDs: selection.ids, routingWeights: selection.weights,
             swiGLULimit: swiGLULimit, source: source, activation: activation,
-            boundsLiveOperands: boundsLiveOperands,
+            boundsLiveOperands: boundsLiveOperands, schedule: schedule,
             diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
         let routed = sum(perExpert, axis: 1, stream: stream)
         let shared = try DeepSeekV41SharedExpert.forward(

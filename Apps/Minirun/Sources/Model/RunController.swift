@@ -248,6 +248,11 @@ final class RunController {
         switch event {
         case .accepted(let acceptance):
             snapshot.acceptance = acceptance
+            trace?.record(
+                RunTraceRecorder.Accepted(
+                    elapsed: snapshot.elapsed,
+                    declaredBudgetBytes: acceptance.declaredBudgetBytes,
+                    knobs: acceptance.effectiveKnobs))
             snapshot.log.append(
                 "accepted, budget \(MRFormat.bytesDecimal(acceptance.declaredBudgetBytes))")
 
@@ -261,6 +266,14 @@ final class RunController {
 
         case .token(let token):
             snapshot.tokens.append(token)
+            if let trace {
+                trace.record(
+                    RunTraceRecorder.Token(
+                        index: token.index,
+                        id: trace.recordsTokenIDs ? token.tokenID : nil,
+                        seconds: token.secondsSincePreviousToken,
+                        prefill: token.isPrefillToken))
+            }
             if let decodeTokens {
                 snapshot.generatedText = decodeTokens(snapshot.tokens.map(\.tokenID))
             }
@@ -277,6 +290,7 @@ final class RunController {
             // measurements, and the panel sums them itself so the aggregate
             // can always say how many passes it covers.
             snapshot.phaseSummaries.append(summary)
+            trace?.record(RunTraceRecorder.Pass(summary))
 
         case .log(let line):
             snapshot.log.append(line)
@@ -372,7 +386,8 @@ final class RunController {
                 sentryChecks: telemetry.instrumentation?.budgetSentry?.checks,
                 sentryWorstOvershootBytes: telemetry.instrumentation?.budgetSentry?
                     .worstOvershootBytes,
-                tokens: snapshot.tokens.count))
+                tokens: snapshot.tokens.count,
+                thermalState: telemetry.thermalState.rawValue))
     }
 
     /// The last line, from whatever terminal state the snapshot is already in.
@@ -403,15 +418,60 @@ final class RunController {
         let respected = snapshot.telemetry.map { telemetry in
             !snapshot.budgetBreached && telemetry.budgetRespected
         }
-        trace.record(
-            RunTraceRecorder.End(
-                at: Date(),
-                elapsed: snapshot.elapsed,
-                outcome: outcome,
-                tokens: snapshot.tokens.count,
-                peakFootprintBytes: snapshot.telemetry?.peakFootprintBytes,
-                budgetRespected: respected,
-                namedError: namedError))
+        trace.record(Self.traceEnd(
+            from: snapshot, outcome: outcome, budgetRespected: respected,
+            namedError: namedError, recordsTokenIDs: trace.recordsTokenIDs))
+    }
+
+    /// The end line, and with it the run record's figures: the ids, the
+    /// seconds, the reads, the peak against the budget, the sentry and the
+    /// thermal trail, each from the run's own last telemetry and summary.
+    ///
+    /// The rates are the snapshot's, the same decode-only figures the panel and
+    /// the reply footer show, so a record and a screen cannot disagree.
+    ///
+    /// The generated ids go in as a digest, and as ids only when the trace
+    /// records them (``RunTraceRecorder/TokenIDsSetting``).
+    static func traceEnd(
+        from snapshot: RunSnapshot, outcome: String, budgetRespected: Bool?,
+        namedError: String?, recordsTokenIDs: Bool, at: Date = Date()
+    ) -> RunTraceRecorder.End {
+        let telemetry = snapshot.telemetry
+        let sentry = telemetry?.instrumentation?.budgetSentry
+        let reportsBytes = telemetry?.reportsByteAccounting == true
+        var end = RunTraceRecorder.End(
+            at: at,
+            elapsed: snapshot.elapsed,
+            outcome: outcome,
+            tokens: snapshot.tokens.count,
+            peakFootprintBytes: telemetry?.peakFootprintBytes,
+            budgetRespected: budgetRespected,
+            namedError: namedError)
+        let ids = snapshot.summary?.tokenIDs ?? snapshot.tokens.map(\.tokenID)
+        end.tokenIDsSHA256 = RunTraceRecorder.digest(of: ids)
+        end.tokenIDs = recordsTokenIDs ? ids : nil
+        end.declaredBudgetBytes = telemetry?.declaredBudgetBytes
+        end.entryFootprintBytes = telemetry?.entryFootprintBytes
+        end.prefillSeconds = telemetry?.prefillSeconds
+        end.decodeSeconds = telemetry?.decodeSeconds
+        end.decodeTokens = telemetry?.decodeTokensCompleted
+        end.tokensPerSecond = snapshot.tokensPerSecond
+        end.bytesRead = reportsBytes ? telemetry?.bytes.totalBytesRead : nil
+        end.prefillBytesRead = reportsBytes ? telemetry?.prefillBytes?.totalBytesRead : nil
+        end.bytesPerToken = reportsBytes ? snapshot.bytesPerToken : nil
+        end.sentryChecks = sentry?.checks
+        end.sentryWorstOvershootBytes = sentry?.worstOvershootBytes
+        end.sentryAllowanceBytes = sentry?.allowanceBytes
+        end.thermalState = telemetry?.thermalState.rawValue
+        end.thermalTrail = snapshot.thermalTrail.map {
+            RunTraceRecorder.ThermalLine(
+                state: $0.state.rawValue, atSeconds: $0.atSeconds, phase: $0.phase)
+        }
+        end.lowPowerMode = telemetry?.lowPowerMode
+        end.logitsDigest = snapshot.summary?.logitsDigest.flatMap {
+            $0.isValid ? $0.hex : nil
+        }
+        return end
     }
 
     private func apply(_ sample: RunPayloadFlowSample, for handle: RunHandleID) {

@@ -242,13 +242,15 @@ private final class SentryFakeWorkload: DeepSeekV41RunWorkload {
         maximumNewTokens: Int,
         mlxCacheBytes: UInt64,
         pinnedDeterministicBytes: UInt64,
-        enforcesProductLimits: Bool
+        firstBlockTokenCount: Int,
+        prefillPassTokens: Int?,
+        laterBlockTokenCount: Int
     ) throws -> DeepSeekV41ProductMemoryPlan {
         throw RunError.artifactNotReady("this fake runs at the stated scale only")
     }
 
     func prefill(
-        tokenIDs: [Int], decodePositionLimit: Int,
+        tokenIDs: [Int], decodePositionLimit: Int, passTokens: Int,
         cancellationCheck: () throws -> Void,
         onBlockCompleted: (Int, Int) -> Void
     ) throws -> DeepSeekV41WorkloadStep {

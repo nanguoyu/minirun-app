@@ -27,10 +27,68 @@ public protocol DeepSeekV41RoutedExpertSource: AnyObject {
     /// this queues is a byte the block is certain to ask for. The default does
     /// nothing, which is right for a source that holds its bytes already.
     func prefetch(_ experts: [Int]) throws
+
+    /// The order an expert-major pass reads this block's routed experts in:
+    /// every expert the tokens named, exactly once, cut into runs of at most
+    /// `width`.
+    ///
+    /// The ordering belongs to the source because only the source knows where
+    /// the bytes lie. A source over a container returns file order
+    /// (``DeepSeekV41ExpertStaging/expertMajorRuns(experts:width:placement:)``);
+    /// the default, for a source that holds its bytes already, returns
+    /// ascending ids. `routedSets` is each token's own routed set, so a source
+    /// that instruments routing decisions per token can still do so when no
+    /// `stack` call is one token's set any more.
+    func expertMajorRuns(routedSets: [[Int]], width: Int) throws -> [[Int]]
+
+    /// ``stack(_:projection:)`` for one run of ``expertMajorRuns(routedSets:width:)``
+    /// rather than one token's routed set. The bytes are the same; a source
+    /// that counts routed sets in `stack` must not count a run as one.
+    func stackRun(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> MXFP4Weights
+
+    /// What the operator gathers from for one token's routed set: by default a
+    /// ``stack(_:projection:)`` whose rows are the experts in the order asked
+    /// for. A slab source returns its slab and the rows the experts occupy in
+    /// it instead, and copies nothing (``DeepSeekV41SlabExpertSource``).
+    func gatherOperand(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41GatherOperand
+
+    /// ``gatherOperand(_:projection:)`` for one run of an expert-major pass,
+    /// which a source that records routed sets must not count as one.
+    func gatherOperandForRun(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41GatherOperand
 }
 
 extension DeepSeekV41RoutedExpertSource {
     public func prefetch(_ experts: [Int]) throws {}
+
+    public func expertMajorRuns(routedSets: [[Int]], width: Int) throws -> [[Int]] {
+        try DeepSeekV41ExpertStaging.expertMajorRuns(
+            experts: routedSets.flatMap { $0 }, width: width
+        ) { expert in (tile: expert, half: 0) }
+    }
+
+    public func stackRun(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> MXFP4Weights {
+        try stack(experts, projection: projection)
+    }
+
+    public func gatherOperand(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41GatherOperand {
+        try DeepSeekV41GatherOperand(stack: stack(experts, projection: projection))
+    }
+
+    public func gatherOperandForRun(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41GatherOperand {
+        try DeepSeekV41GatherOperand(stack: stackRun(experts, projection: projection))
+    }
 }
 
 /// Reads routed-expert halves out of an opened V4.1 block unit.
@@ -138,7 +196,7 @@ public final class DeepSeekV41ExpertReader: DeepSeekV41RoutedExpertSource, @unch
                 tileReads += 1
                 if verifiesTileDigests {
                     try tile.withUnsafeBytes { bytes in
-                        try QuantizedTileContainer.verifyTileDigest(
+                        try TileDigestCheck.verify(
                             bytes, layout: layout, tile: tileIndex)
                     }
                 }
@@ -173,6 +231,12 @@ public final class DeepSeekV41ExpertReader: DeepSeekV41RoutedExpertSource, @unch
         // caller can see what a read-ahead *would* have to issue and a Phase 3
         // backend can override this one method.
         _ = try staging(for: experts)
+    }
+
+    public func expertMajorRuns(routedSets: [[Int]], width: Int) throws -> [[Int]] {
+        try DeepSeekV41ExpertStaging.expertMajorRuns(
+            experts: routedSets.flatMap { $0 }, width: width
+        ) { try artifact.expert($0) }
     }
 
     private static func readExactly(

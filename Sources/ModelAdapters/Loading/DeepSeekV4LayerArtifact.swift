@@ -839,7 +839,7 @@ public final class DeepSeekV4LayerArtifact: @unchecked Sendable {
                     phaseAccounting,
                     excludingGPUBoundaryFrom: phaseAccounting?.recordTileDigest(nanoseconds:)
                 ) {
-                    try QuantizedTileContainer.verifyTileDigest(tile, layout: layout, tile: 0)
+                    try TileDigestCheck.verify(tile, layout: layout, tile: 0)
                 }
             case .trustHeldAuthority:
                 // No digest ran, so the digest brackets record nothing and the

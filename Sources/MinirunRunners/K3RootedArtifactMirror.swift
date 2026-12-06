@@ -32,9 +32,11 @@ final class K3RootedArtifactMirror {
 
         let runtimePaths = authority.verifiedRepositoryPaths.filter(Self.isRuntimePath)
         let available = Set(runtimePaths)
+        let suffix = ""
         let required = [
             "global/embed_tokens.bin", "global/lm_head.bin", "global/final.bin",
-            "layer00/manifest.json", "layer00/layer00-deterministic.bin",
+        ].map { $0 + suffix } + [
+            "layer00/manifest.json", "layer00/layer00-deterministic.bin" + suffix,
         ]
         guard required.allSatisfy(available.contains) else {
             let missing = required.filter { !available.contains($0) }.joined(separator: ", ")

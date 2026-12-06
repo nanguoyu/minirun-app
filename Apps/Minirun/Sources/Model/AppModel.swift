@@ -1,6 +1,7 @@
 import Foundation
 import MinirunKit
 import MinirunRunners
+import ModelAdapters
 import Observation
 import StorageCore
 
@@ -205,10 +206,18 @@ enum AppCatalogAdapter {
         // the live descriptor still carries the newly pinned commit and the
         // runner rechecks the opened layer census before accepting a plan.
         let supplemental: CatalogEntry?
+        // Both DeepSeek V4.1 publications share it: 1017 has the original's
+        // configuration and tensor table (ADR 0024 decision 3), so the block
+        // ladder measured on the original's container is 1017's.
         if let candidate = CatalogFixtures.entry(descriptor.id),
             case .huggingFaceRepo(let current) = descriptor.source,
             case .huggingFaceRepo(let known) = candidate.descriptor.source,
             current.repoID == known.repoID
+                || (descriptor.id == .deepseekV41Flash
+                    && DeepSeekV41Release.known.contains {
+                        $0.publicationRepository.caseInsensitiveCompare(current.repoID)
+                            == .orderedSame
+                    })
         {
             supplemental = candidate
         } else {
@@ -257,6 +266,7 @@ enum AppCatalogAdapter {
         case .kimiK3MoE: return "Kimi K3 MoE"
         case .deepseekV4FlashMoE: return "DeepSeek V4 Flash MoE"
         case .deepseekV41FlashMoE: return "DeepSeek V4.1 Flash MoE"
+        case .qwen4MoE: return "Qwen4 MoE"
         case .minimaxH3Video: return "MiniMax H3 video DiT"
         // `qwen3MoE` survives in the kit only so a catalogue cached by an older
         // build still decodes. This build publishes no such model and must not
@@ -286,7 +296,8 @@ enum ProductCatalogPolicy {
             schemaVersion: snapshot.schemaVersion,
             generatedAt: snapshot.generatedAt,
             origin: snapshot.origin,
-            models: snapshot.models.filter(includes))
+            models: snapshot.models.filter(includes),
+            retained: snapshot.retained)
     }
 }
 
@@ -447,6 +458,14 @@ final class AppModel {
     /// banner prevents a sample catalog and deliberately disabled storage from
     /// being mistaken for the live product during hands-on review.
     private(set) var visualReviewNotice: String?
+
+    #if DEBUG
+        /// Set only by a visual-review launch that names its model
+        /// (`-MinirunReviewModel`). The review fixture's runtimes are preview
+        /// stand-ins, so without this the model page offers no **New chat** and
+        /// the route an operator takes first could not be walked in review.
+        private(set) var reviewOffersChatOnPreviewRuntime = false
+    #endif
 
     /// One page of the Settings surface. The order here is the order of its
     /// left nav.
@@ -713,8 +732,9 @@ final class AppModel {
 
     /// Handles the foreground-only boundaries already exposed by the product.
     /// Leaving active generation requests the runner's safe layer-boundary
-    /// stop. Active downloads are paused through their durable manager. No
-    /// transfer is converted into a terminal failure here.
+    /// stop. Active downloads are paused through their durable manager, and
+    /// resumed when the App is back on screen (a transfer the person paused
+    /// stays paused). No transfer is converted into a terminal failure here.
     ///
     /// Verification is the exception, and deliberately so. It used to be
     /// cancelled here, which is what made pulling down Notification Center
@@ -731,11 +751,23 @@ final class AppModel {
             refreshVolumes()
             installed.refresh()
             installed.resumePausedVerification()
+            resumeDownloadsPausedOnLeaving()
             return
         }
         guard wasActive else { return }
 
-        if run.isRunning { stopTurn() }
+        // A reply the system has agreed to continue keeps running; its
+        // expiration asks for the same safe stop this line has always made.
+        if ReplyBackgroundPolicy.stopsReplyOnLeavingForeground(
+            replyIsRunning: run.isRunning,
+            continuationIsRunning: replyContinuation.isRunning)
+        {
+            stopTurn()
+        }
+        // An app off screen holding a model it is not running is the first
+        // the system ends: a Qwen4 conversation's held model and state go,
+        // and its next turn prefills the conversation from its text.
+        if !run.isRunning { Qwen4HeldConversations.releaseAll() }
         installed.applicationWillLeaveForeground()
 
         var downloadsToPause: [DownloadController] = []
@@ -751,8 +783,44 @@ final class AppModel {
             }
         }
         guard !downloadsToPause.isEmpty else { return }
-        Task {
+        downloadsPausedOnLeaving.formUnion(downloadsToPause.compactMap(\.jobID))
+        let previous = downloadPauseOnLeaving
+        downloadPauseOnLeaving = Task {
+            await previous?.value
             for controller in downloadsToPause { await controller.pause() }
+        }
+    }
+
+    /// The transfers this App paused because it left the screen. Until
+    /// 2026-12-05 they stayed paused when it came back: a 34 GB download on a
+    /// phone stopped at the first notification pulled down or the first lock
+    /// of the screen, and waited for Resume.
+    private var downloadsPausedOnLeaving: Set<DownloadJobID> = []
+    private var downloadPauseOnLeaving: Task<Void, Never>?
+
+    /// Resume what leaving the screen paused, once each pause has landed: the
+    /// manager pauses a transfer when its files in flight have stopped, and
+    /// only a paused job resumes. A transfer that stopped for another reason
+    /// (a failure, the person's own Pause or Cancel after it) is left to its
+    /// card.
+    private func resumeDownloadsPausedOnLeaving() {
+        let jobs = downloadsPausedOnLeaving
+        downloadsPausedOnLeaving = []
+        guard !jobs.isEmpty else { return }
+        let pausing = downloadPauseOnLeaving
+        Task { @MainActor [weak self] in
+            await pausing?.value
+            for job in jobs.sorted(by: { $0.rawValue.uuidString < $1.rawValue.uuidString }) {
+                guard let controller = self?.downloadJobs[job] else { continue }
+                for _ in 0..<600 {
+                    guard case .active = controller.state else { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                guard case .paused = controller.state, self?.sceneState == .active else {
+                    continue
+                }
+                await controller.resume()
+            }
         }
     }
 
@@ -839,6 +907,16 @@ final class AppModel {
     /// Unlike the model census, this cannot be keyed only by model: MLA state
     /// grows with the exact transcript sent to the runner.
     private var preparedWorkingSetReserves: [UUID: UInt64] = [:]
+    /// The reply ceiling each prepared model computes from a budget, for the
+    /// conversation settings' response field.
+    private var preparedResponseCeilings:
+        [ModelID: @Sendable (UInt64, Int) throws -> Int] = [:]
+    /// Qwen4's rung ladder, read from the verified container once. Its policy
+    /// is replaced by this device's when a dial is drawn.
+    private var preparedQwen4Ladders: [ModelID: Qwen4DialLadder] = [:]
+    /// The prompt each conversation's last preparation assembled, in ids: what
+    /// Qwen4's dial and reply limit price the next turn at.
+    private var preparedPromptTokenCounts: [UUID: Int] = [:]
     private(set) var divergences: [CatalogDivergence] = []
     private(set) var catalogError: CatalogError?
     /// A live list can succeed even when its offline snapshot cannot be
@@ -918,12 +996,23 @@ final class AppModel {
     var history: [RunRecord]
 
     let run = RunController()
+    /// Keeps a reply running after the app leaves the screen, where the device
+    /// offers background GPU time; declines everywhere else. Replaceable so a
+    /// test can stand in for the system.
+    @ObservationIgnored
+    var replyContinuation: any ReplyBackgroundContinuation = UnavailableReplyContinuation()
+    @ObservationIgnored
+    private var replyContinuationProgressTask: Task<Void, Never>?
     private let downloadManager: any DownloadManaging
     private let downloadStateStore: (any DownloadStateStore)?
     private let restoresPersistedDownloads: Bool
     /// The only authority for executable model support. Catalogue metadata is
     /// intentionally not consulted as a substitute for a complete binding.
     private let runtimes: ModelRuntimeRegistry
+    /// Qwen4's catalogue binding: the only path by which Qwen4 enters the
+    /// catalogue. Every launch makes one; previews and tests that state their
+    /// own catalogue leave it nil.
+    let qwen4: Qwen4Binding?
 
     // MARK: Init
 
@@ -974,7 +1063,8 @@ final class AppModel {
         seedRecordedRuns: Bool = false,
         /// Tests and previews can inject an already-scanned report and keep it
         /// stable. The product always watches and scans its registered folders.
-        startDiscovery: Bool = true
+        startDiscovery: Bool = true,
+        qwen4: Qwen4Binding? = nil
     ) {
         let initialSnapshot = injectedSnapshot
             ?? injectedEntries.map {
@@ -999,8 +1089,13 @@ final class AppModel {
             self.catalogCache = cache
         }
         self.runtimes = injectedRuntimes
+        self.qwen4 = qwen4
         self.launchRefusal = launchRefusal
-        self.device = injectedDevice ?? AppModel.testHostDeviceProfile ?? DeviceProfile.current()
+        // An iPhone or iPad plans against the ceiling its own process limit
+        // states (`IOSMemoryPolicy`); a Mac against its memory.
+        self.device = injectedDevice ?? AppModel.testHostDeviceProfile
+            ?? MinirunDeviceProfile.current()
+        self.replyContinuation = ReplyBackgroundContinuationFactory.make()
         let storage: any StorageManaging = injectedStorage ?? StorageManager()
         self.storage = storage
         self.installed = injectedInstalled
@@ -1078,7 +1173,7 @@ final class AppModel {
             // Migrate only exact automatic boundaries. An operator-stated
             // value is never silently rewritten. macOS keeps the supported
             // 8 GB product policy; iOS moves the old 8 GB default to its
-            // bounded 5.8 GB / two-token experimental tier.
+            // 5.8 GB floor.
             let policy = K3ProductMemoryBudget.currentPolicy
             if policy.isExperimental,
                 loaded.budget(for: .kimiK3)
@@ -1093,7 +1188,7 @@ final class AppModel {
             }
             // The same rule for the seed this launch no longer writes. A stored
             // budget that is exactly the model's own seeded floor — V4's old
-            // automatic 2 GB, V4.1's 3.4 GB — carries no operator statement, so
+            // automatic 2 GB, V4.1's floor of the day — carries no operator statement, so
             // it is dropped and re-derived, which on a Mac is what moves those
             // models off their floor and onto Balanced. Any other stored number
             // is a choice and stays. The loop asks `defaultPreset`, so a model
@@ -1102,7 +1197,12 @@ final class AppModel {
                 let seeded = entry.memory.requiredMinimumBudgetBytes
                     ?? entry.memory.onRecordMinimumBudgetBytes
                     ?? entry.memory.arithmeticFloorBytes
-                if loaded.budget(for: entry.id) == seeded {
+                // V4.1's seed of the day was 3.4 GB, a floor it no longer has.
+                let formerSeeds = entry.id == .deepseekV41Flash
+                    ? DeepSeekV41ProductMemoryBudget.formerMacMinimumBudgetBytes : []
+                if let stored = loaded.budget(for: entry.id),
+                    stored == seeded || formerSeeds.contains(stored)
+                {
                     loaded.clearBudget(for: entry.id)
                 }
             }
@@ -1122,6 +1222,38 @@ final class AppModel {
                 loaded.budget(for: .deepseekV41Flash) == other.minimumBudgetBytes
             {
                 loaded.setBudget(policy.minimumBudgetBytes, for: .deepseekV41Flash)
+            }
+        }
+        if storedBudgetSchema < 6 {
+            // The Mac floor moved from 3.4 GB to 3.41 GB on 2026-12-04, when
+            // the plan began pricing the host buffers a run keeps between
+            // reads. A stored default that is exactly the former floor was
+            // written by an earlier build (or by choosing Floor in one), and
+            // the Mac now refuses it below the floor; it moves to this
+            // platform's floor. Any other number is a choice and stays.
+            let policy = DeepSeekV41ProductMemoryBudget.currentPolicy
+            if let stored = loaded.budget(for: .deepseekV41Flash),
+                DeepSeekV41ProductMemoryBudget.formerMacMinimumBudgetBytes.contains(stored),
+                stored != policy.minimumBudgetBytes
+            {
+                loaded.setBudget(policy.minimumBudgetBytes, for: .deepseekV41Flash)
+            }
+        }
+        if storedBudgetSchema < 7, device.platform == .iOS {
+            // Until 2026-12-05 an iPhone or iPad build started the streamed
+            // models at Floor and seeded that floor as the stored default on
+            // first launch. The seed carries no operator statement, so, as the
+            // schema-4 step did on the Mac, it is dropped and the default is
+            // derived again (`newChatPreset`): Balanced where it is a stop
+            // inside Balanced's share, Floor where it is not. Any other number
+            // stays.
+            for entry in entries where Self.defaultPreset(for: entry.id) != .floor {
+                let seeded = entry.memory.requiredMinimumBudgetBytes
+                    ?? entry.memory.onRecordMinimumBudgetBytes
+                    ?? entry.memory.arithmeticFloorBytes
+                if let stored = loaded.budget(for: entry.id), stored == seeded {
+                    loaded.clearBudget(for: entry.id)
+                }
             }
         }
         if storedBudgetSchema < NewChatDefaults.currentBudgetSchemaVersion {
@@ -1193,6 +1325,45 @@ final class AppModel {
         #endif
     }
 
+    /// What this device's GPU keeps resident: the smaller of Metal's
+    /// recommended working set and MLX's memory limit, read once on first
+    /// use. The memory dial holds routed experts only under it. Hosted tests
+    /// get the reference Mac's own reading instead, for the reason
+    /// ``testHostDeviceProfile`` exists.
+    static var residencyCeilingBytes: UInt64? { residencyLimits.residencyCeilingBytes }
+
+    /// This device's GPU limits, read once on first use, and the reference
+    /// Mac's in hosted tests on either platform, so a test never asks the
+    /// device. A simulator
+    /// and a process without a Metal device read ``GPUResidencyLimits/withoutResidency``,
+    /// which holds no routed expert.
+    nonisolated static let residencyLimits: GPUResidencyLimits = {
+        let environment = ProcessInfo.processInfo.environment
+        if environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+        {
+            return testHostResidencyLimits
+        }
+        return GPUResidencyLimits.current()
+    }()
+
+    /// ``residencyLimits``' largest buffer, which decides which routed-expert
+    /// parts a ladder offers.
+    nonisolated static var residencyMaximumBufferBytes: UInt64? { residencyLimits.maximumBufferBytes }
+
+    /// The 32 GB reference Mac's limits (an M1 Pro, read 2026-12-05):
+    /// `recommendedMaxWorkingSetSize` 26,800,603,136 B (its MLX limit is 1.5
+    /// times that) and `maxBufferLength` 20,100,448,256 B.
+    nonisolated static let testHostResidencyLimits = GPUResidencyLimits(
+        recommendedWorkingSetBytes: testHostResidencyCeilingBytes,
+        mlxMemoryLimitBytes: testHostResidencyCeilingBytes * 3 / 2,
+        maximumBufferBytes: 20_100_448_256)
+
+    /// `recommendedMaxWorkingSetSize` as the 32 GB reference Mac of
+    /// ``testHostDeviceProfile`` reports it (an M1 Pro, read 2026-12-05);
+    /// its MLX limit is 1.5 times that, so this is the smaller of the two.
+    nonisolated static let testHostResidencyCeilingBytes: UInt64 = 26_800_603_136
+
     static func live(
         userDefaults: UserDefaults = .standard,
         catalogService: ModelCatalog? = nil,
@@ -1202,7 +1373,11 @@ final class AppModel {
         },
         downloadServicesFactory: ((any StorageManaging) throws -> AppDownloadServices)? = nil,
         storageFactory: () -> any StorageManaging = { StorageManager() },
-        startDiscovery: Bool = true
+        startDiscovery: Bool = true,
+        /// Where Hugging Face's metadata comes from: the Hub when nil. A
+        /// Debug launch may serve recorded answers (`RecordedHubTransport`);
+        /// downloads always go to the Hub.
+        hubTransport: (any HTTPTransport)? = nil
     ) -> AppModel {
         let effectiveCatalogCache: (any CatalogCache)? =
             catalogCache ?? (catalogService == nil ? FileCatalogCache.default : nil)
@@ -1223,6 +1398,12 @@ final class AppModel {
         // is entitled to be asked with.
         let initialSnapshot = cachedSnapshot
             ?? ProductCatalogPolicy.applying(to: ModelCatalog.bundled)
+        let catalogService = catalogService
+            ?? hubTransport.map {
+                ModelCatalog(
+                    live: HuggingFaceCatalogSource(transport: $0),
+                    bundled: initialSnapshot, cache: effectiveCatalogCache)
+            }
         let shouldLoadPublishedModels = cachedSnapshot == nil
         let storage = storageFactory()
         AppStorageMigrations.removeLegacyGlobalDownloadDestination(from: storage)
@@ -1242,13 +1423,16 @@ final class AppModel {
         // centre: a hosted test bundle must not ask the operator for
         // permission to post about work it is not doing.
         let announcer = UserNotificationAnnouncer()
+        let qwen4 = Qwen4Binding(
+            transport: hubTransport ?? URLSessionTransport(), defaults: userDefaults)
         let installed = InstalledModels(
             storage: storage, catalog: initialSnapshot,
             ledger: UserDefaultsVerificationLedger(defaults: userDefaults),
             checkpoints: UserDefaultsVerificationCheckpointStore(defaults: userDefaults),
             backgroundWork: VerificationBackgroundWorkFactory.make(),
             announcer: announcer,
-            applicationIsFrontmost: VerificationAnnouncementPolicy.applicationIsFrontmost)
+            applicationIsFrontmost: VerificationAnnouncementPolicy.applicationIsFrontmost,
+            treeTransport: hubTransport ?? URLSessionTransport())
         // Nothing is pre-marked ready and nothing is seeded. The catalog and
         // discovery are MinirunKit's. Product runtimes are assembled from
         // independent verified providers. K3 and V4 are complete on arm64;
@@ -1261,13 +1445,16 @@ final class AppModel {
         let model = AppModel(
             catalogSnapshot: initialSnapshot,
             catalogService: catalogService, catalogCache: effectiveCatalogCache,
-            runtimes: .product, store: conversations.store,
+            runtimes: .product,
+            store: conversations.store,
             conversationStorageError: conversations.error, userDefaults: userDefaults,
             storage: storage,
             verificationLedger: UserDefaultsVerificationLedger(defaults: userDefaults),
             downloadServices: downloadServices,
             installed: installed,
-            seedRecordedRuns: false, startDiscovery: startDiscovery)
+            seedRecordedRuns: false, startDiscovery: startDiscovery,
+            qwen4: qwen4)
+        model.bindQwen4Publication()
         // A tap on the completion notification lands on the page that shows
         // the copy it is about. Wired at launch, because a tap may be what
         // launched this process.
@@ -1285,6 +1472,7 @@ final class AppModel {
         if model.conversations.isEmpty { _ = model.newConversation() }
         model.destination = model.conversations.first.map { .conversation($0.id) } ?? .chats
         model.applyStartOverride()
+        DeviceCapabilityProbe.recordAtLaunchIfNeeded()
         return model
     }
 
@@ -1312,8 +1500,10 @@ final class AppModel {
         guard snapshot.origin == .cached else { return false }
         for location in report.locations where location.isMounted {
             for artifact in location.artifacts {
+                // The publication this copy answers to: an original V4.1 copy
+                // is measured against its own tree, not against 1017's.
                 guard !artifact.metadataOverflowed, let id = artifact.model,
-                    let descriptor = snapshot.descriptor(id)
+                    let descriptor = snapshot.publication(for: id, index: artifact.index)
                 else { continue }
                 if artifact.fileCount > descriptor.totalFileCount
                     || artifact.bytesOnDisk > descriptor.totalBytes
@@ -1326,6 +1516,7 @@ final class AppModel {
     }
 
     private func handleDiscoveryReport(_ report: DiscoveryReport) {
+        refreshQwen4Ladder()
         // A newly verified copy is the first moment its ladder can be read,
         // and the dial needs it before any run: the default preset for a new
         // chat is a position on that ladder.
@@ -1336,6 +1527,45 @@ final class AppModel {
         else { return }
         didRequestPublishedRefreshForLocalDivergence = true
         Task { await refreshPublishedModels() }
+    }
+
+    /// Bind Qwen4's publication: fetch its tree and add its entry to the
+    /// catalogue. An entry a previous launch built from that tree joins at
+    /// once, as a saved catalogue does, and the fetch replaces it.
+    func bindQwen4Publication() {
+        guard let binding = qwen4, Qwen4Publication.published != nil,
+            !binding.isPreparing
+        else { return }
+        if binding.descriptor != nil {
+            applyCatalog(snapshot, replacingPublishedModels: false)
+        }
+        binding.isPreparing = true
+        Task { @MainActor [weak self] in
+            defer { binding.isPreparing = false }
+            do {
+                try await binding.bindPublication()
+                guard let self else { return }
+                self.applyCatalog(self.snapshot, replacingPublishedModels: false)
+            } catch {
+                binding.noteRefusal(error)
+            }
+        }
+    }
+
+    /// Read Qwen4's ladder off the verified copy on disk, once: the
+    /// container's configuration and manifest, which complete verification
+    /// already covered, and no payload byte.
+    private func refreshQwen4Ladder() {
+        let id = ModelID.qwen4_35BA3B
+        guard preparedQwen4Ladders[id] == nil,
+            let runtime = runtimes.runtime(for: id),
+            let artifact = try? installed.runnableArtifactReference(
+                for: id, matching: runtime.accepts),
+            let authority = artifact.runtimeAuthority,
+            let container = try? Qwen4ProductArtifact.openContainer(authority),
+            let ladder = try? Qwen4DialLadder(container: container)
+        else { return }
+        preparedQwen4Ladders[id] = ladder
     }
 
     /// A fail-closed model for an unsafe visual-review request. It is capable
@@ -1410,6 +1640,10 @@ final class AppModel {
         guard
             let raw = MinirunLaunchArguments.value(for: "-MinirunStart", in: arguments)
         else { return }
+        if raw.caseInsensitiveCompare("Chats") == .orderedSame {
+            destination = .chats
+            return
+        }
         guard
             let section = SettingsSection.allCases.first(where: {
                 $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame
@@ -1423,11 +1657,14 @@ final class AppModel {
         /// conversation and its instruments are one keystroke away, and the
         /// other published containers not yet downloaded, so the empty and
         /// download paths are too. The factory is absent from Release builds.
-        static func preview(userDefaults: UserDefaults = .standard) -> AppModel {
+        static func preview(
+            userDefaults: UserDefaults = .standard, model id: ModelID = .kimiK3,
+            device: DeviceProfile? = nil, opensAChat: Bool = true
+        ) -> AppModel {
             let storage = EphemeralPreviewStorage()
             let installed = previewInstalledModels(
-                model: .kimiK3, snapshot: CatalogFixtures.productPreviewSnapshot,
-                storage: storage)
+                model: id, snapshot: CatalogFixtures.productPreviewSnapshot,
+                storage: storage, preservesInitialReportOnScan: true)
             let assessments = VolumeAssessments(
                 storage: storage, ledger: InMemoryAssessmentLedger())
             let entries = CatalogFixtures.productPreview
@@ -1447,10 +1684,16 @@ final class AppModel {
                 downloadServices: .preview(entries: entries),
                 installed: installed,
                 assessments: assessments,
+                device: device,
                 seedRecordedRuns: false,
                 startDiscovery: false)
-            model.download(.kimiK3)?.markReadyForPreview()
-            _ = model.newConversation()
+            model.download(id)?.markReadyForPreview()
+            // The product reads Qwen4's ladder off the verified container; the
+            // fixture has none, so it states the publication's.
+            if id == .qwen4_35BA3B, let ladder = try? CatalogFixtures.qwen4PreviewLadder() {
+                model.previewQwen4Ladder(ladder)
+            }
+            if opensAChat { _ = model.newConversation() }
             model.destination = model.conversations.first.map { .conversation($0.id) } ?? .chats
             return model
         }
@@ -1461,11 +1704,36 @@ final class AppModel {
         static func visualReviewPreview(
             arguments: [String], userDefaults: UserDefaults = .standard
         ) -> AppModel {
-            let model = preview(userDefaults: userDefaults)
+            // `-MinirunReviewModel deepseek-v41-flash` installs that model
+            // instead of K3, starts with no chats (a first launch) and lets the
+            // model page offer New chat; `-MinirunReviewProcessLimit 6442450944`
+            // plans as a device whose system reports that per-process limit
+            // (an 8 GB iPhone reports 6 GiB). Both exist to walk the first
+            // minutes on a phone in a Simulator, which reports no limit.
+            let reviewModel = MinirunLaunchArguments.value(
+                for: "-MinirunReviewModel", in: arguments
+            ).map(ModelID.init(rawValue:))
+            let reviewDevice = MinirunLaunchArguments.value(
+                for: "-MinirunReviewProcessLimit", in: arguments
+            ).flatMap(UInt64.init).map(Self.reviewDevice(processLimitBytes:))
+            let model = preview(
+                userDefaults: userDefaults, model: reviewModel ?? .kimiK3,
+                device: reviewDevice, opensAChat: reviewModel == nil)
+            model.reviewOffersChatOnPreviewRuntime = reviewModel != nil
             model.visualReviewNotice =
                 "Review preview — sample data; storage access and persistence are disabled."
             model.applyStartOverride(arguments: arguments, allowsStorageOverride: false)
             return model
+        }
+
+        /// The profile of an iPhone or iPad whose system reports
+        /// `processLimitBytes`, planned through the same policy a device uses.
+        static func reviewDevice(processLimitBytes: UInt64) -> DeviceProfile {
+            MinirunDeviceProfile.resolve(
+                base: DeviceProfile(
+                    platform: .iOS, processMemoryBudgetBytes: processLimitBytes,
+                    hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                    processLimitBytes: processLimitBytes))
         }
 
         /// An explicit fixture for previews and App tests. Production cannot
@@ -1474,17 +1742,20 @@ final class AppModel {
             model id: ModelID,
             snapshot: ModelCatalogSnapshot = ModelCatalog.bundled,
             verification: ArtifactVerification = .fullyVerified,
-            storage: any StorageManaging = StorageManager()
+            storage: any StorageManaging = StorageManager(),
+            preservesInitialReportOnScan: Bool = false
         ) -> InstalledModels {
             previewInstalledModels(
-                models: [id], snapshot: snapshot, verification: verification, storage: storage)
+                models: [id], snapshot: snapshot, verification: verification, storage: storage,
+                preservesInitialReportOnScan: preservesInitialReportOnScan)
         }
 
         static func previewInstalledModels(
             models ids: [ModelID],
             snapshot: ModelCatalogSnapshot = ModelCatalog.bundled,
             verification: ArtifactVerification = .fullyVerified,
-            storage: any StorageManaging = StorageManager()
+            storage: any StorageManaging = StorageManager(),
+            preservesInitialReportOnScan: Bool = false
         ) -> InstalledModels {
             let locationPath = "/Volumes/MINIRUN-PREVIEW"
             let now = Date()
@@ -1523,7 +1794,8 @@ final class AppModel {
                 storage: storage,
                 catalog: snapshot,
                 ledger: InMemoryVerificationLedger(),
-                initialReport: report)
+                initialReport: report,
+                scanOperation: preservesInitialReportOnScan ? { _, _, _ in report } : nil)
         }
     #endif
 
@@ -1567,12 +1839,19 @@ final class AppModel {
             }
         }
         conversationSessions.removeOrphans(keeping: kept)
+        if let runTraceDirectory {
+            RunTraceRecorder.removeOrphans(in: runTraceDirectory, keeping: kept)
+            RunTraceRecorder.removeUnrequestedTokenIDs(in: runTraceDirectory)
+        }
     }
 
-    /// One-time compatibility for conversations created before the iPhone K3
-    /// tier existed. The exact former automatic budget is recognizable; every
-    /// other stated budget remains the operator's. The token ceiling is a hard
-    /// runtime capability and is therefore constrained for every K3 turn.
+    /// One-time compatibility for conversations created before the iOS K3
+    /// policy existed. The exact former automatic budget is recognizable, and
+    /// it moves to the iOS floor with the reply that floor is priced for;
+    /// every other stated budget and reply remains the operator's, and a reply
+    /// its budget does not hold is refused at preparation with the budget it
+    /// needs. The token ceiling is a hard runtime capability and is therefore
+    /// constrained for every K3 turn.
     @discardableResult
     static func migrateK3Conversation(
         _ conversation: inout Conversation, to policy: K3ProductMemoryBudget.Policy
@@ -1585,6 +1864,8 @@ final class AppModel {
             == K3ProductMemoryBudget.macOSProductPolicy.minimumBudgetBytes
         {
             conversation.settings.memoryBudgetBytes = policy.minimumBudgetBytes
+            conversation.settings.maximumNewTokens = min(
+                conversation.settings.maximumNewTokens, policy.defaultNewTokens)
             changed = true
         }
         if conversation.settings.maximumNewTokens > policy.maximumNewTokens {
@@ -1606,8 +1887,9 @@ final class AppModel {
     /// former automatic floor is recognized and rewritten; any other number is
     /// a choice and is left alone, even when it is larger.
     ///
-    /// The token ceiling is a hard runtime capability rather than a preference,
-    /// so it is constrained for every V4.1 turn the way K3's is.
+    /// The reply length is not touched: since 2026-12-05 V4.1's length is
+    /// what a run's memory plan admits at its budget, not a platform constant,
+    /// so a stored limit is the operator's choice like any other.
     @discardableResult
     static func migrateDeepSeekV41Conversation(
         _ conversation: inout Conversation,
@@ -1618,14 +1900,14 @@ final class AppModel {
             ? DeepSeekV41ProductMemoryBudget.macOSProductPolicy
             : DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         var changed = false
-        if conversation.settings.memoryBudgetBytes == other.minimumBudgetBytes,
-            other.minimumBudgetBytes != policy.minimumBudgetBytes
+        // The other platform's floor, and the Mac floor before 2026-12-04
+        // (3.4 GB), which the Mac now refuses below its 3.41 GB floor.
+        let formerFloors = DeepSeekV41ProductMemoryBudget.formerMacMinimumBudgetBytes
+            .union([other.minimumBudgetBytes])
+        if formerFloors.contains(conversation.settings.memoryBudgetBytes),
+            conversation.settings.memoryBudgetBytes != policy.minimumBudgetBytes
         {
             conversation.settings.memoryBudgetBytes = policy.minimumBudgetBytes
-            changed = true
-        }
-        if conversation.settings.maximumNewTokens > policy.maximumNewTokens {
-            conversation.settings.maximumNewTokens = policy.maximumNewTokens
             changed = true
         }
         return changed
@@ -1640,21 +1922,34 @@ final class AppModel {
         return conversation(id)
     }
 
-    /// Creates a conversation from the current defaults. This copy is the whole
-    /// of the inheritance — afterwards the conversation owns its settings.
-    @discardableResult
-    func newConversation() -> UUID? {
-        newConversation(modelID: defaults.model)
+    /// The model a new chat starts with: the stated default when it can run,
+    /// otherwise a model that can. Nil only when nothing on this device can
+    /// run a chat.
+    ///
+    /// A default that cannot run is not a default. On 0.7 the catalogue's
+    /// default stayed Kimi K3 on a phone that held only a verified DeepSeek
+    /// V4.1: General said "Model unavailable", ⌘N on an iPad keyboard was
+    /// disabled, and the Mac's New chat did nothing. The stated choice is kept
+    /// (it comes back the moment its copy is verified); every New chat uses
+    /// this, and General shows it.
+    var newChatModel: ModelID? {
+        if case .ready(let model) = chatReadiness { return model }
+        return nil
     }
 
-    /// Creates from the model projected by `chatReadiness`. This is the
-    /// first-run/empty-state action: it prefers the stated default, but can use
-    /// another currently runnable model without rewriting that default.
-    /// `newConversation()` remains strict so existing Mac/default semantics do
-    /// not change silently.
+    /// Creates a conversation from the current defaults, with the model a new
+    /// chat starts with (`newChatModel`). This copy is the whole of the
+    /// inheritance — afterwards the conversation owns its settings.
+    @discardableResult
+    func newConversation() -> UUID? {
+        newConversation(modelID: newChatModel ?? defaults.model)
+    }
+
+    /// The first-run and empty-state action. The same as `newConversation()`,
+    /// kept by name for the surfaces that call it.
     @discardableResult
     func newReadyConversation() -> UUID? {
-        guard case .ready(let model) = chatReadiness else { return nil }
+        guard let model = newChatModel else { return nil }
         return newConversation(modelID: model)
     }
 
@@ -1678,10 +1973,10 @@ final class AppModel {
                 ?? entry.memory.onRecordMinimumBudgetBytes
                 ?? entry.memory.arithmeticFloorBytes,
             // A chat should complete a response, not stop after the first BPE
-            // token. K3 stops earlier at verified response framing, while this
-            // runner-owned ceiling remains the final safety bound and the user
-            // can stop at any layer boundary.
-            maximumNewTokens: capabilities.maximumNewTokens)
+            // token. The runner states the default; where its real ceiling is
+            // what the budget holds, the default is a modest reply and the
+            // operator can raise it up to that ceiling.
+            maximumNewTokens: capabilities.defaultNewTokens)
         Self.constrain(&settings, to: capabilities)
         // A second New chat lands in the first one rather than beside it.
         if let reusable = reusableEmptyConversationID {
@@ -1751,9 +2046,15 @@ final class AppModel {
             runSnapshotConversationID = nil
         }
         conversations.removeAll { $0.id == id }
+        if Qwen4HeldConversations.heldConversationID == id.uuidString {
+            Qwen4HeldConversations.releaseAll()
+        }
         // A turn still stopping may write once more at its release;
         // `recordTurn` removes that file when it lands for a chat that is gone.
         conversationSessions.delete(id)
+        if let runTraceDirectory {
+            RunTraceRecorder.deleteTraces(in: runTraceDirectory, conversationID: id)
+        }
         drafts.removeValue(forKey: id)
         runPreparationErrors.removeValue(forKey: id)
         runPreparationBudgetTargets.removeValue(forKey: id)
@@ -1974,6 +2275,7 @@ final class AppModel {
         }
         let assembled = try PromptAssembler.assemble(
             conversation: conversation, tokenizer: tokenizer)
+        preparedPromptTokenCounts[conversation.id] = assembled.tokenIDs.count
         let preparedReserve = try workingSetReserveBytes?(
             assembled.tokenIDs.count, conversation.settings.maximumNewTokens)
         if let preparedReserve {
@@ -2010,6 +2312,40 @@ final class AppModel {
         if let ladder = prepared.deepSeekLadder {
             preparedDeepSeekLadders[id] = ladder
         }
+        if let ceiling = prepared.responseTokenCeiling {
+            preparedResponseCeilings[id] = ceiling
+        }
+        if let ladder = prepared.qwen4Ladder {
+            preparedQwen4Ladders[id] = ladder
+        }
+    }
+
+    /// The most new tokens this conversation's response field offers: what
+    /// its declared budget holds for a one-id prompt, up to the runner's own
+    /// maximum, once the model's copy has been prepared; the runner's maximum
+    /// before that. A turn whose transcript leaves less room is refused at
+    /// preparation with the budget it needs.
+    func responseTokenCeiling(for conversation: Conversation) -> Int {
+        let id = conversation.settings.model
+        let stated = max(1, capabilities(for: id)?.maximumNewTokens ?? 1)
+        // Qwen4's reply limit is what the budget leaves after this chat's
+        // prompt so far, as its run prices it.
+        let prompt = id == .qwen4_35BA3B ? preparedPromptTokenCounts[conversation.id] ?? 1 : 1
+        // Before its first turn is prepared, Qwen4's ceiling comes from the
+        // ladder already read off the verified copy, the one the dial draws:
+        // the runner's own maximum (its whole position limit) is not what a
+        // budget holds.
+        if id == .qwen4_35BA3B, preparedResponseCeilings[id] == nil,
+            let ladder = qwen4DeviceLadder()
+        {
+            let held = ladder.replyCeiling(
+                budgetBytes: conversation.settings.memoryBudgetBytes, promptTokens: prompt)
+            return max(1, min(stated, held))
+        }
+        guard let ceiling = preparedResponseCeilings[id],
+            let held = try? ceiling(conversation.settings.memoryBudgetBytes, prompt)
+        else { return stated }
+        return max(1, min(stated, held))
     }
 
     func assembledPrompt(for conversation: Conversation) -> AssembledPrompt? {
@@ -2041,12 +2377,13 @@ final class AppModel {
             let artifact = try installed.runnableArtifactReference(
                 for: entry.id, matching: runtime.accepts)
         else { return nil }
+        let admitted = admittedConversation(conversation)
         let preparedRuntime = try runtime.prepare(
-            artifact: artifact, for: conversation,
+            artifact: artifact, for: admitted,
             sessionFile: conversationSessions.fileURL(for: conversation.id))
         capture(preparedRuntime, for: entry.id)
         let request = try makeResolvedRequest(
-            for: conversation, entry: entry, artifact: artifact,
+            for: admitted, entry: entry, artifact: artifact,
             tokenizer: preparedRuntime.tokenizer,
             artifactCensus: preparedRuntime.artifactCensus,
             workingSetReserveBytes: preparedRuntime.workingSetReserveBytes,
@@ -2078,6 +2415,27 @@ final class AppModel {
             previousDigest: previousDigest)
     }
 
+    /// The conversation as this turn runs it: a DeepSeek V4.1 chat whose
+    /// budget the device cannot give right now runs at the largest rung of its
+    /// ladder that the device can, instead of dropping to the floor with
+    /// nothing pinned (``DeepSeekV41ProductRuntimeProvider/admittedBudgetBytes(statedBudgetBytes:rungs:policy:availableMemoryBytes:smallestPinningBudgetBytes:)``).
+    /// Every other chat, and every chat on a platform that reports no
+    /// per-process limit, is returned as it is. Nothing is stored.
+    func admittedConversation(
+        _ conversation: Conversation,
+        availableMemoryBytes: UInt64? = ProcessFootprint.availableMemory()
+    ) -> Conversation {
+        guard conversation.settings.model == .deepseekV41Flash,
+            let rungs = budgetPlan(for: conversation)?.snapPoints
+        else { return conversation }
+        var admitted = conversation
+        admitted.settings.memoryBudgetBytes = DeepSeekV41ProductRuntimeProvider
+            .admittedBudgetBytes(
+                statedBudgetBytes: conversation.settings.memoryBudgetBytes, rungs: rungs,
+                availableMemoryBytes: availableMemoryBytes)
+        return admitted
+    }
+
     /// Where this build's flight recorder writes, beside `Conversations/` in
     /// the same container — which is what makes one `devicectl device copy
     /// from --domain-type appDataContainer` bring back both the chat and the
@@ -2093,12 +2451,18 @@ final class AppModel {
     }
 
     private func startPreparedTurn(_ prepared: PreparedTurn, in id: UUID) {
+        // A Qwen4 conversation's model and state are held between its turns
+        // only while nothing else runs: any other turn releases them first.
+        Qwen4HeldConversations.release(
+            except: prepared.entry.id == .qwen4_35BA3B ? id.uuidString : nil)
         runningConversationID = id
         runSnapshotConversationID = id
         let startedAt = Date()
         runningTurnStartedAt = startedAt
         let trace = runTraceDirectory.flatMap {
-            RunTraceRecorder(directory: $0, conversationID: id, startedAt: startedAt)
+            RunTraceRecorder(
+                directory: $0, conversationID: id, startedAt: startedAt,
+                recordsTokenIDs: RunTraceRecorder.TokenIDsSetting.isEnabled(in: userDefaults))
         }
         run.start(
             runner: prepared.runner, request: prepared.request,
@@ -2118,10 +2482,55 @@ final class AppModel {
                 : Self.traceStart(
                     conversationID: id, startedAt: startedAt, request: prepared.request,
                     runner: prepared.runner,
-                    pinPlan: conversation(id).flatMap { budgetPlan(for: $0)?.pinPlan }))
+                    recordsTokenIDs: trace?.recordsTokenIDs ?? false,
+                    pinPlan: prepared.request.pinPlan
+                        ?? conversation(id).flatMap { budgetPlan(for: $0)?.pinPlan },
+                    statedBudgetBytes: conversation(id)?.settings.memoryBudgetBytes,
+                    deviceCeilingBytes: conversation(id).flatMap {
+                        budgetPlan(for: $0)?.deviceCeilingBytes
+                    }))
         // A refusal is synchronous and terminal; the controller has already
         // reported it by the time `start` returns.
         if case .refused = run.snapshot.state { recordTurn(from: run.snapshot) }
+        if run.isRunning {
+            beginReplyContinuation(
+                in: id, maximumNewTokens: prepared.request.maximumNewTokens)
+        }
+    }
+
+    /// Submitted while Send is still the action in hand, because the system
+    /// accepts a continued-processing request only from the foreground and
+    /// only as the result of a person's action.
+    private func beginReplyContinuation(in id: UUID, maximumNewTokens: Int) {
+        replyContinuationProgressTask?.cancel()
+        replyContinuationProgressTask = nil
+        let progress = { [weak self] () -> ReplyContinuationProgress in
+            let snapshot = self?.run.snapshot ?? RunSnapshot()
+            return ReplyContinuationProgress(
+                maximumNewTokens: maximumNewTokens,
+                tokensCompleted: snapshot.tokensCompleted,
+                passLayers: snapshot.passLayerProgress)
+        }
+        let accepted = replyContinuation.begin(
+            title: conversation(id)?.title ?? "Chat", progress: progress(),
+            onExpiration: { [weak self] in
+                guard let self, self.run.isRunning else { return }
+                self.stopTurn()
+            })
+        guard accepted else { return }
+        replyContinuationProgressTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.replyContinuation.isRunning else { return }
+                self.replyContinuation.update(progress())
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private func endReplyContinuation(success: Bool) {
+        replyContinuationProgressTask?.cancel()
+        replyContinuationProgressTask = nil
+        replyContinuation.end(success: success)
     }
 
     /// The trace's first line: what this run was admitted as, before it has
@@ -2136,7 +2545,8 @@ final class AppModel {
     /// be able to see in the file.
     static func traceStart(
         conversationID: UUID, startedAt: Date, request: RunRequest,
-        runner: any RunnerFacade, pinPlan: PinPlan?
+        runner: any RunnerFacade, recordsTokenIDs: Bool = false, pinPlan: PinPlan?,
+        statedBudgetBytes: UInt64? = nil, deviceCeilingBytes: UInt64? = nil
     ) -> RunTraceRecorder.Start {
         let footprint = ProcessFootprint.current()
         let scale: String
@@ -2158,39 +2568,69 @@ final class AppModel {
                 transientExecutionBytes: current.transientExecutionBytes,
                 pinnedTransientExecutionBytes: current.pinnedTransientExecutionBytes,
                 budgetOvershootAllowanceBytes: current.budgetOvershootAllowanceBytes,
-                maximumPromptTokens: current.maximumPromptTokens,
-                maximumNewTokens: current.maximumNewTokens,
+                envelopePassTokens: current.envelopePassTokens,
+                maximumPassTokens: current.maximumPassTokens,
+                floorPromptTokens: current.floorPromptTokens,
+                floorNewTokens: current.floorNewTokens,
                 expertPoolSlots: current.expertPoolSlots,
                 headWindowRows: current.headWindowRows,
                 boundsLiveOperands: current.boundsLiveOperands,
-                isExperimental: current.isExperimental)
+                isExperimental: current.isExperimental,
+                pinnedTransientBytesPerBlock: current.pinnedTransientBytesPerBlock == 0
+                    ? nil : current.pinnedTransientBytesPerBlock)
         }
-        let promptTokenCount: Int?
+        let promptTokenIDs: [Int]?
         if case .tokenIDs(let ids) = request.prompt {
-            promptTokenCount = ids.count
+            promptTokenIDs = ids
         } else {
-            promptTokenCount = nil
+            promptTokenIDs = nil
         }
-        return RunTraceRecorder.Start(
+        var start = RunTraceRecorder.Start(
             at: startedAt,
             conversation: conversationID.uuidString,
             model: request.model.rawValue,
             scale: scale,
             declaredBudgetBytes: request.memoryBudgetBytes,
             maximumNewTokens: request.maximumNewTokens,
-            promptTokenCount: promptTokenCount,
+            promptTokenCount: promptTokenIDs?.count,
             policy: policy,
             pinPlan: pinPlan.map {
                 RunTraceRecorder.PinPlanLine(
                     pinnedBytes: $0.pinnedBytes,
                     pinnedLayerCount: $0.pinnedLayers.count,
                     pinsOutputHead: $0.pinnedGlobals?.unit == .outputHead,
-                    workingFloorBytes: $0.workingFloorBytes)
+                    workingFloorBytes: $0.workingFloorBytes,
+                    budgetBytes: $0.budgetBytes)
             },
             footprintBytes: footprint?.footprintBytes ?? 0,
             residentBytes: MemoryUsage.current()?.residentBytes ?? 0,
             availableBytes: footprint?.availableBytes,
             gitRevision: BuildInfo.gitRevision)
+        start.build = .current()
+        start.device = .current()
+        start.publication = request.artifact.runtimeAuthority.map {
+            RunTraceRecorder.PublicationLine(
+                repository: $0.evidence.repository.repoID,
+                revision: $0.evidence.repository.revision)
+        }
+        start.statedBudgetBytes = statedBudgetBytes
+        start.deviceCeilingBytes = deviceCeilingBytes
+        start.containsTokenIDs = recordsTokenIDs
+        start.promptTokenIDsSHA256 = promptTokenIDs.map(RunTraceRecorder.digest(of:))
+        start.promptTokenIDs = recordsTokenIDs ? promptTokenIDs : nil
+        return start
+    }
+
+    /// The trace of this conversation's latest run, for **Share run record**.
+    ///
+    /// Nil for a non-persistent store, as ``runTraceDirectory`` is, and while
+    /// the conversation's turn is running: its latest trace is still being
+    /// written.
+    func latestRunRecord(for id: UUID) -> RunRecordFile? {
+        guard !isRunning(id), let directory = runTraceDirectory,
+            let url = RunTraceRecorder.latestTrace(in: directory, conversationID: id)
+        else { return nil }
+        return RunRecordFile(url: url, containsTokenIDs: RunTraceRecorder.containsTokenIDs(url))
     }
 
     /// Writes the finished turn into the transcript.
@@ -2199,6 +2639,7 @@ final class AppModel {
     /// text: a refused, stopped or halted turn is kept, with its named error, so
     /// the conversation records what happened rather than what one wishes had.
     private func recordTurn(from snapshot: RunSnapshot) {
+        endReplyContinuation(success: snapshot.state == .finished)
         guard let id = runningConversationID else { return }
         defer {
             runningConversationID = nil
@@ -2227,22 +2668,15 @@ final class AppModel {
 
         var telemetry: MessageTelemetry?
         if let summary = snapshot.summary {
-            let completedTokens = summary.tokenIDs.count
-            let bytesPerToken: UInt64?
-            if !summary.finalTelemetry.reportsByteAccounting {
-                bytesPerToken = nil
-            } else if completedTokens > 0,
-                let completed = summary.finalTelemetry.completedTokenBytes
-            {
-                bytesPerToken = completed.totalBytesRead / UInt64(completedTokens)
-            } else {
-                bytesPerToken = summary.finalTelemetry.bytesPerToken
-            }
             telemetry = MessageTelemetry(
                 model: summary.model,
                 wallSeconds: summary.wallSeconds,
                 tokensPerSecond: summary.tokensPerSecond,
-                bytesPerToken: bytesPerToken,
+                // Decode bytes over decode tokens, the panel's figure. Until
+                // 2026-12-05 this was every byte over every id, prefill
+                // included: 10.3 GB on an iPad run whose decode read 8.93.
+                bytesPerToken: MessageTelemetry.decodeBytesPerToken(
+                    summary.finalTelemetry, generatedTokens: summary.tokenIDs.count),
                 peakFootprintBytes: summary.peakFootprintBytes,
                 declaredBudgetBytes: summary.finalTelemetry.declaredBudgetBytes,
                 budgetRespected: summary.budgetRespected,
@@ -3112,12 +3546,21 @@ final class AppModel {
     /// known capability while the current App has no verified runner/tokenizer
     /// pair; product UI must follow the latter.
     func hasVerifiedRuntime(for id: ModelID) -> Bool {
-        runtimes.runtime(for: id)?.trust.isVerified == true
+        guard let runtime = runtimes.runtime(for: id) else { return false }
+        if runtime.trust.isVerified { return true }
+        #if DEBUG
+            return reviewOffersChatOnPreviewRuntime
+        #else
+            return false
+        #endif
     }
 
     func effectiveProductFitness(for entry: CatalogEntry) -> PlatformFitness {
         let descriptor = entry.descriptor
-        guard let runtime = runtimes.runtime(for: entry.id), runtime.trust.isVerified else {
+        // The same gate the model page's New chat uses, so the page cannot
+        // offer a chat and say "not in this version" beside it.
+        guard let runtime = runtimes.runtime(for: entry.id), hasVerifiedRuntime(for: entry.id)
+        else {
             return PlatformFitness(
                 verdict: .noRunner,
                 reason:
@@ -3296,7 +3739,7 @@ final class AppModel {
             && budgetPlan(for: conversation)?.isRunnable == true
     }
 
-    var canCreateConversation: Bool { modelAvailability(for: defaults.model).isAvailable }
+    var canCreateConversation: Bool { newChatModel != nil }
 
     var canCreateReadyConversation: Bool {
         if case .ready = chatReadiness { return true }
@@ -3304,8 +3747,8 @@ final class AppModel {
     }
 
     var newConversationUnavailableReason: String? {
-        let availability = modelAvailability(for: defaults.model)
-        return availability.isAvailable ? nil : availability.reason
+        guard newChatModel == nil else { return nil }
+        return modelAvailability(for: defaults.model).reason
     }
 
     /// A restart-safe first-run path, projected only from current authorities.
@@ -3462,7 +3905,7 @@ final class AppModel {
             hasCompletedPublishedModelLoad = true
         }
         do {
-            publishedModels = try await catalogService.publishedModels()
+            publishedModels = ownedListing(try await catalogService.publishedModels())
             publishedModelsOrigin = .live
             attemptedLocalPublishedResolutions.removeAll()
             schedulePublishedResolutionForLocalModels(in: installed.report)
@@ -3505,9 +3948,27 @@ final class AppModel {
         publishedResolutionsInFlight.insert(published)
         defer { publishedResolutionsInFlight.remove(published) }
         do {
-            let result = try await catalogService.resolvePublishedModel(published)
-            applyCatalog(result.snapshot, replacingPublishedModels: false)
-            catalogCacheWarning = result.cacheWarning
+            if let binding = qwen4, Qwen4Binding.claims(published) {
+                // Qwen4's entry has one owner, its binding, which builds it
+                // only from the pinned publication's tree. The generic
+                // resolution would build an unrecognised entry for this
+                // repository that the binding then replaces.
+                guard published == Qwen4Binding.reference else {
+                    throw CatalogError.malformedResponse(
+                        "\(published.repository.repoID) is bound from its pinned publication only")
+                }
+                do {
+                    try await binding.bindPublication()
+                } catch {
+                    binding.noteRefusal(error)
+                    throw error
+                }
+                applyCatalog(snapshot, replacingPublishedModels: false)
+            } else {
+                let result = try await catalogService.resolvePublishedModel(published)
+                applyCatalog(result.snapshot, replacingPublishedModels: false)
+                catalogCacheWarning = result.cacheWarning
+            }
             guard let resolved = resolvedEntry(for: published) else {
                 throw CatalogError.malformedResponse(
                     "resolved model \(published.repository.repoID) was not retained")
@@ -3555,7 +4016,9 @@ final class AppModel {
         // Models is the live Hugging Face catalogue. A locally built model
         // carried by a bundled snapshot was not discovered by this request and
         // must not survive into a previously written cache as a visible preset.
-        let fresh = ProductCatalogPolicy.applying(to: fresh)
+        // Qwen4's bound entry is added after the policy.
+        let policed = ProductCatalogPolicy.applying(to: fresh)
+        let fresh = qwen4?.applying(to: policed) ?? policed
         preparedArtifactCensuses = preparedArtifactCensuses.filter { id, _ in
             snapshot.descriptor(id) == fresh.descriptor(id)
         }
@@ -3566,7 +4029,7 @@ final class AppModel {
         snapshot = fresh
         entries = freshEntries
         if replacingPublishedModels {
-            publishedModels = Self.publishedReferences(from: fresh)
+            publishedModels = ownedListing(Self.publishedReferences(from: fresh))
             publishedModelsOrigin = fresh.origin
             hasCompletedPublishedModelLoad = true
         }
@@ -3600,8 +4063,15 @@ final class AppModel {
         attachPendingRestoredDownloads()
         for entry in freshEntries { ensureDownloadDraft(for: entry) }
 
+        // The floor is seeded only for a model whose new chats start there; a
+        // model that starts at Balanced (V4, V4.1, Qwen4) derives its default
+        // from its ladder on every read, as the initializer leaves it, so a
+        // refresh must not freeze its floor in as the operator's choice.
         var updatedDefaults = defaults
-        for entry in freshEntries where updatedDefaults.budget(for: entry.id) == nil {
+        for entry in freshEntries
+        where updatedDefaults.budget(for: entry.id) == nil
+            && Self.defaultPreset(for: entry.id) == .floor
+        {
             updatedDefaults.setBudget(
                 entry.memory.requiredMinimumBudgetBytes
                     ?? entry.memory.onRecordMinimumBudgetBytes
@@ -3611,6 +4081,13 @@ final class AppModel {
         defaults = updatedDefaults
         installed.updateCatalog(fresh)
         assessments.updateCatalog(fresh)
+    }
+
+    /// A published listing with each row its owner's: where this launch binds
+    /// Qwen4, the publication's repository is the binding's row
+    /// (``Qwen4Binding/claiming(_:)``).
+    private func ownedListing(_ listing: [PublishedModelReference]) -> [PublishedModelReference] {
+        qwen4 == nil ? listing : Qwen4Binding.claiming(listing)
     }
 
     private static func publishedReferences(
@@ -3666,6 +4143,9 @@ final class AppModel {
         return report.locations.flatMap(\.artifacts).contains { artifact in
             artifact.model == reference.id
                 && !artifact.metadataOverflowed
+                // A copy of a retained publication is not evidence about the
+                // listed one, so it never asks for the listing to be resolved.
+                && snapshot.retainedPublication(for: reference.id, index: artifact.index) == nil
                 && (artifact.fileCount > descriptor.totalFileCount
                     || artifact.bytesOnDisk > descriptor.totalBytes)
         }
@@ -3763,6 +4243,12 @@ final class AppModel {
         for conversation: Conversation, artifactCensus: ArtifactCensus?,
         workingSetReserveBytes: UInt64? = nil
     ) -> BudgetPlan? {
+        if conversation.settings.model == .qwen4_35BA3B {
+            return qwen4BudgetPlan(
+                budgetBytes: conversation.settings.memoryBudgetBytes,
+                maximumNewTokens: conversation.settings.maximumNewTokens,
+                promptTokens: preparedPromptTokenCounts[conversation.id] ?? 0)
+        }
         guard let entry = entry(conversation.settings.model),
             let memory = profile(
                 for: conversation.settings.model, artifactCensus: artifactCensus)
@@ -3780,6 +4266,7 @@ final class AppModel {
             budgetBytes: conversation.settings.memoryBudgetBytes,
             maximumNewTokens: conversation.settings.maximumNewTokens,
             deviceCeilingBytes: device.processMemoryBudgetBytes,
+            residencyCeilingBytes: Self.residencyCeilingBytes,
             // The dial draws what the run will do, and an unset knob means the
             // runner prefetches (spec v0.6.19). Drawing an empty staged tier
             // for that would show a serial run the operator is not going to get.
@@ -3787,53 +4274,113 @@ final class AppModel {
                 .effectiveDepth)
     }
 
-    /// **The preset a new chat starts from, per model and per platform.**
+    /// **The preset a new chat starts from, per model, on every device.**
     ///
-    /// Every model starts at its Floor except the streamed DeepSeek pair on the
-    /// Mac, and the asymmetry is deliberate rather than a tuning choice:
+    /// The streamed DeepSeek pair starts at Balanced and every other model at
+    /// its Floor. Balanced is the ladder point at which every deterministic
+    /// unit and the output head are resident when three fifths of the device
+    /// ceiling hold them: on the owner's 34.4 GB Mac that is 14.93 GB for V4.1
+    /// and 9.73 GB for V4, and for V4.1 the difference the arms measured is
+    /// 3.40–3.96 s a token against 7.49 and 4.51 GB a token against 11.72
+    /// (`docs/experiments/2026-09-11-v41-phase3-runner.md` §3 and
+    /// `2026-09-11-v41-app-dial.md`). Every byte below Balanced buys resident
+    /// units, so starting at the floor would start every chat re-reading the
+    /// whole model each token for no reason.
     ///
-    /// * **macOS → Balanced.** The Mac has the memory. Balanced is the ladder
-    ///   point at which every deterministic unit and the output head are
-    ///   resident, and on this owner's 34.4 GB machine that is 14.86 GB for
-    ///   V4.1 and 9.73 GB for V4 — both under the three-fifths rule's 20.6 GB,
-    ///   and for V4.1 the difference the arms measured is 3.40–3.96 s a token
-    ///   against 7.49 and 4.51 GB a token against 11.72
-    ///   (`docs/experiments/2026-09-11-v41-phase3-runner.md` §3 and
-    ///   `2026-09-11-v41-app-dial.md`). Every byte
-    ///   below Balanced buys resident units, so starting at the floor would
-    ///   start every Mac chat re-reading the whole model each token for no
-    ///   reason.
-    /// * **iOS → Floor.** Neither model has a device measurement at all: no
-    ///   pinned arm has been run on a phone, and `os_proc_available_memory()`
-    ///   there is a much harder ceiling than physical RAM on a Mac. A default
-    ///   that spent it on a projection would be the product stating a budget it
-    ///   has no evidence for. The dial still offers Balanced; the operator can
-    ///   state it.
+    /// On a smaller device Balanced is the largest pinning rung under three
+    /// fifths of the ceiling, or the first pinning rung when none is. A new
+    /// chat takes Balanced only in the first case and starts at Floor in the
+    /// second (``newChatPreset(for:processLimitBytes:plan:)``). The
+    /// stated-scale gates in `DeepSeekV41ProductRuntimeProvider` still check
+    /// the device can give the budget and its overshoot before a pinned run
+    /// starts.
     ///
     /// A default the operator has stated is stored in `NewChatDefaults` and
     /// wins over this; this is only the value they have not overruled.
     static func defaultPreset(for id: ModelID) -> BudgetPlan.Preset {
-        #if os(macOS)
-            if BudgetPlan.streamedModels.contains(id) { return .balanced }
-        #endif
-        return .floor
+        BudgetPlan.streamedModels.contains(id) || id == .qwen4_35BA3B ? .balanced : .floor
+    }
+
+    /// Whether a pinning DeepSeek V4.1 run has been measured on a device that
+    /// reports a per-process limit (an iPhone or iPad). While it had not, a
+    /// new V4.1 chat on such a device started at Floor. V4 Flash keeps
+    /// ``defaultPreset(for:)``.
+    ///
+    /// True since 2026-12-05: the owner's iPad mini (A20 Pro, 12.0 GiB process
+    /// limit, 11.60 GB ceiling) ran the 1017 container at Balanced, 6.94 GB,
+    /// on TestFlight 0.7 build 2026120501 from main `3ccaa0a2`: four blocks
+    /// pinned, peak footprint added 1.86 GB of the 6.94 GB plan, no Jetsam,
+    /// thermal nominal, the reference's answer, 21 s a token
+    /// (`docs/design/ios-device-limits.md` section 7, item 3). So a new V4.1
+    /// chat on such a device follows the rule a Mac does: Balanced where it
+    /// is a stop inside Balanced's share.
+    static let v41PinningRunMeasuredOnAProcessLimitedDevice = true
+
+    /// The preset a new chat with this model starts from on a device that
+    /// reports `processLimitBytes` (nil: no per-process limit, as on a Mac),
+    /// given the dial `plan` prices on that device.
+    ///
+    /// **Balanced only where it is a stop inside Balanced's share** (owner's
+    /// rule, 2026-12-05). Balanced is the largest deterministic stop under
+    /// three fifths of the device ceiling; where no stop is under the share it
+    /// is the first stop, shown above the share. A new chat starts at Balanced
+    /// only in the first case and at Floor in the second, on every model and
+    /// every device, with no device size in the rule. Balanced stays
+    /// selectable on the dial in both.
+    ///
+    /// What it changed on 2026-12-05: a new V4.1 chat on the 8 GB iPhone
+    /// (5.80 GB ceiling, 3.48 GB share) had started at Balanced, the first
+    /// stop, 5.17 GB with one of forty blocks held, about 1.5 % fewer bytes
+    /// read a token for 3.3 GB more than Floor, on a phone where no pinning
+    /// run has completed. It starts at Floor, 1.90 GB, again. The iPad mini's
+    /// Balanced (6.80 GB under its 6.96 GB share) and V4's 3.47 GB on the
+    /// 8 GB iPhone (under 3.48 GB) are stops inside the share and stay.
+    static func newChatPreset(
+        for id: ModelID, processLimitBytes: UInt64?, plan: BudgetPlan
+    ) -> BudgetPlan.Preset {
+        if id == .deepseekV41Flash, processLimitBytes != nil,
+            !v41PinningRunMeasuredOnAProcessLimitedDevice
+        {
+            return .floor
+        }
+        let preset = defaultPreset(for: id)
+        guard preset == .balanced else { return preset }
+        return plan.budget(for: .balanced) <= plan.balancedShareBytes ? .balanced : .floor
     }
 
     /// The dial for the DEFAULT a new chat with this model would start from.
     /// Labelled as such everywhere it appears; never used to run anything.
     func defaultBudgetPlan(for id: ModelID) -> BudgetPlan? {
+        if id == .qwen4_35BA3B {
+            let maximumNewTokens = max(1, capabilities(for: id)?.defaultNewTokens ?? 1)
+            guard
+                let base = qwen4BudgetPlan(
+                    budgetBytes: 0, maximumNewTokens: maximumNewTokens, promptTokens: 0)
+            else { return nil }
+            let floor = base.profile.refusalThresholdBytes
+            guard let stated = defaults.budget(for: id) else {
+                let preset = base.budget(
+                    for: Self.newChatPreset(
+                        for: id, processLimitBytes: device.processLimitBytes, plan: base))
+                return base.with(budgetBytes: preset <= base.deviceCeilingBytes ? preset : floor)
+            }
+            return base.with(budgetBytes: stated)
+        }
         guard let entry = entry(id),
             let memory = profile(for: id, artifactCensus: preparedArtifactCensuses[id])
         else { return nil }
         let base = BudgetPlan(
             model: id, modelName: entry.descriptor.displayName, profile: memory,
             budgetBytes: memory.refusalThresholdBytes,
-            maximumNewTokens: max(1, capabilities(for: id)?.maximumNewTokens ?? 1),
+            maximumNewTokens: max(1, capabilities(for: id)?.defaultNewTokens ?? 1),
             deviceCeilingBytes: device.processMemoryBudgetBytes,
+            residencyCeilingBytes: Self.residencyCeilingBytes,
             readAheadDepth: ReadAheadSetting(defaults.deterministicReadAheadLayers)
                 .effectiveDepth)
         guard let stated = defaults.budget(for: id) else {
-            let preset = base.budget(for: Self.defaultPreset(for: id))
+            let preset = base.budget(
+                for: Self.newChatPreset(
+                    for: id, processLimitBytes: device.processLimitBytes, plan: base))
             // A preset that does not fit this device is not a default. It is
             // shown disabled with its deficit in the dial, and a new chat falls
             // back to the boundary that does run.
@@ -3842,6 +4389,58 @@ final class AppModel {
                     ? preset : memory.refusalThresholdBytes)
         }
         return base.with(budgetBytes: stated)
+    }
+
+    #if DEBUG
+        /// Previews and tests state Qwen4's ladder instead of reading it from
+        /// a verified container they do not have.
+        func previewQwen4Ladder(_ ladder: Qwen4DialLadder) {
+            preparedQwen4Ladders[.qwen4_35BA3B] = ladder
+        }
+    #endif
+
+    /// Qwen4's dial at `budgetBytes` for a turn after a prompt of
+    /// `promptTokens` that asks for `maximumNewTokens`: the ladder read from
+    /// the verified container, priced on this device. Nil until a copy is
+    /// verified, because there is no ladder to draw before its census is read.
+    private func qwen4BudgetPlan(
+        budgetBytes: UInt64, maximumNewTokens: Int, promptTokens: Int
+    ) -> BudgetPlan? {
+        guard let entry = entry(.qwen4_35BA3B), let ladder = qwen4DeviceLadder() else {
+            return nil
+        }
+        let profile = MemoryProfile.forQwen4(
+            Qwen4DialProfile(ladder: ladder, positions: promptTokens + maximumNewTokens))
+        return BudgetPlan(
+            model: .qwen4_35BA3B, modelName: entry.descriptor.displayName, profile: profile,
+            budgetBytes: budgetBytes, maximumNewTokens: maximumNewTokens,
+            deviceCeilingBytes: device.processMemoryBudgetBytes,
+            residencyCeilingBytes: Self.residencyCeilingBytes, readAheadDepth: 0)
+    }
+
+    /// Qwen4's ladder read off the verified copy, priced on this device; nil
+    /// until a copy is verified.
+    private func qwen4DeviceLadder() -> Qwen4DialLadder? {
+        guard let read = preparedQwen4Ladders[.qwen4_35BA3B] else { return nil }
+        return Qwen4DialLadder(
+            census: read.census, config: read.config,
+            policy: Self.qwen4Policy(for: device),
+            residencyCeilingBytes: Self.residencyCeilingBytes)
+    }
+
+    /// Qwen4's memory policy on `device`.
+    ///
+    /// The iOS Simulator reads no Metal device (`GPUResidencyLimits.current()`
+    /// states a largest buffer of zero there), so every rung would fail the
+    /// buffer check and the dial would show nothing held and nothing read at
+    /// every budget. The Simulator runs no model; it plans as the device it
+    /// stands for, with no buffer limit of its own.
+    static func qwen4Policy(for device: DeviceProfile) -> Qwen4MemoryPolicy {
+        var policy = Qwen4MemoryPolicy.forDevice(device)
+        #if targetEnvironment(simulator)
+            policy.maximumBufferBytes = .max
+        #endif
+        return policy
     }
 
     func setDefaultBudget(_ bytes: UInt64, for id: ModelID) {
@@ -3926,12 +4525,12 @@ final class AppModel {
                 deterministicBytesPerToken: entry.terms.deterministicBytesPerToken,
                 expertBytesPerToken: entry.terms.expertBytesPerToken,
                 computeSecondsPerToken: entry.terms.computeSecondsPerToken,
-                // Zero, and no longer a function of the budget: the derived tier
-                // ladder reaches an expert only past full deterministic
-                // residency, so no budget any device here can state pins one.
-                // The fraction this used to compute described a cache that does
-                // not exist at any reachable budget.
-                expertCacheFraction: 0,
+                // The share of a pass's routed-expert reads the plan holds
+                // whole: zero below the last deterministic rung, and what the
+                // held projections save over the census's expert reads above
+                // it. The OS page cache is not counted; it is memory the plan
+                // does not state.
+                expertCacheFraction: plan?.residentExpertReadFraction ?? 0,
                 deterministicOverlapsCompute: plan?.stagedTierIsFunded ?? false)
         }
         return workloads

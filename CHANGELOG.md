@@ -1,6 +1,61 @@
 # Changelog
 
-## Unreleased
+## 0.7 (2026120508), 2026-12-06
+
+- DeepSeek V4.1 Flash is now DeepSeek's 1017 release, a minor update with new
+  weights. Downloading it gets the 1017 container
+  (`nanguoyu/DeepSeek-V4.1-Flash-1017-minirun`, 517 GB). A container of the
+  original release you already have stays verified and keeps chatting, and
+  nothing is downloaded again. On a MacBook Pro (M1 Pro, 32 GB), 1017 answers
+  at the 3.41 GB floor with the same tokens DeepSeek's own code gives, at
+  about 6.3 seconds a token. From an external NVMe drive it answers at about
+  22 seconds a token on an iPhone 16 Pro at its default 3.40 GB, and at about
+  17 seconds a token on an iPad mini (A20 Pro) at Balanced, 6.73 GB.
+- Qwen4 35B-A3B is a new chat model on Mac, iPhone and iPad
+  (`nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun`, 34.4 GB), small enough to keep
+  on an iPhone's or iPad's own storage. On a MacBook Pro (M1 Pro, 32 GB) a new
+  chat starts at Balanced, 4.40 GB, and answers at about 0.3 seconds a token
+  with the same tokens the publisher's own code gives. On an iPhone 16 Pro,
+  from the phone's own storage, it answers at about 0.55 seconds a token at
+  3.48 GB. A later message carries on from the conversation instead of
+  reading it again. Thinking is a switch in Chat settings, off by default.
+- DeepSeek V4.1 Flash and Qwen4 read their next weights while the current
+  ones compute. On an M1 Max a V4.1 pass at the floor takes about 2.1 seconds
+  where it took 3.2, and a Qwen4 token at Floor 0.40 seconds where it took
+  0.88.
+- How long a reply and a conversation can run now follows from the chat's
+  memory budget for DeepSeek V4.1 Flash, Kimi K3 and DeepSeek V4 Flash, up to
+  the model's own position limit, instead of fixed counts. A long first
+  message to V4.1 reads each block's experts once: a 759-token message read
+  177 GB where it read 2.92 TB. A later message is read in as one block and
+  reaches its first reply token about three times sooner; the chat says
+  *Reading your message* while it is read in.
+- Minirun runs on iPad. At a wide window the chat and its inspector sit side
+  by side, the app rotates and resizes with its window, and on an iPad that
+  offers background GPU time a reply keeps going when you switch to another
+  app.
+- On iPhone and iPad, every limit comes from the memory the system gives
+  Minirun on that device, instead of the iPhone 16 Pro's or the iPad mini's
+  numbers: a device with more memory gets larger budgets, and Kimi K3 answers
+  more than two tokens where the budget holds them. A new chat starts at
+  Balanced where it fits: for V4.1, 3.40 GB with three blocks held on an
+  8 GB iPhone and 6.73 GB on the iPad mini. A reply the device cannot give its
+  whole budget runs at the largest step that fits. On a Mac with room to
+  spare, V4.1 can keep routed experts in memory, shown as an Experts tier in
+  the budget bar.
+- Downloads on iPhone and iPad count the free space the system can make room
+  for and keep 2 GB of the device free. A download paused when you leave
+  Minirun goes on when you come back, a copy kept on the device stays out of
+  its backups, and a destination without room says how much is needed and
+  how much is free.
+- *Share run record* at the foot of Instruments shares a run's record as a
+  file: the build, the device, the model, the budget, the time of every token,
+  the bytes read and the footprint, with no prompt or reply text. Deleting a
+  chat deletes its records.
+- *New chat* uses a model that can run on this device when the default model
+  cannot, a wide Chats window shows one empty state, Settings in a wide window
+  opens on General, and the transcript footer's bytes a token is the figure
+  Instruments shows.
 
 ## 0.6 (2026111101) — 2026-11-11
 

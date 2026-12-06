@@ -171,7 +171,9 @@ public struct DeepSeekV41ArtifactIndex: Sendable, Equatable {
 ///   for V4 and K3 before it).
 /// - **Routed experts** live in one run-scoped ``DeepSeekV41ExpertTilePool``
 ///   keyed on `(unit, projection, tile)`, per ADR 0016's rule that a run's
-///   expert residency is one shared pool and not one per block.
+///   expert residency is one shared pool and not one per block — or, when the
+///   run asks for it, in one ``DeepSeekV41ExpertSlabPool`` under the same keys,
+///   whose slots the gather reads in place.
 /// - **Engram pages** are transient. 96 KiB a token, read at the *start* of the
 ///   token because the addresses depend only on token ids, and dropped when the
 ///   token finishes.
@@ -189,6 +191,20 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     public var sourceRevision: String { index.sourceRevision }
 
     private let expertPool: DeepSeekV41ExpertTilePool
+    /// The host buffer this run's block-FP8 scale grids are expanded into,
+    /// bound around every block load and dropped by ``release()``. Its limit
+    /// is the widest grid these manifests publish.
+    private let scaleScratch: ScaleExpansionScratch
+    /// The most this run keeps in host buffers between reads, pool by pool,
+    /// which is the term its memory plan prices. Every number is also the cap
+    /// the pool or the scratch checks when it keeps a buffer.
+    public let hostRetainedMemory: DeepSeekV41HostRetainedMemory
+    /// The slab pool, when the run chose it; ``expertPool`` is then never read
+    /// from and holds nothing.
+    private let slabPool: DeepSeekV41ExpertSlabPool?
+    /// What the slab pool reserves, priced from the manifests before a byte is
+    /// read. Zero when the run copies.
+    private let slabReservedBytes: UInt64
     private let diagnostics: DeepSeekV4Diagnostics
     private let verifiesTileDigests: Bool
     /// Whether a gather operand adopts its own page-aligned allocation rather
@@ -204,6 +220,16 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     private let boundsLiveOperands: Bool
 
     private let lock = NSLock()
+    /// The file access the run opened its units with, for the pools that hold
+    /// whole expert projections.
+    private let fileAccess: ModelFileAccess
+    private let expertQueueDepth: Int
+    /// Per block, the pool holding its resident projections, and which ones.
+    /// Written once by ``installPinnedTier(blocks:outputHead:residentExperts:)``,
+    /// before any block is loaded.
+    private var residentExpertPools: [Int: DeepSeekV41ExpertSlabPool] = [:]
+    private var residentExpertProjections: [Int: Set<DeepSeekV41ExpertProjection>] = [:]
+    private var residentExpertTierBytes: UInt64 = 0
     private var pinnedBlocks: [Int: DeepSeekV41BlockWeights] = [:]
     private var pinnedHead: MLXArray?
     private var finalNorm: MLXArray?
@@ -211,6 +237,19 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     /// dropped at the start of the next one.
     private var engramRows: [[UInt64: EngramRowPageContainer.Row]] = []
     private var pinnedTierBytes: UInt64 = 0
+    /// Where a profiled run charges its passes (``DeepSeekV41DecodeProfile``);
+    /// nil in every other run, which then takes no timestamps.
+    public let profile: DeepSeekV41DecodeProfile?
+
+    /// The next streamed block's dense tensors, read on their own thread while
+    /// the current block computes (``denseReadAheadDepth``). One block at a
+    /// time: what it holds beyond a run without it is one block's dense
+    /// tensors, ``widestStreamedDenseReadBytes`` at most, the plan's
+    /// `denseReadAheadBytes` term.
+    private let readAheadQueue = DispatchQueue(
+        label: "minirun.v41-dense-read-ahead", qos: .userInitiated)
+    private var readAheadDepth = 0
+    private var pendingStage: (block: Int, done: DispatchGroup)?
 
     public init(
         config: DeepSeekV41Config,
@@ -220,12 +259,36 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         expertQueueDepth: Int,
         verifiesTileDigests: Bool = true,
         adoptsExpertOperands: Bool = true,
+        /// Slots per projection of a slab pool, or nil for the copying pool.
+        /// ``expertPoolSlots`` is the copying pool's and is ignored when this
+        /// is set.
+        expertSlabSlotsPerProjection: Int? = nil,
+        /// Chooses the slab's width once its geometry is known, given what a
+        /// width would reserve (nil when that exceeds `UInt64.max`) and the
+        /// host bytes a slab run keeps beside it (its scale scratch). Replaces
+        /// `expertSlabSlotsPerProjection` when both are set; ignored without a
+        /// slab. A run whose width follows its budget passes this, because
+        /// what a width costs is a property of these manifests.
+        expertSlabWidth: (
+            (_ reservedBytes: (Int) -> UInt64?, _ retainedHostBytes: UInt64) throws -> Int
+        )? = nil,
+        /// How many spare entry buffers the copying pool keeps, at most
+        /// `expertQueueDepth + 1` (a larger number is kept at that). Nil keeps
+        /// one for each read that can be in flight, `expertQueueDepth + 1`.
+        /// The run passes its platform policy's count, which its memory plan
+        /// prices through ``hostRetainedMemory``.
+        expertSpareEntryBuffers: Int? = nil,
         headWindowRows: Int = 4_096,
         boundsLiveOperands: Bool = false,
         readAccounting: DeepSeekV4ReadAccounting = DeepSeekV4ReadAccounting(),
         phaseAccounting: DeepSeekV4PhaseAccounting = DeepSeekV4PhaseAccounting(),
         diagnostics: DeepSeekV4Diagnostics = .off,
         cancellationCheck: @escaping () throws -> Void = {},
+        profile: DeepSeekV41DecodeProfile? = nil,
+        /// How many `pread`s a dense tensor or a head window keeps in flight
+        /// on the pass's thread (``DeepSeekV41ConcurrentRead``). One is the
+        /// serial reader.
+        denseReadDepth: Int = 1,
         loadManifest: ManifestLoader
     ) throws {
         let index = try DeepSeekV41ArtifactIndex(json: indexData)
@@ -273,6 +336,12 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
             maximumRowsPerRead: headWindowRows)
         try global.validateAgainst(config: config)
 
+        for block in blocks {
+            block.profile = profile
+            block.readDepth = max(1, denseReadDepth)
+        }
+        global.readDepth = max(1, denseReadDepth)
+        self.profile = profile
         self.config = config
         self.index = index
         self.blocks = blocks
@@ -285,15 +354,133 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         self.cancellationCheck = cancellationCheck
         self.headWindowRows = headWindowRows
         self.boundsLiveOperands = boundsLiveOperands
+        self.fileAccess = fileAccess
+        self.expertQueueDepth = expertQueueDepth
+        let host = try DeepSeekV41ModelArtifact.hostGeometry(
+            blocks: blocks, config: config, verifiesTileDigests: verifiesTileDigests)
+        if let statedSlabSlots = expertSlabSlotsPerProjection {
+            guard !adoptsExpertOperands else {
+                throw DeepSeekV41Error.configuration(
+                    "a slab pool has no operand to adopt; turn tile adoption off to use it")
+            }
+            let geometry = try DeepSeekV41ModelArtifact.slabGeometry(
+                blocks: blocks, verifiesTileDigests: verifiesTileDigests)
+            func reservedBytes(_ slots: Int) -> UInt64? {
+                var reserved: UInt64 = 0
+                for (packedBytes, scaleBytes) in geometry.projections {
+                    guard let bytes = DeepSeekV41ExpertSlabPool.reservedBytes(
+                        slotsPerProjection: slots, membersPerSlot: geometry.membersPerSlot,
+                        packedBytes: packedBytes, scaleBytes: scaleBytes)
+                    else { return nil }
+                    let next = reserved.addingReportingOverflow(bytes)
+                    guard !next.overflow else { return nil }
+                    reserved = next.partialValue
+                }
+                return reserved
+            }
+            let slabSlots =
+                try expertSlabWidth?(reservedBytes, UInt64(host.scaleGridBytes))
+                ?? statedSlabSlots
+            guard let reserved = reservedBytes(slabSlots) else {
+                throw DeepSeekV41Error.configuration(
+                    "the V4.1 expert slab's reservation exceeds UInt64.max")
+            }
+            self.slabReservedBytes = reserved
+            self.slabPool = try DeepSeekV41ExpertSlabPool(
+                slotsPerProjection: slabSlots,
+                membersPerTile: geometry.membersPerTile,
+                queueDepth: expertQueueDepth,
+                fileAccess: fileAccess,
+                verifiesTileDigests: verifiesTileDigests,
+                readAccounting: readAccounting,
+                phaseAccounting: phaseAccounting,
+                readTimings: profile?.readTimings)
+        } else {
+            self.slabReservedBytes = 0
+            self.slabPool = nil
+        }
+
+        // The host buffers the run keeps between reads, priced and capped
+        // before the pool exists. See ``DeepSeekV41HostRetainedMemory``.
+        let path: DeepSeekV41HostRetainedMemory.ExpertPath =
+            expertSlabSlotsPerProjection != nil
+            ? .slab : adoptsExpertOperands ? .adoptedStacks : .copiedStacks
+        let maximumSpares = expertQueueDepth + 1
+        let price = { (spares: Int) in
+            DeepSeekV41HostRetainedMemory.capped(
+                path: path, spareEntryBuffers: spares, entryBytes: host.entryBytes,
+                expertsPerStack: host.expertsPerStack, expertBytes: host.expertBytes,
+                operandBytes: host.operandBytes, scaleGridBytes: host.scaleGridBytes)
+        }
+        guard (expertSpareEntryBuffers ?? 0) >= 0 else {
+            throw DeepSeekV41Error.configuration(
+                "the V4.1 pool cannot keep \(expertSpareEntryBuffers ?? 0) spare entries")
+        }
+        let spares =
+            path == .slab
+            ? 0 : min(expertSpareEntryBuffers ?? maximumSpares, maximumSpares)
+        let retained = price(spares)
+        self.hostRetainedMemory = retained
         self.expertPool = try DeepSeekV41ExpertTilePool(
             slots: expertPoolSlots,
             queueDepth: expertQueueDepth,
             fileAccess: fileAccess,
             verifiesTileDigests: verifiesTileDigests,
             readAccounting: readAccounting,
-            phaseAccounting: phaseAccounting)
+            phaseAccounting: phaseAccounting,
+            spareTileBufferLimit: spares,
+            stackScratchLimitBytes: Int(clamping: retained.stackScratchBytes),
+            readTimings: profile?.readTimings)
+        self.scaleScratch = ScaleExpansionScratch(retainedLimitBytes: host.scaleGridBytes)
         self.engramRows = Array(
             repeating: [:], count: config.engramLayerIDs.count)
+    }
+
+    /// The widths the run's retained host buffers are priced in, from the
+    /// reconciled manifests: one pool entry, one stack slot, the widest
+    /// routed set, one adopted operand allocation and the widest scale grid.
+    struct HostGeometry: Sendable {
+        let entryBytes: Int
+        let expertBytes: Int
+        let expertsPerStack: Int
+        let operandBytes: Int
+        let scaleGridBytes: Int
+    }
+
+    static func hostGeometry(
+        blocks: [DeepSeekV41BlockArtifact], config: DeepSeekV41Config,
+        verifiesTileDigests: Bool
+    ) throws -> HostGeometry {
+        var entry = 0
+        var expert = 0
+        var operand = 0
+        var scale = 0
+        var perStack = 0
+        var placements = [DeepSeekV41ExpertPlacement]()
+        for (index, block) in blocks.enumerated() {
+            scale = max(scale, block.widestExpandedScaleGridBytes)
+            perStack = max(perStack, try config.expertsPerToken(block: index))
+            guard block.routedExpertCount > 0 else { continue }
+            for projection in DeepSeekV41ExpertProjection.allCases {
+                let placement = try block.expert(0, projection: projection)
+                let slot = placement.packedBytes + placement.scaleBytes
+                expert = max(expert, slot)
+                entry = max(entry, verifiesTileDigests ? placement.tileStride : slot)
+                placements.append(placement)
+            }
+        }
+        // After the loop, so every operand is priced at the widest routed set
+        // of any block.
+        for placement in placements {
+            operand = max(
+                operand,
+                try DeepSeekV41PooledExpertSource.StackLayout(
+                    experts: max(1, perStack), placement: placement
+                ).totalBytes)
+        }
+        return HostGeometry(
+            entryBytes: entry, expertBytes: expert, expertsPerStack: perStack,
+            operandBytes: operand, scaleGridBytes: scale)
     }
 
     // MARK: - Residency
@@ -301,11 +488,55 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     /// The dial's census of this artifact, from the manifests it already
     /// reconciled. No payload byte is read to build it.
     public var census: DeepSeekV4MemoryDial.Census? {
+        census(maximumBufferBytes: GPUResidencyLimits.current().maximumBufferBytes)
+    }
+
+    /// The census, with a routed-expert part for every projection of every
+    /// block whose whole-projection slab fits in one buffer of
+    /// `maximumBufferBytes` (nil: no limit). A part that does not fit is not
+    /// offered; MLX would refuse to allocate it.
+    ///
+    /// A part's read is what one decode pass reads of it when it is not held:
+    /// `expertsPerToken` experts' packed and scale runs (whole pair tiles on a
+    /// run that verifies them). The census's expert total is the sum over
+    /// every projection of every block, so the plan's per-token read now
+    /// includes the routed experts; before 2026-12-05 it stated them as zero.
+    public func census(maximumBufferBytes: UInt64?) -> DeepSeekV4MemoryDial.Census? {
         guard let embed = global.record(of: DeepSeekV41GlobalTensor.embed.rawValue),
             let head = global.record(of: DeepSeekV41GlobalTensor.head.rawValue),
             embed.shape.count == 2
         else { return nil }
         let rowBytes = UInt64(embed.shape[1] * embed.dtype.byteWidth)
+        var parts = [DeepSeekV4MemoryDial.RoutedExpertPart]()
+        var expertReads = UInt64Accounting.SaturatingSum()
+        for (index, block) in blocks.enumerated() where block.routedExpertCount > 0 {
+            guard let perToken = try? config.expertsPerToken(block: index) else { return nil }
+            let members = Self.membersPerTile(block)
+            for (ordinal, projection) in DeepSeekV41ExpertProjection.allCases.enumerated() {
+                guard let placement = try? block.expert(0, projection: projection) else {
+                    return nil
+                }
+                let perExpert = verifiesTileDigests
+                    ? placement.tileStride : placement.packedBytes + placement.scaleBytes
+                let read = UInt64(perToken) * UInt64(perExpert)
+                expertReads.add(read)
+                guard let resident = DeepSeekV41ResidentExperts.reservedBytes(
+                    routedExpertCount: block.routedExpertCount, membersPerTile: members,
+                    verifiesTileDigests: verifiesTileDigests,
+                    packedBytes: placement.packedBytes, scaleBytes: placement.scaleBytes),
+                    let largest = DeepSeekV41ResidentExperts.largestArrayBytes(
+                        routedExpertCount: block.routedExpertCount, membersPerTile: members,
+                        verifiesTileDigests: verifiesTileDigests,
+                        packedBytes: placement.packedBytes)
+                else { continue }
+                if let maximumBufferBytes, largest > maximumBufferBytes { continue }
+                parts.append(
+                    DeepSeekV4MemoryDial.RoutedExpertPart(
+                        layer: index, projection: ordinal, residentBytes: resident,
+                        readBytesPerToken: read))
+            }
+        }
+        guard !expertReads.didOverflow else { return nil }
         return try? DeepSeekV4MemoryDial.Census(
             layerReadBytes: blocks.map(\.denseReadBytesPerPass),
             layerResidentBytes: blocks.map(\.pinnedResidentBytes),
@@ -314,7 +545,8 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                 headReadBytesPerToken: head.bytes,
                 embeddingResidentBytes: embed.bytes,
                 embeddingReadBytesPerToken: rowBytes),
-            expertBytesPerToken: 0)
+            expertBytesPerToken: expertReads.value,
+            routedExpertParts: parts)
     }
 
     /// What one pool slot holds, from the container's own header.
@@ -325,6 +557,12 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     /// as `slots x this`, so the two modes are two different reservations and
     /// the plan says which one it made.
     public func expertTileStrideBytes() throws -> Int {
+        try Self.widestExpertTileStride(blocks: blocks, verifiesTileDigests: verifiesTileDigests)
+    }
+
+    static func widestExpertTileStride(
+        blocks: [DeepSeekV41BlockArtifact], verifiesTileDigests: Bool
+    ) throws -> Int {
         var widest = 0
         for block in blocks {
             for projection in DeepSeekV41ExpertProjection.allCases {
@@ -340,16 +578,32 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         return widest
     }
 
+    /// What the run's retained host buffers hold now, pool by pool.
+    public var hostRetainedNow: DeepSeekV41HostRetainedMemory {
+        .measured(expertPool.retainedHost, scaleScratchBytes: scaleScratch.retainedBytes)
+    }
+
+    /// The most each retained pool has held at once during this run. Each is
+    /// at most its term of ``hostRetainedMemory``.
+    public var hostRetainedPeak: DeepSeekV41HostRetainedMemory {
+        .measured(
+            expertPool.peakRetainedHost, scaleScratchBytes: scaleScratch.peakRetainedBytes)
+    }
+
     /// Experts to a published tile — two, everywhere this checkpoint publishes.
-    private func membersPerTile(_ block: DeepSeekV41BlockArtifact) -> Int {
+    private static func membersPerTile(_ block: DeepSeekV41BlockArtifact) -> Int {
         guard block.routedExpertCount > 0,
             let count = try? block.expertTileCount(.gate), count > 0
         else { return 1 }
         return max(1, block.routedExpertCount / count)
     }
 
+    /// The routed-expert residency this run reserves: the slab's two arrays a
+    /// projection as MLX allocates them, or the copying pool's
+    /// `slots x stride`.
     public var expertPoolBudgetBytes: UInt64 {
-        (try? expertTileStrideBytes()).map {
+        if slabPool != nil { return slabReservedBytes }
+        return (try? expertTileStrideBytes()).map {
             UInt64($0).multipliedReportingOverflow(
                 by: UInt64(expertPool.slots)).partialValue
         } ?? 0
@@ -360,7 +614,58 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     ///
     /// Called once, after the plan is accepted and before the first payload
     /// read, exactly as V4's pinned tier is.
-    public func installPinnedTier(blocks pinned: Set<Int>, outputHead: Bool) throws {
+    ///
+    /// `residentExperts` names, per block, the projections whose every routed
+    /// expert the plan holds. Their pools are made first, because a pinned
+    /// block's routed source is built when the block is loaded below. A pool
+    /// allocates each projection's slab the first time a pass asks for it and
+    /// fills each expert the first time a pass routes to it, so installing
+    /// reads nothing and the first passes pay the fill as ordinary reads.
+    public func installPinnedTier(
+        blocks pinned: Set<Int>, outputHead: Bool,
+        residentExperts: [Int: Set<DeepSeekV41ExpertProjection>] = [:]
+    ) throws {
+        for (block, projections) in residentExperts.sorted(by: { $0.key < $1.key })
+        where !projections.isEmpty {
+            try cancellationCheck()
+            guard block >= 0, block < blocks.count, blocks[block].routedExpertCount > 0 else {
+                throw DeepSeekV41Error.artifact(
+                    "the pin plan holds routed experts of block \(block), which this "
+                        + "artifact has not")
+            }
+            let artifact = blocks[block]
+            let members = Self.membersPerTile(artifact)
+            var reserved: UInt64 = 0
+            for projection in projections {
+                let placement = try artifact.expert(0, projection: projection)
+                guard let bytes = DeepSeekV41ResidentExperts.reservedBytes(
+                    routedExpertCount: artifact.routedExpertCount, membersPerTile: members,
+                    verifiesTileDigests: verifiesTileDigests,
+                    packedBytes: placement.packedBytes, scaleBytes: placement.scaleBytes)
+                else {
+                    throw DeepSeekV41Error.configuration(
+                        "block \(block)'s resident experts exceed UInt64.max")
+                }
+                reserved &+= bytes
+            }
+            let pool = try DeepSeekV41ExpertSlabPool(
+                slotsPerProjection: DeepSeekV41ResidentExperts.slots(
+                    routedExpertCount: artifact.routedExpertCount, membersPerTile: members,
+                    verifiesTileDigests: verifiesTileDigests),
+                membersPerTile: members,
+                queueDepth: expertQueueDepth,
+                fileAccess: fileAccess,
+                verifiesTileDigests: verifiesTileDigests,
+                readAccounting: readAccounting,
+                phaseAccounting: phaseAccounting,
+                readTimings: profile?.readTimings)
+            pool.countingPhase = expertTileCountingPhase
+            lock.lock()
+            residentExpertPools[block] = pool
+            residentExpertProjections[block] = projections
+            residentExpertTierBytes &+= reserved
+            lock.unlock()
+        }
         for block in pinned.sorted() {
             try cancellationCheck()
             guard block >= 0, block < blocks.count else {
@@ -427,20 +732,189 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         return pinnedHead != nil
     }
 
-    /// Tiles the pool read, and tiles a caller found already resident.
-    public var expertTileReads: Int { expertPool.tileReads }
-    public var expertTileHits: Int { expertPool.tileHits }
+    /// What the whole-projection expert pools reserve, priced exactly as the
+    /// plan priced them. Zero when the plan holds none.
+    public var residentExpertBytes: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return residentExpertTierBytes
+    }
+
+    /// How many (block, projection) parts are held whole.
+    public var residentExpertPartCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return residentExpertProjections.values.reduce(0) { $0 + $1.count }
+    }
+
+    /// What the slab arrays of the held parts occupy now: each projection's
+    /// slab is allocated the first time a pass asks for it.
+    public var residentExpertAllocatedBytes: UInt64 {
+        lock.lock()
+        let pools = Array(residentExpertPools.values)
+        lock.unlock()
+        return pools.reduce(UInt64(0)) { $0 &+ $1.allocatedBytes }
+    }
+
+    private var allResidentPools: [DeepSeekV41ExpertSlabPool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(residentExpertPools.values)
+    }
+
+    /// Whether the routed gather reads a slab in place rather than stacks
+    /// copied out of the pool. A slab run has no gather operands to price.
+    public var usesExpertSlab: Bool { slabPool != nil }
+
+    /// What one block's read-ahead holds at most: the widest dense read of a
+    /// block this run streams. The plan prices it as its own term.
+    public var widestStreamedDenseReadBytes: UInt64 {
+        lock.lock()
+        let pinned = Set(pinnedBlocks.keys)
+        lock.unlock()
+        return blocks.indices.filter { !pinned.contains($0) }
+            .map { blocks[$0].denseReadBytesPerPass }.max() ?? 0
+    }
+
+    /// How many streamed blocks ahead of the current one have their dense
+    /// tensors read while it computes: 1, or 0 for none. Set before the first
+    /// pass, from the plan: a budget that cannot hold the term runs with 0.
+    public var denseReadAheadDepth: Int {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return readAheadDepth
+        }
+        set {
+            lock.lock()
+            readAheadDepth = max(0, min(1, newValue))
+            lock.unlock()
+        }
+    }
+
+    /// The slab's width, or nil for the copying pool.
+    public var expertSlabSlotsPerProjection: Int? { slabPool?.slotsPerProjection }
+
+    /// Tiles the pool read, and tiles a caller found already resident, with
+    /// the whole-projection pools' reads and hits added in.
+    public var expertTileReads: Int {
+        allResidentPools.reduce(slabPool?.tileReads ?? expertPool.tileReads) { $0 + $1.tileReads }
+    }
+    public var expertTileHits: Int {
+        allResidentPools.reduce(slabPool?.tileHits ?? expertPool.tileHits) { $0 + $1.tileHits }
+    }
+
+    /// The whole-projection pools' own reads and hits, apart from the shared
+    /// pool's: after the first touch of each expert every request is a hit.
+    public var residentExpertTileCounts: DeepSeekV41ExpertTileCounts {
+        allResidentPools.reduce(DeepSeekV41ExpertTileCounts()) {
+            DeepSeekV41ExpertTileCounts(reads: $0.reads + $1.tileReads, hits: $0.hits + $1.tileHits)
+        }
+    }
+
+    /// How the copying pool came by its host buffers: entry buffers allocated
+    /// and taken from its free list, and copied-stack buffers allocated and
+    /// reused. All zero on a slab run, which uses neither.
+    ///
+    /// The line ends with what the run kept between reads: the planned cap,
+    /// the most each pool held, and what they hold now, so an arm shows the
+    /// retained bytes beside the plan that priced them.
+    public var expertPoolHostBufferLine: String {
+        "expert pool host buffers: entries \(expertPool.tileBufferAllocations) allocated, "
+            + "\(expertPool.tileBufferReuses) reused; stacks "
+            + "\(expertPool.stackScratchAllocations) allocated, "
+            + "\(expertPool.stackScratchReuses) reused; retained at most "
+            + "\(hostRetainedMemory.totalBytes) B planned, "
+            + "\(hostRetainedPeak.totalBytes) B peak, \(hostRetainedNow.totalBytes) B now"
+    }
+
+    /// The phase the pool counts its reads and hits against. See
+    /// ``DeepSeekV41ExpertCountingPhase``.
+    public var expertTileCountingPhase: DeepSeekV41ExpertCountingPhase {
+        get { slabPool?.countingPhase ?? expertPool.countingPhase }
+        set {
+            expertPool.countingPhase = newValue
+            slabPool?.countingPhase = newValue
+            for pool in allResidentPools { pool.countingPhase = newValue }
+        }
+    }
+
+    /// ``expertTileReads`` and ``expertTileHits`` counted in one phase.
+    public func expertTileCounts(
+        _ phase: DeepSeekV41ExpertCountingPhase
+    ) -> DeepSeekV41ExpertTileCounts {
+        let shared = slabPool?.tileCounts(phase) ?? expertPool.tileCounts(phase)
+        return allResidentPools.reduce(shared) {
+            let counts = $1.tileCounts(phase)
+            return DeepSeekV41ExpertTileCounts(
+                reads: $0.reads + counts.reads, hits: $0.hits + counts.hits)
+        }
+    }
+
+    /// One expert's packed and scale runs for each projection, the same in
+    /// every block, and the experts a tile holds. A slab holds one geometry a
+    /// projection, so a checkpoint whose blocks disagree is refused here,
+    /// before anything is allocated.
+    static func slabGeometry(
+        blocks: [DeepSeekV41BlockArtifact], verifiesTileDigests: Bool
+    ) throws -> (
+        projections: [(packedBytes: Int, scaleBytes: Int)], membersPerTile: Int,
+        membersPerSlot: Int
+    ) {
+        guard let first = blocks.first else {
+            throw DeepSeekV41Error.experts("a slab pool needs at least one block")
+        }
+        var projections = [(packedBytes: Int, scaleBytes: Int)]()
+        var members: Int?
+        for projection in DeepSeekV41ExpertProjection.allCases {
+            let reference = try first.expert(0, projection: projection)
+            for block in blocks {
+                let placement = try block.expert(0, projection: projection)
+                let tiles = try block.expertTileCount(projection)
+                guard placement.rows == reference.rows,
+                    placement.columns == reference.columns,
+                    placement.packedBytes == reference.packedBytes,
+                    placement.scaleBytes == reference.scaleBytes,
+                    tiles > 0, block.routedExpertCount % tiles == 0
+                else {
+                    throw DeepSeekV41Error.experts(
+                        "\(block.unitID)'s \(projection.rawValue) experts differ in geometry "
+                            + "from \(first.unitID)'s; one slab cannot hold both")
+                }
+                let perTile = block.routedExpertCount / tiles
+                if let members, members != perTile {
+                    throw DeepSeekV41Error.experts(
+                        "\(block.unitID) puts \(perTile) experts in a tile, not \(members); "
+                            + "one slab cannot hold both")
+                }
+                members = perTile
+            }
+            projections.append((packedBytes: reference.packedBytes, scaleBytes: reference.scaleBytes))
+        }
+        let perTile = max(1, members ?? 1)
+        return (
+            projections: projections, membersPerTile: perTile,
+            membersPerSlot: verifiesTileDigests ? perTile : 1)
+    }
 
     /// Drop every resident byte. A run that finished must not still hold them.
     public func release() {
+        finishPendingStage(keeping: nil)
         lock.lock()
         pinnedBlocks.removeAll(keepingCapacity: false)
         pinnedHead = nil
         finalNorm = nil
         engramRows = Array(repeating: [:], count: config.engramLayerIDs.count)
         pinnedTierBytes = 0
+        let residentPools = Array(residentExpertPools.values)
+        residentExpertPools.removeAll(keepingCapacity: false)
+        residentExpertProjections.removeAll(keepingCapacity: false)
+        residentExpertTierBytes = 0
         lock.unlock()
+        for pool in residentPools { pool.shutdown() }
         expertPool.shutdown()
+        slabPool?.shutdown()
+        scaleScratch.release()
     }
 
     // MARK: - DeepSeekV41WeightSource
@@ -505,8 +979,21 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
             vocabularySize: config.vocabularySize,
             windowRows: headWindowRows,
             boundsLiveWindows: boundsLiveOperands,
+            readsNextWindowAhead: headReadsNextWindowAhead,
             cancellationCheck: cancellationCheck,
             phaseAccounting: phaseAccounting)
+    }
+
+    /// Whether the head walk reads its next window while it multiplies this
+    /// one (``DeepSeekV41Head/WindowReadAhead``): when the run holds the dense
+    /// read-ahead term and the term is at least one head window wide. The term
+    /// is idle while the head is walked, since a pass's first block is never
+    /// read ahead, so the window in flight is inside what the plan already
+    /// holds; a run without the term walks the head as before.
+    public var headReadsNextWindowAhead: Bool {
+        let window = UInt64(headWindowRows) * UInt64(config.hiddenSize)
+            * UInt64(DeepSeekV41PlainDType.bfloat16.byteWidth)
+        return denseReadAheadDepth > 0 && widestStreamedDenseReadBytes >= window
     }
 
     public func withBlock<R>(
@@ -522,11 +1009,80 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         }
         // Streamed: read the block's dense tensors as one unit, run, and let
         // them go. `autoreleasepool` and the scope together are what make the
-        // release happen before the next block's read starts.
+        // release happen before the next block's read starts. With read-ahead
+        // the next streamed block's tensors are read beside this one's run,
+        // and this block's load takes what the previous one staged for it.
         return try autoreleasepool {
-            let weights = try loadBlock(index)
+            if hasPendingStage {
+                // The wait for the read-ahead is this block's dense read, as
+                // far as the pass's thread is concerned.
+                measuringPhase(
+                    phaseAccounting,
+                    excludingGPUBoundaryFrom: phaseAccounting.recordDeterministicRead(
+                        nanoseconds:)
+                ) {
+                    let started = profile == nil ? 0 : MonotonicClock.now()
+                    finishPendingStage(keeping: index)
+                    profile?.carve(
+                        .denseReadAheadWait, nanoseconds: MonotonicClock.now() &- started)
+                }
+            }
+            let weights: DeepSeekV41BlockWeights
+            do {
+                defer { blocks[index].discardStagedTensors() }
+                weights = try loadBlock(index)
+            }
+            startStage(after: index)
             defer { DeepSeekV4TransientMemory.reclaim() }
             return try body(weights)
+        }
+    }
+
+    private var hasPendingStage: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingStage != nil
+    }
+
+    /// Wait for the read-ahead in flight, if any. Its tensors stay staged for
+    /// the load of `keeping`; staged for any other block, they are freed.
+    private func finishPendingStage(keeping block: Int?) {
+        lock.lock()
+        let pending = pendingStage
+        pendingStage = nil
+        lock.unlock()
+        guard let pending else { return }
+        pending.done.wait()
+        if pending.block != block { blocks[pending.block].discardStagedTensors() }
+    }
+
+    /// Start reading the next streamed block after `index`, within this pass.
+    /// The next pass's first block is not read ahead: a chat that stops after
+    /// this pass would hold it while it waits for the user.
+    private func startStage(after index: Int) {
+        lock.lock()
+        let depth = readAheadDepth
+        var next = index + 1
+        while next < blocks.count, pinnedBlocks[next] != nil { next += 1 }
+        guard depth > 0, next < blocks.count, pendingStage == nil else {
+            lock.unlock()
+            return
+        }
+        let done = DispatchGroup()
+        pendingStage = (next, done)
+        lock.unlock()
+        let block = blocks[next]
+        let check = cancellationCheck
+        let profile = self.profile
+        done.enter()
+        readAheadQueue.async {
+            defer { done.leave() }
+            let started = MonotonicClock.now()
+            // A failure leaves nothing staged; the load reads the block
+            // itself and meets the error on the pass's thread.
+            let bytes = (try? block.stageDenseTensors(cancellationCheck: check)) ?? 0
+            profile?.recordStagedRead(
+                bytes: bytes, nanoseconds: MonotonicClock.now() &- started)
         }
     }
 
@@ -574,15 +1130,26 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
 
     // MARK: - Loading one block
 
+    /// Read one block's dense tensors. See ``measuringBlockRead(_:_:)`` for
+    /// how the matrix adoptions inside keep their own term.
     private func loadBlock(_ index: Int) throws -> DeepSeekV41BlockWeights {
+        // The scale expansions inside these loads report to the run's
+        // accounting as a contained term of the deterministic read, and
+        // expand into the run's own scratch.
+        try BlockFP8ScaleExpansion.$scratch.withValue(scaleScratch) {
+            try BlockFP8ScaleExpansion.$observer.withValue(phaseAccounting) {
+                try loadBlockMeasured(index)
+            }
+        }
+    }
+
+    private func loadBlockMeasured(_ index: Int) throws -> DeepSeekV41BlockWeights {
         let artifact = blocks[index]
-        return try measuringPhase(
-            phaseAccounting,
-            excludingGPUBoundaryFrom: phaseAccounting.recordDeterministicRead(nanoseconds:)
-        ) {
+        return try measuringBlockRead(phaseAccounting) {
             func matrix(_ name: DeepSeekV41BlockMatrix) throws -> BlockFP8Weights {
                 try artifact.loadBlockFP8(
                     name, verifyDigest: verifiesTileDigests,
+                    phaseAccounting: phaseAccounting,
                     cancellationCheck: cancellationCheck)
             }
             func optionalMatrix(_ name: DeepSeekV41BlockMatrix) throws -> BlockFP8Weights? {
@@ -631,15 +1198,12 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                     rowProvider: EngramRows(artifact: self, ordinal: ordinal))
             }
 
-            return DeepSeekV41BlockWeights(
-                hyper: hyper,
-                attention: attention,
-                gateWeight: try vector(.gateWeight),
-                gateBias: try vector(.gateBias),
-                sharedGate: try matrix(.sharedExpertGate),
-                sharedDown: try matrix(.sharedExpertDown),
-                sharedUp: try matrix(.sharedExpertUp),
-                experts: DeepSeekV41PooledExpertSource(
+            let shared: any DeepSeekV41ProjectionScopedSource
+            if let slabPool {
+                shared = DeepSeekV41SlabExpertSource(
+                    artifact: artifact, pool: slabPool, operandGuard: cancellationCheck)
+            } else {
+                shared = DeepSeekV41PooledExpertSource(
                     artifact: artifact, pool: expertPool,
                     adoptsOperands: adoptsExpertOperands,
                     // Three calls a token per block, which is the finest
@@ -648,7 +1212,32 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                     // boundary is measured *after* the block's weights and
                     // operands have been released. See the 2026-09-11 append to
                     // the phase 3 record, §"Why the runner did not stop first".
-                    operandGuard: cancellationCheck),
+                    operandGuard: cancellationCheck)
+            }
+            lock.lock()
+            let residentPool = residentExpertPools[index]
+            let residentProjections = residentExpertProjections[index] ?? []
+            lock.unlock()
+            let routedExperts: DeepSeekV41RoutedExpertSource
+            if let residentPool, !residentProjections.isEmpty {
+                routedExperts = DeepSeekV41SplitExpertSource(
+                    resident: DeepSeekV41SlabExpertSource(
+                        artifact: artifact, pool: residentPool, operandGuard: cancellationCheck),
+                    residentProjections: residentProjections,
+                    streamed: shared)
+            } else {
+                routedExperts = shared
+            }
+
+            return DeepSeekV41BlockWeights(
+                hyper: hyper,
+                attention: attention,
+                gateWeight: try vector(.gateWeight),
+                gateBias: try vector(.gateBias),
+                sharedGate: try matrix(.sharedExpertGate),
+                sharedDown: try matrix(.sharedExpertDown),
+                sharedUp: try matrix(.sharedExpertUp),
+                experts: routedExperts,
                 engram: engram)
         }
     }

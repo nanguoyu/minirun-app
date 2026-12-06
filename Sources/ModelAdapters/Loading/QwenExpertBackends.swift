@@ -781,7 +781,7 @@ public final class QwenStreamedExpertBackend: QwenExpertBackend {
                     guard let tile = entry.tile(holding: expert) else {
                         throw TinyK3Error.configuration("expert \(expert) has no tile")
                     }
-                    try QuantizedTileContainer.verifyTileDigest(
+                    try TileDigestCheck.verify(
                         bytes, layout: layout, tile: tile)
                     self.digestChecks += 1
                 }

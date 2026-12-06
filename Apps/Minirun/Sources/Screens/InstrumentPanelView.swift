@@ -70,6 +70,10 @@ enum InstrumentHelpCopy {
 /// measured.
 struct InstrumentPanelView: View {
     let snapshot: RunSnapshot
+    /// The conversation's latest run trace, when one is on disk and its turn
+    /// is not running. It does not have to be this snapshot's run: after a
+    /// relaunch the panel is empty and the record of the last run is not.
+    var runRecord: RunRecordFile? = nil
 
     var body: some View {
         ScrollView {
@@ -134,7 +138,31 @@ struct InstrumentPanelView: View {
                     message: "The model did not accept this run, so no runtime measurements were recorded.",
                     systemImage: "waveform.slash")
             }
+            if let runRecord, !snapshot.state.isRunning {
+                shareRunRecord(runRecord)
+                    // Under the phone's centred empty state, centred with it.
+                    #if os(iOS)
+                        .frame(
+                            maxWidth: .infinity,
+                            alignment: InstrumentPanelPresentation(snapshot: snapshot) == .idle
+                                ? .center : .leading)
+                    #endif
+            }
         }
+    }
+
+    /// The run's trace as a file, through the system share sheet: AirDrop,
+    /// Files, Mail and Messages. A TestFlight build's container cannot be read
+    /// from a Mac, so this is how a phone hands a run over.
+    private func shareRunRecord(_ record: RunRecordFile) -> some View {
+        ShareLink(item: record.url) {
+            Label(record.shareTitle, systemImage: "square.and.arrow.up")
+                .font(MRType.caption)
+        }
+        .buttonStyle(.bordered)
+        .mrMinimumTouchTarget()
+        .padding(.top, MRSpace.s2)
+        .accessibilityIdentifier("instruments.share-run-record")
     }
 
     // MARK: - The compact form
@@ -371,7 +399,9 @@ struct InstrumentPanelView: View {
     var stageDetail: String? {
         guard let phase = snapshot.phase else { return nil }
         switch generationStage {
-        case .prefill: return snapshot.replaySentence ?? "Reading prompt"
+        case .prefill:
+            return snapshot.readingSentence
+                ?? RunSnapshot.readingSentence(snapshot.phase?.promptPass)
         case .decode:
             let components = phase.name.split(separator: " ")
             return components.last.flatMap { Int($0) }.map { "Token \($0)" } ?? "Generating"
@@ -393,29 +423,12 @@ struct InstrumentPanelView: View {
     /// moment the first decode pass begins.
     private var rateAndBytes: some View {
         VStack(alignment: .leading, spacing: MRSpace.s2) {
-            HStack(alignment: .top, spacing: MRSpace.s4) {
-                if generationStage == .prefill {
-                    MetricReadout(
-                        label: "Prefill read rate",
-                        value: prefillRateText,
-                        provenance: prefillRateProvenance,
-                        spokenValue: prefillRateSpoken)
-                    MetricReadout(
-                        label: "Prefill progress",
-                        value: prefillProgressText,
-                        provenance: prefillRemainingText,
-                        spokenValue: prefillProgressSpoken)
-                } else {
-                    MetricReadout(
-                        label: "Decode rate",
-                        value: MRFormat.tokenRate(rate),
-                        provenance: rateProvenance,
-                        spokenValue: MRFormat.tokenRateSpoken(rate))
-                    MetricReadout(
-                        label: "Decode data / token",
-                        value: bytesPerTokenText,
-                        spokenValue: bytesPerTokenSpoken)
-                }
+            // Side by side where both fit on their lines, one above the other
+            // where they do not: in the iPad's inspector column the pair split
+            // `0:23 / token` and its provenance across lines.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: MRSpace.s4) { readouts }
+                VStack(alignment: .leading, spacing: MRSpace.s3) { readouts }
             }
             if let split = byteSplit {
                 Text(split)
@@ -432,6 +445,32 @@ struct InstrumentPanelView: View {
                     .foregroundStyle(MRColor.tertiary)
                     .animation(nil, value: current)
             }
+        }
+    }
+
+    /// The two readouts of `rateAndBytes`, laid out by its caller.
+    @ViewBuilder private var readouts: some View {
+        if generationStage == .prefill {
+            MetricReadout(
+                label: "Prefill read rate",
+                value: prefillRateText,
+                provenance: prefillRateProvenance,
+                spokenValue: prefillRateSpoken)
+            MetricReadout(
+                label: "Prefill progress",
+                value: prefillProgressText,
+                provenance: prefillRemainingText,
+                spokenValue: prefillProgressSpoken)
+        } else {
+            MetricReadout(
+                label: "Decode rate",
+                value: MRFormat.tokenRate(rate),
+                provenance: rateProvenance,
+                spokenValue: MRFormat.tokenRateSpoken(rate))
+            MetricReadout(
+                label: "Decode data / token",
+                value: bytesPerTokenText,
+                spokenValue: bytesPerTokenSpoken)
         }
     }
 

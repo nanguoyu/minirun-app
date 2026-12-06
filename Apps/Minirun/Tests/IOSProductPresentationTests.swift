@@ -120,7 +120,7 @@ final class IOSProductPresentationTests: XCTestCase {
         let ready = EmptyChatsPresentation(
             readiness: .ready(model: .kimiK3),
             modelName: { _ in "Kimi K3" })
-        XCTAssertEqual(ready.primary, EmptyChatsButton(title: "New Chat", action: .newChat))
+        XCTAssertEqual(ready.primary, EmptyChatsButton(title: "New chat", action: .newChat))
         XCTAssertNil(ready.secondary)
 
         let loading = EmptyChatsPresentation(
@@ -157,11 +157,11 @@ final class IOSProductPresentationTests: XCTestCase {
         XCTAssertEqual(AboutPresentation.iconsSourceURL.host, "github.com")
     }
 
-    /// ADR 0011 admits two output tokens on iPhone and sixty-four on the Mac.
-    /// The review fixture used to compile in `64`, so a phone build advertised
-    /// a ceiling the product policy refuses. The ceiling shown beside the
-    /// response-limit field is the runner's own capability, so the fixture has
-    /// to report the platform's.
+    /// ADR 0011 admits two output tokens on iPhone. On the Mac the runner's
+    /// stated ceiling is the model's own position limit and the ceiling a
+    /// chat meets is what its budget holds. The review fixture used to compile
+    /// in `64`, so a phone build advertised a ceiling the product policy
+    /// refuses; the fixture has to report the platform's.
     func testResponseCeilingComesFromTheRunnerCapabilityAndFollowsThePlatformTier() throws {
         let entry = try XCTUnwrap(
             CatalogFixtures.productPreview.first { $0.id == .kimiK3 })
@@ -174,20 +174,27 @@ final class IOSProductPresentationTests: XCTestCase {
             runner.capabilities.minimumBudgetBytes,
             K3ProductMemoryBudget.minimumBudgetBytes)
 
-        #if os(iOS)
-            XCTAssertEqual(runner.capabilities.maximumNewTokens, 2)
+        // The model's position limit on every device: the reply is what the
+        // budget holds. The iOS terms follow a process limit, not the OS.
+        XCTAssertEqual(runner.capabilities.maximumNewTokens, 1_048_576)
+        if StatedDeviceCeiling.runningProcessLimitBytes != nil {
             XCTAssertTrue(K3ProductMemoryBudget.currentPolicy.isExperimental)
-        #else
-            XCTAssertEqual(runner.capabilities.maximumNewTokens, 64)
+            XCTAssertEqual(runner.capabilities.defaultNewTokens, 2)
+        } else {
+            XCTAssertEqual(runner.capabilities.defaultNewTokens, 64)
             XCTAssertFalse(K3ProductMemoryBudget.currentPolicy.isExperimental)
-        #endif
+        }
 
-        // The screen reads the ceiling from capabilities rather than restating
-        // a number, which is what makes the value above reach the label.
+        // The screen reads the ceiling from the model rather than restating a
+        // number: the budget's ceiling, bounded by the capability above.
         let source = try screen("ConversationSettingsView.swift")
-        XCTAssertTrue(source.contains("capabilities?.maximumNewTokens ?? 1"))
-        XCTAssertTrue(source.contains("Text(\"1 to \\(ceiling) tokens\")"))
-        XCTAssertTrue(source.contains("up to \\(ceiling) output tokens"))
+        XCTAssertTrue(source.contains("model.responseTokenCeiling(for: conversation)"))
+        XCTAssertTrue(source.contains("\"1 to \\(MRFormat.grouped(ceiling)) tokens\""))
+        // No tier sentence under it: the range is the whole statement.
+        XCTAssertFalse(source.contains("output tokens\""))
+        XCTAssertFalse(source.contains("experimentalTierNote"))
+        let page = try screen("ModelDetailView.swift")
+        XCTAssertFalse(page.contains("Bounded experimental tier"))
     }
 
     #if os(iOS)
@@ -319,6 +326,60 @@ final class IOSProductPresentationTests: XCTestCase {
             source.components(separatedBy: "activatePendingConversationNavigation()").count - 1,
             2,
             "both the compact stack and the regular-width split acknowledge the route")
+    }
+
+    /// A wide Chats window has one empty state: the detail column's. The
+    /// sidebar beside it says only that there are no chats, and both columns'
+    /// empty states are one view with one wording.
+    func testAWideChatsWindowHasOneEmptyState() throws {
+        let root = try screen("RootView.swift")
+        let list = try screen("ConversationListView.swift")
+        XCTAssertTrue(
+            root.contains("ConversationListView(openSettings: model.openSettings, isSidebar: true)"))
+        XCTAssertTrue(list.contains("if !isSidebar {\n                        ChatsEmptyState(openSettings: openSettings)"))
+        let home = try XCTUnwrap(
+            Self.blocks(after: "private struct IOSChatHome: View {", in: root).first)
+        XCTAssertTrue(home.contains("ChatsEmptyState(openSettings: model.openSettings)"))
+        XCTAssertFalse(home.contains("ContentUnavailableView"), "one empty state, not a second wording")
+        XCTAssertTrue(list.contains("struct ChatsEmptyState: View"))
+    }
+
+    /// The iPad's two sidebars are built one way, and the chat's column is one
+    /// surface under its bar (0.7, iPad mini: a white rectangle behind the
+    /// Settings rows with no selection, a white band behind the chat's title).
+    /// `IPadSurfacesUITests` reads the colours themselves.
+    func testTheIPadSidebarsAreOneConstructionAndTheChatColumnOneSurface() throws {
+        let root = try screen("RootView.swift")
+        let list = try screen("ConversationListView.swift")
+
+        let index = try XCTUnwrap(
+            Self.blocks(after: "private struct IOSSettingsIndex: View {", in: root).first)
+        let rail = try XCTUnwrap(index.components(separatedBy: "} else {").first)
+        XCTAssertTrue(rail.contains("List(selection: selection)"))
+        XCTAssertTrue(rail.contains(".mrSidebarList()"))
+        XCTAssertFalse(rail.contains(".mrSettingsRow()"), "a row background hides the selection")
+
+        let sidebar = try XCTUnwrap(
+            Self.blocks(after: "private var sidebarList: some View {", in: list).first)
+        XCTAssertTrue(sidebar.contains("List(selection: sidebarSelection)"))
+        XCTAssertTrue(sidebar.contains(".mrSidebarList()"))
+        XCTAssertFalse(sidebar.contains(".listRowBackground("))
+        XCTAssertTrue(sidebar.contains("followsSelection: true"))
+
+        let chats = try XCTUnwrap(
+            Self.blocks(after: "private struct RegularChatsRoot: View {", in: root).first)
+        let inspector = try XCTUnwrap(chats.range(of: ".inspector(isPresented: inspectorPresented)"))
+        let surface = try XCTUnwrap(
+            chats.range(of: ".mrWorkspaceSurface()"),
+            "the chat column paints its surface outside the inspector's container")
+        XCTAssertLessThan(inspector.lowerBound, surface.lowerBound)
+
+        // Both wide tabs paint their surface on the tab's root, so the strip
+        // behind the top tab control is the page's whichever tab came first.
+        let settings = try XCTUnwrap(
+            Self.blocks(after: "private struct RegularSettingsRoot: View {", in: root).first)
+        XCTAssertTrue(chats.contains(".mrTabSurface()"))
+        XCTAssertTrue(settings.contains(".mrTabSurface()"))
     }
 
     /// Every `Sources/Screens` file, by name.

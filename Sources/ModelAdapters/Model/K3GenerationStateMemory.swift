@@ -18,8 +18,12 @@ import StorageCore
 public struct K3GenerationStateMemory: Sendable, Equatable {
     public let kdaBytes: UInt64
     public let mlaBytesPerCachedPosition: UInt64
+    /// The configuration's own position limit, when it states one. A request
+    /// whose prompt and reply pass it is refused whatever the budget.
+    public let maximumPositionCount: Int?
 
     public init(config: TinyK3Config) throws {
+        maximumPositionCount = config.maximumPositionCount
         guard config.numHiddenLayers > 0 else {
             throw TinyK3Error.configuration("the K3 layer count is not positive")
         }

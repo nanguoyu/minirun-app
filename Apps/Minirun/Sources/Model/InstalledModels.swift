@@ -155,6 +155,9 @@ final class InstalledModels {
 
     private let storage: any StorageManaging
     private var catalog: ModelCatalogSnapshot
+    /// What verification fetches published trees through: in the product,
+    /// the Hub.
+    private let treeTransport: any HTTPTransport
     private let ledger: any ArtifactVerificationLedger
     private let checkpoints: (any ArtifactVerificationCheckpointStore)?
     private let backgroundWork: any VerificationBackgroundWork
@@ -198,10 +201,12 @@ final class InstalledModels {
         verificationOperation: InstalledArtifactVerificationOperation? = nil,
         removalOperation: InstalledArtifactRemovalOperation? = nil,
         scanOperation: InstalledModelScanOperation? = nil,
-        downloadEvidenceOperation: InstalledDownloadEvidenceOperation? = nil
+        downloadEvidenceOperation: InstalledDownloadEvidenceOperation? = nil,
+        treeTransport: any HTTPTransport = URLSessionTransport()
     ) {
         self.storage = storage
         self.catalog = catalog
+        self.treeTransport = treeTransport
         self.ledger = ledger
         self.checkpoints = checkpoints
         self.backgroundWork = backgroundWork ?? UnsuspendedVerificationWork()
@@ -423,7 +428,7 @@ final class InstalledModels {
             operation = downloadEvidenceOperation
         } else {
             let verifier = ArtifactVerifier(
-                tree: HuggingFaceTreeClient(transport: URLSessionTransport()),
+                tree: HuggingFaceTreeClient(transport: treeTransport),
                 catalog: catalog, ledger: ledger, checkpoints: checkpoints)
             operation = { proof, index, authority in
                 try await verifier.recordEvidence(
@@ -509,10 +514,23 @@ final class InstalledModels {
     }
 
     /// The mounted artifact a run would read, largest first — the most complete
-    /// copy of the model this machine can currently reach.
+    /// copy of the model this machine can currently reach. A copy of the listed
+    /// publication comes before a copy of a retained one, whatever their sizes:
+    /// the original V4.1 container is a few kilobytes larger than 1017's.
     func preferredArtifact(for model: ModelID) -> DiscoveredArtifact? {
         report.mountedInstallations(of: model)
-            .max { $0.bytesOnDisk < $1.bytesOnDisk }
+            .max { lhs, rhs in
+                let lhsListed = answersToListedPublication(lhs, model: model)
+                let rhsListed = answersToListedPublication(rhs, model: model)
+                if lhsListed != rhsListed { return !lhsListed }
+                return lhs.bytesOnDisk < rhs.bytesOnDisk
+            }
+    }
+
+    /// Whether this copy answers to the model's listed publication rather than
+    /// to a retained one (``ModelCatalogSnapshot/retainedPublication(for:index:)``).
+    func answersToListedPublication(_ artifact: DiscoveredArtifact, model: ModelID) -> Bool {
+        catalog.retainedPublication(for: model, index: artifact.index) == nil
     }
 
     /// The mounted artifact a run may actually open. A directory the scan
@@ -531,6 +549,12 @@ final class InstalledModels {
                 if lhsVerification != rhsVerification {
                     return lhsVerification < rhsVerification
                 }
+                // Both verified: the listed publication's copy runs, so a
+                // person who downloads 1017 beside an original copy chats with
+                // 1017 from then on.
+                let lhsListed = answersToListedPublication(lhs, model: model)
+                let rhsListed = answersToListedPublication(rhs, model: model)
+                if lhsListed != rhsListed { return !lhsListed }
                 return lhs.bytesOnDisk < rhs.bytesOnDisk
             }
     }
@@ -555,7 +579,15 @@ final class InstalledModels {
         do {
             let remapped = try Self.remappedArtifactAndAuthority(
                 artifact, from: location, to: scope.url)
-            guard let descriptor = catalog.descriptor(model),
+            // The publication this copy answers to: the listed one, or a
+            // retained one whose release the copy's index states (an original
+            // V4.1 copy after the listing moved to 1017). The same question the
+            // scan and the verifier asked, so the evidence a run is built from
+            // is the evidence the row showed.
+            guard
+                let descriptor = catalog.publication(
+                    for: model, index: remapped.artifact.index, ledger: ledger,
+                    rootPath: remapped.artifact.rootPath),
                 let repository = descriptor.source.repo,
                 let record = ledger.record(
                     matching: ArtifactVerificationLookup(
@@ -583,6 +615,23 @@ final class InstalledModels {
     /// Locate the exact scan row that vended this value. An artifact URL on its
     /// own is not storage authority: callers may only replay a path which the
     /// current report still attributes to one registered location.
+    /// Run `body` on a scanned artifact's directory, opened through its
+    /// registered location's grant for exactly as long as `body` runs. For
+    /// reading what a scan identified; nothing is written.
+    func withGrantedRoot<T>(
+        of artifact: DiscoveredArtifact, _ body: (URL) async throws -> T
+    ) async throws -> T {
+        let location = try owningLocation(of: artifact)
+        guard let storageKey = location.storageKey else {
+            throw InstalledArtifactAccessError.missingStorageAuthority(path: location.rootPath)
+        }
+        let scope = try storage.resolve(storageKey)
+        defer { scope.release() }
+        let remapped = try Self.remappedArtifactAndAuthority(
+            artifact, from: location, to: scope.url)
+        return try await body(remapped.artifact.url)
+    }
+
     private func owningLocation(of artifact: DiscoveredArtifact) throws -> LocationScan {
         let artifactLocation = URL(fileURLWithPath: artifact.locationPath, isDirectory: true)
             .standardizedFileURL.path
@@ -780,7 +829,7 @@ final class InstalledModels {
             operation = verificationOperation
         } else {
             let verifier = ArtifactVerifier(
-                tree: HuggingFaceTreeClient(transport: URLSessionTransport()),
+                tree: HuggingFaceTreeClient(transport: treeTransport),
                 catalog: catalog, ledger: ledger, checkpoints: checkpoints)
             operation = { artifact, request, authority, resumption, progress in
                 try await verifier.verify(
@@ -854,7 +903,9 @@ final class InstalledModels {
                 // back — and there is no success being claimed to prove.
                 if self.verificationOperation == nil, verificationReport.isComplete {
                     guard let model = remapped.artifact.model,
-                        let repository = self.catalog.descriptor(model)?.source.repo,
+                        let repository = self.catalog.publication(
+                            for: model, index: remapped.artifact.index, ledger: self.ledger,
+                            rootPath: remapped.artifact.rootPath)?.source.repo,
                         let record = self.ledger.record(
                             matching: ArtifactVerificationLookup(
                                 rootPath: remapped.artifact.rootPath,

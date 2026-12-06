@@ -207,37 +207,35 @@ enum DeepSeekV4ProductRuntimeProvider {
     ///
     /// * **budget == the product floor** — the dial's "Floor" preset, which is
     ///   `DeepSeekV4ProductMemoryBudget.minimumBudgetBytes` for V4 and is what
-    ///   a chat that never touched the dial carries → `.product`: the fully
-    ///   gated conservative path, the 512-token prompt limit, the complete
-    ///   product memory plan, and a zero cache. Unchanged behaviour.
-    /// * **budget > the floor** → `.stated`, carrying that budget. The run then
-    ///   gets the stated-scale admission — the admitted routed-expert pool plus
-    ///   the derived MLX cache must fit inside the declared budget — and the
-    ///   budget-linked cache and reclaim policy above.
+    ///   a chat that never touched the dial carries → `.product`: the complete
+    ///   product memory plan, nothing pinned, and a zero cache.
+    /// * **budget > the floor** → `.dial`, carrying that budget. The run gets
+    ///   the same complete plan, plus the pinned tier the dial plans from the
+    ///   headroom and the budget-linked cache and reclaim policy above.
     /// * **budget < the floor** → still `.product`. The dial already refuses
     ///   that region, and a persisted conversation carrying a sub-floor budget
     ///   must meet that existing refusal. Passing the sub-floor number in as a
     ///   stated minimum would be the runner being talked into admitting a
     ///   budget by being handed it.
     ///
-    /// The token ceiling is the product ceiling at every scale: the dial states
-    /// memory, and it is not an authorization to generate past the boundary the
-    /// V4 product path has evidence for.
+    /// At every scale the prompt and reply ceilings are what the budget holds:
+    /// a request is admitted when its whole plan, state and length transient
+    /// included, fits the declared budget, and refused with its shortfall when
+    /// it does not. No count caps either.
     static func runnerScale(statedBudgetBytes: UInt64) -> DeepSeekV4DecodeRunner.Scale {
         guard statedBudgetBytes > DeepSeekV4ProductMemoryBudget.minimumBudgetBytes else {
             return .product
         }
-        return .stated(
-            minimumBudgetBytes: statedBudgetBytes,
-            maximumNewTokens: DeepSeekV4ProductMemoryBudget.maximumNewTokens)
+        return .dial(budgetBytes: statedBudgetBytes)
     }
 
     static let registration = ProductModelRuntimeProvider(model: .deepseekV4Flash) {
         // The registered capabilities stay the product-scale ones. "The minimum
-        // this model requires" and "the most tokens it will produce" are facts
-        // about the model, not about whichever conversation is open, so the
-        // settings panel and the availability gate keep reading them from
-        // `.product`. Only the per-run runner below follows the dial.
+        // this model requires" and "the most tokens it can be asked for" (its
+        // position limit) are facts about the model, not about whichever
+        // conversation is open, so the settings panel and the availability gate
+        // keep reading them from `.product`. Only the per-run runner below
+        // follows the dial.
         let capabilities = DeepSeekV4DecodeRunner(scale: .product).capabilities
         return ModelRuntime.verified(
             capabilities: capabilities,
@@ -245,19 +243,31 @@ enum DeepSeekV4ProductRuntimeProvider {
             inspectArtifact: { artifact in
                 let configuration = try DeepSeekV4ProductArtifact.loadConfiguration(
                     from: artifact)
+                // The ladder the memory dial ranks, read from the layer
+                // manifests this artifact publishes. A failure here is not a
+                // failure to run: V4 runs at the product floor with nothing
+                // pinned, and a dial with no ladder simply offers no pinned
+                // tier.
+                let ladder = try? DeepSeekV4MemoryDialInputs.inspect(artifact)
                 return PreparedArtifactRuntimeInspection(
                     // Still nil, and still for the reason ADR/design record
                     // §3.1 gives: V4's residency is not derivable from one
                     // stored-byte column, so it does not have an
                     // `ArtifactCensus` and must not be given a misleading one.
                     census: nil,
-                    // The ladder the memory dial ranks, read from the layer
-                    // manifests this artifact publishes. A failure here is not
-                    // a failure to run: V4 runs at the product floor with
-                    // nothing pinned, and a dial with no ladder simply offers
-                    // no pinned tier.
-                    deepSeekLadder: try? DeepSeekV4MemoryDialInputs.inspect(artifact),
-                    progressLayerCount: configuration.numberOfLayers)
+                    deepSeekLadder: ladder,
+                    progressLayerCount: configuration.numberOfLayers,
+                    // The reply the conversation's budget holds, priced with
+                    // the same plan the run admits against.
+                    responseTokenCeiling: ladder.map { ladder in
+                        { budget, promptTokens in
+                            try DeepSeekV4DecodeRunner.replyCeiling(
+                                scale: runnerScale(statedBudgetBytes: budget),
+                                declaredBudgetBytes: budget, config: configuration,
+                                promptTokenCount: promptTokens,
+                                expertPoolBytes: ladder.expertPoolBytes)
+                        }
+                    })
             },
             makeTokenizer: { try DeepSeekV4ProductTokenizer(artifact: $0) },
             makeRunner: { conversation in

@@ -36,12 +36,34 @@ import XCTest
 /// `MINIRUN_V41_DUMP_LOGITS` the pass that consumed prompt id `p` writes
 /// `prompt-<p>.bin` and the last pass `logits-0.bin`, so reference position
 /// `n` is `prompt-<n + prompt count - 1>.bin`, and the last one `logits-0.bin`.
-/// `MINIRUN_V41_PRODUCT_TOKEN_CEILINGS=off` lets it past the product's prompt
-/// ceiling, which is what it exists to test.
+/// `MINIRUN_V41_PRODUCT_PREFILL_PASS=block` prefills the first block in one
+/// pass, the reference's shape, which an arm held to a reference run needs; its
+/// plan prices that pass and refuses a budget that cannot hold it. The default,
+/// `plan`, takes the longest pass the budget holds.
+///
+/// With `MINIRUN_V41_SESSION_FORCED_REFERENCE` naming the reference run's
+/// directory (`streaming_reference.py --forced`: its `positions.json`, and its
+/// `trace/` when it ran with the trace on), the forced arm compares as it
+/// goes: after each pass, the Mac's argmax against the reference's at that
+/// position, and, with `MINIRUN_V41_DUMP_TRACE` set, every selecting block's
+/// Top-K against the reference trace's, the block's rows included. It stops
+/// the run at the first divergence and fails with the margin there: an argmax
+/// that differs where the reference's top-1 margin is at least
+/// `MINIRUN_V41_SESSION_FORCED_MARGIN` (default 3.0, above the 2.57 the
+/// 700-position record's largest disagreement had), or a Top-K row that
+/// differs in more than `MINIRUN_V41_SESSION_FORCED_SLACK` entries (default
+/// 4). Smaller differences are printed and counted, not stopped at.
+/// `Tools/v41_flash/run_long_context_arm.sh` arms it.
 ///
 /// `MINIRUN_V41_SESSION_SECOND_TURN` is the second user message.
 /// `MINIRUN_V41_SESSION_CHECKPOINT` (`every-pass` or `at-release`) overrides
-/// an arm's cadence. Everything else is
+/// an arm's cadence. `MINIRUN_V41_SESSION_LATER_TURN` is the shape a later
+/// turn's ids go in: `one-id` (the default here, ADR 0023's canonical shape)
+/// or `block` (the App's: the turn's ids as one block at their offset, with
+/// the blocks the App derives from the transcript); the run record's
+/// `session.laterTurns` names which ran. The `forced` arm is one id a pass
+/// whatever this says, since it compares every pass with a reference
+/// position. Everything else is
 /// ``DeepSeekV41ProductGateConfiguration``'s, and the arm verifies the whole
 /// container first exactly as the product gate does. Per-position logits come
 /// from `MINIRUN_V41_DUMP_LOGITS`, one directory per arm;
@@ -96,8 +118,13 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
             let cadenceOverride = environment["MINIRUN_V41_SESSION_CHECKPOINT"].flatMap {
                 DeepSeekV41SessionOptions.Checkpoint(rawValue: $0)
             }
+            let laterTurns = try Self.laterTurnShape(environment)
 
-            let (authority, vocabulary) = try await verifiedAuthority(configuration)
+            let verified = try await DeepSeekV41GateArtifact.verify(
+                configuration, label: "v41-session-gate")
+            let authority = verified.authority
+            let vocabulary = verified.vocabulary
+            let expectedTurnOne = try configuration.expectedTokenIDs(for: verified.release)
             let firstTurn = DeepSeekV41NoThinkingChatPrompt.Message(
                 role: .user, content: configuration.prompt)
             // The app's own count: the first user turn alone, encoded with its
@@ -110,6 +137,7 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
             var newTokens = configuration.newTokenCount
             var resumedIDs: [Int] = []
             var forcedCount = 0
+            var forcedCheck: ForcedReferenceCheck?
             let fileManager = FileManager.default
             func ownCopy(of source: URL) throws -> URL {
                 try? fileManager.removeItem(at: ownStateFile)
@@ -124,7 +152,7 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                 options = DeepSeekV41SessionOptions(
                     restoreFrom: stateFile, writeTo: stateFile,
                     firstTurnTokenCount: firstTurnTokens,
-                    checkpoint: cadenceOverride ?? .atRelease)
+                    checkpoint: cadenceOverride ?? .atRelease, laterTurns: laterTurns)
             } else if arm == "forced" {
                 guard let rawForced = environment["MINIRUN_V41_SESSION_FORCED_IDS"],
                     !rawForced.isEmpty
@@ -157,11 +185,29 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                 options = DeepSeekV41SessionOptions(
                     restoreFrom: ownStateFile, writeTo: ownStateFile,
                     firstTurnTokenCount: forced.promptTokenIDs.count,
-                    checkpoint: cadenceOverride ?? .atRelease)
+                    checkpoint: cadenceOverride ?? .atRelease, laterTurns: .oneIDPerPass)
                 print(
                     "[v41-session-gate] forced: \(forced.promptTokenIDs.count)-id block, "
                         + "then \(forcedCount - 1) of the reference's "
                         + "\(forced.generatedTokenIDs.count) ids, one pass each")
+                if let rawReference = environment["MINIRUN_V41_SESSION_FORCED_REFERENCE"],
+                    !rawReference.isEmpty
+                {
+                    forcedCheck = try ForcedReferenceCheck(
+                        reference: URL(fileURLWithPath: rawReference),
+                        block: forced.promptTokenIDs.count,
+                        count: forcedCount,
+                        logits: environment["MINIRUN_V41_DUMP_LOGITS"].flatMap {
+                            $0.isEmpty ? nil : URL(fileURLWithPath: $0)
+                        },
+                        trace: environment["MINIRUN_V41_DUMP_TRACE"].flatMap {
+                            $0.isEmpty ? nil : URL(fileURLWithPath: $0)
+                        },
+                        margin: environment["MINIRUN_V41_SESSION_FORCED_MARGIN"]
+                            .flatMap(Float.init) ?? 3.0,
+                        slack: environment["MINIRUN_V41_SESSION_FORCED_SLACK"]
+                            .flatMap(Int.init) ?? 4)
+                }
             } else {
                 guard let second = environment["MINIRUN_V41_SESSION_SECOND_TURN"],
                     !second.isEmpty
@@ -173,11 +219,14 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                     TurnOne.self, from: Data(contentsOf: turnOneFile))
                 // The product's own encoding of the whole conversation, with
                 // the first answer as text, exactly as a chat would hold it.
-                promptIDs = try DeepSeekV41NoThinkingChatPrompt(messages: [
+                let messages: [DeepSeekV41NoThinkingChatPrompt.Message] = [
                     firstTurn,
                     .init(role: .assistant, content: turnOne.text),
                     .init(role: .user, content: second),
-                ]).encode(using: vocabulary)
+                ]
+                promptIDs = try DeepSeekV41NoThinkingChatPrompt(messages: messages)
+                    .encode(using: vocabulary)
+                let blocks = try Self.laterTurnBlocks(messages, vocabulary: vocabulary)
                 let carried = turnOne.promptTokenIDs + turnOne.generatedTokenIDs
                 let agreeing = zip(carried, promptIDs).prefix { $0 == $1 }.count
                 print(
@@ -191,13 +240,15 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                     let own = try ownCopy(of: stateFile)
                     options = DeepSeekV41SessionOptions(
                         restoreFrom: own, writeTo: own, firstTurnTokenCount: firstTurnTokens,
-                        checkpoint: cadenceOverride ?? .atRelease)
+                        checkpoint: cadenceOverride ?? .atRelease, laterTurns: laterTurns,
+                        laterTurnBlocks: blocks)
                 case "replayed":
                     try? fileManager.removeItem(at: ownStateFile)
                     options = DeepSeekV41SessionOptions(
                         restoreFrom: ownStateFile, writeTo: ownStateFile,
                         firstTurnTokenCount: firstTurnTokens,
-                        checkpoint: cadenceOverride ?? .atRelease)
+                        checkpoint: cadenceOverride ?? .atRelease, laterTurns: laterTurns,
+                        laterTurnBlocks: blocks)
                 case "interrupt":
                     try? fileManager.removeItem(at: interruptedStateFile)
                     try? fileManager.removeItem(at: interruptedIDsFile)
@@ -205,7 +256,8 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                     options = DeepSeekV41SessionOptions(
                         restoreFrom: interruptedStateFile, writeTo: interruptedStateFile,
                         firstTurnTokenCount: firstTurnTokens,
-                        checkpoint: cadenceOverride ?? .everyPass)
+                        checkpoint: cadenceOverride ?? .everyPass, laterTurns: laterTurns,
+                        laterTurnBlocks: blocks)
                 default:  // resume
                     resumedIDs = try JSONDecoder().decode(
                         [Int].self, from: Data(contentsOf: interruptedIDsFile))
@@ -214,7 +266,8 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                     let own = try ownCopy(of: interruptedStateFile)
                     options = DeepSeekV41SessionOptions(
                         restoreFrom: own, writeTo: own, firstTurnTokenCount: firstTurnTokens,
-                        checkpoint: cadenceOverride ?? .everyPass)
+                        checkpoint: cadenceOverride ?? .everyPass, laterTurns: laterTurns,
+                        laterTurnBlocks: blocks)
                     print(
                         "[v41-session-gate] resume after \(resumedIDs) with "
                             + "\(newTokens) tokens to go")
@@ -224,7 +277,8 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
 
             let runner = DeepSeekV41DecodeRunner(
                 scale: configuration.runnerScale, session: options,
-                enforcesProductTokenCeilings: configuration.enforcesTokenCeilings)
+                prefillsFirstBlockInOnePass: configuration.prefillsFirstBlockInOnePass,
+                instruments: .fromEnvironment)
             let session = try runner.start(
                 RunRequest(
                     model: .deepseekV41Flash,
@@ -241,12 +295,22 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
             for try await event in session.events {
                 switch event {
                 case .finished(let summary): finished = summary
-                case .cancelled: XCTFail("the \(arm) arm was cancelled")
+                case .cancelled:
+                    if forcedCheck?.divergence == nil {
+                        XCTFail("the \(arm) arm was cancelled")
+                    }
                 case .log(let line): print("[v41-session-gate] \(line)")
                 case .phase(let phase):
                     if let replay = phase.replay, replay != lastReplay {
                         lastReplay = replay
                         print("[v41-session-gate] replay token \(replay.token) of \(replay.of)")
+                        // Token `t` starts once the pass that consumed prompt
+                        // id `t - 2` has written its logits and its trace.
+                        if let check = forcedCheck, check.divergence == nil,
+                            try check.compare(promptPosition: replay.token - 2) != nil
+                        {
+                            session.cancel()
+                        }
                     }
                 case .token(let token):
                     received.append(token.tokenID)
@@ -268,9 +332,22 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                 default: break
                 }
             }
+            if let check = forcedCheck {
+                if check.divergence == nil, finished != nil {
+                    // The last pass wrote `logits-0.bin`, and no later event
+                    // asked for it.
+                    _ = try check.compare(promptPosition: promptIDs.count - 1)
+                }
+                print(check.report())
+                if let divergence = check.divergence {
+                    XCTFail("forced arm stopped at the first divergence: \(divergence)")
+                    return
+                }
+            }
             let summary = try XCTUnwrap(finished)
             let json = try XCTUnwrap(summary.resultJSON)
             try configuration.write(json, filename: configuration.resultFilename("session-\(arm)"))
+            try verified.assertRecordNamesItsSources(json)
             let record = try JSONDecoder().decode(Record.self, from: json)
             let text = productText(summary.tokenIDs, vocabulary: vocabulary)
             print(
@@ -299,7 +376,7 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
 
             switch arm {
             case "turn1":
-                if let expected = configuration.expectedTokenIDs {
+                if let expected = expectedTurnOne {
                     XCTAssertEqual(Array(summary.tokenIDs.prefix(expected.count)), expected)
                 }
                 let written = try XCTUnwrap(record.session?.snapshotWrittenTo)
@@ -354,6 +431,34 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                         .flatMap(Int.init) ?? 0)
             }
         #endif
+    }
+
+    /// `MINIRUN_V41_SESSION_LATER_TURN`: `one-id` unless it says `block`.
+    static func laterTurnShape(
+        _ environment: [String: String]
+    ) throws -> DeepSeekV41LaterTurnShape {
+        let raw = environment["MINIRUN_V41_SESSION_LATER_TURN"].flatMap {
+            $0.isEmpty ? nil : $0
+        } ?? DeepSeekV41LaterTurnShape.oneIDPerPass.rawValue
+        guard let shape = DeepSeekV41LaterTurnShape(rawValue: raw) else {
+            throw V41ProductGateConfigurationError.invalid("MINIRUN_V41_SESSION_LATER_TURN", raw)
+        }
+        return shape
+    }
+
+    /// The App's later-turn blocks for a conversation
+    /// (``DeepSeekV41SessionOptions/laterTurnBlocks(isUser:encodedLength:)``),
+    /// with the product's own chat encoding.
+    static func laterTurnBlocks(
+        _ messages: [DeepSeekV41NoThinkingChatPrompt.Message],
+        vocabulary: DeepSeekV4Vocabulary
+    ) throws -> [Range<Int>] {
+        try DeepSeekV41SessionOptions.laterTurnBlocks(
+            isUser: messages.map { $0.role == .user }
+        ) { count in
+            try DeepSeekV41NoThinkingChatPrompt(messages: Array(messages.prefix(count)))
+                .encode(using: vocabulary).count
+        }
     }
 
     #if arch(arm64)
@@ -417,60 +522,6 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
             values.indices.max { values[$0] < values[$1] } ?? -1
         }
 
-        /// The product gate's verification, unchanged: the whole container,
-        /// then the rooted authority and the verified tokenizer.
-        private func verifiedAuthority(
-            _ configuration: DeepSeekV41ProductGateConfiguration
-        ) async throws -> (ArtifactRuntimeAuthority, DeepSeekV4Vocabulary) {
-            let tokenProvider = configuration.huggingFaceToken.map { token in
-                { @Sendable in token as String? }
-            }
-            let transport = URLSessionTransport()
-            let catalog =
-                configuration.usesBundledCatalog
-                ? ModelCatalog.bundled
-                : try await HuggingFaceCatalogSource(
-                    transport: transport, token: tokenProvider
-                ).fetch()
-            let descriptor = try XCTUnwrap(catalog.descriptor(.deepseekV41Flash))
-            let publication = try XCTUnwrap(descriptor.source.repo)
-            XCTAssertEqual(publication.revision, configuration.publicationRevision)
-            let ledger = InMemoryVerificationLedger()
-            let location = ArtifactLocator(
-                catalog: catalog, verificationLedger: ledger, maximumDepth: 0
-            ).scan(configuration.artifactRoot)
-            let artifact = try XCTUnwrap(
-                location.artifacts.first(where: { $0.model == .deepseekV41Flash }))
-            XCTAssertEqual(
-                artifact.index.repositories.first?.revision, configuration.sourceRevision)
-            let rooted = try ArtifactVerificationRoot.open(
-                relativeComponents: [], beneath: configuration.artifactRoot)
-            let verifier = ArtifactVerifier(
-                tree: HuggingFaceTreeClient(transport: transport, token: tokenProvider),
-                catalog: catalog, ledger: ledger)
-            let report = try await verifier.verify(
-                artifact, configuration.verificationRequest, rootedAt: rooted,
-                onProgress: { progress in
-                    guard progress.filesChecked == progress.filesToCheck else { return }
-                    print(
-                        "[v41-session-gate] verified \(progress.filesChecked) files, "
-                            + "\(progress.bytesChecked) bytes")
-                })
-            XCTAssertTrue(report.isComplete)
-            let record = try XCTUnwrap(
-                ledger.record(
-                    matching: ArtifactVerificationLookup(
-                        rootPath: artifact.rootPath, model: artifact.model,
-                        repository: publication, index: artifact.index)))
-            let evidence = try XCTUnwrap(record.evidence)
-            let authority = try ArtifactRuntimeAuthority(root: rooted, evidence: evidence)
-            let vocabulary = try DeepSeekV4Vocabulary(
-                data: authority.openFile(
-                    try XCTUnwrap(evidence.index.tokenizer).file
-                ).readAll(maximumBytes: 32 << 20))
-            return (authority, vocabulary)
-        }
-
         private func productText(
             _ tokenIDs: [Int], vocabulary: DeepSeekV4Vocabulary
         ) -> String {
@@ -505,5 +556,155 @@ enum DeepSeekV41SessionStateProbe {
         }
         let header = try JSONSerialization.jsonObject(with: data.subdata(in: 16..<(16 + length)))
         return (header as? [String: Any])?["positions"] as? Int ?? -1
+    }
+}
+
+/// The forced arm's position-by-position comparison with a forced reference
+/// run, as the run goes. See ``DeepSeekV41SessionGateTests``.
+final class ForcedReferenceCheck {
+    struct Position: Decodable {
+        let n: Int
+        let position: Int
+        let argmax: Int
+        let margin: Float
+    }
+    private struct Positions: Decodable { let positions: [Position] }
+
+    let reference: URL
+    let block: Int
+    let logits: URL?
+    let trace: URL?
+    let margin: Float
+    let slack: Int
+    let positions: [Position]
+    private(set) var compared = 0
+    private(set) var selectionRowsCompared = 0
+    private(set) var argmaxDisagreements: [String] = []
+    private(set) var selectionDifferences: [String] = []
+    private(set) var divergence: String?
+    private var next = 0
+
+    /// `count` is how many reference positions the arm reaches
+    /// (`MINIRUN_V41_SESSION_FORCED_COUNT`; nil for all of them): the last of
+    /// those is the arm's final pass, which writes `logits-0.bin` rather than
+    /// a `prompt-<p>.bin`.
+    init(
+        reference: URL, block: Int, count: Int? = nil, logits: URL?, trace: URL?, margin: Float,
+        slack: Int
+    ) throws {
+        self.reference = reference
+        self.block = block
+        self.logits = logits
+        self.trace = trace
+        self.margin = margin
+        self.slack = slack
+        let all = try JSONDecoder().decode(
+            Positions.self,
+            from: Data(contentsOf: reference.appendingPathComponent("positions.json"))
+        ).positions
+        positions = count.map { Array(all.prefix($0)) } ?? all
+    }
+
+    /// Compare every reference position up to the pass that consumed prompt
+    /// id `promptPosition`. Returns the divergence, if this found one.
+    func compare(promptPosition: Int) throws -> String? {
+        let last = promptPosition - (block - 1)
+        while divergence == nil, next <= last, next < positions.count {
+            try compareOne(next, finalPass: next == positions.count - 1)
+            compared += 1
+            next += 1
+        }
+        return divergence
+    }
+
+    private func compareOne(_ n: Int, finalPass: Bool) throws {
+        let want = positions[n]
+        if let logits {
+            let name =
+                finalPass && !FileManager.default.fileExists(
+                    atPath: logits.appendingPathComponent("prompt-\(want.position).bin").path)
+                ? "logits-0.bin" : "prompt-\(want.position).bin"
+            let data = try Data(contentsOf: logits.appendingPathComponent(name))
+            let (argmax, mine) = Self.topTwo(data)
+            if argmax != want.argmax {
+                let line =
+                    "position \(want.position): Mac \(argmax), reference \(want.argmax), "
+                    + "reference margin \(want.margin), Mac margin \(mine)"
+                argmaxDisagreements.append(line)
+                print("[v41-forced-check] argmax differs at \(line)")
+                if want.margin >= margin {
+                    divergence = "argmax at \(line)"
+                    return
+                }
+            }
+        }
+        if let trace {
+            let pass = DeepSeekV41TraceWriter.passName(n)
+            let mine = try Self.selections(trace.appendingPathComponent(pass))
+            let theirs = try Self.selections(
+                reference.appendingPathComponent("trace").appendingPathComponent(pass))
+            for (block, rows) in theirs.sorted(by: { $0.key < $1.key }) {
+                guard let ours = mine[block], ours.count == rows.count else {
+                    divergence = "pass \(n) block \(block): \(mine[block]?.count ?? 0) rows "
+                        + "against the reference's \(rows.count)"
+                    return
+                }
+                for (row, (a, b)) in zip(rows, ours).enumerated() {
+                    selectionRowsCompared += 1
+                    let differing = a.symmetricDifference(b).count
+                    guard differing > 0 else { continue }
+                    let position = n == 0 ? row : want.position
+                    let line =
+                        "position \(position) block \(block): \(differing) of \(a.count) "
+                        + "entries differ"
+                    selectionDifferences.append(line)
+                    if differing > slack {
+                        divergence = "Top-K at \(line)"
+                        print("[v41-forced-check] \(divergence!)")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    func report() -> String {
+        "[v41-forced-check] compared \(compared) of \(positions.count) reference positions "
+            + "(\(selectionRowsCompared) Top-K rows); \(argmaxDisagreements.count) argmax "
+            + "disagreements below a margin of \(margin), \(selectionDifferences.count) Top-K rows "
+            + "within \(slack) entries; first divergence: \(divergence ?? "none")"
+    }
+
+    /// Per selecting block, every row's compressed entries, offset removed.
+    static func selections(_ pass: URL) throws -> [Int: [Set<Int>]] {
+        let data = try Data(contentsOf: pass.appendingPathComponent("index.json"))
+        guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let blocks = object["blocks"] as? [String: Any]
+        else { return [:] }
+        var result: [Int: [Set<Int>]] = [:]
+        for (key, value) in blocks {
+            guard let block = Int(key), let record = value as? [String: Any],
+                let offset = record["offset"] as? Int,
+                let indices = record["indices"] as? [[Int]]
+            else { continue }
+            result[block] = indices.map { Set($0.filter { $0 >= offset }.map { $0 - offset }) }
+        }
+        return result
+    }
+
+    static func topTwo(_ data: Data) -> (argmax: Int, margin: Float) {
+        let values: [Float] = data.withUnsafeBytes { raw in
+            (0..<(data.count / 4)).map {
+                Float(bitPattern: UInt32(littleEndian: raw.loadUnaligned(
+                    fromByteOffset: $0 * 4, as: UInt32.self)))
+            }
+        }
+        var first = 0
+        for index in values.indices where values[index] > values[first] { first = index }
+        var second = first == 0 ? 1 : 0
+        for index in values.indices where index != first && values[index] > values[second] {
+            second = index
+        }
+        return (first, values[first] - values[second])
     }
 }

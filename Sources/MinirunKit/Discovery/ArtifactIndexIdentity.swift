@@ -208,7 +208,7 @@ public struct ArtifactIndexIdentity: Codable, Sendable, Equatable {
         relationship: String?, declaredFileCount: Int?, declaredBytes: UInt64?,
         tokenizer: ArtifactTokenizerIdentity? = nil,
         configuration: ArtifactConfigurationIdentity? = nil,
-        topLevelKeys: [String]
+        topLevelKeys: [String],
     ) {
         self.shape = shape
         self.repositories = repositories
@@ -273,7 +273,8 @@ public struct ArtifactIndexIdentity: Codable, Sendable, Equatable {
             declaredBytes: claim?.declaredBytes,
             tokenizer: ArtifactTokenizerIdentity.parse(root["tokenizer"]),
             configuration: ArtifactConfigurationIdentity.parse(root["configuration"]),
-            topLevelKeys: keys)
+            topLevelKeys: keys,
+        )
     }
 }
 
@@ -298,6 +299,11 @@ public struct ArtifactIdentityMatcher: Sendable {
         "moonshotai/kimi-k3": .kimiK3,
         "deepseek-ai/deepseek-v4-flash-0731": .deepseekV4Flash,
         "deepseek-ai/deepseek-v4.1-flash": .deepseekV41Flash,
+        // DeepSeek's 1017 release of the same model (ADR 0024): the listed
+        // container since it replaced the original. Which publication a
+        // container answers to is the catalogue's question, asked by its
+        // release (`ModelCatalogSnapshot.publication(for:index:recorded:)`).
+        "deepseek-ai/deepseek-v4.1-flash-1017": .deepseekV41Flash,
         // H3 is assembled from five upstreams. Any one of them identifies it;
         // the DiT repo is the one that carries the weights a run reads.
         "pipenetwork/minimax-h3-mlx-8bit": .minimaxH3,
@@ -307,7 +313,17 @@ public struct ArtifactIdentityMatcher: Sendable {
         "kijai/minimax-h3-tae": .minimaxH3,
     ]
 
+    /// Upstream repository id (lowercased) → a model this build identifies
+    /// only while the catalogue carries it. Qwen4 is behind a development
+    /// setting: with the setting off its container stays unidentified, as it
+    /// was before this build, rather than naming a model no row offers.
+    public static let catalogGatedUpstreamRepositories: [String: ModelID] = [
+        "mlx-community/qwen4-35b-a3b-oq4e-mtp": .qwen4_35BA3B
+    ]
+
     private let publishedRepositories: [String: ModelID]
+    /// The catalogue's models, for ``catalogGatedUpstreamRepositories``.
+    private let catalogModels: Set<ModelID>
 
     public init(catalog: ModelCatalogSnapshot) {
         var published: [String: ModelID] = [:]
@@ -317,6 +333,7 @@ public struct ArtifactIdentityMatcher: Sendable {
             }
         }
         self.publishedRepositories = published
+        self.catalogModels = Set(catalog.models.map(\.id))
     }
 
     /// The model this index belongs to, or nil when nothing in it is recognised.
@@ -325,12 +342,86 @@ public struct ArtifactIdentityMatcher: Sendable {
     /// repack repo directly, that is a stronger statement than an upstream a
     /// second model might one day share.
     public func match(_ identity: ArtifactIndexIdentity) -> ModelID? {
+        uncodedMatch(identity)
+    }
+
+    private func uncodedMatch(_ identity: ArtifactIndexIdentity) -> ModelID? {
         for repo in identity.repositories {
             if let model = publishedRepositories[repo.repoID.lowercased()] { return model }
         }
         for repo in identity.repositories {
             if let model = Self.upstreamRepositories[repo.repoID.lowercased()] { return model }
         }
+        for repo in identity.repositories {
+            if let model = Self.catalogGatedUpstreamRepositories[repo.repoID.lowercased()],
+                catalogModels.contains(model)
+            {
+                return model
+            }
+        }
         return nil
+    }
+}
+
+extension ArtifactIndexIdentity {
+    /// A Qwen4 container's `manifest.json` (`docs/design/qwen4-35b-a3b.md`
+    /// section 5.5): the document the container is identified by, for it
+    /// carries no `index.json`.
+    public static let containerManifestFilename = "manifest.json"
+    static let qwen4ContainerFormat = "qwen4_moe_container"
+
+    /// What a Qwen4 container's `manifest.json` says about itself, in the
+    /// terms an `index.json` states them: the one source repository at its
+    /// revision, a byte-preserving repack, the data files it seals and their
+    /// bytes, and the configuration (`config.json`) and tokenizer
+    /// (`tiktoken.model`, with the `LICENSE` its publication carries beside
+    /// it) the builder copied from that source, by size and SHA-256. Nil for
+    /// any other document, and for a manifest that does not state every one
+    /// of those, so a container the builder did not seal is unidentified
+    /// rather than guessed at.
+    public static func containerManifest(_ data: Data) -> ArtifactIndexIdentity? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            root["format"] as? String == qwen4ContainerFormat,
+            let source = root["source"] as? [String: Any],
+            let repo = source["repo"] as? String,
+            HuggingFaceRepoRef.isCanonicalRepositoryID(repo),
+            let revision = source["revision"] as? String,
+            HuggingFaceRepoRef(repoID: repo, revision: revision).isPinnedCommit,
+            let files = root["files"] as? [String: Any], !files.isEmpty,
+            let small = root["metadata_files"] as? [String: Any]
+        else { return nil }
+        var bytes: UInt64 = 0
+        for value in files.values {
+            guard let entry = value as? [String: Any],
+                let size = (entry["bytes"] as? NSNumber)?.uint64Value
+            else { return nil }
+            let (sum, overflow) = bytes.addingReportingOverflow(size)
+            guard !overflow else { return nil }
+            bytes = sum
+        }
+        func sealed(_ name: String) -> (bytes: UInt64, sha256: String)? {
+            guard let entry = small[name] as? [String: Any],
+                let size = (entry["bytes"] as? NSNumber)?.uint64Value, size > 0,
+                let digest = entry["sha256"] as? String, digest.count == 64,
+                digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+            else { return nil }
+            return (size, digest)
+        }
+        guard let configuration = sealed("config.json"), let tokenizer = sealed("tiktoken.model")
+        else { return nil }
+        return ArtifactIndexIdentity(
+            shape: .singleSourceUnits,
+            repositories: [ArtifactSourceRepo(repoID: repo, revision: revision)],
+            format: qwen4ContainerFormat,
+            relationship: "byte-preserving repack",
+            declaredFileCount: files.count,
+            declaredBytes: bytes,
+            tokenizer: ArtifactTokenizerIdentity(
+                file: "tiktoken.model", bytes: tokenizer.bytes, sha256: tokenizer.sha256,
+                sourceRepo: repo, sourceRevision: revision, license: "LICENSE"),
+            configuration: ArtifactConfigurationIdentity(
+                file: "config.json", bytes: configuration.bytes, sha256: configuration.sha256,
+                sourceRepo: repo, sourceRevision: revision),
+            topLevelKeys: root.keys.sorted())
     }
 }

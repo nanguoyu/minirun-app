@@ -182,6 +182,13 @@ enum PlanBuilder {
             return index % 5 == 0
                 ? "\(unit)/\(unit)-\(index).qstream"
                 : "\(unit)/\(unit)-\(index).h3tile"
+        case .qwen4Container:
+            switch index % 4 {
+            case 0: return "\(unit)/\(unit)-deterministic.bin"
+            case 1: return "\(unit)/\(unit)-gate.tile"
+            case 2: return "\(unit)/\(unit)-up.tile"
+            default: return "\(unit)/\(unit)-down.tile"
+            }
         case .qwenContainerSet, .unrecognized:
             return nil
         }
@@ -195,6 +202,8 @@ enum PlanBuilder {
             return String(format: "layers%02d", index / 12)
         case .h3UnitBundle:
             return String(format: "dit-block-%02d", index / 16)
+        case .qwen4Container:
+            return String(format: "layer%02d", index / 4)
         case .qwenContainerSet, .unrecognized:
             return nil
         }
@@ -212,6 +221,8 @@ enum PlanBuilder {
             return String(format: "layers%02d", index)
         case .h3UnitBundle:
             return String(format: "dit-block-%02d", index)
+        case .qwen4Container:
+            return String(format: "layer%02d", index)
         case .qwenContainerSet, .unrecognized:
             return nil
         }

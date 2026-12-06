@@ -333,8 +333,15 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
     /// Exactly `author/name-minirun`, with no path component that a URL or
     /// filesystem could normalise away. The API query is not treated as proof
     /// that every returned object really belongs to the requested author.
+    ///
+    /// A retained publication (``RetainedPublications``) is not a candidate:
+    /// the listing replaced it, so it is neither listed nor offered, and a copy
+    /// already on a drive answers to it through its pinned commit without the
+    /// listing.
     private func isCandidateRepositoryID(_ repoID: String) -> Bool {
-        guard HuggingFaceRepoRef.isCanonicalRepositoryID(repoID) else { return false }
+        guard HuggingFaceRepoRef.isCanonicalRepositoryID(repoID),
+            !RetainedPublications.isRetained(repositoryID: repoID)
+        else { return false }
         let components = repoID.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count == 2, components[0] == Substring(author) else { return false }
         let name = components[1]

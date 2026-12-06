@@ -251,6 +251,103 @@ final class StorageManagerTests: XCTestCase {
         XCTAssertEqual(coding.stopCount, 0)
     }
 
+    /// "On My iPhone, Minirun" is the App's own `Documents` folder. A bookmark
+    /// of a folder there resolves to a URL with no security scope, and
+    /// `startAccessingSecurityScopedResource()` answers false: no grant is
+    /// needed, so neither the registered location nor a download job's saved
+    /// destination may be refused for it. A folder outside the container (one
+    /// whose name only starts like it) still is.
+    func testABookmarkInsideTheAppsOwnContainerNeedsNoGrant() throws {
+        let coding = ScriptedURLCoding()
+        let container = URL(
+            fileURLWithPath: "/private/var/mobile/Containers/Data/Application/0A1B", isDirectory: true)
+        let folder = container.appendingPathComponent(
+            "Documents/Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        let neighbour = URL(
+            fileURLWithPath: "/private/var/mobile/Containers/Data/Application/0A1B2/Documents",
+            isDirectory: true)
+        coding.refusedURLs = [
+            URL(fileURLWithPath: folder.path), URL(fileURLWithPath: neighbour.path),
+        ]
+        let manager = StorageManager(
+            store: SecurityScopedLocationStore(
+                coding: coding, persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger(), coding: coding, ownContainer: container)
+
+        try manager.remember(folder, as: .artifactRoot)
+        let location = try manager.resolve(.artifactRoot)
+        XCTAssertFalse(location.isScoped)
+        XCTAssertEqual(location.url.path, folder.path)
+        location.release()
+
+        let job = try manager.resolveBookmarkData(try manager.bookmarkData(for: folder))
+        XCTAssertFalse(job.scope.isScoped)
+        job.scope.release()
+        // No grant was issued, so none is stopped.
+        XCTAssertEqual(coding.stopCount, 0)
+
+        XCTAssertThrowsError(
+            try manager.resolveBookmarkData(try manager.bookmarkData(for: neighbour))
+        ) { error in
+            XCTAssertEqual(error as? StorageError, .accessRefused(path: neighbour.path))
+        }
+        // A Mac app outside the sandbox names no container: nothing changes.
+        let unsandboxed = StorageManager(
+            store: SecurityScopedLocationStore(
+                coding: coding, persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger(), coding: coding, ownContainer: nil)
+        XCTAssertThrowsError(
+            try unsandboxed.resolveBookmarkData(try unsandboxed.bookmarkData(for: folder)))
+    }
+
+    /// A folder picked in Files under "On My iPhone" lives in the Files app's
+    /// own group container, beside the App's container rather than inside it.
+    /// It is an ordinary security-scoped grant: a job's bookmark of it holds
+    /// one balanced grant on resume, a stale one is refreshed inside that
+    /// grant, and a refused grant is refused, never waved through as if it
+    /// were the App's own folder.
+    func testAFolderInTheFilesAppsLocalStorageIsAScopedGrant() throws {
+        let coding = ScriptedURLCoding()
+        let container = URL(
+            fileURLWithPath: "/private/var/mobile/Containers/Data/Application/0A1B",
+            isDirectory: true)
+        let folder = URL(
+            fileURLWithPath: "/private/var/mobile/Containers/Shared/AppGroup/"
+                + "2B1C4D7E-0000-4000-8000-000000000000/File Provider Storage/Models/"
+                + "Qwen4-35B-A3B-oQ4e-mtp-minirun",
+            isDirectory: true)
+        let manager = StorageManager(
+            store: SecurityScopedLocationStore(
+                coding: coding, persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger(), coding: coding, ownContainer: container)
+        XCTAssertFalse(manager.needsNoGrant(folder))
+
+        // The first start and a resume after a pause both resolve the job's
+        // own bookmark.
+        let bookmark = try manager.bookmarkData(for: folder)
+        for _ in 0..<2 {
+            let job = try manager.resolveBookmarkData(bookmark)
+            XCTAssertTrue(job.scope.isScoped)
+            XCTAssertEqual(job.scope.url.path, folder.path)
+            XCTAssertEqual(coding.balance, 1)
+            job.scope.release()
+            XCTAssertEqual(coding.balance, 0)
+        }
+
+        coding.staleURLs = [URL(fileURLWithPath: folder.path)]
+        let refreshed = try manager.resolveBookmarkData(bookmark)
+        XCTAssertTrue(refreshed.wasStale)
+        XCTAssertTrue(refreshed.scope.isScoped)
+        refreshed.scope.release()
+        XCTAssertEqual(coding.balance, 0)
+
+        coding.staleURLs = []
+        coding.refusedURLs = [URL(fileURLWithPath: folder.path)]
+        XCTAssertThrowsError(try manager.resolveBookmarkData(bookmark)) { error in
+            XCTAssertEqual(error as? StorageError, .accessRefused(path: folder.path))
+        }
+    }
+
     func testForgetClearsBothTheBookmarkAndTheLedger() throws {
         let (manager, _, ledger) = makeManager()
         try manager.remember(URL(fileURLWithPath: "/tmp/x"), as: .artifactRoot)
@@ -277,7 +374,7 @@ final class StorageManagerTests: XCTestCase {
 
     // MARK: - Space
 
-    func testCanHoldUsesTheDependableNumberAndRefusesRatherThanRounding() {
+    func testCanHoldRefusesRatherThanRounding() {
         let (manager, _, _) = makeManager()
         let temporary = URL(fileURLWithPath: NSTemporaryDirectory())
 
@@ -309,6 +406,239 @@ final class StorageManagerTests: XCTestCase {
         default:
             XCTFail("half of Int64.max cannot fit anywhere")
         }
+    }
+
+    // MARK: - The download capacity rule
+
+    private func space(
+        importantUsage: Int64?, available: Int64?, volume: String = "User",
+        removable: Bool = false
+    ) -> FreeSpace {
+        FreeSpace(
+            optimisticBytes: importantUsage, dependableBytes: available, totalBytes: nil,
+            volumeName: volume, isReadOnly: false, isRemovable: removable)
+    }
+
+    /// The owner's iPhone: Settings showed about 50 GB free, plain available
+    /// capacity said 32,727,040,000 B, and Qwen4 35B-A3B needs 34,390,043,665 B
+    /// plus 8 GiB. Planned against the important-usage figure it fits.
+    func testImportantUsageIsUsedWhenPresentAndLarger() {
+        let phone = space(importantUsage: 50_100_000_000, available: 32_727_040_000)
+        XCTAssertEqual(phone.downloadBytes, 50_100_000_000)
+        let verdict = StorageManager.verdict(
+            bytes: 34_390_043_665, headroomBytes: 8 << 30, space: phone, path: "/p")
+        XCTAssertEqual(verdict, .fits(spareBytes: 50_100_000_000 - 34_390_043_665 - (8 << 30)))
+    }
+
+    /// The system's answer for this use is taken as given, even when it is
+    /// below the plain figure: no `max` of the two.
+    func testImportantUsageIsUsedWhenPresentAndSmaller() {
+        let reserved = space(importantUsage: 20_000_000_000, available: 25_000_000_000)
+        XCTAssertEqual(reserved.downloadBytes, 20_000_000_000)
+        guard
+            case .refused(.insufficientFreeSpace(_, _, let available, let volume)) =
+                StorageManager.verdict(
+                    bytes: 15_000_000_000, headroomBytes: 8 << 30, space: reserved,
+                    path: "/p")
+        else { return XCTFail("20 GB cannot hold 15 GB plus 8 GiB") }
+        XCTAssertEqual(available, 20_000_000_000)
+        XCTAssertEqual(volume, "User")
+    }
+
+    func testAbsentImportantUsageFallsBackToAvailableCapacity() {
+        let provider = space(importantUsage: nil, available: 60_000_000_000)
+        XCTAssertEqual(provider.downloadBytes, 60_000_000_000)
+        XCTAssertEqual(
+            StorageManager.verdict(
+                bytes: 40_000_000_000, headroomBytes: 8 << 30, space: provider, path: "/p"),
+            .fits(spareBytes: 60_000_000_000 - 40_000_000_000 - (8 << 30)))
+    }
+
+    func testZeroImportantUsageFallsBackToAvailableCapacity() {
+        let provider = space(importantUsage: 0, available: 60_000_000_000)
+        XCTAssertEqual(provider.downloadBytes, 60_000_000_000)
+        XCTAssertTrue(
+            StorageManager.verdict(
+                bytes: 40_000_000_000, headroomBytes: 8 << 30, space: provider, path: "/p"
+            ).isFit)
+    }
+
+    /// An exFAT drive on a dock reports no important-usage figure; its plain
+    /// free space decides, and a shortfall is still refused with its numbers.
+    func testExternalVolumeWithoutImportantUsageUsesAvailableCapacity() {
+        let drive = space(
+            importantUsage: nil, available: 30_000_000_000, volume: "K3NVME", removable: true)
+        XCTAssertEqual(drive.downloadBytes, 30_000_000_000)
+        XCTAssertEqual(
+            StorageManager.verdict(
+                bytes: 34_390_043_665, headroomBytes: 8 << 30, space: drive, path: "/p"),
+            .refused(
+                .insufficientFreeSpace(
+                    needBytes: 34_390_043_665, headroomBytes: 8 << 30,
+                    availableBytes: 30_000_000_000, volume: "K3NVME")))
+    }
+
+    func testNeitherFigureIsUnknownNotEmpty() {
+        let silent = space(importantUsage: nil, available: nil)
+        XCTAssertNil(silent.downloadBytes)
+        guard
+            case .unknown = StorageManager.verdict(
+                bytes: 1, headroomBytes: 0, space: silent, path: "/p")
+        else { return XCTFail("a volume that reports nothing is not known to fit") }
+        // Zero for the key and nothing else: still unknown, never zero.
+        XCTAssertNil(space(importantUsage: 0, available: nil).downloadBytes)
+    }
+
+    // MARK: - The headroom rule
+
+    /// The volume flags the devices actually reported: an iPhone's data volume
+    /// (`User`), a USB drive reached through Files on the iPhone, and an
+    /// external drive on a Mac.
+    private func phoneStorage(free: Int64) -> FreeSpace {
+        FreeSpace(
+            optimisticBytes: free, dependableBytes: free, totalBytes: nil, volumeName: "User",
+            isReadOnly: false, isRemovable: false, isInternal: true)
+    }
+
+    private func driveOnPhone(free: Int64) -> FreeSpace {
+        FreeSpace(
+            optimisticBytes: nil, dependableBytes: free, totalBytes: nil, volumeName: "K3NVME",
+            isReadOnly: false, isRemovable: true, isInternal: nil)
+    }
+
+    private func driveOnMac(free: Int64) -> FreeSpace {
+        FreeSpace(
+            optimisticBytes: nil, dependableBytes: free, totalBytes: nil, volumeName: "K3NVME",
+            isReadOnly: false, isRemovable: false, isInternal: false)
+    }
+
+    func testTheDevicesOwnStorageIsToldApartFromADrive() {
+        XCTAssertTrue(phoneStorage(free: 1).isOnDeviceStorage)
+        XCTAssertFalse(driveOnPhone(free: 1).isOnDeviceStorage)
+        XCTAssertFalse(driveOnMac(free: 1).isOnDeviceStorage)
+        // A volume that reports neither flag is taken as the device's own.
+        XCTAssertTrue(space(importantUsage: nil, available: 1).isOnDeviceStorage)
+    }
+
+    func testTheHeadroomIsTwoGBOnAnIPhonesOwnStorageAndEightGiBElsewhere() {
+        XCTAssertEqual(FreeSpaceHeadroom.deviceStorageBytes, 2_000_000_000)
+        XCTAssertEqual(FreeSpaceHeadroom.standardBytes, 8_589_934_592)
+        XCTAssertEqual(
+            FreeSpaceHeadroom.bytes(for: phoneStorage(free: 1), platform: .iOS), 2_000_000_000)
+        XCTAssertEqual(
+            FreeSpaceHeadroom.bytes(for: driveOnPhone(free: 1), platform: .iOS), 8_589_934_592)
+        XCTAssertEqual(
+            FreeSpaceHeadroom.bytes(for: driveOnMac(free: 1), platform: .iOS), 8_589_934_592)
+        XCTAssertEqual(
+            FreeSpaceHeadroom.bytes(for: phoneStorage(free: 1), platform: .macOS), 8_589_934_592)
+        XCTAssertEqual(
+            FreeSpaceHeadroom.bytes(for: driveOnMac(free: 1), platform: .macOS), 8_589_934_592)
+    }
+
+    /// The owner's iPhone 16 Pro and Qwen4 35B-A3B: 34,390,043,665 B plus 2 GB
+    /// is 36,390,043,665 B. It fits at 50 GB and at 37 GB and is refused at
+    /// 36 GB, with the figures the refusal shows.
+    func testTheOwnersPhoneCaseUnderTheTwoGBHeadroom() {
+        let need: UInt64 = 34_390_043_665
+        func verdict(_ free: Int64) -> SpaceVerdict {
+            let space = phoneStorage(free: free)
+            return StorageManager.verdict(
+                bytes: need,
+                headroomBytes: DownloadOptions().freeSpaceHeadroomBytes(for: space, platform: .iOS),
+                space: space, path: "/p")
+        }
+        XCTAssertEqual(verdict(50_000_000_000), .fits(spareBytes: 13_609_956_335))
+        XCTAssertEqual(verdict(37_000_000_000), .fits(spareBytes: 609_956_335))
+        XCTAssertEqual(verdict(36_390_043_665), .fits(spareBytes: 0))
+        XCTAssertEqual(
+            verdict(36_000_000_000),
+            .refused(
+                .insufficientFreeSpace(
+                    needBytes: need, headroomBytes: 2_000_000_000,
+                    availableBytes: 36_000_000_000, volume: "User")))
+    }
+
+    /// A Mac keeps 8 GiB, as before: the same download needs 42,979,978,257 B.
+    func testAMacKeepsEightGiB() {
+        let need: UInt64 = 34_390_043_665
+        let options = DownloadOptions()
+        for space in [phoneStorage(free: 50_000_000_000), driveOnMac(free: 50_000_000_000)] {
+            XCTAssertEqual(
+                StorageManager.verdict(
+                    bytes: need,
+                    headroomBytes: options.freeSpaceHeadroomBytes(for: space, platform: .macOS),
+                    space: space, path: "/p"),
+                .fits(spareBytes: 7_020_021_743))
+        }
+        let tight = phoneStorage(free: 37_000_000_000)
+        XCTAssertEqual(
+            StorageManager.verdict(
+                bytes: need,
+                headroomBytes: options.freeSpaceHeadroomBytes(for: tight, platform: .macOS),
+                space: tight, path: "/p"),
+            .refused(
+                .insufficientFreeSpace(
+                    needBytes: need, headroomBytes: 8_589_934_592,
+                    availableBytes: 37_000_000_000, volume: "User")))
+    }
+
+    /// A drive on an iPhone keeps what it keeps on a Mac: 37 GB free there is
+    /// not enough for the download a phone's own 37 GB takes.
+    func testADriveOnAnIPhoneKeepsEightGiB() {
+        let drive = driveOnPhone(free: 37_000_000_000)
+        XCTAssertEqual(
+            StorageManager.verdict(
+                bytes: 34_390_043_665,
+                headroomBytes: DownloadOptions().freeSpaceHeadroomBytes(for: drive, platform: .iOS),
+                space: drive, path: "/p"),
+            .refused(
+                .insufficientFreeSpace(
+                    needBytes: 34_390_043_665, headroomBytes: 8_589_934_592,
+                    availableBytes: 37_000_000_000, volume: "K3NVME")))
+        XCTAssertTrue(
+            StorageManager.verdict(
+                bytes: 34_390_043_665,
+                headroomBytes: DownloadOptions().freeSpaceHeadroomBytes(for: drive, platform: .iOS),
+                space: driveOnPhone(free: 43_000_000_000), path: "/p"
+            ).isFit)
+    }
+
+    func testAStatedHeadroomIsUsedAsGiven() {
+        var options = DownloadOptions()
+        XCTAssertNil(options.freeSpaceHeadroomOverrideBytes)
+        options.freeSpaceHeadroomOverrideBytes = 1 << 20
+        XCTAssertEqual(
+            options.freeSpaceHeadroomBytes(for: phoneStorage(free: 1), platform: .iOS), 1 << 20)
+        XCTAssertEqual(
+            options.freeSpaceHeadroomBytes(for: driveOnMac(free: 1), platform: .macOS), 1 << 20)
+    }
+
+    /// Free-space records written before `isInternal` existed still decode.
+    func testAFreeSpaceRecordWithoutTheInternalFlagDecodes() throws {
+        let json = """
+            {"dependableBytes":32727040000,"isReadOnly":false,"isRemovable":false,
+             "optimisticBytes":50100000000,"volumeName":"User"}
+            """
+        let decoded = try MinirunKitJSON.decoder().decode(FreeSpace.self, from: Data(json.utf8))
+        XCTAssertNil(decoded.isInternal)
+        XCTAssertTrue(decoded.isOnDeviceStorage)
+        XCTAssertEqual(decoded.downloadBytes, 50_100_000_000)
+    }
+
+    /// `canHold` over a real directory decides on the same figure the rule
+    /// names for that directory.
+    func testCanHoldDecidesOnTheRuleForARealDirectory() {
+        let (manager, _, _) = makeManager()
+        let temporary = URL(fileURLWithPath: NSTemporaryDirectory())
+        let space = manager.freeSpace(at: temporary)
+        guard let usable = space.downloadBytes else {
+            return XCTFail("the temporary directory should report its free space")
+        }
+        // The disk is live, so the two reads may differ by what landed between
+        // them; a gigabyte is far below the gap the rule exists for.
+        guard case .fits(let spare) = manager.canHold(bytes: 0, at: temporary, headroomBytes: 0)
+        else { return XCTFail("nothing fits on a probeable volume") }
+        XCTAssertLessThan(abs(spare - usable), 1_000_000_000)
     }
 
     func testCanHoldRefusesUnsignedValuesThatCannotBeRepresentedAsCapacity() {

@@ -96,6 +96,14 @@ public struct RunKnobs: Sendable, Equatable, Codable {
     /// cover the gather width on top of the read-ahead windows. Refused, not
     /// clamped, when it cannot.
     public var expertTileAdoption: Bool?
+    /// Hold the routed experts in one MLX array per projection and gather from
+    /// it in place, instead of copying a stack out of the pool for every
+    /// gather. DeepSeek V4.1 honours it; the copying pool stays the default
+    /// until an arm shows the slab wins.
+    public var expertSlabPool: Bool?
+    /// Slots per projection of that slab. Only meaningful with
+    /// ``expertSlabPool``, and refused without it.
+    public var expertSlabSlots: Int?
 
     public init() {}
 
@@ -116,6 +124,8 @@ public struct RunKnobs: Sendable, Equatable, Codable {
         if expertRunScopedBackends != nil { names.append("expertRunScopedBackends") }
         if expertCrossLayerPrefetch != nil { names.append("expertCrossLayerPrefetch") }
         if expertTileAdoption != nil { names.append("expertTileAdoption") }
+        if expertSlabPool != nil { names.append("expertSlabPool") }
+        if expertSlabSlots != nil { names.append("expertSlabSlots") }
         return names
     }
 
@@ -137,6 +147,10 @@ public struct RunKnobs: Sendable, Equatable, Codable {
         if let value = expertPoolSlots, value < 1 {
             throw RunError.knobOutOfRange(
                 name: "expertPoolSlots", value: "\(value)", allowed: ">= 1")
+        }
+        if let value = expertSlabSlots, value < 1 {
+            throw RunError.knobOutOfRange(
+                name: "expertSlabSlots", value: "\(value)", allowed: ">= 1")
         }
         if let value = deterministicReadAheadLayers, value < 0 {
             throw RunError.knobOutOfRange(
@@ -201,6 +215,12 @@ public struct RunnerCapabilities: Sendable, Equatable {
     public let supportedKnobs: Set<String>
     public let minimumBudgetBytes: UInt64
     public let maximumNewTokens: Int
+    /// What a new conversation asks for until the operator changes it. Equal
+    /// to ``maximumNewTokens`` unless the runner states a smaller default,
+    /// which a runner whose real ceiling comes from the declared budget does:
+    /// its ``maximumNewTokens`` is then the model's own limit, and a reply
+    /// above what the budget holds is refused with the shortfall.
+    public let defaultNewTokens: Int
     public let acceptsTextPrompts: Bool
     public let requiresMLX: Bool
     /// Whether this runner can honour the K3-shaped residency plan carried by
@@ -214,7 +234,8 @@ public struct RunnerCapabilities: Sendable, Equatable {
 
     public init(
         model: ModelID, layout: ArtifactLayout, supportedKnobs: Set<String>,
-        minimumBudgetBytes: UInt64, maximumNewTokens: Int, acceptsTextPrompts: Bool,
+        minimumBudgetBytes: UInt64, maximumNewTokens: Int, defaultNewTokens: Int? = nil,
+        acceptsTextPrompts: Bool,
         requiresMLX: Bool, supportsPinPlan: Bool = false,
         tokenEventGranularity: TokenEventGranularity
     ) {
@@ -223,6 +244,8 @@ public struct RunnerCapabilities: Sendable, Equatable {
         self.supportedKnobs = supportedKnobs
         self.minimumBudgetBytes = minimumBudgetBytes
         self.maximumNewTokens = maximumNewTokens
+        self.defaultNewTokens = min(
+            max(1, defaultNewTokens ?? maximumNewTokens), max(1, maximumNewTokens))
         self.acceptsTextPrompts = acceptsTextPrompts
         self.requiresMLX = requiresMLX
         self.supportsPinPlan = supportsPinPlan
@@ -671,20 +694,39 @@ public struct RunPhase: Sendable, Equatable {
     public let fraction: Double?
     public let detail: String
     /// Set while a prompt is being replayed: a conversation whose saved state
-    /// was missing, refused or stale is rebuilt one id a pass, and this says
-    /// which id of how many. Nil for every other pass, and for every runner
-    /// that never replays.
+    /// was missing, refused or stale is rebuilt before the reply, and this
+    /// says which id of how many the rebuild has reached. Nil for every other
+    /// pass, and for every runner that never replays.
     public let replay: RunReplayProgress?
+    /// Set while a prompt is being read in: which of its passes is running,
+    /// of how many it takes before the first generated token. Nil once the
+    /// reply has begun, and for every runner that does not count its prompt
+    /// passes.
+    public let promptPass: RunPromptPassProgress?
 
     public init(
         name: String, generationStage: RunGenerationStage? = nil,
-        fraction: Double? = nil, detail: String = "", replay: RunReplayProgress? = nil
+        fraction: Double? = nil, detail: String = "", replay: RunReplayProgress? = nil,
+        promptPass: RunPromptPassProgress? = nil
     ) {
         self.name = name
         self.generationStage = generationStage
         self.fraction = fraction
         self.detail = detail
         self.replay = replay
+        self.promptPass = promptPass
+    }
+}
+
+/// Which pass of a prompt is running: `pass` of `of`, both one-based,
+/// `pass <= of`.
+public struct RunPromptPassProgress: Sendable, Codable, Equatable {
+    public let pass: Int
+    public let of: Int
+
+    public init(pass: Int, of: Int) {
+        self.pass = pass
+        self.of = of
     }
 }
 

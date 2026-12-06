@@ -19,13 +19,16 @@ import StorageCore
 public struct VolumeAssessor: Sendable {
 
     public let spotTest: ReadSpotTest
-    public let marginBytes: UInt64
+    /// A margin stated for every location, used as given. Nil, the default:
+    /// each location keeps what a download there keeps,
+    /// ``FreeSpaceHeadroom/bytes(for:platform:)`` for its volume.
+    public let marginBytes: UInt64?
     private let hardwareProbe: any HardwareLinkProbing
     private let fileManager: FileManager
 
     public init(
         spotTest: ReadSpotTest = ReadSpotTest(),
-        marginBytes: UInt64 = FitCheck.defaultMarginBytes,
+        marginBytes: UInt64? = nil,
         hardwareProbe: any HardwareLinkProbing = IORegistryHardwareProbe(),
         fileManager: FileManager = .default
     ) {
@@ -65,6 +68,7 @@ public struct VolumeAssessor: Sendable {
     ) -> VolumeAssessmentReport {
         let info = StorageInfo.describing(path: location.path)
         let space = FreeSpace(info)
+        let margin = marginBytes ?? FreeSpaceHeadroom.bytes(for: space)
 
         var spot: ReadSpotResult?
         var caution: String?
@@ -96,7 +100,7 @@ public struct VolumeAssessor: Sendable {
                 let fit = FitCheck.check(
                     model: descriptor.id, displayName: descriptor.displayName,
                     catalogBytes: descriptor.totalBytes, bytesOnDisk: onDisk[descriptor.id],
-                    availableBytes: space.dependableBytes, marginBytes: marginBytes)
+                    availableBytes: space.downloadBytes, marginBytes: margin)
                 let projection = workloads[descriptor.id].flatMap {
                     TokenTimeProjector.project(workload: $0, bytesPerSecond: rate)
                 }

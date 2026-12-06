@@ -145,6 +145,22 @@ public enum TileQuantMode: UInt32, Sendable, Codable, CaseIterable {
         case .fp8E4M3Block: return 8
         }
     }
+
+    /// Element widths a container of this mode may declare.
+    ///
+    /// Affine follows MLX's affine kernels, which pack 2, 3, 4, 5, 6 and 8 bits
+    /// little-endian into uint32 words; 3, 5 and 6-bit values cross word
+    /// boundaries. Qwen4's sources carry a 5-bit routed down projection and a
+    /// 6-bit output head (ADR 0026). The other modes keep 4 or 8, and
+    /// ``mandatoryBits`` then narrows them to one, so every geometry accepted
+    /// before is accepted with the same header. Mirrors `SUPPORTED_BITS` in
+    /// `Tools/k3_reference/tile_container.py`.
+    public var supportedBits: [Int] {
+        switch self {
+        case .affine: return [2, 3, 4, 5, 6, 8]
+        case .mxfp4, .fp8E4M3Block: return [4, 8]
+        }
+    }
 }
 
 /// The element type of a tile's scale (and, where present, bias) sub-region.
@@ -486,6 +502,39 @@ public enum QuantizedTileContainer {
         }
     }
 
+    /// Throw unless one tile and the whole file are representable: every
+    /// product and sum checked in `Int`, which is 64 bits on every platform
+    /// this builds for, so the total also fits in an `off_t`.
+    static func checkFileFits(_ geometry: TileGeometry, tileCount: Int, alignment: Int) throws {
+        func refuse() -> TileContainerError {
+            TileContainerError.geometryUnsupported(
+                "\(tileCount) tiles of \(geometry.rows) x \(geometry.cols) at \(geometry.bits) "
+                    + "bits do not fit in a file offset")
+        }
+        func product(_ factors: [Int]) throws -> Int {
+            try factors.reduce(1) { result, factor in
+                let next = result.multipliedReportingOverflow(by: factor)
+                guard !next.overflow else { throw refuse() }
+                return next.partialValue
+            }
+        }
+        func sum(_ terms: [Int]) throws -> Int {
+            try terms.reduce(0) { result, term in
+                let next = result.addingReportingOverflow(term)
+                guard !next.overflow else { throw refuse() }
+                return next.partialValue
+            }
+        }
+        let packedBits = try product([geometry.rows, geometry.cols, geometry.bits])
+        let scaleBytes = try product([
+            geometry.rows / geometry.scaleBlockRows, geometry.cols / geometry.groupSize,
+            geometry.scaleDType.elementBytes,
+        ])
+        // Packed, scales and biases, each rounded up by less than one unit.
+        let tileBound = try sum([packedBits / 8, scaleBytes, scaleBytes, 3 * alignment])
+        _ = try sum([headerBytes, try product([tileCount, tileBound])])
+    }
+
     /// Validate a geometry and compute its layout.
     ///
     /// - Parameters:
@@ -507,9 +556,11 @@ public enum QuantizedTileContainer {
         guard tileCount > 0 else {
             throw TileContainerError.geometryUnsupported("tileCount must be positive")
         }
-        guard geometry.bits == 4 || geometry.bits == 8 else {
+        let allowedBits = geometry.quantMode.supportedBits
+        guard allowedBits.contains(geometry.bits) else {
             throw TileContainerError.geometryUnsupported(
-                "bits \(geometry.bits) is not supported; this format packs 4 or 8")
+                "bits \(geometry.bits) is not supported; \(geometry.quantMode.name) packs "
+                    + allowedBits.map(String.init).joined(separator: ", "))
         }
         guard geometry.groupSize > 0, geometry.groupSize & (geometry.groupSize - 1) == 0 else {
             throw TileContainerError.geometryUnsupported(
@@ -570,14 +621,21 @@ public enum QuantizedTileContainer {
                 "cols \(geometry.cols) must be a multiple of the group size \(geometry.groupSize); "
                     + "partial final groups are not supported")
         }
-        // cols % groupSize == 0 already makes packedBytes whole for these group
-        // sizes; state the divisibility that the uint32 reinterpretation needs
-        // explicitly anyway.
-        let elementsPerWord = 32 / geometry.bits
-        guard geometry.cols % elementsPerWord == 0 else {
+        // Bound the file before any size is derived from the geometry. A header
+        // is downloaded data with 32-bit rows, cols, group and tile count, so
+        // rows * cols * bits alone can exceed Int.max. Every size the layout
+        // derives below (packed, scale and bias bytes, stride, tile offsets,
+        // total bytes) is no larger than what this checks, so none can trap.
+        try checkFileFits(geometry, tileCount: tileCount, alignment: alignment)
+        // A packed row is a whole number of uint32 words, which is what the
+        // uint32 reinterpretation needs. For 4 and 8 bits this is the old rule
+        // "cols is a multiple of 32 / bits"; for 3, 5 and 6 bits, whose values
+        // cross word boundaries, 32 / bits is not an integer and only this
+        // statement of the rule is correct.
+        guard (geometry.cols * geometry.bits) % 32 == 0 else {
             throw TileContainerError.geometryUnsupported(
-                "cols \(geometry.cols) must be a multiple of \(elementsPerWord) "
-                    + "(\(elementsPerWord) \(geometry.bits)-bit elements per uint32)")
+                "cols \(geometry.cols) at \(geometry.bits) bits is not a whole number of "
+                    + "uint32 words per row")
         }
         // A 2-D block grid cannot be a whole number of alignment units: the
         // scale grid shrinks by the block area, so for any matrix that fits in

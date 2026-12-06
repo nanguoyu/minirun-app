@@ -10,8 +10,9 @@ name: Minirun
 packages:
   minirun:
     path: ../..
-  # Sparkle 2, macOS target only.  The Mac app is distributed outside the App
-  # Store; the iOS app is not, and must not link an updater it cannot use.
+  # Sparkle 2, macOS target only.  The Mac app is distributed as a disk image;
+  # the iOS app ships through TestFlight and must not link an updater it cannot
+  # use.
   # Pinned exactly because this framework installs executable code — the
   # revision that does that is reviewed, and it is what THIRD_PARTY_NOTICES.md
   # records.
@@ -99,8 +100,8 @@ targets:
         SWIFT_VERSION: "5.0"
         MACOSX_DEPLOYMENT_TARGET: "15.0"
         ENABLE_HARDENED_RUNTIME: "YES"
-        CURRENT_PROJECT_VERSION: "2026111101"
-        MARKETING_VERSION: "0.6"
+        CURRENT_PROJECT_VERSION: "2026120508"
+        MARKETING_VERSION: "0.7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: "NO"
 
@@ -144,15 +145,35 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        # Work the person started in the foreground and the system continues
+        # behind it (`BGContinuedProcessingTask`): a full verification, and on
+        # an iPad that offers background GPU time a reply in progress. Each
+        # submitted identifier sits under one of these wildcards.
+        BGTaskSchedulerPermittedIdentifiers:
+          - wang.wangdongdong.minirun.verification.*
+          - wang.wangdongdong.minirun.reply.*
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # iPad rotates and resizes: `UIRequiresFullScreen` is deliberately
+        # absent, so the scene is resized rather than scaled.
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # One window: the app owns a single navigation state and a single run.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
     entitlements:
       path: Minirun-iOS.entitlements
       properties:
         com.apple.developer.kernel.increased-memory-limit: true
         com.apple.developer.kernel.extended-virtual-addressing: true
+        # "Background GPU Access", asked for only on a device whose
+        # `BGTaskScheduler.supportedResources` contains `.gpu`.
+        com.apple.developer.background-tasks.continued-processing.gpu: true
     dependencies:
       - package: minirun
         product: MinirunKit
@@ -173,13 +194,10 @@ targets:
         GENERATE_INFOPLIST_FILE: "NO"
         SWIFT_VERSION: "5.0"
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
-        # iPhone only, which is what the product claims (iPhone 15 Pro or later,
-        # a USB 3 port, a powered dock). An iPad build would have to support all
-        # four orientations or declare full-screen for App Store validation, and
-        # nothing here has been run on an iPad. Widen this when it has.
-        TARGETED_DEVICE_FAMILY: "1"
-        CURRENT_PROJECT_VERSION: "2026111101"
-        MARKETING_VERSION: "0.6"
+        # iPhone and iPad.
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CURRENT_PROJECT_VERSION: "2026120508"
+        MARKETING_VERSION: "0.7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: "NO"
 

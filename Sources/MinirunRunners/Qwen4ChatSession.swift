@@ -1,0 +1,228 @@
+import Foundation
+import MLX
+import ModelAdapters
+
+/// One Qwen4 conversation's state as a chat product holds it: the state every
+/// turn continues, fed by ``Qwen4Conversation``'s rule, with a turn that
+/// reports each id as it is generated and stops when asked.
+///
+/// ## Why not ``Qwen4Conversation`` itself
+///
+/// That type is the entry the stated runs and the gates call, and its
+/// `respond` takes a whole turn in one call: no id reaches a caller before the
+/// turn ends, and nothing can stop it between two tokens. A chat needs both.
+/// This type feeds exactly what ``Qwen4Conversation/respond(to:maxNewTokens:stop:forcedTokenIDs:passTokens:)``
+/// feeds (the previous answer's last id, `<|im_end|>` when the answer did not
+/// close itself, then the turn's ids, in the plan's passes and, for a later
+/// turn, the last id in a pass of its own, stopping at an end-of-turn id or
+/// the limit), and `Qwen4ChatSessionTests` holds the two to
+/// the same ids and the same state on the fixture. A per-step callback on
+/// ``Qwen4Conversation`` would let this type become a thin wrapper of it.
+///
+/// ## The model is not the session's
+///
+/// The state is a function of the ids fed, not of what is resident: the model
+/// at any rung of the same container continues it. So a session outlives the
+/// model it was started with, and a turn names the model it runs on.
+///
+/// ## A turn stopped part way
+///
+/// Stopped between two decode steps, the state is whole: every generated id
+/// but the last has been fed, and the last is pending, exactly as after a turn
+/// that reached its limit. Stopped inside the prefill, some of the turn's ids
+/// have been fed and some not; the session is then ``isUsable`` false and
+/// must not be continued.
+public final class Qwen4ChatSession {
+    public let stopTokenIDs: [Int]
+    public var closingTokenID: Int { stopTokenIDs[0] }
+    public private(set) var state: Qwen4ModelState
+    /// Every id the state has consumed, in order.
+    public private(set) var consumedTokenIDs: [Int] = []
+    /// The previous answer's last id, which the state has not consumed.
+    public private(set) var pendingTokenID: Int?
+    public private(set) var turnCount = 0
+    /// False once a turn was stopped inside its prefill.
+    public private(set) var isUsable = true
+
+    public init(
+        model: Qwen4Model, stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs
+    ) throws {
+        guard !stopTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a conversation needs an end-of-turn id")
+        }
+        self.stopTokenIDs = stopTokenIDs
+        state = try model.makeState()
+    }
+
+    /// The ids a turn of `inputTokenIDs` feeds: the previous answer's last
+    /// id, `<|im_end|>` when that id is not it, then the input.
+    public func fedTokenIDs(for inputTokenIDs: [Int]) -> [Int] {
+        guard let pending = pendingTokenID else { return inputTokenIDs }
+        return pending == closingTokenID
+            ? [pending] + inputTokenIDs : [pending, closingTokenID] + inputTokenIDs
+    }
+
+    /// The most positions the state reaches after a turn of `inputTokenIDs`
+    /// that generates at most `maxNewTokens` ids: what it holds, what the turn
+    /// feeds, and every generated id but the last, which is never fed in the
+    /// turn.
+    public func positions(afterTurnOf inputTokenIDs: [Int], maxNewTokens: Int) -> Int {
+        consumedTokenIDs.count + fedTokenIDs(for: inputTokenIDs).count + max(1, maxNewTokens) - 1
+    }
+
+    /// What a turn sees and may stop.
+    public struct Observer {
+        /// Called before each prefill pass and each decode step; a throw
+        /// stops the turn there (a cancellation, or a budget check).
+        public var checkpoint: () throws -> Void
+        /// A prefill pass ended: passes done, passes in the turn.
+        public var prefillPass: (_ done: Int, _ total: Int) -> Void
+        /// One generated id, the first from the prefill's last position.
+        public var token: (_ index: Int, _ tokenID: Int, _ seconds: Double) -> Void
+
+        public init(
+            checkpoint: @escaping () throws -> Void = {},
+            prefillPass: @escaping (Int, Int) -> Void = { _, _ in },
+            token: @escaping (Int, Int, Double) -> Void = { _, _, _ in }
+        ) {
+            self.checkpoint = checkpoint
+            self.prefillPass = prefillPass
+            self.token = token
+        }
+    }
+
+    public struct Turn: Sendable, Equatable {
+        public let index: Int
+        public let startPosition: Int
+        public let fedTokenIDs: [Int]
+        /// The passes the prefill took, in tokens.
+        public let passes: [Int]
+        /// `eos` or `length`.
+        public let finishReason: String
+        public let generatedTokenIDs: [Int]
+        public let prefillSeconds: Double
+        public let decodeSeconds: [Double]
+        public let endPosition: Int
+    }
+
+    /// The passes a prefill of `count` ids takes, as index ranges.
+    static func passes(
+        of count: Int, passTokens: Int?, lastTokenAlone: Bool
+    ) -> [Range<Int>] {
+        let body = lastTokenAlone ? count - 1 : count
+        let length = passTokens ?? max(1, body)
+        var ranges = stride(from: 0, to: body, by: length).map {
+            $0..<min(body, $0 + length)
+        }
+        if body < count { ranges.append(body..<count) }
+        return ranges
+    }
+
+    /// Stopped by the observer: what the turn had generated, and whether the
+    /// session can still be continued.
+    public struct Stopped: Error {
+        public let underlying: Error
+        public let generatedTokenIDs: [Int]
+        public let prefillCompleted: Bool
+    }
+
+    /// One free turn.
+    ///
+    /// - Parameters:
+    ///   - passTokens: the longest prefill pass, the plan's; nil is one pass.
+    public func respond(
+        model: Qwen4Model, to inputTokenIDs: [Int], maxNewTokens: Int, passTokens: Int?,
+        observer: Observer = Observer()
+    ) throws -> Turn {
+        guard isUsable else {
+            throw Qwen4Error.configuration("this conversation's state was left part way through a prefill")
+        }
+        guard !inputTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a turn needs at least one input id")
+        }
+        guard maxNewTokens >= 1 else {
+            throw Qwen4Error.configuration("a turn generates at least one id, not \(maxNewTokens)")
+        }
+        if let passTokens, passTokens < 1 {
+            throw Qwen4Error.configuration("a prefill pass of \(passTokens) tokens")
+        }
+        let fed = fedTokenIDs(for: inputTokenIDs)
+        let startPosition = state.position
+        // `Qwen4Model.prefill`'s shape: the first turn is one block in the
+        // plan's passes; a later turn feeds every id but the last in those
+        // passes and the last in a pass of its own (`lastTokenAlone`).
+        let chunks = Self.passes(
+            of: fed.count, passTokens: passTokens, lastTokenAlone: turnCount > 0)
+        let total = chunks.count
+
+        // The prefill, one pass at a time, with a checkpoint before each.
+        var step: Qwen4Step?
+        var passes = [Int]()
+        var prefillSeconds = 0.0
+        var done = 0
+        do {
+            for range in chunks {
+                try observer.checkpoint()
+                let pass = Array(fed[range])
+                isUsable = false
+                let next = try model.prefill(pass, state: &state, passTokens: nil)
+                consumedTokenIDs += pass
+                done += 1
+                isUsable = done == total
+                passes.append(pass.count)
+                prefillSeconds += next.seconds
+                step = next
+                observer.prefillPass(done, total)
+            }
+        } catch {
+            throw Stopped(underlying: error, generatedTokenIDs: [], prefillCompleted: false)
+        }
+        guard var current = step else {
+            throw Qwen4Error.configuration("a turn fed no ids")
+        }
+        // The fed ids closed the previous answer.
+        pendingTokenID = nil
+
+        var generated = [Int]()
+        var decodeSeconds = [Double]()
+        var finishReason = "length"
+        var seconds = prefillSeconds
+        while true {
+            let token = current.greedyTokenID
+            generated.append(token)
+            observer.token(generated.count - 1, token, seconds)
+            // The reference's order: a stop id ends the turn as `eos` even when
+            // it is also the last id the limit allows.
+            if stopTokenIDs.contains(token) {
+                finishReason = "eos"
+                break
+            }
+            if generated.count >= maxNewTokens { break }
+            do {
+                try observer.checkpoint()
+            } catch {
+                pendingTokenID = token
+                turnCount += 1
+                throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
+            }
+            do {
+                current = try model.decode(token, state: &state)
+            } catch {
+                // A step that failed part way leaves no state to continue.
+                isUsable = false
+                throw error
+            }
+            consumedTokenIDs.append(token)
+            decodeSeconds.append(current.seconds)
+            seconds = current.seconds
+        }
+        pendingTokenID = generated.last
+        let index = turnCount
+        turnCount += 1
+        return Turn(
+            index: index, startPosition: startPosition, fedTokenIDs: fed, passes: passes,
+            finishReason: finishReason, generatedTokenIDs: generated,
+            prefillSeconds: prefillSeconds, decodeSeconds: decodeSeconds,
+            endPosition: state.position)
+    }
+}

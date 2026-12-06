@@ -1,0 +1,944 @@
+import Foundation
+import MinirunKit
+import ModelAdapters
+
+/// The byte figures of one Qwen4 container that the memory plan prices,
+/// every one of them read from the manifest (``init(manifest:config:)``).
+///
+/// "Layer dense" is what the runner reads of each layer's stream: every
+/// `layer_dense` tensor except A's stored n-gram constants and the 2-byte
+/// `weight_scale`, which the builder checked and the runner never reads
+/// (280 + 2 B in A, nothing in B).
+public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
+    public var layers: Int
+    public var expertsPerToken: Int
+    public var routedExperts: Int
+    public var layerDenseBytes: UInt64
+    /// The widest one layer's dense working set (A's and B's PLE layer).
+    public var largestLayerDenseBytes: UInt64
+    public var finalMixerBytes: UInt64
+    public var headBytes: UInt64
+    public var headTileBytes: UInt64
+    /// One token's embedding row: packed, scales and biases.
+    public var embeddingRowBytes: UInt64
+    public var ngramPageBytes: UInt64
+    public var ngramHeads: Int
+    public var routedExpertBytes: UInt64
+    /// One expert's three projections, one tile each.
+    public var expertBytes: UInt64
+    /// The widest single tile (B's 5-bit down is wider than its gate and up).
+    public var largestExpertTileBytes: UInt64
+    public var mtpDenseBytes: UInt64
+    public var mtpExpertBytes: UInt64
+
+    public init(
+        layers: Int, expertsPerToken: Int, routedExperts: Int, layerDenseBytes: UInt64,
+        largestLayerDenseBytes: UInt64, finalMixerBytes: UInt64, headBytes: UInt64,
+        headTileBytes: UInt64, embeddingRowBytes: UInt64, ngramPageBytes: UInt64, ngramHeads: Int,
+        routedExpertBytes: UInt64, expertBytes: UInt64, largestExpertTileBytes: UInt64,
+        mtpDenseBytes: UInt64, mtpExpertBytes: UInt64
+    ) {
+        self.layers = layers
+        self.expertsPerToken = expertsPerToken
+        self.routedExperts = routedExperts
+        self.layerDenseBytes = layerDenseBytes
+        self.largestLayerDenseBytes = largestLayerDenseBytes
+        self.finalMixerBytes = finalMixerBytes
+        self.headBytes = headBytes
+        self.headTileBytes = headTileBytes
+        self.embeddingRowBytes = embeddingRowBytes
+        self.ngramPageBytes = ngramPageBytes
+        self.ngramHeads = ngramHeads
+        self.routedExpertBytes = routedExpertBytes
+        self.expertBytes = expertBytes
+        self.largestExpertTileBytes = largestExpertTileBytes
+        self.mtpDenseBytes = mtpDenseBytes
+        self.mtpExpertBytes = mtpExpertBytes
+    }
+
+    public init(manifest: Qwen4Manifest, config: Qwen4Config) throws {
+        var perLayer = [String: UInt64]()
+        var families = [String: UInt64]()
+        for tensor in manifest.tensors.values {
+            families[tensor.family, default: 0] += UInt64(tensor.bytes)
+            if tensor.family == "layer_dense", !tensor.name.contains(".ple_embedding.") {
+                perLayer[tensor.unit, default: 0] += UInt64(tensor.bytes)
+            }
+        }
+        let head = try manifest.tileFile(unit: "global00", kind: "head")
+        let embedding = try manifest.module(config.layout.textPrefix + "embed_tokens")
+        let vocabulary = UInt64(embedding.weight.shape[0])
+        var strides = [UInt64]()
+        for projection in ["gate", "up", "down"] {
+            let file = try manifest.tileFile(unit: "layer00", kind: projection)
+            strides.append(UInt64(file.tiles!.tileStride))
+        }
+        self.init(
+            layers: config.numberOfLayers, expertsPerToken: config.expertsPerToken,
+            routedExperts: config.routedExpertCount,
+            layerDenseBytes: perLayer.values.reduce(0, +),
+            largestLayerDenseBytes: perLayer.values.max() ?? 0,
+            finalMixerBytes: families["final_mixer"] ?? 0, headBytes: families["head"] ?? 0,
+            headTileBytes: UInt64(head.tiles!.tileStride),
+            embeddingRowBytes: UInt64(
+                embedding.weight.bytes + embedding.scales.bytes + embedding.biases.bytes)
+                / vocabulary,
+            ngramPageBytes: 4096, ngramHeads: config.ngramHeadCount,
+            routedExpertBytes: families["routed_expert"] ?? 0, expertBytes: strides.reduce(0, +),
+            largestExpertTileBytes: strides.max() ?? 0,
+            mtpDenseBytes: families["mtp_dense"] ?? 0,
+            mtpExpertBytes: families["mtp_routed_expert"] ?? 0)
+    }
+
+    /// Bytes a decode token reads with nothing pinned and no expert found in
+    /// the pool: every layer's dense weights, the final mixer, the head, one
+    /// embedding row, one page per hash head and `k` experts in every layer.
+    public var floorReadBytesPerToken: UInt64 {
+        layerDenseBytes + finalMixerBytes + headBytes + fixedReadBytesPerToken
+            + expertReadBytesPerToken
+    }
+
+    /// The embedding row and the n-gram pages: read at every rung.
+    public var fixedReadBytesPerToken: UInt64 {
+        embeddingRowBytes + UInt64(ngramHeads) * ngramPageBytes
+    }
+
+    public var expertReadBytesPerToken: UInt64 {
+        UInt64(layers * expertsPerToken) * expertBytes
+    }
+
+    /// The head's tiles.
+    public var headTileCount: Int {
+        headTileBytes == 0 ? 0 : Int(headBytes / headTileBytes)
+    }
+
+    /// The widest head window: as many tiles as fit in the largest layer's
+    /// dense bytes, so a window is a read the size of a layer's at most and
+    /// the read-ahead's step stays one layer (A 83 tiles, B 64), and at least
+    /// one tile.
+    public var widestHeadWindowTiles: Int {
+        guard headTileBytes > 0 else { return 0 }
+        return Swift.min(headTileCount, Swift.max(1, Int(largestLayerDenseBytes / headTileBytes)))
+    }
+}
+
+/// The rungs of the memory dial for Qwen4 (ADR 0026 decision 4, design
+/// section 6), in order.
+public enum Qwen4MemoryRung: String, Codable, Sendable, CaseIterable {
+    case floor
+    /// Every layer's dense weights and the final mixer.
+    case layerDense = "layer-dense"
+    /// The above and the output head.
+    case layerDenseAndHead = "layer-dense-and-head"
+    /// The above and A's MTP dense weights, for a run with MTP on. Not
+    /// offered without the MTP drafter, which this runner does not have.
+    case mtpDense = "mtp-dense"
+    /// Every routed expert as well.
+    case everything
+
+    /// The residency the runner takes for this rung; nil for the MTP rung.
+    public var residency: Qwen4Residency? {
+        switch self {
+        case .floor: return .floor
+        case .layerDense: return .layerDense
+        case .layerDenseAndHead: return .layerDenseAndHead
+        case .mtpDense: return nil
+        case .everything: return .everything
+        }
+    }
+}
+
+/// The limits a plan is priced at, and the two stated terms beside the
+/// derived ones.
+///
+/// ## The pass takes what the context leaves
+///
+/// What a prefill pass allocates is ``Qwen4PassTransient``, a function of the
+/// pass length and the context, derived from the operators (design section
+/// 6.3). A plan prices the context the conversation needs, then takes the
+/// longest pass the rest of the budget holds, up to the block being
+/// prefilled (``Qwen4MemoryPlan/plan(rung:census:config:policy:budgetBytes:expertPoolSlots:mtp:blockTokens:)``).
+/// No device carries a pass length of its own. Two bounds remain beside the
+/// budget, and both are real limits: the block (there is nothing more to
+/// prefill) and the largest array a pass allocates, which must fit in one
+/// Metal buffer (``maximumBufferBytes``). The first plans stated the
+/// transient instead, as bounds at a fixed pass
+/// (``provisionalTransientBytes(passTokens:config:)``: 1.1 GB on the Mac,
+/// 0.4 GB on an iPhone); the first long prompt on a real container peaked
+/// 5.2 GB above such a plan.
+///
+/// ``transientExecutionBytes`` is an allowance for what no operator
+/// allocates (MLX's and Metal's own objects, host buffers of the reads),
+/// provisional until an arm states it; ``mlxCacheBytes`` is the buffer cache
+/// MLX may keep, which the runner sets as its cache limit.
+///
+/// ## The context is computed, not chosen per device
+///
+/// A policy fixes no context of its own by default
+/// (``maximumPositions`` is nil): asked how long a conversation the device
+/// holds, the plan takes the longest context that fits the budget at the
+/// rung with a pass of ``Qwen4MemoryPlan/capacityPassTokens(rung:)``, up to
+/// the model's `max_position_embeddings`
+/// (``Qwen4MemoryPlan/largestContext(rung:census:config:policy:ceilingBytes:passTokens:expertPoolSlots:mtp:)``).
+/// So a device with more memory holds a longer context with no number to
+/// change, and nothing is capped at what the project's own test devices
+/// hold. A context stated explicitly (``withContext(_:)``), which is what a
+/// conversation states, is priced as stated and refused, with its
+/// shortfall, when it does not fit even with the shortest pass
+/// (``Qwen4MemoryPlan/admitted(rung:census:config:policy:budgetBytes:expertPoolSlots:mtp:blockTokens:)``).
+///
+/// The ceiling is the device's own: on iOS the stated rule applied to the
+/// process limit the device reports (``forIOS(processLimitBytes:name:)``,
+/// ``forDevice(_:)``), on a Mac its memory (``forMac(memoryBytes:)``, or nil for
+/// the running machine's).
+public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
+    public var name: String
+    public var transientExecutionBytes: UInt64
+    public var mlxCacheBytes: UInt64
+    /// The context, in positions, that the attention caches, an append and a
+    /// prefill's operands are priced at; nil (the devices' default) for the
+    /// longest the budget holds at the rung.
+    public var maximumPositions: Int?
+    /// The longest pass a caller allows (a fixture or an experiment that
+    /// wants a pass shape); nil, every device's, for the longest the budget
+    /// holds up to the block.
+    public var statedPassTokens: Int?
+    public var rollbackWindow: Int
+    /// Bytes of one activation element: 2 for the product's BF16, 4 for a
+    /// float32 check against a reference.
+    public var activationBytes: Int
+    /// The device's ceiling, which a plan must fit; nil for the running
+    /// machine's physical memory, the limit a Mac has.
+    public var deviceCeilingBytes: UInt64?
+    /// The largest one Metal buffer may be on the device the plan is for
+    /// (`MTLDevice.maxBufferLength`); nil for the running device's, read from
+    /// it (``runningMaximumBufferBytes``). A plan for a device that is not
+    /// the one running states it or leaves it unbounded (`UInt64.max`).
+    public var maximumBufferBytes: UInt64?
+    /// The deepest read-ahead a caller asks for, in steps of the largest
+    /// streamed item (``Qwen4MemoryPlan/readAheadStepBytes``), up to a whole
+    /// cycle; nil, every device's, for the deepest the budget's remainder
+    /// holds up to the depth that holds the head and one step more. 0 reads
+    /// every streamed item on the pass's thread.
+    public var statedReadAheadDepth: Int?
+    /// The widest head window a caller allows, in tiles; nil, every
+    /// device's, for the widest the remainder holds up to
+    /// ``Qwen4ByteCensus/widestHeadWindowTiles``.
+    public var statedHeadWindowTiles: Int?
+
+    public init(
+        name: String, transientExecutionBytes: UInt64, mlxCacheBytes: UInt64,
+        maximumPositions: Int?, statedPassTokens: Int? = nil, rollbackWindow: Int,
+        activationBytes: Int = 2, deviceCeilingBytes: UInt64? = nil,
+        maximumBufferBytes: UInt64? = nil, statedReadAheadDepth: Int? = nil,
+        statedHeadWindowTiles: Int? = nil
+    ) {
+        self.activationBytes = activationBytes
+        self.name = name
+        self.transientExecutionBytes = transientExecutionBytes
+        self.mlxCacheBytes = mlxCacheBytes
+        self.maximumPositions = maximumPositions
+        self.statedPassTokens = statedPassTokens
+        self.rollbackWindow = rollbackWindow
+        self.deviceCeilingBytes = deviceCeilingBytes
+        self.maximumBufferBytes = maximumBufferBytes
+        self.statedReadAheadDepth = statedReadAheadDepth
+        self.statedHeadWindowTiles = statedHeadWindowTiles
+    }
+
+    /// The same policy priced for a context of `positions`.
+    public func withContext(_ positions: Int) -> Qwen4MemoryPolicy {
+        var policy = self
+        policy.maximumPositions = positions
+        return policy
+    }
+
+    /// The ceiling this policy plans against: the device's, or the running
+    /// machine's physical memory where the policy states none.
+    public var resolvedCeilingBytes: UInt64 {
+        deviceCeilingBytes ?? ProcessInfo.processInfo.physicalMemory
+    }
+
+    /// The largest array a pass may allocate: the policy's, or the running
+    /// device's Metal buffer limit; unbounded where neither is known.
+    public var resolvedMaximumBufferBytes: UInt64 {
+        maximumBufferBytes ?? Self.runningMaximumBufferBytes ?? .max
+    }
+
+    /// `MTLDevice.maxBufferLength` of the running device, as MLX reports it
+    /// (``GPUResidencyLimits/current()``); nil without a Metal device. Read
+    /// once: it does not change while the process runs.
+    public static let runningMaximumBufferBytes: UInt64? =
+        GPUResidencyLimits.current().maximumBufferBytes
+
+    /// The allowance for what no operator allocates, the same on every
+    /// device; provisional until an arm measures it.
+    public static let unattributedBytes: UInt64 = 256_000_000
+
+    /// An iPhone or iPad whose process limit is `processLimitBytes`
+    /// (`os_proc_available_memory() + phys_footprint`): the ceiling is the
+    /// iOS rule applied to it (``StatedDeviceCeiling/statedCeiling(forProcessLimit:)``),
+    /// an MLX cache of 256 MB, the context and the pass computed.
+    public static func forIOS(
+        processLimitBytes: UInt64, name: String = "iOS"
+    ) -> Qwen4MemoryPolicy {
+        Qwen4MemoryPolicy(
+            name: name, transientExecutionBytes: unattributedBytes, mlxCacheBytes: 256_000_000,
+            maximumPositions: nil, rollbackWindow: 0,
+            deviceCeilingBytes: StatedDeviceCeiling.statedCeiling(
+                forProcessLimit: processLimitBytes))
+    }
+
+    /// A Mac with `memoryBytes` of memory, or the running Mac's when nil: an
+    /// MLX cache of 512 MB, the context and the pass computed. Nothing in it
+    /// depends on the memory size but the ceiling.
+    public static func forMac(memoryBytes: UInt64? = nil) -> Qwen4MemoryPolicy {
+        Qwen4MemoryPolicy(
+            name: "Mac", transientExecutionBytes: unattributedBytes, mlxCacheBytes: 512_000_000,
+            maximumPositions: nil, rollbackWindow: 0, deviceCeilingBytes: memoryBytes)
+    }
+
+    /// The policy of the device `profile` describes: where the system
+    /// enforces a per-process limit (`DeviceProfile.processLimitBytes`, every
+    /// iPhone and iPad), that limit under the iOS rule; where it enforces
+    /// none (a Mac, or an iPhone or iPad app running on one), its memory.
+    /// Pass the profile the system reports (`DeviceProfile.current()`).
+    public static func forDevice(_ profile: DeviceProfile) -> Qwen4MemoryPolicy {
+        guard let limit = profile.processLimitBytes else {
+            return .forMac(memoryBytes: profile.processMemoryBudgetBytes)
+        }
+        return .forIOS(processLimitBytes: limit)
+    }
+
+    /// The running device's policy: ``forDevice(_:)`` with the process limit
+    /// read at launch (``StatedDeviceCeiling/runningProcessLimitBytes``).
+    public static var current: Qwen4MemoryPolicy {
+        guard let limit = StatedDeviceCeiling.runningProcessLimitBytes else { return mac }
+        return forIOS(processLimitBytes: limit)
+    }
+
+    /// The iPhone the iOS rule was evidenced on (6,442,450,944 B limit, a
+    /// 5.8 GB ceiling): a named instance of ``forIOS(processLimitBytes:name:)``.
+    public static let iPhone8GB = forIOS(
+        processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes, name: "iPhone 8 GB")
+
+    /// The owner's iPad mini (A20 Pro), at its measured 12.0 GiB limit: an
+    /// 11.60 GB ceiling. A named instance; another iPad gets its own limit
+    /// through ``forIOS(processLimitBytes:name:)``.
+    public static let iPadMini = forIOS(
+        processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+        name: "iPad mini")
+
+    /// The running Mac, whatever its memory.
+    public static let mac = forMac()
+
+    /// The first plans' provisional transient bound at `passTokens`: about ten
+    /// float32 copies of the streams (327,680 B a token), the expert-major
+    /// table and its weighted copy (131,072 B a token) and QSA's score block.
+    /// Superseded by ``Qwen4PassTransient``.
+    public static func provisionalTransientBytes(
+        passTokens: Int, config: Qwen4Config
+    ) -> UInt64 {
+        let width = UInt64(config.hyperConnectionCount * config.hiddenSize)
+        let perToken = 10 * width * 4
+            + 2 * UInt64(config.expertsPerToken * config.hiddenSize) * 4
+        return UInt64(passTokens) * perToken + UInt64(Qwen4SparseAttention.defaultAttentionScoreBytes)
+    }
+}
+
+/// What stopped a plan's pass from being longer.
+public enum Qwen4PassLimit: String, Codable, Sendable {
+    /// The pass is the whole block being prefilled.
+    case block
+    /// One more token and the plan would not fit the budget.
+    case budget
+    /// One more token and a pass's largest array would not fit in one Metal
+    /// buffer (``Qwen4MemoryPolicy/maximumBufferBytes``).
+    case buffer
+    /// The caller's pass (``Qwen4MemoryPolicy/statedPassTokens``).
+    case stated
+    /// Nothing fits: the plan shows the shortest pass, and is refused.
+    case nothingFits = "nothing-fits"
+}
+
+/// The memory a Qwen4 run holds at one rung, term by term, in bytes.
+///
+/// Every term but the two the policy states is derived from the manifest and
+/// the configuration. The plan is what the runner is held to: the fixture
+/// suite builds the model at every rung and asserts that the arrays it
+/// pins, the expert pool it reserves and the state it carries are these
+/// terms (`Qwen4MemoryPlanTests`).
+public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
+    public let rung: Qwen4MemoryRung
+    /// The policy as priced: its context always stated.
+    public let policy: Qwen4MemoryPolicy
+    public let expertPoolSlots: Int
+
+    // Pinned weights.
+    public let pinnedLayerDenseBytes: UInt64
+    public let pinnedFinalMixerBytes: UInt64
+    public let pinnedHeadBytes: UInt64
+    public let pinnedMTPDenseBytes: UInt64
+    public let pinnedExpertBytes: UInt64
+
+    // Streamed working sets: what a pass holds of what it reads.
+    /// One layer's dense tensors, while that layer runs (zero when pinned).
+    public let streamedLayerDenseBytes: UInt64
+    /// One head window, while its tiles multiply: ``headWindowTiles`` tiles
+    /// (zero when pinned).
+    public let headTileBufferBytes: UInt64
+    /// Head tiles read in one `pread` and evaluated together; 0 when the
+    /// head is pinned. One at least; the plan widens it from the budget's
+    /// remainder (``plan(rung:census:config:policy:budgetBytes:expertPoolSlots:mtp:blockTokens:)``).
+    public let headWindowTiles: Int
+    /// The largest item a pass streams (a layer's dense weights, the final
+    /// mixer, a head window): one step of read-ahead. 0 when nothing streams.
+    public let readAheadStepBytes: UInt64
+    /// Bytes a pass streams, every item once: what a read-ahead of a whole
+    /// cycle holds, and so the most any depth holds.
+    public let streamCycleBytes: UInt64
+    /// Steps of read-ahead the plan holds; 0 is none (every streamed item is
+    /// read on the pass's thread when needed).
+    public let readAheadDepth: Int
+    /// What the reader thread may hold read ahead of the pass:
+    /// `min(readAheadDepth x readAheadStepBytes, streamCycleBytes)`.
+    public let readAheadBytes: UInt64
+    /// `slots x` the widest tile: the pool's bound (zero when every expert is
+    /// pinned).
+    public let expertPoolBytes: UInt64
+    /// One run's three stacks, `k` experts each, copied out of the pool.
+    public let liveGatherOperandBytes: UInt64
+
+    // State.
+    public let recurrentStateBytes: UInt64
+    public let pleStateBytes: UInt64
+    /// Keys, values and group keys of every QSA layer at `maximumPositions`,
+    /// with the raw indexer-key window.
+    public let attentionCacheBytes: UInt64
+    /// What one layer's append holds beyond its cache: the old tails of its
+    /// blocks and the pass's new rows, at most a block and a pass whatever
+    /// the context (`Qwen4SparseAttentionCache.appendTransientBytes`, design
+    /// section 4).
+    public let attentionAppendBytes: UInt64
+    /// The float32 operands a QSA layer's pass holds beside its cache: the
+    /// indexer's scores against every group or every key and value, whichever
+    /// is larger (`Qwen4SparseAttention.prefillOperandBytes`, design section
+    /// 4.1). Stated for the record; ``passTransient`` contains it.
+    public let attentionOperandBytes: UInt64
+    /// The pass the plan prefills in, in tokens: the longest that fits, up
+    /// to the block.
+    public let passTokens: Int
+    /// The block the pass was bounded by: the longest the caller prefills in
+    /// one go, or the context when the caller states none.
+    public let blockTokens: Int
+    /// What stopped the pass from being longer.
+    public let passLimit: Qwen4PassLimit
+    /// What a pass of ``passTokens`` allocates at the plan's context.
+    public let passTransient: Qwen4PassTransient
+    /// The Metal buffer limit the pass's largest array was held to.
+    public let maximumBufferBytes: UInt64
+    /// The rollback window's checkpoints.
+    public let rollbackBytes: UInt64
+
+    // Stated.
+    public let transientExecutionBytes: UInt64
+    public let mlxCacheBytes: UInt64
+
+    /// Bytes a decode token reads from storage at this rung, with no expert
+    /// found in the pool.
+    public let readBytesPerToken: UInt64
+
+    public var pinnedBytes: UInt64 {
+        pinnedLayerDenseBytes + pinnedFinalMixerBytes + pinnedHeadBytes + pinnedMTPDenseBytes
+            + pinnedExpertBytes
+    }
+
+    public var derivedBytes: UInt64 {
+        pinnedBytes + streamedLayerDenseBytes + headTileBufferBytes + readAheadBytes
+            + expertPoolBytes + liveGatherOperandBytes + recurrentStateBytes + pleStateBytes
+            + attentionCacheBytes + attentionAppendBytes + passTransient.totalBytes + rollbackBytes
+    }
+
+    /// The model's options for this plan's streamed reads.
+    public var streamSchedule: Qwen4StreamSchedule {
+        Qwen4StreamSchedule(
+            readAheadBytes: readAheadBytes, headWindowTiles: Swift.max(1, headWindowTiles))
+    }
+
+    /// The budget this rung needs.
+    public var requiredBytes: UInt64 { derivedBytes + transientExecutionBytes + mlxCacheBytes }
+
+    /// The context the plan is priced for, in positions.
+    public var contextPositions: Int { policy.maximumPositions ?? 1 }
+
+    /// The passes a block of `tokens` takes in this plan's pass.
+    public func passes(forBlockOf tokens: Int) -> Int {
+        (tokens + passTokens - 1) / passTokens
+    }
+
+    /// The shortest pass the plan takes, at a block at least this long; a
+    /// budget that holds no pass this long is refused. It is the Gated
+    /// DeltaNet rule's evaluation chunk: the pass transient holds a chunk of
+    /// states whatever the pass, so a shorter pass saves little and
+    /// multiplies the reads.
+    public static let minimumPassTokens = Qwen4GatedDeltaNet.evaluationChunk
+
+    /// The prefill step of mlx-lm's and mlx-vlm's `generate_step`
+    /// (`prefill_step_size`, default 2,048; the reference harness's
+    /// `DEFAULT_PREFILL_STEP`). It is not a ceiling on any pass: only the
+    /// capacity question prices a pass of this length
+    /// (``capacityPassTokens(rung:)``).
+    public static let referencePrefillStepTokens = 2_048
+
+    /// The pass a plan with no context stated prices: the answer to "how long
+    /// a conversation does this device hold" (the dial, capabilities), which
+    /// has no turn to bound its pass, so the policy states one. The
+    /// conversation itself states its context and its pass takes whatever
+    /// that context leaves.
+    ///
+    /// - A rung that streams routed experts: ``referencePrefillStepTokens``.
+    ///   Every pass reads again the experts its tokens select, so a context
+    ///   bought by shortening the pass is paid for in reads on every prompt
+    ///   at that length: in passes of 16 a 3,018-id prompt takes 189 passes,
+    ///   each reading up to every layer's selected experts. At 2,048 a pass
+    ///   reads at most every routed expert once (18.1 GB for A), under 9 MB a
+    ///   prefilled token against 566 MB a decode token, and the passes have
+    ///   the shapes the publisher's code prefills in.
+    /// - Every routed expert resident: ``minimumPassTokens``. A pass reads
+    ///   nothing from storage, so more passes cost no reads, and the context
+    ///   takes the whole budget.
+    public static func capacityPassTokens(rung: Qwen4MemoryRung) -> Int {
+        rung == .everything ? minimumPassTokens : referencePrefillStepTokens
+    }
+
+    /// - Parameters:
+    ///   - policy: when its context is nil, the plan takes the longest
+    ///     context that fits `budgetBytes` (the policy's ceiling when nil) at
+    ///     this rung with a pass of ``capacityPassTokens(rung:)`` (with
+    ///     ``minimumPassTokens`` where that pass fits no context), up to the
+    ///     model's limit; one position when none fits, so that the plan shows
+    ///     what the rung needs at least. At that context, or at a stated one,
+    ///     it takes the longest pass the budget holds, up to the block; the
+    ///     shortest when none does.
+    ///   - blockTokens: the longest block the caller prefills in one go (a
+    ///     prompt, or a later turn's ids but the last); nil for the context.
+    ///   - mtp: price a run with MTP on: the MTP rung, and the MTP layer's
+    ///     experts in the last rung (design section 6). This runner has no
+    ///     drafter, so it runs with `mtp` false.
+    public static func plan(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
+        policy: Qwen4MemoryPolicy, budgetBytes: UInt64? = nil, expertPoolSlots: Int? = nil,
+        mtp: Bool = false, blockTokens: Int? = nil
+    ) -> Qwen4MemoryPlan {
+        var policy = policy
+        // Read once: every candidate plan below is held to the same limit.
+        policy.maximumBufferBytes = policy.resolvedMaximumBufferBytes
+        let budget = budgetBytes ?? policy.resolvedCeilingBytes
+        let positions: Int
+        if let stated = policy.maximumPositions {
+            positions = stated
+        } else {
+            let capacity = Swift.min(
+                capacityPassTokens(rung: rung), policy.statedPassTokens ?? .max)
+            positions =
+                largestContext(
+                    rung: rung, census: census, config: config, policy: policy,
+                    ceilingBytes: budget, passTokens: capacity, expertPoolSlots: expertPoolSlots,
+                    mtp: mtp)
+                ?? largestContext(
+                    rung: rung, census: census, config: config, policy: policy,
+                    ceilingBytes: budget, passTokens: minimumPassTokens,
+                    expertPoolSlots: expertPoolSlots, mtp: mtp)
+                ?? 1
+        }
+        let stated = policy.withContext(positions)
+        let block = Swift.max(1, Swift.min(blockTokens ?? positions, positions))
+        let choice =
+            passChoice(
+                rung: rung, census: census, config: config, policy: stated, ceilingBytes: budget,
+                expertPoolSlots: expertPoolSlots, mtp: mtp, blockTokens: block)
+            ?? (Swift.min(minimumPassTokens, block), .nothingFits)
+        let shortest = priced(
+            rung: rung, census: census, config: config, policy: stated, passTokens: choice.tokens,
+            expertPoolSlots: expertPoolSlots, mtp: mtp, blockTokens: block,
+            passLimit: choice.limit)
+        let streams = streamChoice(
+            census: census, policy: stated, base: shortest, ceilingBytes: budget)
+        return priced(
+            rung: rung, census: census, config: config, policy: stated, passTokens: choice.tokens,
+            expertPoolSlots: expertPoolSlots, mtp: mtp, blockTokens: block,
+            passLimit: choice.limit, headWindowTiles: streams.window, readAheadDepth: streams.depth)
+    }
+
+    /// The head window and the read-ahead depth the remainder holds after
+    /// the context and the pass: what `base` (window 1, depth 0) leaves of
+    /// `ceilingBytes`.
+    ///
+    /// The window first, up to ``Qwen4ByteCensus/widestHeadWindowTiles``:
+    /// it costs a tile's bytes a tile, at most one layer's, and takes a
+    /// forcing point a tile out of every pass (485 at window 1). Then the
+    /// depth, as deep as the rest holds, up to the depth that holds the head
+    /// and one step more (``streamTerms(census:pinsDense:pinsHead:window:)``,
+    /// or the caller's) and never past a whole cycle: one step,
+    /// ``readAheadStepBytes``, is the largest streamed item, so a depth of
+    /// `d` holds at least `d` items whatever their order. Nothing is held
+    /// that the plan does not price; a budget that holds no more than the
+    /// shortest plan gets window 1 and depth 0, the model before read-ahead.
+    /// The caller may bound both (``Qwen4MemoryPolicy``) and may state a
+    /// deeper read-ahead, up to a cycle.
+    static func streamChoice(
+        census: Qwen4ByteCensus, policy: Qwen4MemoryPolicy, base: Qwen4MemoryPlan,
+        ceilingBytes: UInt64
+    ) -> (window: Int, depth: Int) {
+        guard base.streamCycleBytes > 0, base.requiredBytes <= ceilingBytes else {
+            return (base.headWindowTiles, 0)
+        }
+        var remainder = ceilingBytes - base.requiredBytes
+        var window = base.headWindowTiles
+        if window > 0 {
+            let widest = Swift.min(
+                census.widestHeadWindowTiles, Swift.max(1, policy.statedHeadWindowTiles ?? .max))
+            let more = Swift.min(widest - 1, Int(Swift.min(remainder / census.headTileBytes, UInt64(Int.max))))
+            if more > 0 {
+                window += more
+                remainder -= UInt64(more) * census.headTileBytes
+            }
+        }
+        let terms = streamTerms(
+            census: census, pinsDense: base.pinnedLayerDenseBytes > 0,
+            pinsHead: base.pinnedHeadBytes > 0, window: window)
+        let deepest = Swift.min(
+            terms.deepest, Swift.max(0, policy.statedReadAheadDepth ?? terms.holdingTheHead))
+        let depth: Int
+        if remainder >= terms.cycle || terms.step == 0 {
+            depth = deepest
+        } else {
+            depth = Swift.min(deepest, Int(remainder / terms.step))
+        }
+        return (window, depth)
+    }
+
+
+    /// The step, the cycle and two depths of a rung's streamed reads at a
+    /// head window of `window` tiles: `deepest`, a whole cycle, past which
+    /// there is nothing more to read before the pass needs it; and
+    /// `holdingTheHead`, the head's bytes and one step more, the depth a plan
+    /// takes unless the caller states one.
+    ///
+    /// Why the head: it is the one run of items with almost nothing to
+    /// compute between them (a window's products take about 3 ms against
+    /// about 10 ms to read it), so a reader that has not read it before the
+    /// head starts makes the pass wait for it whatever its depth; the layers
+    /// compute about as long as they take to read, so a step or two keeps up
+    /// with them. Measured on the M1 Max at the floor (A, the standing prompt,
+    /// warm cache): the pass waited 37 ms a token for the reader at depth 1,
+    /// 28 ms at depth 2, all of it in the head, and 0.4 ms with a whole cycle
+    /// ahead (2.35 GB), which held 1.85 GB more than the head and a step need
+    /// (`docs/experiments/2026-12-05-qwen4-decode-profile.md`, "Read-ahead at
+    /// the floor"). A 7 steps (501 MB) at the floor, B 9 (645 MB); at "layer
+    /// dense" the cycle is the head, so the whole of it.
+    static func streamTerms(
+        census: Qwen4ByteCensus, pinsDense: Bool, pinsHead: Bool, window: Int
+    ) -> (step: UInt64, cycle: UInt64, deepest: Int, holdingTheHead: Int) {
+        var step: UInt64 = 0
+        var cycle: UInt64 = 0
+        if !pinsDense {
+            step = Swift.max(census.largestLayerDenseBytes, census.finalMixerBytes)
+            cycle += census.layerDenseBytes + census.finalMixerBytes
+        }
+        if !pinsHead {
+            step = Swift.max(step, UInt64(Swift.max(1, window)) * census.headTileBytes)
+            cycle += census.headBytes
+        }
+        guard step > 0 else { return (0, 0, 0, 0) }
+        let deepest = Int((cycle + step - 1) / step)
+        let head = pinsHead ? 0 : census.headBytes
+        let holding = Int((head + step + step - 1) / step)
+        return (step, cycle, deepest, Swift.min(deepest, holding))
+    }
+
+    /// The longest pass, from ``minimumPassTokens`` (or the block, when
+    /// shorter) to the block (the context when nil), whose plan at the
+    /// policy's stated context fits `ceilingBytes` and whose largest array
+    /// fits one Metal buffer; nil when none does. Every term is
+    /// non-decreasing in the pass, so it is a bisection.
+    public static func largestPass(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
+        policy: Qwen4MemoryPolicy, ceilingBytes: UInt64? = nil, expertPoolSlots: Int? = nil,
+        mtp: Bool = false, blockTokens: Int? = nil
+    ) -> Int? {
+        passChoice(
+            rung: rung, census: census, config: config, policy: policy,
+            ceilingBytes: ceilingBytes, expertPoolSlots: expertPoolSlots, mtp: mtp,
+            blockTokens: blockTokens)?.tokens
+    }
+
+    static func passChoice(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
+        policy: Qwen4MemoryPolicy, ceilingBytes: UInt64?, expertPoolSlots: Int?, mtp: Bool,
+        blockTokens: Int?
+    ) -> (tokens: Int, limit: Qwen4PassLimit)? {
+        let ceiling = ceilingBytes ?? policy.resolvedCeilingBytes
+        let buffer = policy.resolvedMaximumBufferBytes
+        let context = policy.maximumPositions ?? 1
+        var high = Swift.max(1, Swift.min(blockTokens ?? context, context))
+        let block = high
+        var limit = Qwen4PassLimit.block
+        if let stated = policy.statedPassTokens, stated < high {
+            high = Swift.max(1, stated)
+            limit = .stated
+        }
+        func plan(_ tokens: Int) -> Qwen4MemoryPlan {
+            priced(
+                rung: rung, census: census, config: config, policy: policy, passTokens: tokens,
+                expertPoolSlots: expertPoolSlots, mtp: mtp, blockTokens: block, passLimit: limit)
+        }
+        func fitsBudget(_ tokens: Int) -> Bool { plan(tokens).requiredBytes <= ceiling }
+        func fitsBuffer(_ tokens: Int) -> Bool {
+            plan(tokens).passTransient.largestArrayBytes <= buffer
+        }
+        func fits(_ tokens: Int) -> Bool { fitsBudget(tokens) && fitsBuffer(tokens) }
+        var low = Swift.min(minimumPassTokens, high)
+        guard fits(low) else { return nil }
+        if fits(high) { return (high, limit) }
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if fits(middle) { low = middle } else { high = middle }
+        }
+        return (low, fitsBudget(low + 1) ? .buffer : .budget)
+    }
+
+    /// The plan at the policy's stated context and a pass of `passTokens`.
+    static func priced(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
+        policy: Qwen4MemoryPolicy, passTokens: Int, expertPoolSlots: Int?, mtp: Bool,
+        blockTokens: Int? = nil, passLimit: Qwen4PassLimit = .block, headWindowTiles: Int = 1,
+        readAheadDepth: Int = 0
+    ) -> Qwen4MemoryPlan {
+        let pinsDense = rung != .floor
+        let pinsHead = rung == .layerDenseAndHead || rung == .mtpDense || rung == .everything
+        let pinsMTP = mtp && (rung == .mtpDense || rung == .everything)
+        let pinsExperts = rung == .everything
+        let slots = expertPoolSlots ?? 3 * config.expertsPerToken
+
+        let positions = policy.maximumPositions ?? 1
+        let pass = Swift.min(passTokens, positions)
+        let state = stateTerms(config: config, policy: policy, passTokens: pass)
+        let transient = Qwen4PassTransient(
+            config: config, tokens: pass, context: positions,
+            activationBytes: policy.activationBytes, expertsResident: pinsExperts)
+        let k = UInt64(config.expertsPerToken)
+        var reads = census.fixedReadBytesPerToken
+        if !pinsDense { reads += census.layerDenseBytes + census.finalMixerBytes }
+        if !pinsHead { reads += census.headBytes }
+        if !pinsExperts { reads += census.expertReadBytesPerToken }
+        let window = pinsHead ? 0 : Swift.max(1, headWindowTiles)
+        let streams = streamTerms(
+            census: census, pinsDense: pinsDense, pinsHead: pinsHead, window: window)
+        let depth = streams.step == 0 ? 0 : Swift.max(0, readAheadDepth)
+
+        return Qwen4MemoryPlan(
+            rung: rung, policy: policy, expertPoolSlots: pinsExperts ? 0 : slots,
+            pinnedLayerDenseBytes: pinsDense ? census.layerDenseBytes : 0,
+            pinnedFinalMixerBytes: pinsDense ? census.finalMixerBytes : 0,
+            pinnedHeadBytes: pinsHead ? census.headBytes : 0,
+            pinnedMTPDenseBytes: pinsMTP ? census.mtpDenseBytes : 0,
+            pinnedExpertBytes: pinsExperts ? census.routedExpertBytes + (pinsMTP ? census.mtpExpertBytes : 0) : 0,
+            streamedLayerDenseBytes: pinsDense ? 0 : census.largestLayerDenseBytes,
+            headTileBufferBytes: UInt64(window) * census.headTileBytes,
+            headWindowTiles: window, readAheadStepBytes: streams.step,
+            streamCycleBytes: streams.cycle, readAheadDepth: depth,
+            readAheadBytes: Swift.min(UInt64(depth) * streams.step, streams.cycle),
+            expertPoolBytes: pinsExperts ? 0 : UInt64(slots) * census.largestExpertTileBytes,
+            liveGatherOperandBytes: pinsExperts ? 0 : k * census.expertBytes,
+            recurrentStateBytes: state.recurrent, pleStateBytes: state.ple,
+            attentionCacheBytes: state.attention, attentionAppendBytes: state.append,
+            attentionOperandBytes: state.operands, passTokens: pass,
+            blockTokens: Swift.min(blockTokens ?? positions, positions), passLimit: passLimit,
+            passTransient: transient, maximumBufferBytes: policy.resolvedMaximumBufferBytes,
+            rollbackBytes: state.rollback,
+            transientExecutionBytes: policy.transientExecutionBytes,
+            mlxCacheBytes: policy.mlxCacheBytes, readBytesPerToken: reads)
+    }
+
+    /// The plan, refused when it does not fit `budgetBytes` (the policy's
+    /// ceiling when nil: the device's, or the machine's memory) or when even
+    /// its shortest pass allocates an array larger than one Metal buffer.
+    /// With the policy's context nil the plan takes the longest that fits,
+    /// so only a rung that fits no context is refused; a stated context that
+    /// does not fit with the shortest pass is refused too. The refusal names
+    /// the context, the bytes it needs, how many more than the budget that
+    /// is, and the longest context that would fit with the shortest pass.
+    public static func admitted(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
+        policy: Qwen4MemoryPolicy, budgetBytes: UInt64? = nil, expertPoolSlots: Int? = nil,
+        mtp: Bool = false, blockTokens: Int? = nil
+    ) throws -> Qwen4MemoryPlan {
+        let budget = budgetBytes ?? policy.resolvedCeilingBytes
+        let result = plan(
+            rung: rung, census: census, config: config, policy: policy, budgetBytes: budget,
+            expertPoolSlots: expertPoolSlots, mtp: mtp, blockTokens: blockTokens)
+        let fitsBudget = result.requiredBytes <= budget
+        let fitsBuffer = result.passTransient.largestArrayBytes <= result.maximumBufferBytes
+        if fitsBudget && fitsBuffer { return result }
+        let largest = largestContext(
+            rung: rung, census: census, config: config, policy: policy, ceilingBytes: budget,
+            passTokens: Swift.min(minimumPassTokens, result.blockTokens),
+            expertPoolSlots: expertPoolSlots, mtp: mtp)
+        guard fitsBudget else {
+            throw Qwen4MemoryPlanError.contextDoesNotFit(
+                rung: rung, positions: result.contextPositions,
+                requiredBytes: result.requiredBytes, budgetBytes: budget,
+                largestFittingPositions: largest)
+        }
+        throw Qwen4MemoryPlanError.arrayExceedsBuffer(
+            rung: rung, positions: result.contextPositions, passTokens: result.passTokens,
+            arrayBytes: result.passTransient.largestArrayBytes,
+            maximumBufferBytes: result.maximumBufferBytes, largestFittingPositions: largest)
+    }
+
+    /// The longest context, in positions, whose plan at `rung` with passes of
+    /// `passTokens` (``capacityPassTokens(rung:)`` when nil) fits
+    /// `ceilingBytes` (the policy's device ceiling when nil, and the
+    /// machine's physical memory where the policy states none) and whose
+    /// pass allocates no array larger than one Metal buffer. At most the
+    /// model's `max_position_embeddings`; nil when the rung does not fit at
+    /// one position.
+    ///
+    /// Every term of the plan is non-decreasing in the context, so the answer
+    /// is a bisection over plans; each is the plan the runner would be held to.
+    public static func largestContext(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
+        policy: Qwen4MemoryPolicy, ceilingBytes: UInt64? = nil, passTokens: Int? = nil,
+        expertPoolSlots: Int? = nil, mtp: Bool = false
+    ) -> Int? {
+        let ceiling = ceilingBytes ?? policy.resolvedCeilingBytes
+        let buffer = policy.resolvedMaximumBufferBytes
+        let pass = passTokens ?? capacityPassTokens(rung: rung)
+        func fits(_ positions: Int) -> Bool {
+            let plan = priced(
+                rung: rung, census: census, config: config, policy: policy.withContext(positions),
+                passTokens: pass, expertPoolSlots: expertPoolSlots, mtp: mtp)
+            return plan.requiredBytes <= ceiling && plan.passTransient.largestArrayBytes <= buffer
+        }
+        guard fits(1) else { return nil }
+        var low = 1
+        var high = config.maximumPositionCount
+        if fits(high) { return high }
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if fits(middle) { low = middle } else { high = middle }
+        }
+        return low
+    }
+
+    /// Every rung: the MTP rung only with MTP on and where the artifact has
+    /// MTP weights.
+    public static func ladder(
+        census: Qwen4ByteCensus, config: Qwen4Config, policy: Qwen4MemoryPolicy,
+        expertPoolSlots: Int? = nil, mtp: Bool = false
+    ) -> [Qwen4MemoryPlan] {
+        Qwen4MemoryRung.allCases
+            .filter { $0 != .mtpDense || (mtp && census.mtpDenseBytes > 0) }
+            .map {
+                plan(
+                    rung: $0, census: census, config: config, policy: policy,
+                    expertPoolSlots: expertPoolSlots, mtp: mtp)
+            }
+    }
+
+    /// The state terms of section 4 at the policy's limits and activation
+    /// width, for a pass of `passTokens` (a decode token's when nil).
+    static func stateTerms(
+        config: Qwen4Config, policy: Qwen4MemoryPolicy, passTokens: Int? = nil
+    ) -> (
+        recurrent: UInt64, ple: UInt64, attention: UInt64, append: UInt64, operands: UInt64,
+        rollback: UInt64
+    ) {
+        let positions = policy.maximumPositions ?? 1
+        let gdn = Qwen4GatedDeltaNet.MemoryTerms.of(
+            Qwen4GatedDeltaNet.Geometry(
+                hidden: config.hiddenSize, keyHeads: config.linearKeyHeadCount,
+                valueHeads: config.linearValueHeadCount,
+                keyHeadDim: config.linearKeyHeadDimension,
+                valueHeadDim: config.linearValueHeadDimension,
+                convKernel: config.linearConvolutionKernel, eps: config.rmsNormEpsilon),
+            activationBytes: policy.activationBytes)
+        let plan = config.layerPlan(includingMTP: false)
+        let recurrent = UInt64(plan.gatedDeltaNetLayerCount * gdn.keptBytes)
+        let ple = UInt64(
+            (config.pleConvolutionKernel - 1) * config.ngramSize * config.hyperConnectionCount
+                * config.hiddenSize * policy.activationBytes)
+        var attention: UInt64 = 0
+        var append: UInt64 = 0
+        var operands: UInt64 = 0
+        if let geometry = try? Qwen4SparseAttentionGeometry(
+            hiddenSize: config.hiddenSize, heads: config.attentionHeadCount,
+            keyValueHeads: config.keyValueHeadCount, headDimension: config.attentionHeadDimension,
+            rotaryDimension: config.rotaryDimension, ropeTheta: config.ropeTheta,
+            indexerHeads: config.indexerHeadCount, indexerHeadDimension: config.indexerHeadDimension,
+            indexerBudget: config.indexerBudget, compressRatio: config.indexerCompressRatio,
+            normEpsilon: config.rmsNormEpsilon, normConvention: .offsetOne, tieRule: .lowerGroupIndex)
+        {
+            let one = UInt64(
+                Qwen4SparseAttentionCache.bytes(
+                    geometry: geometry, length: positions,
+                    rollbackWindow: policy.rollbackWindow, elementBytes: policy.activationBytes))
+            attention = one * UInt64(plan.sparseAttentionLayerCount)
+            let pass = Swift.min(passTokens ?? 1, positions)
+            append = UInt64(
+                Qwen4SparseAttentionCache.appendTransientBytes(
+                    geometry: geometry, positions: pass, rollbackWindow: policy.rollbackWindow,
+                    elementBytes: policy.activationBytes))
+            operands = UInt64(
+                Qwen4SparseAttention.prefillOperandBytes(
+                    geometry: geometry, length: positions, tokens: pass,
+                    elementBytes: policy.activationBytes))
+        }
+        let rollback = UInt64(policy.rollbackWindow) * (recurrent + ple)
+        return (recurrent, ple, attention, append, operands, rollback)
+    }
+}
+
+/// A plan the budget cannot hold.
+public enum Qwen4MemoryPlanError: Error, Equatable, CustomStringConvertible {
+    /// The plan at `rung` for a context of `positions` needs `requiredBytes`;
+    /// the budget is `budgetBytes`. `largestFittingPositions` is the longest
+    /// context that would fit at this rung with the shortest pass, nil when
+    /// none does.
+    case contextDoesNotFit(
+        rung: Qwen4MemoryRung, positions: Int, requiredBytes: UInt64, budgetBytes: UInt64,
+        largestFittingPositions: Int?)
+    /// The plan fits the budget, but a pass of `passTokens`, the shortest it
+    /// takes, allocates an array of `arrayBytes`, more than one Metal buffer
+    /// holds on the device (`maximumBufferBytes`).
+    case arrayExceedsBuffer(
+        rung: Qwen4MemoryRung, positions: Int, passTokens: Int, arrayBytes: UInt64,
+        maximumBufferBytes: UInt64, largestFittingPositions: Int?)
+
+    /// How many bytes the plan needs beyond the limit it does not fit.
+    public var excessBytes: UInt64 {
+        switch self {
+        case .contextDoesNotFit(_, _, let required, let budget, _): return required - budget
+        case .arrayExceedsBuffer(_, _, _, let array, let buffer, _): return array - buffer
+        }
+    }
+
+    public var description: String {
+        func fits(_ largest: Int?) -> String {
+            largest.map { "the longest context that fits at this rung is \($0) positions" }
+                ?? "no context fits at this rung"
+        }
+        switch self {
+        case .contextDoesNotFit(let rung, let positions, let required, let budget, let largest):
+            return "Qwen4 at \(rung.rawValue) with a context of \(positions) positions needs "
+                + "\(required) B, \(required - budget) B more than the budget of \(budget) B; "
+                + fits(largest)
+        case .arrayExceedsBuffer(
+            let rung, let positions, let pass, let array, let buffer, let largest):
+            return "Qwen4 at \(rung.rawValue) with a context of \(positions) positions and a "
+                + "pass of \(pass) allocates an array of \(array) B, \(array - buffer) B more than "
+                + "one Metal buffer of \(buffer) B; " + fits(largest)
+        }
+    }
+}

@@ -44,15 +44,23 @@ final class ModelCatalogTests: XCTestCase {
     /// The bundled numbers are the ones the recorded trees produce. If someone
     /// edits one without the other, this fails rather than mis-sizing a
     /// terabyte at run time.
+    ///
+    /// The tree recorded for DeepSeek V4.1 is the original release's, which
+    /// the 1017 container replaced in the listing; it is the retained
+    /// publication's tree now. The 1017 entry's numbers are held to its own
+    /// digest table (`PreparedCatalogEntriesTests`).
     func testBundledNumbersAgreeWithTheRecordedTrees() throws {
-        let pairs: [(RecordedFixtures.Repo, ModelID)] = [
-            (RecordedFixtures.kimiK3, .kimiK3),
-            (RecordedFixtures.deepseekV4Flash, .deepseekV4Flash),
-            (RecordedFixtures.deepseekV41Flash, .deepseekV41Flash),
-            (RecordedFixtures.minimaxH3, .minimaxH3),
+        let pairs: [(RecordedFixtures.Repo, ModelDescriptor?)] = [
+            (RecordedFixtures.kimiK3, ModelCatalog.bundled.descriptor(.kimiK3)),
+            (RecordedFixtures.deepseekV4Flash, ModelCatalog.bundled.descriptor(.deepseekV4Flash)),
+            (
+                RecordedFixtures.deepseekV41Flash,
+                RetainedPublications.deepseekV41FlashOriginal.descriptor
+            ),
+            (RecordedFixtures.minimaxH3, ModelCatalog.bundled.descriptor(.minimaxH3)),
         ]
-        for (fixture, id) in pairs {
-            let descriptor = try XCTUnwrap(ModelCatalog.bundled.descriptor(id))
+        for (fixture, listed) in pairs {
+            let descriptor = try XCTUnwrap(listed)
             XCTAssertEqual(descriptor.source.repo?.repoID, fixture.repoID)
             XCTAssertEqual(descriptor.source.repo?.revision, fixture.revision)
             XCTAssertEqual(descriptor.payloadBytes, fixture.expectedPayloadBytes)
@@ -104,6 +112,40 @@ final class ModelCatalogTests: XCTestCase {
             url: requests[0].url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         XCTAssertEqual(queryItems.filter { $0.name == "expand" }.map(\.value), ["sha"])
         XCTAssertFalse(queryItems.contains { $0.name == "full" })
+    }
+
+    /// The original V4.1 repository is a retained publication since 1017
+    /// replaced it: the listing neither lists nor resolves it, and 1017's
+    /// repository is the V4.1 row. A fresh install is offered 1017 only.
+    func testTheListingNeitherListsNorResolvesARetainedPublication() async throws {
+        let revision = String(repeating: "a", count: 40)
+        let original = "nanguoyu/DeepSeek-V4.1-Flash-minirun"
+        let list = try JSONSerialization.data(withJSONObject: [
+            ["id": original, "sha": revision],
+            ["id": "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun", "sha": revision],
+        ])
+        let transport = CatalogScriptedTransport([
+            .init(pathFragment: "/api/models", body: list)
+        ])
+        let source = HuggingFaceCatalogSource(
+            endpoint: URL(string: "https://catalog.example")!, transport: transport)
+
+        let published = try await source.listPublishedModels()
+
+        XCTAssertEqual(published.map(\.id), [.deepseekV41Flash])
+        XCTAssertEqual(
+            published.map(\.repository.repoID), ["nanguoyu/DeepSeek-V4.1-Flash-1017-minirun"])
+        XCTAssertEqual(published.map(\.displayName), ["DeepSeek V4.1 Flash"])
+        do {
+            _ = try await source.resolvePublishedModel(
+                PublishedModelReference(
+                    id: .discoveredHuggingFaceRepository(original),
+                    displayName: "DeepSeek-V4.1-Flash",
+                    repository: HuggingFaceRepoRef(repoID: original, revision: revision)))
+            XCTFail("a retained publication was resolved")
+        } catch {}
+        let requests = await transport.capturedRequests()
+        XCTAssertEqual(requests.count, 1, "nothing about the retained repository was fetched")
     }
 
     func testResolvingOnePublishedModelWalksOnlyThatPinnedTree() async throws {

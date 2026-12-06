@@ -179,9 +179,10 @@ public enum PublishedArtifactLayout {
                 throw TinyK3Error.configuration("cannot read a layer number out of '\(name)'")
             }
             let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            let payloadSuffix = ""
             var containers: [ExpertProjection: String] = [:]
             for projection in ExpertProjection.allCases {
-                let suffix = "-\(projection.rawValue).mxfp4tile"
+                let suffix = "-\(projection.rawValue).mxfp4tile" + payloadSuffix
                 if let file = files.first(where: { $0.hasSuffix(suffix) }) {
                     containers[projection] = file
                 }
@@ -191,13 +192,17 @@ public enum PublishedArtifactLayout {
                     "\(name) has \(containers.count) of \(ExpertProjection.allCases.count) "
                         + "expert containers; a partially-downloaded layer is not usable")
             }
-            guard let deterministic = files.first(where: { $0.hasSuffix("-deterministic.bin") })
+            guard
+                let deterministic = files.first(where: {
+                    $0.hasSuffix("-deterministic.bin" + payloadSuffix)
+                })
             else {
                 throw TinyK3Error.configuration("\(name) has no deterministic blob")
             }
             return LayerSource(
                 layer: layer, directory: directory, manifestPath: manifest,
-                deterministicFile: deterministic, containerFiles: containers)
+                deterministicFile: deterministic, containerFiles: containers,
+            )
         }
         .sorted { $0.layer < $1.layer }
     }

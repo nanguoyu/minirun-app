@@ -503,9 +503,9 @@ final class DeepSeekV4ProductGateTests: XCTestCase {
 /// Which runner scale the armed gate exercises.
 ///
 /// `product` is the default, and it is the gate as it stood: the 2 GB floor,
-/// the complete product memory plan, the 512-token prompt ceiling, a zero MLX
-/// cache and no pinned weights. `stated` declares the same budget as a stated
-/// minimum, which is what makes the memory dial reachable.
+/// the complete product memory plan, a zero MLX cache and no pinned weights.
+/// `stated` declares the budget as the dial scale's, which is what makes the
+/// memory dial reachable.
 private enum DeepSeekV4GateScale: String {
     case product
     case stated
@@ -656,18 +656,14 @@ private struct DeepSeekV4ProductGateConfiguration {
 
     /// The runner scale this arm constructs, derived exactly as the App's
     /// `DeepSeekV4ProductRuntimeProvider.runnerScale(statedBudgetBytes:)`
-    /// derives it: the declared budget becomes the stated minimum, and the
-    /// token ceiling stays the product ceiling at either scale, because the
-    /// dial states memory and is not an authorization to generate past the
-    /// boundary the V4 product path has evidence for.
+    /// derives it: the declared budget becomes the dial scale's budget, and
+    /// the request is admitted against its complete plan at either scale.
     var runnerScale: DeepSeekV4DecodeRunner.Scale {
         switch scale {
         case .product:
             return .product
         case .stated:
-            return .stated(
-                minimumBudgetBytes: memoryBudgetBytes,
-                maximumNewTokens: DeepSeekV4ProductMemoryBudget.maximumNewTokens)
+            return .dial(budgetBytes: memoryBudgetBytes)
         }
     }
 
@@ -695,7 +691,7 @@ private struct DeepSeekV4ProductGateConfiguration {
             return nil
         }
         guard let count = Int(raw),
-            (1...DeepSeekV4ProductMemoryBudget.maximumPromptTokens).contains(count)
+            (1...DeepSeekV4ProductMemoryBudget.publishedMaximumPositionCount).contains(count)
         else {
             throw ProductGateConfigurationError.invalid(
                 "MINIRUN_V4_PRODUCT_MEMORY_PROMPT_TOKENS", raw)
@@ -762,11 +758,7 @@ final class DeepSeekV4GateScaleTests: XCTestCase {
                 scale: "stated", budgetBytes: "8000000000"))
         XCTAssertEqual(stated.scale, .stated)
         XCTAssertEqual(stated.memoryBudgetBytes, 8_000_000_000)
-        XCTAssertEqual(
-            stated.runnerScale,
-            .stated(
-                minimumBudgetBytes: 8_000_000_000,
-                maximumNewTokens: DeepSeekV4ProductMemoryBudget.maximumNewTokens))
+        XCTAssertEqual(stated.runnerScale, .dial(budgetBytes: 8_000_000_000))
         XCTAssertEqual(
             stated.resultFilename("completion"),
             "deepseek-v4-product-completion-stated.json")

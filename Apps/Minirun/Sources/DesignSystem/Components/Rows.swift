@@ -425,8 +425,42 @@ enum StorageCapacityPresentation {
         return "\(MRFormat.bytesDecimal(bytes)) free"
     }
 
-    static func reclaimableTotal(_ bytes: Int64) -> String {
-        "Up to \(MRFormat.bytesDecimal(bytes)) available after cleanup"
+}
+
+/// What a person reads when a folder cannot take a download: what is needed
+/// and what is free, in GB to one decimal, and what to do about it. The raw
+/// byte counts stay in the job's preflight record, not on the screen.
+enum FreeSpaceRefusalCopy {
+    static let headline = "Not enough free space here."
+
+    /// The model and the headroom together, so the two figures compare
+    /// directly: "Needs 43.0 GB free here. 32.7 GB is free."
+    static func figures(
+        needBytes need: UInt64, headroomBytes headroom: UInt64, availableBytes available: Int64
+    ) -> String {
+        let (total, overflowed) = need.addingReportingOverflow(headroom)
+        let needed =
+            overflowed ? "more than any drive has" : MRFormat.bytesDecimal(total, precision: 1)
+        let free =
+            available > 0
+            ? "\(MRFormat.bytesDecimal(available, precision: 1)) is free." : "Nothing is free."
+        return "Needs \(needed) free here. \(free)"
+    }
+
+    /// `device` is the product's own word for this device ("iPhone", "iPad",
+    /// "Mac"); `onDevice` is false for a removable or external drive.
+    static func remedy(device: String, onDevice: Bool) -> String {
+        onDevice
+            ? "Free up space on this \(device), or choose a drive."
+            : "Free up space on this drive, or choose another one."
+    }
+
+    static func message(
+        needBytes: UInt64, headroomBytes: UInt64, availableBytes: Int64, device: String,
+        onDevice: Bool
+    ) -> String {
+        figures(needBytes: needBytes, headroomBytes: headroomBytes, availableBytes: availableBytes)
+            + " " + remedy(device: device, onDevice: onDevice)
     }
 }
 
@@ -453,22 +487,9 @@ struct VolumeRow: View {
         if volume.writeRefusal != nil {
             return .refused(.destinationIsReadOnlyVolume(path: volume.mountPath))
         }
-        guard let dependable = volume.space.dependableBytes else {
-            return .unknown(
-                reason: "this volume reported no available capacity; Minirun will not treat an "
-                    + "unprobed volume as an empty one")
-        }
-        guard dependable >= 0 else {
-            return .unknown(reason: "this volume reported an unusable negative capacity")
-        }
-        let (need, overflowed) = requiredBytes.addingReportingOverflow(headroomBytes)
-        if overflowed || need > UInt64(dependable) {
-            return .refused(
-                .insufficientFreeSpace(
-                    needBytes: requiredBytes, headroomBytes: headroomBytes,
-                    availableBytes: dependable, volume: volume.name))
-        }
-        return .fits(spareBytes: dependable - Int64(need))
+        return StorageManager.verdict(
+            bytes: requiredBytes, headroomBytes: headroomBytes, space: volume.space,
+            path: volume.mountPath)
     }
 
     var body: some View {
@@ -487,9 +508,9 @@ struct VolumeRow: View {
                     Text(type).font(MRType.micro).foregroundStyle(MRColor.tertiary)
                 }
                 Spacer()
-                if let dependable = volume.space.dependableBytes {
+                if let free = volume.space.downloadBytes {
                     ValueText(
-                        text: StorageCapacityPresentation.freeSpace(dependable),
+                        text: StorageCapacityPresentation.freeSpace(free),
                         provenance: .measured)
                 } else {
                     Text(StorageCapacityPresentation.freeSpace(nil))
@@ -509,14 +530,6 @@ struct VolumeRow: View {
                 .foregroundStyle(MRColor.tertiary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-
-            if let optimistic = volume.space.optimisticBytes,
-                let dependable = volume.space.dependableBytes, optimistic > dependable
-            {
-                Text(StorageCapacityPresentation.reclaimableTotal(optimistic))
-                .font(MRType.micro)
-                .foregroundStyle(MRColor.tertiary)
-            }
 
             if requiredBytes > 0 || headroomBytes > 0 {
                 refusalLine
@@ -540,21 +553,14 @@ struct VolumeRow: View {
     @ViewBuilder private var refusalLine: some View {
         switch verdict {
         case .fits(let spare):
-            Text("fits — \(MRFormat.bytesDecimal(spare)) to spare after the headroom")
+            Text(Self.fitsSentence(spareBytes: spare))
                 .font(MRType.micro)
                 .foregroundStyle(MRColor.ok)
         case .refused(let error):
-            VStack(alignment: .leading, spacing: 2) {
-                Text(refusalSentence(error))
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.refuse)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(error.description)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.tertiary)
-                    .textSelection(.enabled)
-                    .lineLimit(2)
-            }
+            Text(refusalSentence(error))
+                .font(MRType.micro)
+                .foregroundStyle(MRColor.refuse)
+                .fixedSize(horizontal: false, vertical: true)
         case .unknown(let reason):
             Text(reason)
                 .font(MRType.micro)
@@ -568,17 +574,27 @@ struct VolumeRow: View {
         case .destinationIsReadOnlyVolume:
             return volume.writeRefusal ?? "this volume is read-only"
         case .insufficientFreeSpace(let need, let headroom, let available, _):
-            let (total, overflowed) = need.addingReportingOverflow(headroom)
-            guard !overflowed, available >= 0, total > UInt64(available) else {
-                return "needs \(MRFormat.bytesDecimal(need)) plus "
-                    + "\(MRFormat.bytesDecimal(headroom)) headroom; "
-                    + "\(MRFormat.bytesDecimal(available)) available"
-            }
-            return "needs \(MRFormat.bytesDecimal(need)); \(MRFormat.bytesDecimal(available)) "
-                + "available — short by \(MRFormat.bytesDecimal(total - UInt64(available)))"
+            return Self.shortSentence(
+                needBytes: need, headroomBytes: headroom, availableBytes: available)
         default:
             return error.description
         }
+    }
+
+    /// `spareBytes` is what is left over beyond the download and what it
+    /// keeps free, the figure the Destination sheet's "kept free" row names.
+    static func fitsSentence(spareBytes: Int64) -> String {
+        "fits, \(MRFormat.bytesDecimal(spareBytes)) to spare"
+    }
+
+    /// The refusal names the free space the download needs, the model and the
+    /// headroom together, beside what is free, in the words the Destination
+    /// sheet's card uses (``FreeSpaceRefusalCopy``).
+    static func shortSentence(
+        needBytes need: UInt64, headroomBytes headroom: UInt64, availableBytes available: Int64
+    ) -> String {
+        FreeSpaceRefusalCopy.figures(
+            needBytes: need, headroomBytes: headroom, availableBytes: available)
     }
 
     private var spoken: String {

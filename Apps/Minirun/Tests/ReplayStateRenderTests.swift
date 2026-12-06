@@ -7,7 +7,8 @@ import XCTest
 
 /// A conversation being replayed says so, in the two places prefill progress
 /// already appears: the line under the pending reply, and the Instruments
-/// stage.
+/// stage. A message being read in, first or later, says that in the same
+/// two places.
 @MainActor
 final class ReplayStateTests: XCTestCase {
     private func running(phase: RunPhase) -> RunSnapshot {
@@ -36,11 +37,55 @@ final class ReplayStateTests: XCTestCase {
                 name: "prefill", generationStage: .prefill, fraction: 0.4,
                 detail: "block 16/40"))
         XCTAssertNil(prefill.replaySentence)
-        XCTAssertEqual(InstrumentPanelView(snapshot: prefill).stageDetail, "Reading prompt")
+        XCTAssertEqual(prefill.readingSentence, "Reading your message")
+        XCTAssertEqual(InstrumentPanelView(snapshot: prefill).stageDetail, "Reading your message")
 
         var finished = replay
         finished.state = .finished
         XCTAssertNil(finished.replaySentence, "a finished run is not replaying")
+        XCTAssertNil(finished.readingSentence)
+    }
+
+    /// While a message is read in, the line says so in the App's own words,
+    /// for a first message and a later one alike, and counts its parts only
+    /// when it takes several; it never names the stage or the block.
+    func testAMessageBeingReadInIsASentence() {
+        let onePass = running(
+            phase: RunPhase(
+                name: "prefill", generationStage: .prefill, fraction: 0.4,
+                detail: "block 16/40", promptPass: RunPromptPassProgress(pass: 1, of: 1)))
+        XCTAssertEqual(onePass.readingSentence, "Reading your message")
+        XCTAssertEqual(InstrumentPanelView(snapshot: onePass).stageDetail, "Reading your message")
+
+        let parts = running(
+            phase: RunPhase(
+                name: "prefill", generationStage: .prefill, fraction: 0.4,
+                detail: "block 16/40", promptPass: RunPromptPassProgress(pass: 2, of: 3)))
+        XCTAssertEqual(parts.readingSentence, "Reading your message, part 2 of 3")
+        XCTAssertNil(
+            parts.prefillRemainingSecondsEstimate,
+            "a pass's layers say nothing about the parts still to come")
+
+        // A runner that states no stage and names its phase prefill.
+        let unstaged = running(phase: RunPhase(name: "prefill", detail: "layer 3/61"))
+        XCTAssertEqual(unstaged.readingSentence, "Reading your message")
+
+        // Before the prompt (preparation) and during the reply there is no
+        // reading sentence.
+        let preparing = running(
+            phase: RunPhase(name: "opening", generationStage: .preparing, detail: "61 layer streams"))
+        XCTAssertNil(preparing.readingSentence)
+        let decoding = running(
+            phase: RunPhase(name: "decode token 2", generationStage: .decode, detail: "reading blocks"))
+        XCTAssertNil(decoding.readingSentence)
+
+        for sentence in [onePass.readingSentence, parts.readingSentence] {
+            let text = sentence ?? ""
+            XCTAssertFalse(text.lowercased().contains("prefill"), text)
+            XCTAssertFalse(text.contains("block"), text)
+            XCTAssertFalse(text.contains("\u{2014}"), text)
+            XCTAssertFalse(text.contains("\u{00B7}"), text)
+        }
     }
 }
 
@@ -124,9 +169,11 @@ final class ReplayStateTests: XCTestCase {
         }
 
         @discardableResult
-        private func write(_ image: NSImage, named name: String) throws -> URL {
+        private func write(
+            _ image: NSImage, named name: String, in folder: String = "minirun-replay-states"
+        ) throws -> URL {
             let directory = URL(fileURLWithPath: NSTemporaryDirectory())
-                .appendingPathComponent("minirun-replay-states", isDirectory: true)
+                .appendingPathComponent(folder, isDirectory: true)
             try? FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true)
             let tiff = try XCTUnwrap(image.tiffRepresentation)
@@ -140,6 +187,58 @@ final class ReplayStateTests: XCTestCase {
             add(attachment)
             print("rendered \(name).png at \(url.path)")
             return url
+        }
+
+        /// A message being read in: a first message in one pass, a first
+        /// message in two parts, and a later message, block 16 of 40 in
+        /// flight in each.
+        private func reading(
+            _ sample: RunTelemetry, acceptance: RunAcceptance?, pass: RunPromptPassProgress
+        ) -> RunSnapshot {
+            var snapshot = replaying(sample, acceptance: acceptance)
+            snapshot.phase = RunPhase(
+                name: "prefill", generationStage: .prefill, fraction: 0.4,
+                detail: "block 16/40", promptPass: pass)
+            return snapshot
+        }
+
+        func testTheReadingStateDrawsUnderThePendingReplyAndInInstruments() async throws {
+            let live = await liveSample()
+            let sample = try XCTUnwrap(live.telemetry)
+            let states: [(String, RunPromptPassProgress)] = [
+                ("first-turn", RunPromptPassProgress(pass: 1, of: 1)),
+                ("first-turn-in-parts", RunPromptPassProgress(pass: 1, of: 2)),
+                ("later-turn", RunPromptPassProgress(pass: 1, of: 1)),
+            ]
+            var drawn = 0
+            for scheme in [ColorScheme.light, ColorScheme.dark] {
+                for (state, pass) in states {
+                    let snapshot = reading(sample, acceptance: live.acceptance, pass: pass)
+                    for (width, device) in [(CGFloat(620), "mac"), (CGFloat(390), "iphone")] {
+                        let image = try render(
+                            PendingTurnView(snapshot: snapshot, isRunning: true),
+                            width: width, scheme: scheme)
+                        let url = try write(
+                            image, named: "reading-turn-\(state)-\(device)-\(scheme)",
+                            in: "minirun-reading-states")
+                        XCTAssertGreaterThan(image.size.height, 20, url.path)
+                        drawn += 1
+                    }
+                }
+                let later = reading(
+                    sample, acceptance: live.acceptance,
+                    pass: RunPromptPassProgress(pass: 1, of: 1))
+                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "iphone")] {
+                    let image = try render(
+                        InstrumentPanelView(snapshot: later).sections, width: width, scheme: scheme)
+                    let url = try write(
+                        image, named: "reading-panel-later-turn-\(device)-\(scheme)",
+                        in: "minirun-reading-states")
+                    XCTAssertGreaterThan(image.size.height, 300, url.path)
+                    drawn += 1
+                }
+            }
+            XCTAssertEqual(drawn, 16)
         }
 
         func testTheReplayStateDrawsInInstrumentsAndUnderThePendingReply() async throws {

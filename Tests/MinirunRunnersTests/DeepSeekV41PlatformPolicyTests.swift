@@ -24,15 +24,20 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
     func testTheMacPolicyIsThePhaseThreeArmsToTheByte() {
         let policy = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
         XCTAssertEqual(policy.transientExecutionBytes, 3_200_000_000)
-        XCTAssertEqual(policy.minimumBudgetBytes, 3_400_000_000)
-        // 768 and 256 since 2026-11-10 (they were 512 and 64): at most 1,023
-        // positions, inside the 717 the long-sequence record held to the
-        // reference and below the ratio-2 Top-K boundary at 1,025.
-        XCTAssertEqual(policy.maximumPromptTokens, 768)
-        XCTAssertEqual(policy.maximumNewTokens, 256)
-        XCTAssertLessThan(
-            policy.maximumPromptTokens + policy.maximumNewTokens - 1, 1_025,
-            "a Mac conversation may not reach the ratio-2 Top-K boundary no arm has crossed")
+        // 3.41 GB since 2026-12-04: it was 3.4 GB until the plan priced the
+        // host buffers the pool keeps between reads, and five spares need
+        // 3,409,171,968 B at the ceilings.
+        XCTAssertEqual(policy.minimumBudgetBytes, 3_410_000_000)
+        XCTAssertEqual(policy.expertSpareEntryBuffers, 5)
+        // The conversation the floor is priced at: 768 and 256, 1,023
+        // positions, the ceilings until 2026-12-05. Not a ceiling since: a
+        // run's length is what its plan admits at its budget. 768 is also the
+        // prefill pass the envelope covers, measured; not a limit since
+        // 2026-12-05: a longer first block is prefilled in priced passes.
+        XCTAssertEqual(policy.floorPromptTokens, 768)
+        XCTAssertEqual(policy.floorNewTokens, 256)
+        XCTAssertEqual(policy.envelopePassTokens, 768)
+        XCTAssertNil(policy.maximumPassTokens, "the budget alone decides a Mac's pass")
         XCTAssertEqual(policy.expertPoolSlots, 20)
         XCTAssertEqual(policy.expertReadAhead, 6)
         XCTAssertEqual(policy.headWindowRows, 4_096)
@@ -51,8 +56,8 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
     /// 5,427,456, `replacementBlockStateBytes` 195,072, `expertPoolBytes`
     /// 125,337,600 and `productFloorPaddingBytes` 69,039,872 inside a declared
     /// 3,400,000,000. This is the arithmetic that produces those five numbers,
-    /// stated here so that a future policy edit that moves the Mac floor fails
-    /// a test rather than a merge.
+    /// against the floor of the day; the floor has been 3,410,000,000 since
+    /// 2026-12-04, which adds 10,000,000 B to that padding.
     func testTheMacPlansArithmeticStillPartitionsTheRecordedFloor() {
         let policy = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
         let state: UInt64 = 5_427_456
@@ -60,20 +65,27 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
         let pool: UInt64 = 125_337_600
         let exact = policy.transientExecutionBytes + state + widestBlock + pool
         XCTAssertEqual(exact, 3_330_960_128)
-        XCTAssertEqual(policy.minimumBudgetBytes - exact, 69_039_872)
+        XCTAssertEqual(3_400_000_000 - exact, 69_039_872)
+        XCTAssertEqual(policy.minimumBudgetBytes - exact, 79_039_872)
     }
 
     func testTheIPhonePolicyStatesASmallerFloorAndSaysItIsExperimental() {
         let policy = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         XCTAssertEqual(policy.transientExecutionBytes, 1_600_000_000)
         XCTAssertEqual(policy.minimumBudgetBytes, 1_900_000_000)
-        // Not moved with the Mac's: no phone arm has run past position 512.
-        XCTAssertEqual(policy.maximumPromptTokens, 512)
-        XCTAssertEqual(policy.maximumNewTokens, 64)
+        XCTAssertEqual(policy.floorPromptTokens, 512)
+        XCTAssertEqual(policy.floorNewTokens, 64)
+        XCTAssertEqual(policy.envelopePassTokens, 512)
+        XCTAssertEqual(
+            policy.maximumPassTokens, 512,
+            "the one iOS term kept: passes no longer than the envelope's, until a device arm")
         XCTAssertTrue(policy.isExperimental)
         XCTAssertTrue(policy.boundsLiveOperands)
         XCTAssertEqual(policy.liveGatherOperandTokens, 1)
         XCTAssertEqual(policy.headWindowRows, 1_024)
+        // The most spare entries 1.9 GB holds at its ceilings: two would need
+        // 1,901,168,128 B.
+        XCTAssertEqual(policy.expertSpareEntryBuffers, 1)
         XCTAssertLessThan(
             policy.minimumBudgetBytes,
             DeepSeekV41ProductMemoryBudget.macOSProductPolicy.minimumBudgetBytes,
@@ -90,15 +102,20 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
             UInt64(Self.projections * Self.expertsPerToken) * Self.halfTileBytes
         XCTAssertEqual(gather, 112_803_840)
         let stateAtProductCeilings: UInt64 = 7_109_376
-        let widestBlockReplacement: UInt64 = 867_072
+        // Block 20's ring, one 256-row block of its main KV and its index
+        // keys: 131,072 + 262,144 + 575 x 256. It was the whole block, 867,072,
+        // until the main KV grew in blocks (2026-12-05).
+        let widestBlockReplacement: UInt64 = 540_416
+        // 575 keys on the ratio-1 source, 1,182 B a key.
+        let contextTransient: UInt64 = 679_650
         let pool = UInt64(policy.expertPoolSlots) * Self.halfTileBytes
         XCTAssertEqual(pool, 125_337_600)
         let exact =
             policy.transientExecutionBytes + gather + stateAtProductCeilings
-            + widestBlockReplacement + pool
-        XCTAssertEqual(exact, 1_846_117_888)
+            + widestBlockReplacement + contextTransient + pool
+        XCTAssertEqual(exact, 1_846_470_882)
         XCTAssertGreaterThanOrEqual(policy.minimumBudgetBytes, exact)
-        XCTAssertEqual(policy.minimumBudgetBytes - exact, 53_882_112)
+        XCTAssertEqual(policy.minimumBudgetBytes - exact, 53_529_118)
     }
 
     // MARK: - The plans at each platform's ceilings, from the published config
@@ -122,77 +139,92 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
     ) throws -> DeepSeekV41ProductMemoryPlan {
         try DeepSeekV41ProductMemoryBudget.plan(
             declaredBudgetBytes: policy.minimumBudgetBytes, config: publishedConfig(),
-            promptTokenCount: policy.maximumPromptTokens,
-            maximumNewTokens: policy.maximumNewTokens,
+            promptTokenCount: policy.floorPromptTokens,
+            maximumNewTokens: policy.floorNewTokens,
             expertPoolBytes: UInt64(policy.expertPoolSlots) * halfTileBytes,
             mlxCacheBytes: 0, expertTileStrideBytes: halfTileBytes, policy: policy)
     }
 
     /// **The Mac floor holds 1,023 positions.** At 768 + 256 the state is
-    /// 8,542,976 B and its one-block replacement 1,440,512 B, 2,007,040 B more
-    /// than at 512 + 64, so the padding inside 3.4 GB falls from 66,685,952 B
-    /// to 64,678,912 B and the floor does not move.
+    /// 8,542,976 B, its one-block replacement 655,104 B (1,440,512 B until the
+    /// main KV grew in blocks) and the context transient 1,209,186 B, so the
+    /// padding inside 3.41 GB is 74,255,134 B without the retained host term;
+    /// `DeepSeekV41HostRetainedPlanTests` prices that term.
     func testTheMacFloorHoldsTheStateAtItsCeilings() throws {
         let policy = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
         let plan = try Self.productPlan(policy)
         XCTAssertEqual(plan.retainedStateBytes, 8_542_976)
-        XCTAssertEqual(plan.replacementBlockStateBytes, 1_440_512)
+        XCTAssertEqual(plan.replacementBlockStateBytes, 655_104)
+        XCTAssertEqual(plan.contextTransientBytes, 1_209_186)
         XCTAssertEqual(plan.liveGatherOperandBytes, 0)
         XCTAssertEqual(
             policy.transientExecutionBytes + plan.retainedStateBytes
-                + plan.replacementBlockStateBytes + plan.expertPoolBytes,
-            3_335_321_088)
-        XCTAssertEqual(plan.requiredBudgetBytes, 3_400_000_000)
-        XCTAssertEqual(plan.productFloorPaddingBytes, 64_678_912)
+                + plan.replacementBlockStateBytes + plan.contextTransientBytes
+                + plan.expertPoolBytes,
+            3_335_744_866)
+        XCTAssertEqual(plan.requiredBudgetBytes, 3_410_000_000)
+        XCTAssertEqual(plan.productFloorPaddingBytes, 74_255_134)
         XCTAssertTrue(plan.isAdmitted)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
 
-        // And it refuses one id past either ceiling, by name.
-        XCTAssertThrowsError(
+        // A first block one id past the envelope's pass is a question for the
+        // budget, like a reply one id past the floor's conversation: the floor
+        // admits it, in passes its padding holds.
+        let past = try DeepSeekV41ProductMemoryBudget.plan(
+            declaredBudgetBytes: policy.minimumBudgetBytes, config: Self.publishedConfig(),
+            promptTokenCount: policy.envelopePassTokens + 1,
+            maximumNewTokens: policy.floorNewTokens, expertPoolBytes: plan.expertPoolBytes,
+            mlxCacheBytes: 0, policy: policy)
+        XCTAssertTrue(past.isAdmitted)
+        XCTAssertTrue(past.accountsForDeclaredBudget)
+        XCTAssertLessThanOrEqual(past.prefillPassTokens, policy.envelopePassTokens + 1)
+        XCTAssertNoThrow(
             try DeepSeekV41ProductMemoryBudget.plan(
                 declaredBudgetBytes: policy.minimumBudgetBytes, config: Self.publishedConfig(),
-                promptTokenCount: policy.maximumPromptTokens + 1,
-                maximumNewTokens: policy.maximumNewTokens, expertPoolBytes: plan.expertPoolBytes,
-                mlxCacheBytes: 0, policy: policy))
-        XCTAssertThrowsError(
-            try DeepSeekV41ProductMemoryBudget.plan(
-                declaredBudgetBytes: policy.minimumBudgetBytes, config: Self.publishedConfig(),
-                promptTokenCount: policy.maximumPromptTokens,
-                maximumNewTokens: policy.maximumNewTokens + 1,
-                expertPoolBytes: plan.expertPoolBytes, mlxCacheBytes: 0, policy: policy))
+                promptTokenCount: 2_000, maximumNewTokens: 1,
+                expertPoolBytes: plan.expertPoolBytes, mlxCacheBytes: 0, policy: policy,
+                firstBlockTokenCount: 19))
+        let longer = try DeepSeekV41ProductMemoryBudget.plan(
+            declaredBudgetBytes: policy.minimumBudgetBytes, config: Self.publishedConfig(),
+            promptTokenCount: policy.floorPromptTokens,
+            maximumNewTokens: policy.floorNewTokens + 1,
+            expertPoolBytes: plan.expertPoolBytes, mlxCacheBytes: 0, policy: policy)
+        XCTAssertTrue(longer.isAdmitted, "the floor's padding holds a little more")
     }
 
-    /// **The iPhone plan is byte for byte what it was.** The state and
-    /// replacement the hand arithmetic above states, now computed from the
-    /// config, and the same 1,846,117,888 B exact requirement.
+    /// **The iPhone plan, from the config.** The state, replacement and
+    /// context transient the hand arithmetic above states, and the same
+    /// 1,846,470,882 B exact requirement.
     func testTheIPhonePlanAtItsCeilingsIsUnchanged() throws {
         let policy = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         let plan = try Self.productPlan(policy)
         XCTAssertEqual(plan.retainedStateBytes, 7_109_376)
-        XCTAssertEqual(plan.replacementBlockStateBytes, 867_072)
+        XCTAssertEqual(plan.replacementBlockStateBytes, 540_416)
+        XCTAssertEqual(plan.contextTransientBytes, 679_650)
         XCTAssertEqual(plan.liveGatherOperandBytes, 112_803_840)
         XCTAssertEqual(plan.requiredBudgetBytes, 1_900_000_000)
-        XCTAssertEqual(plan.productFloorPaddingBytes, 53_882_112)
+        XCTAssertEqual(plan.productFloorPaddingBytes, 53_529_118)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
     }
 
-    /// The dial's floor is priced at the same ceilings, so the Mac's moves by
-    /// the 2,007,040 B of state above and the iPhone's does not move at all:
-    /// 6,140,627,456 B against 6,138,620,416 B before, and 6,138,620,416 B on
-    /// the phone.
+    /// The dial's floor is priced at the floor's conversation, its state,
+    /// replacement and context transient: 6,141,051,234 B on the Mac
+    /// (6,140,627,456 B before 2026-12-05) and 2,538,973,410 B on the phone
+    /// with nothing pinned, whose pinned envelope is 1.6 GB plus 80 MB a block
+    /// since it is priced per block (4,938,973,410 B under the flat 4.0 GB,
+    /// 6,138,973,410 B with the Mac's 5.2 GB).
     func testTheDialFloorAtEachPlatformsCeilings() throws {
         for (policy, expected): (DeepSeekV41ProductMemoryBudget.Policy, UInt64) in [
-            (DeepSeekV41ProductMemoryBudget.macOSProductPolicy, 6_140_627_456),
-            (DeepSeekV41ProductMemoryBudget.iOSProductPolicy, 6_138_620_416),
+            (DeepSeekV41ProductMemoryBudget.macOSProductPolicy, 6_141_051_234),
+            (DeepSeekV41ProductMemoryBudget.iOSProductPolicy, 2_538_973_410),
         ] {
             let priced = try DeepSeekV41ProductMemoryBudget.plan(
                 declaredBudgetBytes: .max, config: Self.publishedConfig(),
-                promptTokenCount: policy.maximumPromptTokens,
-                maximumNewTokens: policy.maximumNewTokens,
+                promptTokenCount: policy.floorPromptTokens,
+                maximumNewTokens: policy.floorNewTokens,
                 expertPoolBytes: UInt64(policy.expertPoolSlots) * Self.halfTileBytes,
                 mlxCacheBytes: DeepSeekV41EffectiveKnobs.maximumDefaultMLXCacheBytes,
-                expertTileStrideBytes: Self.halfTileBytes, policy: policy,
-                enforcesProductLimits: false)
+                expertTileStrideBytes: Self.halfTileBytes, policy: policy)
             let floor = try XCTUnwrap(
                 DeepSeekV41MemoryDialInputs.floor(pricing: priced, policy: policy))
             XCTAssertEqual(floor.totalBytes, expected, policy.name)
@@ -234,25 +266,36 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
         }
     }
 
-    /// The Mac build gets the Mac policy. Spelled out because the whole point of
-    /// the value is that the selection is a compile-time fact and not a device
-    /// guess.
-    func testTheCurrentPolicyFollowsThePlatform() {
-        #if os(iOS)
-            XCTAssertEqual(
-                DeepSeekV41ProductMemoryBudget.currentPolicy,
-                DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
-        #else
+    /// The policy follows what the system reports, not the OS the build
+    /// targets: the iOS terms where it enforces a per-process limit, the Mac's
+    /// where it enforces none (a Mac, an iPhone or iPad app on a Mac). Not a
+    /// device guess: a reading of the running process.
+    func testTheCurrentPolicyFollowsTheProcessLimit() {
+        XCTAssertEqual(
+            DeepSeekV41ProductMemoryBudget.currentPolicy,
+            StatedDeviceCeiling.runningProcessLimitBytes == nil
+                ? DeepSeekV41ProductMemoryBudget.macOSProductPolicy
+                : DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
+        #if os(macOS)
+            XCTAssertNil(StatedDeviceCeiling.runningProcessLimitBytes)
             XCTAssertEqual(
                 DeepSeekV41ProductMemoryBudget.currentPolicy,
                 DeepSeekV41ProductMemoryBudget.macOSProductPolicy)
         #endif
+        for limit: UInt64 in [6 << 30, 12 << 30, 64 << 30] {
+            XCTAssertEqual(
+                DeepSeekV41ProductMemoryBudget.policy(processLimitBytes: limit),
+                DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
+        }
+        XCTAssertEqual(
+            DeepSeekV41ProductMemoryBudget.policy(processLimitBytes: nil),
+            DeepSeekV41ProductMemoryBudget.macOSProductPolicy)
         XCTAssertEqual(
             DeepSeekV41ProductMemoryBudget.minimumBudgetBytes,
             DeepSeekV41ProductMemoryBudget.currentPolicy.minimumBudgetBytes)
         XCTAssertEqual(
-            DeepSeekV41ProductMemoryBudget.maximumNewTokens,
-            DeepSeekV41ProductMemoryBudget.currentPolicy.maximumNewTokens)
+            DeepSeekV41ProductMemoryBudget.envelopePassTokens,
+            DeepSeekV41ProductMemoryBudget.currentPolicy.envelopePassTokens)
     }
 
     /// The knob defaults follow the policy, which is how a phone gets a smaller
@@ -276,37 +319,64 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
     ///
     /// It was a constant on `DeepSeekV41MemoryDialInputs`, which is how a dial
     /// comes to price one platform's ladder with another's numbers. The Mac's
-    /// value is unchanged to the byte — phase 3's stated arm measured
-    /// 5,161,820,992 B of transient with all forty blocks and the head resident
-    /// — and the iPhone states the same one, deliberately: no phone has ever
-    /// pinned anything, so the Mac's measurement is the only number the ladder
-    /// may be priced with, and scaling it down would open rungs on a device
-    /// that was killed by Jetsam at a smaller budget than the first one.
+    /// value is unchanged to the byte, phase 3's stated arm measured
+    /// 5,161,820,992 B of transient with all forty blocks and the head
+    /// resident before the live set was bounded.
+    ///
+    /// Since 2026-12-05 the iOS policy's is a base and a term per pinned
+    /// block, fitted to the iPad mini's Balanced (four blocks, 1.13 GB above
+    /// the pinned bytes) and the M1 Max's 15 GB arm (forty blocks and the
+    /// head, 4.25 GB): 1.6 GB plus 80 MB a block, the base's 1.0 GB measured
+    /// and 0.6 GB lent to the read-ahead. The Mac states the same form with
+    /// no per-block term.
     func testThePinnedTransientEnvelopeIsAPolicyTermOnBothPlatforms() {
-        for policy in [
-            DeepSeekV41ProductMemoryBudget.macOSProductPolicy,
-            DeepSeekV41ProductMemoryBudget.iOSProductPolicy,
-        ] {
-            XCTAssertEqual(
-                policy.pinnedTransientExecutionBytes, 5_200_000_000,
-                "\(policy.name) prices a pinning run with the only arm that has ever "
-                    + "pinned")
+        let mac = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
+        let iOS = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
+        XCTAssertEqual(mac.pinnedTransientExecutionBytes, 5_200_000_000)
+        XCTAssertEqual(mac.pinnedTransientBytesPerBlock, 0)
+        XCTAssertEqual(mac.measuredPinnedTransientBytes, 3_600_000_000)
+        XCTAssertEqual(mac.pinnedTransientBytes(pinnedBlocks: 40), 5_200_000_000)
+        XCTAssertEqual(iOS.pinnedTransientExecutionBytes, 1_600_000_000)
+        XCTAssertEqual(iOS.pinnedTransientBytesPerBlock, 80_000_000)
+        XCTAssertEqual(iOS.measuredPinnedTransientBytes, 1_000_000_000)
+        XCTAssertEqual(iOS.pinnedTransientBytes(pinnedBlocks: 1), 1_680_000_000)
+        XCTAssertEqual(iOS.pinnedTransientBytes(pinnedBlocks: 4), 1_920_000_000)
+        XCTAssertEqual(iOS.pinnedTransientBytes(pinnedBlocks: 40), 4_800_000_000)
+
+        // The fit covers both runs' whole peak above the pinned bytes, every
+        // term included, from the base's measured part: the iPad mini's
+        // 1.13 GB at four blocks and the M1 Max's 4.25 GB at forty (from the
+        // Mac's own 1.1 GB measured base).
+        XCTAssertGreaterThanOrEqual(
+            iOS.measuredPinnedTransientBytes + 4 * iOS.pinnedTransientBytesPerBlock,
+            1_130_000_000)
+        XCTAssertGreaterThanOrEqual(
+            mac.measuredTransientBytes + 40 * iOS.pinnedTransientBytesPerBlock, 4_250_000_000)
+
+        for policy in [mac, iOS] {
             XCTAssertGreaterThanOrEqual(
                 policy.pinnedTransientExecutionBytes, policy.transientExecutionBytes)
+            XCTAssertGreaterThanOrEqual(
+                DeepSeekV41ProductMemoryBudget.heldDenseReadAheadBytes(
+                    344_000_000, policy: policy, pinning: true),
+                344_000_000, "\(policy.name) lends the read-ahead to a pinning run")
         }
+        XCTAssertEqual(
+            DeepSeekV41ProductMemoryBudget.heldDenseReadAheadBytes(
+                600_000_000, policy: iOS, pinning: true),
+            600_000_000)
         XCTAssertEqual(
             DeepSeekV41MemoryDialInputs.pinnedTransientExecutionBytes,
             DeepSeekV41ProductMemoryBudget.currentPolicy.pinnedTransientExecutionBytes)
     }
 
     /// The ladder floor is built from the named policy, so the macOS suite can
-    /// price the phone's ladder and see that it is out of any phone's reach.
+    /// price the phone's ladder.
     ///
-    /// 6,130,643,968 B before a single block is held: 5.2 GB of pinned
-    /// transient, the 20-slot pool, a saturated 512 MiB MLX cache and the
-    /// 256 MiB pin margin. `os_proc_available_memory()` offers an iPhone 16 Pro
-    /// about 5 GB, which is why the phone's Balanced and Generous are drawn
-    /// disabled with a deficit rather than offered.
+    /// 2,530,643,968 B before a single block is held: 1.6 GB of pinned
+    /// transient (4.0 GB from 2026-12-05 until it was priced per block, and
+    /// 5.2 GB before), the 20-slot pool, a saturated 512 MiB MLX cache and
+    /// the 256 MiB pin margin; and 80 MB for each block the dial then holds.
     func testTheLadderFloorIsPricedByTheNamedPolicy() throws {
         let iOS = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         let plan = DeepSeekV41ProductMemoryPlan(
@@ -319,11 +389,20 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
             productFloorPaddingBytes: 0, requiredBudgetBytes: 0, headroomBytes: 0)
         let floor = try XCTUnwrap(
             DeepSeekV41MemoryDialInputs.floor(pricing: plan, policy: iOS))
-        XCTAssertEqual(floor.widestResidentLayerBytes, 5_200_000_000)
-        XCTAssertEqual(floor.totalBytes, 6_130_643_968)
+        XCTAssertEqual(floor.widestResidentLayerBytes, 1_600_000_000)
+        XCTAssertEqual(floor.transientBytesPerPinnedLayer, 80_000_000)
+        XCTAssertEqual(floor.totalBytes, 2_530_643_968)
+        XCTAssertEqual(
+            floor.pricedForPinnedLayers(40)?.widestResidentLayerBytes, 4_800_000_000)
         XCTAssertGreaterThan(
             floor.totalBytes, iOS.minimumBudgetBytes,
-            "the floor of a run that pins is far above the floor of one that streams")
+            "the floor of a run that pins is above the floor of one that streams")
+
+        let mac = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
+        let macFloor = try XCTUnwrap(
+            DeepSeekV41MemoryDialInputs.floor(pricing: plan, policy: mac))
+        XCTAssertEqual(macFloor.widestResidentLayerBytes, 5_200_000_000)
+        XCTAssertNil(macFloor.transientBytesPerPinnedLayer, "the Mac's ladder is unchanged")
     }
 
     /// The lower bound the app's scale decision consults. Below it nothing can
@@ -332,10 +411,11 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
     func testTheSmallestPinningBudgetIsALowerBoundOnTheLadderFloor() throws {
         let iOS = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         let bound = DeepSeekV41MemoryDialInputs.smallestPinningBudgetBytes(policy: iOS)
-        XCTAssertEqual(bound, 5_200_000_000 + 536_870_912 + 268_435_456)
+        XCTAssertEqual(bound, 1_680_000_000 + 536_870_912 + 268_435_456)
         XCTAssertLessThan(
-            bound, 6_130_643_968,
-            "it omits the pool and the bounded state, which is what makes it a bound")
+            bound, 2_530_643_968 + 80_000_000,
+            "it omits the pool, the bounded state and the block itself, which is what "
+                + "makes it a bound")
         XCTAssertGreaterThan(bound, iOS.minimumBudgetBytes)
     }
 
@@ -353,5 +433,54 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
         XCTAssertEqual(plan.liveGatherOperandBytes, 0)
         XCTAssertTrue(plan.isAdmitted)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
+    }
+
+    // MARK: - The dense read-ahead
+
+    /// The read-ahead is lent the envelope's unmeasured part and nothing
+    /// else: the widest published block (an Engram block, about 344 MB) is
+    /// held at both floors, a term past the lendable part is not, and in
+    /// either case the plan's requirement and partition are those of a plan
+    /// without it, so no budget's admission moves and no floor changes.
+    func testTheDenseReadAheadIsLentTheEnvelopesUnmeasuredPartAtBothFloors() throws {
+        let widestBlock: UInt64 = 344_000_000
+        for policy in [
+            DeepSeekV41ProductMemoryBudget.macOSProductPolicy,
+            DeepSeekV41ProductMemoryBudget.iOSProductPolicy,
+        ] {
+            let lendable = policy.transientExecutionBytes - policy.measuredTransientBytes
+            XCTAssertGreaterThanOrEqual(lendable, widestBlock, policy.name)
+            func plan(_ readAhead: UInt64) throws -> DeepSeekV41ProductMemoryPlan {
+                try DeepSeekV41ProductMemoryBudget.plan(
+                    declaredBudgetBytes: policy.minimumBudgetBytes,
+                    config: Self.publishedConfig(),
+                    promptTokenCount: policy.floorPromptTokens,
+                    maximumNewTokens: policy.floorNewTokens,
+                    expertPoolBytes: UInt64(policy.expertPoolSlots) * Self.halfTileBytes,
+                    mlxCacheBytes: 0, expertTileStrideBytes: Self.halfTileBytes,
+                    policy: policy, denseReadAheadBytes: readAhead)
+            }
+            let without = try plan(0)
+            let with = try plan(widestBlock)
+            let past = try plan(lendable + 1)
+            XCTAssertEqual(without.denseReadAheadDepth, 0, policy.name)
+            XCTAssertEqual(with.denseReadAheadBytes, widestBlock, policy.name)
+            XCTAssertEqual(with.denseReadAheadDepth, 1, policy.name)
+            XCTAssertEqual(past.denseReadAheadBytes, 0, "\(policy.name): never refused")
+            for candidate in [with, past] {
+                XCTAssertEqual(candidate.requiredBudgetBytes, without.requiredBudgetBytes)
+                XCTAssertEqual(candidate.transientExecutionBytes, without.transientExecutionBytes)
+                XCTAssertTrue(candidate.isAdmitted, policy.name)
+                XCTAssertTrue(candidate.accountsForDeclaredBudget, policy.name)
+            }
+            XCTAssertLessThanOrEqual(
+                policy.measuredTransientBytes + with.denseReadAheadBytes,
+                policy.transientExecutionBytes, policy.name)
+        }
+        XCTAssertEqual(
+            DeepSeekV41ProductMemoryBudget.iOSProductPolicy.measuredTransientBytes,
+            1_000_000_000, "the iPhone 16 Pro's 992 MB, rounded up")
+        XCTAssertEqual(DeepSeekV41ProductMemoryBudget.iOSProductPolicy.minimumBudgetBytes, 1_900_000_000)
+        XCTAssertEqual(DeepSeekV41ProductMemoryBudget.macOSProductPolicy.minimumBudgetBytes, 3_410_000_000)
     }
 }

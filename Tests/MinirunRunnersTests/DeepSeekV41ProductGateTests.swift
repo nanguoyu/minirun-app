@@ -30,74 +30,12 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             throw XCTSkip("the V4.1 MLX runtime requires Apple silicon")
         #else
             let configuration = try DeepSeekV41ProductGateConfiguration.load()
-            let tokenProvider = configuration.huggingFaceToken.map { token in
-                { @Sendable in token as String? }
-            }
-            let transport = URLSessionTransport()
-            // Live by default: the gate has to see what is published today. The
-            // bundled catalogue is the shipped app's own pin, for a drive that
-            // holds that publication byte for byte while the repository's head
-            // has since moved on card-only commits (the 2026-11-10 record).
-            let catalog =
-                configuration.usesBundledCatalog
-                ? ModelCatalog.bundled
-                : try await HuggingFaceCatalogSource(
-                    transport: transport, token: tokenProvider
-                ).fetch()
-            let descriptor = try XCTUnwrap(catalog.descriptor(.deepseekV41Flash))
-            let publication = try XCTUnwrap(descriptor.source.repo)
-            XCTAssertEqual(
-                publication.repoID.caseInsensitiveCompare(
-                    "nanguoyu/DeepSeek-V4.1-Flash-minirun"),
-                .orderedSame)
-            XCTAssertEqual(publication.revision, configuration.publicationRevision)
+            let verified = try await DeepSeekV41GateArtifact.verify(
+                configuration, label: "v41-product-gate")
+            let authority = verified.authority
+            let vocabulary = verified.vocabulary
+            let expectedTokenIDs = try configuration.expectedTokenIDs(for: verified.release)
 
-            let ledger = InMemoryVerificationLedger()
-            let location = ArtifactLocator(
-                catalog: catalog, verificationLedger: ledger, maximumDepth: 0
-            ).scan(configuration.artifactRoot)
-            let artifact = try XCTUnwrap(
-                location.artifacts.first(where: { $0.model == .deepseekV41Flash }),
-                "the armed path does not contain a catalog-matched V4.1 artifact")
-            XCTAssertEqual(
-                artifact.rootPath, configuration.artifactRoot.standardizedFileURL.path)
-            XCTAssertEqual(
-                artifact.index.repositories.first?.revision, configuration.sourceRevision)
-            XCTAssertEqual(
-                artifact.isComplete, true,
-                "the real gate refuses a short or metadata-stale local tree")
-
-            let rooted = try ArtifactVerificationRoot.open(
-                relativeComponents: [], beneath: configuration.artifactRoot)
-            let verifier = ArtifactVerifier(
-                tree: HuggingFaceTreeClient(transport: transport, token: tokenProvider),
-                catalog: catalog, ledger: ledger)
-            let report = try await verifier.verify(
-                artifact, configuration.verificationRequest, rootedAt: rooted,
-                onProgress: { progress in
-                    guard progress.filesChecked == progress.filesToCheck
-                        || progress.filesChecked.isMultiple(of: 16)
-                    else { return }
-                    print(
-                        "[v41-product-gate] verified \(progress.filesChecked)/"
-                            + "\(progress.filesToCheck) files, \(progress.bytesChecked)/"
-                            + "\(progress.bytesToCheck) bytes")
-                })
-            XCTAssertTrue(report.isComplete, "verification returned a refusal report")
-
-            let record = try XCTUnwrap(
-                ledger.record(
-                    matching: ArtifactVerificationLookup(
-                        rootPath: artifact.rootPath, model: artifact.model,
-                        repository: publication, index: artifact.index)),
-                "the verification pass did not leave applicable evidence")
-            let evidence = try XCTUnwrap(record.evidence)
-            let authority = try ArtifactRuntimeAuthority(root: rooted, evidence: evidence)
-
-            let vocabulary = try DeepSeekV4Vocabulary(
-                data: authority.openFile(
-                    try XCTUnwrap(evidence.index.tokenizer).file
-                ).readAll(maximumBytes: 32 << 20))
             let promptIDs = try DeepSeekV41NoThinkingChatPrompt(
                 messages: [.init(role: .user, content: configuration.prompt)]
             ).encode(using: vocabulary)
@@ -116,7 +54,7 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             // that does not is a *recording* arm and says so by refusing to
             // pretend otherwise — it still writes the run record, which is what
             // an auditor compares against the cluster reference.
-            if let expected = configuration.expectedTokenIDs {
+            if let expected = expectedTokenIDs {
                 XCTAssertEqual(
                     Array(completed.summary.tokenIDs.prefix(expected.count)), expected,
                     "the run diverged from the reference prefix")
@@ -138,6 +76,7 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             XCTAssertTrue(completed.summary.budgetRespected)
             try assertScaleMemoryContract(
                 completed.resultJSON, arm: "completion", configuration: configuration)
+            try verified.assertRecordNamesItsSources(completed.resultJSON)
             try configuration.write(
                 completed.resultJSON, filename: configuration.resultFilename("completion"))
 
@@ -164,7 +103,11 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             maximumNewTokens: Int,
             configuration: DeepSeekV41ProductGateConfiguration
         ) async throws -> (summary: RunSummary, resultJSON: Data, telemetry: [RunTelemetry]) {
-            let runner = DeepSeekV41DecodeRunner(scale: configuration.runnerScale)
+            // A measurement arm: the `MINIRUN_V41_*` instruments the arm scripts
+            // set are allowed here, and only here (``DeepSeekV41Instruments``).
+            let runner = DeepSeekV41DecodeRunner(
+                scale: configuration.runnerScale, session: nil,
+                prefillsFirstBlockInOnePass: false, instruments: .fromEnvironment)
             let session = try runner.start(
                 request(
                     authority: authority, promptIDs: promptIDs,
@@ -207,7 +150,11 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             configuration: DeepSeekV41ProductGateConfiguration
         ) async throws -> (summary: RunSummary?, sawCompletedBlock: Bool, terminalEventCount: Int)
         {
-            let runner = DeepSeekV41DecodeRunner(scale: configuration.runnerScale)
+            // A measurement arm: the `MINIRUN_V41_*` instruments the arm scripts
+            // set are allowed here, and only here (``DeepSeekV41Instruments``).
+            let runner = DeepSeekV41DecodeRunner(
+                scale: configuration.runnerScale, session: nil,
+                prefillsFirstBlockInOnePass: false, instruments: .fromEnvironment)
             let session = try runner.start(
                 request(
                     authority: authority, promptIDs: promptIDs,
@@ -283,6 +230,15 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             XCTAssertEqual(
                 record.inferenceRevision, DeepSeekV41UpstreamInference.revision,
                 "\(arm) recorded a different upstream inference revision")
+            XCTAssertEqual(record.inferenceRepository, DeepSeekV41UpstreamInference.repository)
+            // The weights are the container's own release (ADR 0024), which for
+            // 1017 is a different repository from the inference code's.
+            XCTAssertEqual(record.sourceRevision, configuration.sourceRevision)
+            XCTAssertNotNil(
+                DeepSeekV41Release.identify(
+                    sourceRepository: record.sourceRepository,
+                    sourceRevision: record.sourceRevision),
+                "\(arm) recorded weights that are not a known release")
             XCTAssertLessThanOrEqual(
                 record.peakFootprintBytes, record.declaredBudgetBytes)
 
@@ -336,6 +292,9 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             let requestedNewTokens: Int
             let generatedTokenIDs: [Int]
             let logitsSHA256: String?
+            let sourceRepository: String
+            let sourceRevision: String
+            let inferenceRepository: String
             let inferenceRevision: String
             let productMemoryPlan: DeepSeekV41ProductMemoryPlan?
             let pinPlan: PinPlan?
@@ -373,17 +332,20 @@ enum V41ProductGateConfigurationError: Error, CustomStringConvertible {
 /// | `MINIRUN_V41_PRODUCT_ARTIFACT` | the container root |
 /// | `MINIRUN_V41_PRODUCT_OUT` | where the run records are written |
 /// | `MINIRUN_V41_PRODUCT_PUBLICATION_REVISION` | the immutable publication revision |
+/// | `MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE` | instead of a publication revision: the digest table an unpublished container is verified against |
 /// | `MINIRUN_V41_PRODUCT_CATALOG` | `live` (default) or `bundled`, the app's own pin |
-/// | `MINIRUN_V41_PRODUCT_SOURCE_REVISION` | the immutable upstream revision |
+/// | `MINIRUN_V41_PRODUCT_SOURCE_REVISION` | the immutable weights revision the container states |
 /// | `MINIRUN_V41_PRODUCT_PROMPT` | the user turn |
 /// | `MINIRUN_V41_PRODUCT_BUDGET_BYTES` | the declared memory ceiling |
 /// | `MINIRUN_V41_PRODUCT_NEW_TOKENS` | tokens to ask for, default 40 |
-/// | `MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS` | optional; asserted when stated |
+/// | `MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS` | optional ids, or `reference`; asserted when stated |
 /// | `MINIRUN_V41_PRODUCT_EXPECTED_TEXT` | optional; asserted when stated |
 /// | `MINIRUN_V41_SCALE` | `product` (default) or `stated` |
 /// | `MINIRUN_V41_VERIFY_DEPTH` | `full` (default) or `metadata` |
 /// | `MINIRUN_V41_EXPERT_READ_AHEAD` / `_QUEUE_DEPTH` / `_SLOTS` | pool knobs |
 /// | `MINIRUN_V41_EXPERT_TILE_ADOPTION` | `1`/`0`; the gather's transfer mode |
+/// | `MINIRUN_V41_EXPERT_SLAB_POOL` | `1`/`0`; gather from a slab in place instead of copied stacks |
+/// | `MINIRUN_V41_EXPERT_SLAB_SLOTS` | slab slots per projection; only with the slab |
 /// | `MINIRUN_V41_LOGIT_CHUNK_ROWS` | output-head window |
 /// | `MINIRUN_V41_MLX_CACHE_BYTES` | MLX cache limit; unset is the scale's default |
 ///
@@ -391,15 +353,29 @@ enum V41ProductGateConfigurationError: Error, CustomStringConvertible {
 /// difference between a gate and the arm that produces one: the first V4.1 run
 /// has nothing to be held to, and ADR 0021 says how the digest it produces
 /// becomes the thing the next run is held to.
+///
+/// Which release the container is, the original or 1017 (ADR 0024), is read
+/// from the container's own `index.json` and looked up in
+/// ``DeepSeekV41Release/known``; the stated source revision has to agree with
+/// it. `reference` as the expected ids holds the run to that release's own
+/// ``DeepSeekV41StandingReference``, and explicit ids on the standing prompt
+/// must be a prefix of it, so a run is never held to another release's answer.
+///
+/// A container that has no publication yet is run with
+/// `MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE` in place of the publication revision:
+/// see ``DeepSeekV41UnpublishedTree``. The two are exclusive, the original
+/// release is always run against its publication, and a record from such an arm
+/// names the unpublished stand-in as its publication and carries `-unpublished`
+/// in its file name.
 struct DeepSeekV41ProductGateConfiguration {
     let scale: DeepSeekV41GateScale
     let artifactRoot: URL
     let outputDirectory: URL
-    let publicationRevision: String
+    let publication: DeepSeekV41GatePublication
     let sourceRevision: String
     let prompt: String
     let newTokenCount: Int
-    let expectedTokenIDs: [Int]?
+    let expectation: DeepSeekV41GateExpectation
     let expectedText: String?
     let memoryBudgetBytes: UInt64
     let huggingFaceToken: String?
@@ -407,11 +383,16 @@ struct DeepSeekV41ProductGateConfiguration {
     let usesBundledCatalog: Bool
     let knobs: RunKnobs
     let verificationRequest: ArtifactVerificationRequest
-    /// Whether the run is held to the product's prompt and reply ceilings.
-    /// `MINIRUN_V41_PRODUCT_TOKEN_CEILINGS=off` turns them off for the arm
-    /// that tests whether they can be lifted; on is the default and what
-    /// every gate uses.
+    /// Whether a stated run's reply is held to what its budget holds.
+    /// `MINIRUN_V41_PRODUCT_TOKEN_CEILINGS=off` lets an arm ask for a longer
+    /// one; on is the default and what every gate uses. No prompt or first
+    /// block is held to a length either way: the plan prices the pass it is
+    /// prefilled in.
     var enforcesTokenCeilings = true
+    /// Whether the first block goes in one pass, the reference's shape.
+    /// `MINIRUN_V41_PRODUCT_PREFILL_PASS=block` asks for it; `plan`, the
+    /// default, takes the longest pass the run's budget holds.
+    var prefillsFirstBlockInOnePass = false
 
     static func load(
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -432,7 +413,32 @@ struct DeepSeekV41ProductGateConfiguration {
         let outputDirectory = URL(
             fileURLWithPath: try required("MINIRUN_V41_PRODUCT_OUT"),
             isDirectory: true).standardizedFileURL
-        let publicationRevision = try required("MINIRUN_V41_PRODUCT_PUBLICATION_REVISION")
+        // A publication revision, or the unpublished digest table, never both.
+        // An empty value is unset: a shell passes an unset variable as empty.
+        func stated(_ name: String) -> String? {
+            guard let value = environment[name], !value.isEmpty else { return nil }
+            return value
+        }
+        let publication: DeepSeekV41GatePublication
+        switch (
+            stated("MINIRUN_V41_PRODUCT_PUBLICATION_REVISION"),
+            stated("MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE")
+        ) {
+        case (let revision?, nil):
+            guard isImmutableRevision(revision) else {
+                throw V41ProductGateConfigurationError.invalid(
+                    "MINIRUN_V41_PRODUCT_PUBLICATION_REVISION", revision)
+            }
+            publication = .published(revision: revision)
+        case (nil, let tree?):
+            publication = .unpublished(tree: URL(fileURLWithPath: tree).standardizedFileURL)
+        case (_?, let tree?):
+            throw V41ProductGateConfigurationError.invalid(
+                "MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE with a publication revision", tree)
+        case (nil, nil):
+            throw V41ProductGateConfigurationError.missing(
+                "MINIRUN_V41_PRODUCT_PUBLICATION_REVISION")
+        }
         let sourceRevision = try required("MINIRUN_V41_PRODUCT_SOURCE_REVISION")
         let prompt = try required("MINIRUN_V41_PRODUCT_PROMPT")
         let rawBudget = try required("MINIRUN_V41_PRODUCT_BUDGET_BYTES")
@@ -448,8 +454,10 @@ struct DeepSeekV41ProductGateConfiguration {
             }
             newTokens = value
         }
-        var expectedTokenIDs: [Int]?
-        if let raw = environment["MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS"], !raw.isEmpty {
+        var expectation = DeepSeekV41GateExpectation.unstated
+        if let raw = environment["MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS"], raw == "reference" {
+            expectation = .releaseReference
+        } else if let raw = environment["MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS"], !raw.isEmpty {
             let parsed = raw.split(separator: ",").compactMap {
                 Int($0.trimmingCharacters(in: .whitespaces))
             }
@@ -459,12 +467,19 @@ struct DeepSeekV41ProductGateConfiguration {
                 throw V41ProductGateConfigurationError.invalid(
                     "MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS", raw)
             }
-            expectedTokenIDs = parsed
+            expectation = .ids(parsed)
         }
         let rawCatalog = environment["MINIRUN_V41_PRODUCT_CATALOG"] ?? "live"
         guard rawCatalog == "live" || rawCatalog == "bundled" else {
             throw V41ProductGateConfigurationError.invalid(
                 "MINIRUN_V41_PRODUCT_CATALOG", rawCatalog)
+        }
+        // The shipped catalogue pins a publication, and an unpublished arm has
+        // none to pin.
+        if case .unpublished = publication, rawCatalog == "bundled" {
+            throw V41ProductGateConfigurationError.invalid(
+                "MINIRUN_V41_PRODUCT_CATALOG with MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE",
+                rawCatalog)
         }
         let rawScale = environment["MINIRUN_V41_SCALE"] ?? DeepSeekV41GateScale.product.rawValue
         guard let scale = DeepSeekV41GateScale(rawValue: rawScale) else {
@@ -477,10 +492,6 @@ struct DeepSeekV41ProductGateConfiguration {
         else {
             throw V41ProductGateConfigurationError.invalid(
                 "MINIRUN_V41_SCALE=stated with MINIRUN_V41_PRODUCT_BUDGET_BYTES", rawBudget)
-        }
-        guard isImmutableRevision(publicationRevision) else {
-            throw V41ProductGateConfigurationError.invalid(
-                "MINIRUN_V41_PRODUCT_PUBLICATION_REVISION", publicationRevision)
         }
         guard isImmutableRevision(sourceRevision) else {
             throw V41ProductGateConfigurationError.invalid(
@@ -510,6 +521,8 @@ struct DeepSeekV41ProductGateConfiguration {
         knobs.expertPoolSlots = try optionalPositive("MINIRUN_V41_EXPERT_SLOTS")
         knobs.logitChunkRows = try optionalPositive("MINIRUN_V41_LOGIT_CHUNK_ROWS")
         knobs.expertTileAdoption = try optionalFlag("MINIRUN_V41_EXPERT_TILE_ADOPTION")
+        knobs.expertSlabPool = try optionalFlag("MINIRUN_V41_EXPERT_SLAB_POOL")
+        knobs.expertSlabSlots = try optionalPositive("MINIRUN_V41_EXPERT_SLAB_SLOTS")
         // A stated budget below the dial's 6.14 GB floor pins nothing at the
         // default 512 MiB cache; stating a smaller cache is how an arm at a
         // small stated budget still pins a block.
@@ -541,14 +554,19 @@ struct DeepSeekV41ProductGateConfiguration {
             throw V41ProductGateConfigurationError.invalid(
                 "MINIRUN_V41_PRODUCT_TOKEN_CEILINGS", rawCeilings)
         }
+        let rawPass = environment["MINIRUN_V41_PRODUCT_PREFILL_PASS"] ?? "plan"
+        guard rawPass == "plan" || rawPass == "block" else {
+            throw V41ProductGateConfigurationError.invalid(
+                "MINIRUN_V41_PRODUCT_PREFILL_PASS", rawPass)
+        }
 
         try FileManager.default.createDirectory(
             at: outputDirectory, withIntermediateDirectories: true)
         var configuration = DeepSeekV41ProductGateConfiguration(
             scale: scale, artifactRoot: artifactRoot, outputDirectory: outputDirectory,
-            publicationRevision: publicationRevision, sourceRevision: sourceRevision,
+            publication: publication, sourceRevision: sourceRevision,
             prompt: prompt, newTokenCount: newTokens,
-            expectedTokenIDs: expectedTokenIDs,
+            expectation: expectation,
             // Empty is *unstated*, not "expect the empty string". A shell
             // passes an unset variable through as an empty one, and an arm that
             // read that as an expectation would fail every recording run
@@ -560,6 +578,7 @@ struct DeepSeekV41ProductGateConfiguration {
             usesBundledCatalog: rawCatalog == "bundled",
             knobs: knobs, verificationRequest: request)
         configuration.enforcesTokenCeilings = rawCeilings == "on"
+        configuration.prefillsFirstBlockInOnePass = rawPass == "block"
         return configuration
     }
 
@@ -571,8 +590,12 @@ struct DeepSeekV41ProductGateConfiguration {
             return .stated(
                 minimumBudgetBytes: memoryBudgetBytes,
                 maximumNewTokens: enforcesTokenCeilings
-                    ? DeepSeekV41ProductMemoryBudget.maximumNewTokens
-                    : max(newTokenCount, DeepSeekV41ProductMemoryBudget.maximumNewTokens))
+                    ? DeepSeekV41ProductMemoryBudget.replyCeiling(
+                        declaredBudgetBytes: memoryBudgetBytes)
+                    : max(
+                        newTokenCount,
+                        DeepSeekV41ProductMemoryBudget.replyCeiling(
+                            declaredBudgetBytes: memoryBudgetBytes)))
         }
     }
 
@@ -582,7 +605,67 @@ struct DeepSeekV41ProductGateConfiguration {
         case .full: depth = ""
         case .spotCheck: depth = "-spotcheck"
         }
-        return "deepseek-v41-product-\(arm)-\(scale.rawValue)\(depth).json"
+        let published: String
+        switch publication {
+        case .published: published = ""
+        case .unpublished: published = "-unpublished"
+        }
+        return "deepseek-v41-product-\(arm)-\(scale.rawValue)\(depth)\(published).json"
+    }
+
+    /// The release the container states, checked against everything this arm
+    /// was told: a known release, the stated weights revision, and a
+    /// publication that release can have.
+    func release(statedBy index: ArtifactIndexIdentity) throws -> DeepSeekV41Release {
+        let stated = index.repositories.map { "\($0.repoID)@\($0.revision ?? "?")" }
+            .joined(separator: ", ")
+        guard let release = DeepSeekV41Release.identify(index) else {
+            throw V41ProductGateConfigurationError.invalid(
+                "the container's index.json source", stated.isEmpty ? "none" : stated)
+        }
+        guard release.sourceRevision == sourceRevision else {
+            throw V41ProductGateConfigurationError.invalid(
+                "MINIRUN_V41_PRODUCT_SOURCE_REVISION (the container states \(stated))",
+                sourceRevision)
+        }
+        switch publication {
+        case .published:
+            // This build pins a publication of each release: the bundled V4.1
+            // entry is 1017's, and the original is a retained publication.
+            break
+        case .unpublished(let tree):
+            // The original is published; it is gated against its publication.
+            guard release != .original else {
+                throw V41ProductGateConfigurationError.invalid(
+                    "MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE for the published original release",
+                    tree.path)
+            }
+        }
+        return release
+    }
+
+    /// The ids this arm holds `release`'s run to, or nil for a recording arm.
+    func expectedTokenIDs(for release: DeepSeekV41Release) throws -> [Int]? {
+        let reference = prompt == DeepSeekV41StandingReference.prompt
+            ? DeepSeekV41StandingReference.of(release) : nil
+        switch expectation {
+        case .unstated:
+            return nil
+        case .releaseReference:
+            guard let reference else {
+                throw V41ProductGateConfigurationError.invalid(
+                    "MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS for release \(release.name) "
+                        + "and this prompt", "reference")
+            }
+            return reference.tokenIDs
+        case .ids(let ids):
+            if let reference, !reference.tokenIDs.starts(with: ids) {
+                throw V41ProductGateConfigurationError.invalid(
+                    "MINIRUN_V41_PRODUCT_EXPECTED_TOKEN_IDS (not release \(release.name)'s "
+                        + "reference)", ids.map(String.init).joined(separator: ","))
+            }
+            return ids
+        }
     }
 
     func write(_ data: Data, filename: String) throws {

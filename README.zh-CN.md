@@ -5,15 +5,15 @@
 <h1 align="center">Minirun</h1>
 
 <p align="center"><strong>运行比内存更大的模型。</strong><br>
-权重从你的 SSD 按需流入，内存预算由你决定。免费、本地，Mac 和 iPhone 都能用。</p>
+权重从你的 SSD 按需流入，内存预算由你决定。免费、本地，Mac、iPhone 和 iPad 都能用。</p>
 
 <p align="center"><a href="README.md">English</a> | 简体中文</p>
 
 <p align="center">
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="下载 Mac 版" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
-  <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone 版 TestFlight" src="https://img.shields.io/badge/iPhone-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
+  <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone 和 iPad 版 TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="版本 0.6" src="https://img.shields.io/badge/version-0.6-3b8cf5"></a>
+  <a href="CHANGELOG.md"><img alt="版本 0.7" src="https://img.shields.io/badge/version-0.7-3b8cf5"></a>
   <img alt="macOS 15+ 和 iOS 18+" src="https://img.shields.io/badge/platform-macOS%2015%2B%20%E5%92%8C%20iOS%2018%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20%E5%92%8C%20MLX-F05138?logo=swift&logoColor=white">
@@ -28,7 +28,7 @@
 Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设备内存的开源模型。它不"加载"模型：每一层（以及路由器选中的那几个专家）在需要时才从外接 NVMe SSD 读进一小池固定的缓冲区，零拷贝交给 [MLX](https://github.com/ml-explore/mlx) 计算，用完释放。占用多少内存是你在运行前定下的一个数；预算不够跑一层时，运行时直接拒绝启动，而不是先答应再超出。
 
 - **比内存大。** Kimi K3（2.8 万亿参数，磁盘上 1.56 TB）能在 iPhone 16 Pro 上运行。DeepSeek V4 Flash（167 GB）在 Mac 和这部手机上都能完整对话。
-- **内存预算你说了算。** Floor、Balanced、Generous 三档预设，或者自己填一个数。预算付得起的部分常驻，其余流式读取；无论哪档预算，答案逐字节相同。
+- **内存预算你说了算。** Floor、Balanced、Generous 三档预设，或者自己填一个数。预算付得起的部分常驻，其余流式读取；一次回复和整段对话能有多长，也由预算决定。
 - **直接从 SSD 运行。** 在外接盘上加一个文件夹，Minirun 会找到里面的 Minirun 容器并直接从盘上流式读取权重。不会往内置磁盘复制任何东西。
 - **先验证，再运行。** 每个文件都会与 Hugging Face 上发布的文件树核对摘要，且只做一次；运行时只通过这组已验证文件的描述符读取。提示词、回答和遥测数据都不会离开设备。
 - **Instruments 面板。** 解码速度、每 token 读取字节数、相对预算的内存占用、来自存储的数据流，在模型作答时实时可见。
@@ -41,7 +41,8 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 | --- | ---: | --- | --- | --- |
 | [DeepSeek V4 Flash](https://minirun.dev/models/deepseek-v4-flash-0731)，284B MoE | 167 GB | 约 1.7 秒/token，预算 10.7 GB；2 GB 也能跑 | 约 15 秒/token，预算 3.8 GB；2 GB 也能跑 | 可对话 |
 | [Kimi K3](https://minirun.dev/models/kimi-k3)，2.8T MoE | 1.56 TB | 约 70 秒/token，预算 8 GB | 约 220 秒/token，预算 5.8 GB，每轮 2 个 token | 可对话 |
-| [DeepSeek V4.1 Flash](https://minirun.dev/models/deepseek-v4.1-flash)，552B 多模态 MoE | 517 GB | 约 5 秒/token，预算 14.9 GB；3.4 GB 也能跑 | 约 21 秒/token，预算 1.9 GB | 可对话 |
+| [DeepSeek V4.1 Flash](https://minirun.dev/models/deepseek-v4.1-flash)，552B 多模态 MoE | 517 GB | 约 6.3 秒/token，预算 3.41 GB | 约 22 秒/token，预算 3.40 GB | 可对话 |
+| [Qwen4 35B-A3B](https://minirun.dev/models/qwen4-35b-a3b)，35B MoE | 34.4 GB | 约 0.3 秒/token，预算 4.40 GB | 约 0.55 秒/token，预算 3.48 GB，从手机本机存储读取 | 可对话 |
 | [MiniMax H3](https://minirun.dev/models/minimax-h3)，音频与视频生成 | 64 GB | 下载、验证、存储 | 下载、验证、存储 | 容器就绪 |
 | Qwen3.8-27B | — | — | — | 即将推出 |
 
@@ -59,6 +60,7 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 
 - **Mac：** Apple silicon，macOS 15 或更新。
 - **iPhone：** iPhone 15 Pro 或更新（需要 USB 3 接口），iOS 18 或更新。
+- **iPad：** 带 USB-C 接口的 iPad，iPadOS 18 或更新。
 - **一块外接 NVMe SSD**，容量放得下模型：Kimi K3 需要 2 TB，DeepSeek V4 Flash 需要 256 GB。硬盘盒和线比 SSD 本身更决定速度：用 USB4 / 雷电规格的线，直插 Mac，不经 hub；iPhone 上要把硬盘盒接在带供电的底座上（手机接口带不动 NVMe 硬盘盒）。
 
 <p align="center">
@@ -70,7 +72,7 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 
 **Mac。** 下载 [Minirun.dmg](https://downloads.minirun.dev/Minirun.dmg)，把 Minirun 拖进"应用程序"，打开即可。应用已签名并经 Apple 公证，通过 Sparkle 自动检查更新。
 
-**iPhone。** 先从 App Store 安装 [TestFlight](https://apps.apple.com/app/testflight/id899247664)，然后在手机上打开公开链接：[testflight.apple.com/join/QuYTybjV](https://testflight.apple.com/join/QuYTybjV)。需要 iPhone 15 Pro 或更新、iOS 18 或更新。TestFlight 构建 90 天过期，由 TestFlight 自动更新。
+**iPhone 和 iPad。** 先从 App Store 安装 [TestFlight](https://apps.apple.com/app/testflight/id899247664)，然后在设备上打开公开链接：[testflight.apple.com/join/QuYTybjV](https://testflight.apple.com/join/QuYTybjV)。需要 iPhone 15 Pro 或更新、iOS 18 或更新，或带 USB-C 接口、iPadOS 18 或更新的 iPad。TestFlight 构建 90 天过期，由 TestFlight 自动更新。
 
 <details>
 <summary>或者自己用 Xcode 构建 iPhone 版</summary>
@@ -126,7 +128,7 @@ Xcode 工程由 `Apps/Minirun/project.yml` 生成；改动后在 `Apps/Minirun` 
 | --- | --- |
 | `Apps/Minirun/` | SwiftUI 应用，macOS 与 iOS 共用一套源码 |
 | `Sources/MinirunKit/` | 目录、下载、验证、存储生命周期、内存规划、runner 协议（不含 MLX） |
-| `Sources/MinirunRunners/` | 把已验证的容器接到 K3 与 V4 运行时 |
+| `Sources/MinirunRunners/` | 把已验证的容器接到 K3、V4、V4.1 与 Qwen4 运行时 |
 | `Sources/ModelAdapters/` | 基于 MLX 的模型布局、流式缓存与算子 |
 | `Sources/MLXBridge/` | 存储与 MLX 之间的薄边界 |
 | `Sources/StorageCore/` | 有界读取、容器、调度；只依赖 Foundation 和 Darwin |

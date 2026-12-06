@@ -43,15 +43,69 @@ public struct DeepSeekV41ProductMemoryPlan: Codable, Equatable, Sendable {
     /// envelope was an eleven-token prefill that held every one of them. A
     /// policy that bounds the live set states this term separately, because
     /// then it is *exactly derivable* rather than measured: three projections
-    /// times the tokens whose operands are alive at once times
-    /// `expertsPerToken` times one expert's half-tile.
+    /// times the stacks alive at once times `expertsPerToken` times one
+    /// expert's half-tile. Since 2026-12-03 a multi-token pass stacks runs of
+    /// the block's experts rather than tokens' routed sets, a run is at most
+    /// `expertsPerToken` experts and one run is alive at a time, so one live
+    /// "token" prices exactly one run.
     ///
     /// ADR 0015's rule, applied to the one term of a V4.1 prefill that grows
     /// with the prompt.
     public let liveGatherOperandBytes: UInt64
+    /// Host buffers the run keeps between reads for its whole life: the
+    /// copying pool's spare entries, the copied-stack scratch (or, on a run
+    /// that adopts its operands, the spare operand allocations) and the scale
+    /// scratch. See `DeepSeekV41HostRetainedMemory`, which states each one and
+    /// whose numbers the pool and the scratch hold as caps.
+    ///
+    /// Zero in a record written before 2026-12-04, when these buffers were
+    /// allocated and freed inside each read and so sat inside the measured
+    /// transient envelope.
+    public let retainedHostBytes: UInt64
+    /// What a pass allocates in proportion to the context and frees before
+    /// the next: the index scorer's intermediates over every compressed key,
+    /// its host score rows, and a session snapshot's payload past the
+    /// transient envelope. See
+    /// ``DeepSeekV41ProductMemoryBudget/contextTransientBytes(config:positions:transientExecutionBytes:)``.
+    ///
+    /// Zero in a record written before 2026-12-05, when the decode pass also
+    /// joined the whole compressed cache on every block and nothing priced
+    /// either.
+    public let contextTransientBytes: UInt64
+    /// The longest pass the first block is prefilled in: the block itself
+    /// when the budget holds it in one pass, shorter when it does not, never
+    /// longer than the policy's ``DeepSeekV41ProductMemoryBudget/Policy/maximumPassTokens``.
+    /// The plan takes the longest that fits
+    /// (``DeepSeekV41ProductMemoryBudget/plan(declaredBudgetBytes:config:promptTokenCount:maximumNewTokens:expertPoolBytes:mlxCacheBytes:pinnedDeterministicBytes:expertTileStrideBytes:retainedHostBytes:policy:gatherStacksOperands:firstBlockTokenCount:prefillPassTokens:)``).
+    ///
+    /// Zero in a record written before 2026-12-05, when every first block
+    /// went in one pass of at most the policy's first-block limit.
+    public let prefillPassTokens: Int
+    /// What a pass of ``prefillPassTokens`` over the first block holds beyond
+    /// the pass the transient envelope was stated for
+    /// (``DeepSeekV41ProductMemoryBudget/prefillPassTransientBytes(config:passTokens:blockTokens:policy:)``).
+    /// Zero for a block no longer than that pass; zero in an older record.
+    public let prefillPassTransientBytes: UInt64
     public let productFloorPaddingBytes: UInt64
     public let requiredBudgetBytes: UInt64
     public let headroomBytes: UInt64
+    /// The next streamed block's dense tensors, read while the current block
+    /// computes: one block's widest dense read, or zero when the plan does not
+    /// hold it (``denseReadAheadDepth``).
+    ///
+    /// A **contained** term, like the scale expansion inside the dense read:
+    /// it is taken out of ``transientExecutionBytes``, and only from the part
+    /// of it no run has measured. The plan holds it when the envelope minus it
+    /// still covers the policy's
+    /// ``DeepSeekV41ProductMemoryBudget/Policy/measuredTransientBytes``; a
+    /// budget whose envelope cannot runs without read-ahead, never refused for
+    /// it. The partition is unchanged by it, so no budget's admission moves.
+    ///
+    /// Zero in a record written before 2026-12-05.
+    public let denseReadAheadBytes: UInt64
+
+    /// Blocks read ahead: 1 when the plan holds the term, 0 when it does not.
+    public var denseReadAheadDepth: Int { denseReadAheadBytes > 0 ? 1 : 0 }
 
     public var isAdmitted: Bool { declaredBudgetBytes >= requiredBudgetBytes }
 
@@ -62,7 +116,8 @@ public struct DeepSeekV41ProductMemoryPlan: Codable, Equatable, Sendable {
         for value in [
             transientExecutionBytes, retainedStateBytes, replacementBlockStateBytes,
             expertPoolBytes, mlxCacheBytes, pinnedDeterministicBytes,
-            liveGatherOperandBytes, productFloorPaddingBytes, headroomBytes,
+            liveGatherOperandBytes, retainedHostBytes, contextTransientBytes,
+            prefillPassTransientBytes, productFloorPaddingBytes, headroomBytes,
         ] {
             let next = total.addingReportingOverflow(value)
             guard !next.overflow else { return false }
@@ -72,14 +127,17 @@ public struct DeepSeekV41ProductMemoryPlan: Codable, Equatable, Sendable {
     }
 
     /// Records written before the gather term existed decode with it at zero,
-    /// which is what a macOS plan writes anyway. Spelled out rather than
-    /// synthesized so a run record published by an earlier revision stays
-    /// readable by the gate that compares against it.
+    /// which is what a macOS plan writes anyway, and the same for the retained
+    /// host term. Spelled out rather than synthesized so a run record
+    /// published by an earlier revision stays readable by the gate that
+    /// compares against it.
     private enum CodingKeys: String, CodingKey {
         case declaredBudgetBytes, transientExecutionBytes, retainedStateBytes
         case replacementBlockStateBytes, expertPoolBytes, mlxCacheBytes
-        case pinnedDeterministicBytes, liveGatherOperandBytes
+        case pinnedDeterministicBytes, liveGatherOperandBytes, retainedHostBytes
+        case contextTransientBytes, prefillPassTokens, prefillPassTransientBytes
         case productFloorPaddingBytes, requiredBudgetBytes, headroomBytes
+        case denseReadAheadBytes
     }
 
     public init(
@@ -87,9 +145,19 @@ public struct DeepSeekV41ProductMemoryPlan: Codable, Equatable, Sendable {
         retainedStateBytes: UInt64, replacementBlockStateBytes: UInt64,
         expertPoolBytes: UInt64, mlxCacheBytes: UInt64,
         pinnedDeterministicBytes: UInt64, liveGatherOperandBytes: UInt64,
+        retainedHostBytes: UInt64 = 0,
+        contextTransientBytes: UInt64 = 0,
+        prefillPassTokens: Int = 0,
+        prefillPassTransientBytes: UInt64 = 0,
         productFloorPaddingBytes: UInt64, requiredBudgetBytes: UInt64,
-        headroomBytes: UInt64
+        headroomBytes: UInt64,
+        denseReadAheadBytes: UInt64 = 0
     ) {
+        self.denseReadAheadBytes = denseReadAheadBytes
+        self.retainedHostBytes = retainedHostBytes
+        self.contextTransientBytes = contextTransientBytes
+        self.prefillPassTokens = prefillPassTokens
+        self.prefillPassTransientBytes = prefillPassTransientBytes
         self.declaredBudgetBytes = declaredBudgetBytes
         self.transientExecutionBytes = transientExecutionBytes
         self.retainedStateBytes = retainedStateBytes
@@ -117,10 +185,20 @@ public struct DeepSeekV41ProductMemoryPlan: Codable, Equatable, Sendable {
             UInt64.self, forKey: .pinnedDeterministicBytes)
         liveGatherOperandBytes =
             try container.decodeIfPresent(UInt64.self, forKey: .liveGatherOperandBytes) ?? 0
+        retainedHostBytes =
+            try container.decodeIfPresent(UInt64.self, forKey: .retainedHostBytes) ?? 0
+        contextTransientBytes =
+            try container.decodeIfPresent(UInt64.self, forKey: .contextTransientBytes) ?? 0
+        prefillPassTokens =
+            try container.decodeIfPresent(Int.self, forKey: .prefillPassTokens) ?? 0
+        prefillPassTransientBytes =
+            try container.decodeIfPresent(UInt64.self, forKey: .prefillPassTransientBytes) ?? 0
         productFloorPaddingBytes = try container.decode(
             UInt64.self, forKey: .productFloorPaddingBytes)
         requiredBudgetBytes = try container.decode(UInt64.self, forKey: .requiredBudgetBytes)
         headroomBytes = try container.decode(UInt64.self, forKey: .headroomBytes)
+        denseReadAheadBytes =
+            try container.decodeIfPresent(UInt64.self, forKey: .denseReadAheadBytes) ?? 0
     }
 }
 
@@ -164,9 +242,46 @@ public enum DeepSeekV41ProductMemoryBudget {
         /// stop. ``DeepSeekV41MemoryDialInputs/floor(pricing:policy:)`` reads
         /// it, and every screen reaches the ladder through that function.
         public let pinnedTransientExecutionBytes: UInt64
+        /// What each pinned block adds to a pinning run's transient, beyond
+        /// its own residency; zero where ``pinnedTransientExecutionBytes``
+        /// alone prices every rung.
+        ///
+        /// A run that pins `n` blocks is priced with
+        /// ``pinnedTransientBytes(pinnedBlocks:)``,
+        /// `pinnedTransientExecutionBytes + n x pinnedTransientBytesPerBlock`.
+        /// The dial charges the term to each block it holds
+        /// (``WorkingSetFloor/transientBytesPerPinnedLayer``), so a rung that
+        /// holds one block is not priced as if it held forty.
+        public let pinnedTransientBytesPerBlock: UInt64
         public let minimumBudgetBytes: UInt64
-        public let maximumPromptTokens: Int
-        public let maximumNewTokens: Int
+        /// The conversation the floor is priced to hold: a prompt of this many
+        /// ids and a reply of ``floorNewTokens``. Not a ceiling. A run is held
+        /// to its own plan at its own budget
+        /// (``DeepSeekV41ProductMemoryBudget/maximumContextPositions(declaredBudgetBytes:config:expertPoolBytes:mlxCacheBytes:pinnedDeterministicBytes:expertTileStrideBytes:retainedHostBytes:policy:gatherStacksOperands:)``),
+        /// and every admitted budget holds at least this conversation, because
+        /// the floor and the dial's pinning floor are priced at it.
+        public let floorPromptTokens: Int
+        public let floorNewTokens: Int
+        /// The prefill pass the transient envelope holds: a pass of at most
+        /// this many ids, at a context of at most as many, needs nothing
+        /// beyond ``transientExecutionBytes``. A longer pass, or a later pass
+        /// of a longer first block, adds what ``DeepSeekV41PassTransient``
+        /// states beyond this pass's own figure
+        /// (``DeepSeekV41ProductMemoryBudget/prefillPassTransientBytes(config:passTokens:blockTokens:policy:)``).
+        ///
+        /// Not a limit. Until 2026-12-05 it was one, `maximumFirstBlockTokens`:
+        /// a first message longer than it was refused on every device, because
+        /// a pass's transient grows with its length and nothing priced it.
+        /// The Mac's 768 is measured: the 759-id first turn added
+        /// 2,078,081,720 B above entry at the floor, inside the envelope
+        /// (`2026-12-03-v41-expert-major-prefill.md`). The iPhone's 512 is
+        /// the prefill its bottom-up envelope was stated for.
+        public let envelopePassTokens: Int
+        /// The longest prefill pass this policy runs at any budget, or nil
+        /// when the budget alone decides. A first block longer than the pass
+        /// the plan takes is prefilled in several passes over the same state;
+        /// a block of any length is accepted when its plan is admitted.
+        public let maximumPassTokens: Int?
         /// Whether the routed gather and the output head's row windows are
         /// evaluated as they are built, so that at most
         /// ``liveGatherOperandTokens`` tokens' operands and one head window are
@@ -186,40 +301,101 @@ public enum DeepSeekV41ProductMemoryBudget {
         /// fires — the largest single allocation between two budget checks.
         public let budgetOvershootAllowanceBytes: UInt64
         public let isExperimental: Bool
+        /// Slots in each of the three projections of a slab pool at this
+        /// policy's floor, for a run that asks for one (`expertSlabPool`). The
+        /// copying pool's ``expertPoolSlots`` does not apply to it: a slab slot
+        /// is leased by a live operand until its gathers are evaluated, so a
+        /// slab needs one routed set a projection plus whatever it keeps for
+        /// read-ahead and reuse. See ``slabExpertPoolBytes(slotsPerProjection:packedBytes:scaleBytes:)``
+        /// for what it costs and why both floors still hold it.
+        public let expertSlabSlotsPerProjection: Int
+        /// The widths a run that states none may get, narrowest first: this
+        /// policy's floor width and the wider rungs above it. See
+        /// ``budgetExpertSlabSlotsPerProjection(declaredBudgetBytes:config:mlxCacheBytes:slabBytes:retainedHostBytes:policy:)``.
+        public let expertSlabSlotLadder: [Int]
+        /// Spare entry buffers the copying pool keeps between reads, at every
+        /// budget this policy admits. Each is one expert's half of a pair tile,
+        /// 6,266,880 B at the published geometry, priced in the plan's
+        /// ``DeepSeekV41ProductMemoryPlan/retainedHostBytes``.
+        ///
+        /// Five on the Mac: one for each read that can be in flight at the
+        /// default queue depth of four, so no steady-state read allocates.
+        /// The Mac floor is 3.41 GB so that five fit at its floor conversation
+        /// (3,409,595,746 B since 2026-12-05). One on the iPhone, the most its
+        /// 1.9 GB floor holds: two would need 1,901,521,122 B.
+        public let expertSpareEntryBuffers: Int
+        /// The most a pass of this policy has been **measured** to add, every
+        /// term included: the part of ``transientExecutionBytes`` that is
+        /// evidence rather than margin. What lies above it may be lent to a
+        /// term priced on its own, the dense read-ahead
+        /// (``DeepSeekV41ProductMemoryPlan/denseReadAheadBytes``), and nothing
+        /// else; the envelope, and with it every floor, is unchanged by it.
+        public let measuredTransientBytes: UInt64
+        /// The same for a run that pins: the part of
+        /// ``pinnedTransientExecutionBytes`` a pinning run has been measured to
+        /// use, before the per-block term (which is a fit to measurements and
+        /// lends nothing). What lies above it may be lent to the dense
+        /// read-ahead of the blocks such a run still streams.
+        public let measuredPinnedTransientBytes: UInt64
+
+        /// The pinned transient envelope of a run that holds `pinnedBlocks`
+        /// blocks: ``pinnedTransientExecutionBytes`` plus each block's
+        /// ``pinnedTransientBytesPerBlock``. Saturating.
+        public func pinnedTransientBytes(pinnedBlocks: Int) -> UInt64 {
+            let grown = pinnedTransientBytesPerBlock.multipliedReportingOverflow(
+                by: UInt64(Swift.max(0, pinnedBlocks)))
+            guard !grown.overflow else { return .max }
+            let sum = pinnedTransientExecutionBytes.addingReportingOverflow(grown.partialValue)
+            return sum.overflow ? .max : sum.partialValue
+        }
 
         public init(
             name: String,
             transientExecutionBytes: UInt64,
             pinnedTransientExecutionBytes: UInt64,
+            pinnedTransientBytesPerBlock: UInt64 = 0,
             minimumBudgetBytes: UInt64,
-            maximumPromptTokens: Int,
-            maximumNewTokens: Int,
+            floorPromptTokens: Int,
+            floorNewTokens: Int,
+            envelopePassTokens: Int,
+            maximumPassTokens: Int? = nil,
             boundsLiveOperands: Bool,
             liveGatherOperandTokens: Int?,
             expertReadAhead: Int,
             expertPoolSlots: Int,
             headWindowRows: Int,
             budgetOvershootAllowanceBytes: UInt64,
-            isExperimental: Bool
+            isExperimental: Bool,
+            expertSlabSlotsPerProjection: Int = 8,
+            widerExpertSlabSlots: [Int] = [12, 20],
+            expertSpareEntryBuffers: Int = 5,
+            measuredTransientBytes: UInt64? = nil,
+            measuredPinnedTransientBytes: UInt64? = nil
         ) {
             precondition(transientExecutionBytes > 0)
             precondition(
                 pinnedTransientExecutionBytes >= transientExecutionBytes,
                 "a run that pins holds at least what a run that streams holds")
             precondition(minimumBudgetBytes > 0)
-            precondition(maximumPromptTokens > 0 && maximumNewTokens > 0)
+            precondition(floorPromptTokens > 0 && floorNewTokens > 0)
+            precondition(envelopePassTokens > 0 && (maximumPassTokens ?? 1) > 0)
             precondition(expertReadAhead >= 1 && headWindowRows >= 1)
             precondition(expertPoolSlots >= 3 * expertReadAhead + 1)
+            precondition(expertSlabSlotsPerProjection >= expertReadAhead)
             precondition((liveGatherOperandTokens ?? 1) >= 1)
+            precondition(expertSpareEntryBuffers >= 0)
             precondition(
                 liveGatherOperandTokens == nil || boundsLiveOperands,
                 "a policy that prices a bounded live set must bound it")
             self.name = name
             self.transientExecutionBytes = transientExecutionBytes
             self.pinnedTransientExecutionBytes = pinnedTransientExecutionBytes
+            self.pinnedTransientBytesPerBlock = pinnedTransientBytesPerBlock
             self.minimumBudgetBytes = minimumBudgetBytes
-            self.maximumPromptTokens = maximumPromptTokens
-            self.maximumNewTokens = maximumNewTokens
+            self.floorPromptTokens = floorPromptTokens
+            self.floorNewTokens = floorNewTokens
+            self.envelopePassTokens = envelopePassTokens
+            self.maximumPassTokens = maximumPassTokens
             self.boundsLiveOperands = boundsLiveOperands
             self.liveGatherOperandTokens = liveGatherOperandTokens
             self.expertReadAhead = expertReadAhead
@@ -227,17 +403,29 @@ public enum DeepSeekV41ProductMemoryBudget {
             self.headWindowRows = headWindowRows
             self.budgetOvershootAllowanceBytes = budgetOvershootAllowanceBytes
             self.isExperimental = isExperimental
+            self.expertSlabSlotsPerProjection = expertSlabSlotsPerProjection
+            self.expertSlabSlotLadder =
+                [expertSlabSlotsPerProjection]
+                + Set(widerExpertSlabSlots.filter { $0 > expertSlabSlotsPerProjection }).sorted()
+            self.expertSpareEntryBuffers = expertSpareEntryBuffers
+            // A policy that states no measurement lends nothing.
+            self.measuredTransientBytes = measuredTransientBytes ?? transientExecutionBytes
+            precondition(self.measuredTransientBytes <= transientExecutionBytes)
+            self.measuredPinnedTransientBytes =
+                measuredPinnedTransientBytes ?? pinnedTransientExecutionBytes
+            precondition(self.measuredPinnedTransientBytes <= pinnedTransientExecutionBytes)
         }
     }
 
     /// The Mac boundary. Every priced number is phase 3's, to the byte.
     ///
-    /// `transientExecutionBytes` is still 3.2 GB, the floor is still 3.4 GB, the
-    /// pool is still twenty slots and the head window is still 4,096 rows, so a
-    /// plan built from this policy partitions the declared budget exactly as
-    /// `docs/experiments/data/2026-09-11-v41-phase3-runner/` recorded it:
-    /// 3,200,000,000 + 5,427,456 + 195,072 + 125,337,600 = 3,330,960,128 inside
-    /// 3,400,000,000, padding 69,039,872.
+    /// `transientExecutionBytes` is still 3.2 GB, the pool is still twenty
+    /// slots and the head window is still 4,096 rows, so the terms phase 3
+    /// recorded in `docs/experiments/data/2026-09-11-v41-phase3-runner/` are
+    /// unchanged: 3,200,000,000 + 5,427,456 + 195,072 + 125,337,600 =
+    /// 3,330,960,128, inside what was then a 3,400,000,000 B floor with
+    /// 69,039,872 B of padding. The floor is 3,410,000,000 B since 2026-12-04,
+    /// for the retained host term; see ``minimumBudgetBytes``.
     ///
     /// What **did** change is `boundsLiveOperands`, and it changes the execution
     /// rather than the arithmetic. The 2026-09-11 term measurements found that
@@ -257,22 +445,73 @@ public enum DeepSeekV41ProductMemoryBudget {
     /// 5,161,820,992 B — 1.78x the floor arm's, because the matmuls resident
     /// weights feed have intermediates of their own. It moved from a constant
     /// on the dial into the policy and its Mac value did not change by a byte.
+    ///
+    /// The Mac states the iOS policy's form, base plus a term per pinned
+    /// block, with no per-block term (2026-12-05): the same fit on the Mac's
+    /// own terms, 3.2 GB plus 80 MB a block, is 6.4 GB at forty blocks and
+    /// would raise the published "every block and the head" stop from
+    /// 14.93 GB to about 16.13 GB, so the flat 5.2 GB stays until the owner
+    /// decides (`docs/design/ios-device-limits.md` section 2).
     public static let macOSProductPolicy = Policy(
         name: "macOS",
         transientExecutionBytes: 3_200_000_000,
         pinnedTransientExecutionBytes: 5_200_000_000,
-        minimumBudgetBytes: 3_400_000_000,
-        maximumPromptTokens: 768,
-        maximumNewTokens: 256,
+        minimumBudgetBytes: 3_410_000_000,
+        floorPromptTokens: 768,
+        floorNewTokens: 256,
+        envelopePassTokens: 768,
         boundsLiveOperands: true,
         liveGatherOperandTokens: nil,
         expertReadAhead: 6,
         expertPoolSlots: 20,
         headWindowRows: 4_096,
         budgetOvershootAllowanceBytes: 192_000_000,
-        isExperimental: false)
+        isExperimental: false,
+        // The bounded floor runs since 2026-12-04 added at most 1,034,584,784 B
+        // above entry, every term included (MacBook Pro M1 Pro, 32 GB, four
+        // arms of `2026-12-04-v41-finiteness-memo-host-dispatch.md`; the M1
+        // Max's floor arms of `2026-12-05-v41-decode-profile.md` added
+        // 930,628,256 and 980,058,832 B). Rounded up.
+        measuredTransientBytes: 1_100_000_000,
+        // The M1 Max's 15 GB arm with all forty blocks and the head pinned
+        // (`2026-12-05-v41-decode-profile.md`): 4.25 GB above the pinned
+        // bytes, about 3.5 GB net of its cache, pool and host buffers.
+        measuredPinnedTransientBytes: 3_600_000_000)
 
-    /// The iPhone boundary.
+    /// The boundary of every device whose system enforces a per-process
+    /// limit: every iPhone and iPad (``policy(processLimitBytes:)``).
+    ///
+    /// ## What it keeps on every such device, and why
+    ///
+    /// Since 2026-12-05 nothing here is a ceiling on what a larger device may
+    /// do: the conversation and the reply are what the declared budget holds,
+    /// the budget is bounded by the device's own ceiling, and a device that
+    /// reaches the pinning rungs gets them. The terms below stay on every iOS
+    /// device because each one protects a process iOS kills with `SIGKILL`
+    /// instead of refusing:
+    ///
+    /// - **the 1.6 GB envelope and its 3.9x margin**, stated bottom-up for
+    ///   this platform (the table below). It is a jetsam margin, named as one;
+    /// - **the 1,024-row head window**, one of the two terms the envelope is
+    ///   built from. A wider window is a larger live set the envelope does not
+    ///   contain;
+    /// - **prefill passes of at most 512 ids** (``Policy/maximumPassTokens``):
+    ///   the envelope is stated for a prefill of that length. A first message
+    ///   of any length is accepted when its plan is admitted: a longer one is
+    ///   prefilled in several passes, each priced by ``DeepSeekV41PassTransient``
+    ///   beyond the envelope's own pass. What the cap keeps is the pass length
+    ///   only, because that formula is held to MLX's peak on a Mac and no
+    ///   device arm has run a pass longer than 512 ids on iOS, where an
+    ///   overshoot is a `SIGKILL`. A device arm that measures one lifts it;
+    /// - **the priced live gather operands** (``Policy/liveGatherOperandTokens``);
+    /// - **one spare entry buffer**, because the 1.9 GB floor every iOS device
+    ///   shares holds one and not two (see below). A spare saves an
+    ///   allocation per read; it bounds nothing a user asks for.
+    ///
+    /// The floor (1.9 GB) and the conversation it is priced at (512 + 64) are
+    /// model arithmetic and the smallest budget, not a limit on a larger one.
+    ///
+    /// ## Where the numbers came from
     ///
     /// Stated after the owner's iPhone 16 Pro was killed by Jetsam twice, in
     /// prefill, at the Mac floor — `vm-pageshortage`, 5,156 MB and 5,044 MB
@@ -291,17 +530,39 @@ public enum DeepSeekV41ProductMemoryBudget {
     /// | **stated envelope** | **1,600,000,000** | 3.9x the two above |
     /// | one token's gather operands | 112,803,840 | priced, exactly |
     /// | bounded state at 512 + 64 positions | 7,976,448 | derived |
-    /// | one-block state replacement | 867,072 | derived |
+    /// | one-block state replacement | 867,072 (540,416 since 2026-12-05) | derived |
     /// | routed-expert pool, 20 slots | 125,337,600 | derived |
-    /// | **floor** | **1,900,000,000** | 1,846,117,888 rounded up |
+    /// | **floor** | **1,900,000,000** | 1,846,117,888 rounded up (1,846,470,882 with the context transient, 2026-12-05) |
     ///
-    /// The 3.9x is margin and is named as margin rather than buried in the
-    /// envelope: no V4.1 arm has run on a phone, nothing has yet measured a
-    /// 512-token prefill's attention intermediates or the block reader's own
-    /// staging buffers, and a phone answers an overshoot with `SIGKILL` rather
-    /// than with a refusal. The peak a short-prompt chat is predicted to add is
-    /// about 0.61 GB; if the confirming arm finds that, this number should come
-    /// **down** rather than stay a constant nobody can account for.
+    /// Since 2026-12-04 the plan also prices the host buffers kept between
+    /// reads: one spare entry, the stack scratch and the scale scratch,
+    /// 48,783,360 B, which made the exact requirement 1,894,901,248 B. Since
+    /// 2026-12-05 the main KV grows in blocks and the context transient is
+    /// priced: 1,895,254,242 B, leaving 4,745,758 B of the floor. A second
+    /// spare would need 1,901,521,122 B, so the phone keeps one and its floor
+    /// does not move.
+    ///
+    /// ### The envelope from the device (2026-12-05)
+    ///
+    /// The 3.9x margin was stated before any V4.1 run on a phone. The owner's
+    /// iPhone 16 Pro has now run one (TestFlight 0.7 build 2026120501 from
+    /// main `3ccaa0a2`, the 1017 container, Floor): the run's peak footprint
+    /// added 992 MB against a 2.03 GB budget, every term included, with
+    /// thermal state nominal and no stop, at 24.7 s a decode pass. So the
+    /// 1.6 GB envelope is now read as three parts:
+    ///
+    /// | part | bytes | what it is |
+    /// | --- | ---: | --- |
+    /// | measured | 1,000,000,000 | ``Policy/measuredTransientBytes``: the device's 992 MB, every term, rounded up |
+    /// | dense read-ahead | up to 600,000,000 | one streamed block's dense tensors read while the block before computes (``DeepSeekV41ProductMemoryPlan/denseReadAheadBytes``); about 344 MB for the published checkpoint's widest block |
+    /// | margin | the rest | about 256 MB for the published checkpoint |
+    ///
+    /// The floor stays 1.9 GB: the read-ahead is taken out of the envelope's
+    /// unmeasured part, not added to it. The owner's reasoning: iOS kills on
+    /// the process limit (6 GiB on that phone), the Floor budget is far below
+    /// it, and inside the budget the sentry stops a run with a reason instead;
+    /// a margin no run measured must not block a measured gain. The next
+    /// device run with the read-ahead on is the measurement of the new term.
     ///
     /// The read-ahead and the pool are the Mac's deliberately: phase 3 measured
     /// 1.04 s of a 3.02 s expert phase still waiting on storage at a read-ahead
@@ -313,43 +574,99 @@ public enum DeepSeekV41ProductMemoryBudget {
     /// **Experimental**: every number above is arithmetic and bench
     /// measurement. None of it is a device arm.
     ///
-    /// ## The pinned envelope, and why it is the Mac's
+    /// ## The pinned envelope, per pinned block (2026-12-05)
     ///
-    /// `pinnedTransientExecutionBytes` is 5.2 GB here too, and that is not a
-    /// copied constant — it is the statement that **no phone has ever pinned
-    /// anything**. The only measurement of what a pinning V4.1 run holds is the
-    /// Mac's stated arm, so it is the only number the ladder may be priced
-    /// with; scaling it down by the Mac's own 1.78x ratio would invent a phone
-    /// measurement out of a Mac one and would make rungs *reachable* on a
-    /// device that has just been killed by Jetsam at a smaller budget.
+    /// Until 2026-12-05 this was the Mac's 5.2 GB, because no device with a
+    /// process limit had pinned anything; then a flat 4.0 GB from two pinning
+    /// runs. A flat envelope prices a rung that holds one block as if it held
+    /// forty, so it is now a base plus a term per pinned block, fitted to the
+    /// same two runs:
     ///
-    /// The consequence is deliberate and is the behaviour the dial wants: the
-    /// ladder's first rung sits above anything `os_proc_available_memory()`
-    /// offers an iPhone, so Balanced and Generous are drawn **disabled with
-    /// their deficit** and Floor — this policy's 1.9 GB, which pins nothing —
-    /// is the one position a phone can take. When a phone arm eventually pins a
-    /// block, this number comes down and the ladder opens by itself.
+    /// | run | blocks pinned | added above the pinned bytes, every term included |
+    /// | --- | ---: | ---: |
+    /// | iPad mini (A20 Pro, 12.0 GiB limit), Balanced 6.94 GB, TestFlight 0.7 build 2026120501 | 4 (0.73 GB) | 1.86 GB - 0.73 GB = 1.13 GB |
+    /// | M1 Max, 15 GB, `docs/experiments/2026-12-05-v41-decode-profile.md` | 40 + head (8,729,882,048 B) | 12.98 GB - 8.73 GB = 4.25 GB |
+    ///
+    /// The fit, `measured(n) = base + n x k`:
+    ///
+    /// - **base**: the streaming envelope's measured part on each machine,
+    ///   1.0 GB on iOS (the iPhone 16 Pro's Floor run, 992 MB) and 1.1 GB on
+    ///   the Mac (the bounded floor arms, 1,034,584,784 B);
+    /// - **k = 80,000,000 B**: the M1 Max's forty blocks, (4.25 - 1.1) / 40 =
+    ///   78.75 MB a block, rounded up. At four blocks the line gives
+    ///   1.0 + 0.32 = 1.32 GB against the iPad's 1.13 GB.
+    ///
+    /// The margin is stated, not hidden in the slope: both points are the
+    /// runs' whole peak above the pinned bytes, every term included, while the
+    /// plan prices the MLX cache (up to 0.54 GB on the M1 Max and 0.69 GB on
+    /// the iPad were inside those peaks), the 125 MB pool and the host buffers
+    /// again beside the envelope, about 0.7 GB at every rung. Neither run had
+    /// the dense read-ahead; the base keeps the streaming envelope's 0.6 GB
+    /// lendable part for it (``Policy/measuredPinnedTransientBytes`` is the
+    /// base's 1.0 GB), so the envelope is
+    ///
+    /// ```
+    /// pinned transient(n) = 1,600,000,000 + n x 80,000,000
+    /// ```
+    ///
+    /// 1.68 GB at one block (4.0 GB before), 4.8 GB at forty (4.0 GB before);
+    /// the two meet at thirty blocks. It rests on two points from two
+    /// machines, one of them a Mac. What would confirm it: the iPad mini at
+    /// Balanced with the blocks this pricing then pins, the dense read-ahead
+    /// on, its peak footprint added against the plan. The budget sentry stays
+    /// the guard.
     public static let iOSProductPolicy = Policy(
         name: "iOS",
         transientExecutionBytes: 1_600_000_000,
-        pinnedTransientExecutionBytes: 5_200_000_000,
+        pinnedTransientExecutionBytes: 1_600_000_000,
+        pinnedTransientBytesPerBlock: 80_000_000,
         minimumBudgetBytes: 1_900_000_000,
-        maximumPromptTokens: 512,
-        maximumNewTokens: 64,
+        floorPromptTokens: 512,
+        floorNewTokens: 64,
+        envelopePassTokens: 512,
+        maximumPassTokens: 512,
         boundsLiveOperands: true,
         liveGatherOperandTokens: 1,
         expertReadAhead: 6,
         expertPoolSlots: 20,
         headWindowRows: 1_024,
         budgetOvershootAllowanceBytes: 192_000_000,
-        isExperimental: true)
+        isExperimental: true,
+        expertSpareEntryBuffers: 1,
+        // The owner's iPhone 16 Pro on 2026-12-05 (TestFlight 0.7 build
+        // 2026120501 from main `3ccaa0a2`, the 1017 container, Floor): the
+        // run's peak footprint added 992 MB against a 2.03 GB budget, every
+        // term included, thermal nominal, no stop. Rounded up.
+        measuredTransientBytes: 1_000_000_000,
+        // The base's measured part, as a streaming run's: the per-block term
+        // is a fit to the two pinning runs above and lends nothing.
+        measuredPinnedTransientBytes: 1_000_000_000)
+
+    /// The policy of a device whose system enforces `processLimitBytes` per
+    /// process, or none (nil).
+    ///
+    /// The iOS policy where there is a limit, on every iPhone and iPad
+    /// whatever memory it reports; the Mac's where there is none, which
+    /// includes an iPhone or iPad app running on a Mac. What differs between
+    /// a small and a large iOS device is not chosen here: the conversation and
+    /// the reply are what the declared budget holds
+    /// (``maximumContextPositions(declaredBudgetBytes:config:expertPoolBytes:mlxCacheBytes:pinnedDeterministicBytes:expertTileStrideBytes:retainedHostBytes:policy:gatherStacksOperands:)``),
+    /// and the budget is bounded by the device's own ceiling
+    /// (``StatedDeviceCeiling``), which also decides which pinning rungs it
+    /// reaches.
+    ///
+    /// The terms the iOS policy keeps are protections, each for a process
+    /// iOS kills rather than refuses, and are named in ``iOSProductPolicy``:
+    /// the bottom-up 1.6 GB envelope with its 3.9x margin, the 1,024-row head
+    /// window that envelope is built from, prefill passes of at most the 512
+    /// ids it is stated for, the priced live gather operands, and the one
+    /// spare entry its 1.9 GB floor holds.
+    public static func policy(processLimitBytes: UInt64?) -> Policy {
+        processLimitBytes == nil ? macOSProductPolicy : iOSProductPolicy
+    }
 
     public static var currentPolicy: Policy {
-        #if os(iOS)
-            iOSProductPolicy
-        #else
-            macOSProductPolicy
-        #endif
+        policy(processLimitBytes: StatedDeviceCeiling.runningProcessLimitBytes)
     }
 
     /// The widest moment a V4.1 pass has evidence for.
@@ -403,62 +720,275 @@ public enum DeepSeekV41ProductMemoryBudget {
     ///
     /// At the Mac's ceilings since 2026-11-10, 768 prompt and 256 new tokens
     /// (1,023 positions), the state is 8,542,976 B and its one-block
-    /// replacement 1,440,512 B, so the exact requirement is 3,335,321,088 B and
-    /// the 3.4 GB floor holds it with 64,678,912 B of padding. The floor did not
-    /// move.
+    /// replacement 1,440,512 B, so the exact requirement was 3,335,321,088 B,
+    /// which 3.4 GB held with 64,678,912 B of padding.
+    ///
+    /// **3.41 GB since 2026-12-04, the owner's decision.** The plan now also
+    /// prices the host buffers the copying pool and the scale expansion keep
+    /// between reads (``DeepSeekV41ProductMemoryPlan/retainedHostBytes``): five
+    /// spare entries (``Policy/expertSpareEntryBuffers``), the stack scratch and
+    /// the scale scratch, 73,850,880 B at the published geometry. The exact
+    /// requirement at the ceilings was 3,409,171,968 B, 9,171,968 B more than
+    /// 3.4 GB held, so the Mac floor is 3,410,000,000 B. Since 2026-12-05 (the
+    /// main KV in blocks, the context transient priced) it is 3,409,595,746 B
+    /// at the same conversation, with 404,254 B of padding. Keeping 3.4 GB would have meant three spares at the floor.
+    /// `docs/experiments/2026-12-04-v41-host-retained-memory.md` has the
+    /// arithmetic.
     ///
     /// The first stated number was 2.9 GB, from the pre-measurement estimate.
     /// The floor arm added 3.03 GB and was refused by its own budget, which is
     /// the refusal working: a floor is not a guess that a run may exceed.
     ///
     /// Unlike V4's, this floor does **not** buy a chat that pins anything: at
-    /// 3.4 GB every block is streamed and the head is walked in windows, and a
+    /// 3.41 GB every block is streamed and the head is walked in windows, and a
     /// decode token reads 11.7 GB. What it buys is a chat that runs, which is
     /// what a floor is for.
     public static var minimumBudgetBytes: UInt64 { currentPolicy.minimumBudgetBytes }
 
-    /// Prompt and reply ceilings: the current platform policy's.
+    /// Floors the Mac policy stated before its current one: 3,400,000,000 B
+    /// until 2026-12-04. A stored budget exactly equal to one of these was a
+    /// floor an earlier build wrote, not a number the operator chose, and is
+    /// now refused below the Mac floor; the App moves it to the current
+    /// platform's floor, and only it.
+    public static let formerMacMinimumBudgetBytes: Set<UInt64> = [3_400_000_000]
+
+    /// How long a V4.1 conversation may be: what the device's memory plan
+    /// holds, at the budget the run declares.
     ///
-    /// The prompt ceiling bounds the whole conversation, because the whole
-    /// conversation is the prompt; the reply ceiling bounds one turn. A run
-    /// reaches at most `prompt + reply - 1` positions.
+    /// Until 2026-12-05 this was a pair of constants per platform, 768 prompt
+    /// and 256 new ids on the Mac (1,023 positions) and 512 and 64 on the
+    /// iPhone, set where the project's reference comparison stopped
+    /// (`2026-11-10-v41-long-sequence.md`, sequence position 717). That range
+    /// is now a recorded fact on every run
+    /// (``DeepSeekV41UpstreamInference/referenceComparedThroughPosition``), not
+    /// a limit on what a user's device may run, and time per pass is shown to
+    /// the user rather than used to refuse. Memory decides, and it decides
+    /// from the configuration: every term that grows with the context is
+    /// priced per position (``contextBytesPerPosition(config:)``), so a larger
+    /// budget holds a longer conversation and the most a device can hold is
+    /// ``maximumContextPositions(declaredBudgetBytes:config:expertPoolBytes:mlxCacheBytes:pinnedDeterministicBytes:expertTileStrideBytes:retainedHostBytes:policy:gatherStacksOperands:)``
+    /// at its own ceiling.
     ///
-    /// **macOS, 768 and 256: at most 1,023 positions.** Set by the evidence of
-    /// where the runner has been held to DeepSeek's own code.
-    /// `docs/experiments/2026-11-10-v41-long-sequence.md` ran 700 positions
-    /// teacher-forced against the reference, to sequence position 717 in ADR
-    /// 0023's canonical shape (the first turn one block, then one id a pass),
-    /// and found no step at the two structures that start to drop entries
-    /// below it: the 128-slot window ring at position 128 and the ratio-1
-    /// index Top-K at 512. The next boundary is the ratio-2 Top-K at **1,025**,
-    /// which no arm has crossed, so the Mac stops two positions short of it.
-    /// Memory does not bind: the state grows by 4,480 B a position and the
-    /// 3.4 GB floor still holds it with about 65 MB to spare. Time does: every
-    /// position after the first block is one pass.
+    /// One limit remains: the checkpoint's own `max_position_embeddings`
+    /// (1,048,576 published), past which there are no positions. The first
+    /// block a prefill takes is not limited any more: the plan prices the pass
+    /// it is prefilled in and takes the longest pass the budget holds
+    /// (``Policy/envelopePassTokens``, ``DeepSeekV41PassTransient``).
     ///
-    /// **iOS, 512 and 64: at most 575 positions.** V4's, and unchanged until a
-    /// phone arm runs past position 512 at the 1.9 GB floor and the phone can
-    /// continue a long reply in the background.
-    public static var maximumPromptTokens: Int { currentPolicy.maximumPromptTokens }
-    public static var maximumNewTokens: Int { currentPolicy.maximumNewTokens }
+    /// The policy's ``Policy/floorPromptTokens`` and ``Policy/floorNewTokens``
+    /// are what the floor is priced at, so every admitted budget holds at least
+    /// that conversation.
+    public static var envelopePassTokens: Int { currentPolicy.envelopePassTokens }
+
+    // MARK: - Context
+
+    /// The published checkpoint's `max_position_embeddings`, for the one
+    /// caller that has no configuration in hand: a runner's capabilities,
+    /// which bound the reply a settings field offers. A run is always priced
+    /// from its own artifact's configuration.
+    public static let publishedPositionCount = 1_048_576
+
+    /// ``contextBytesPerPosition(config:)`` at the published geometry, for the
+    /// same caller. `DeepSeekV41ContextPlanTests` holds the two equal.
+    public static let publishedContextBytesPerPosition: UInt64 = 4_638
+
+    /// The most any budget this device declares can be: its stated ceiling
+    /// where the system enforces a per-process limit, its physical memory
+    /// where it enforces none (``StatedDeviceCeiling/runningLargestBudgetBytes``).
+    public static var deviceMemoryBytes: UInt64 { StatedDeviceCeiling.runningLargestBudgetBytes }
+
+    /// The longest reply a budget could hold after a one-id prompt, at the
+    /// published geometry: the floor's own conversation, and one position for
+    /// every ``publishedContextBytesPerPosition`` the budget has above the
+    /// floor, up to the checkpoint's positions. An upper bound for a settings
+    /// field to offer; a run is admitted by its plan, which prices its own
+    /// prompt, pins and pool exactly.
+    public static func replyCeiling(
+        declaredBudgetBytes: UInt64, policy: Policy = currentPolicy
+    ) -> Int {
+        let floorContext = policy.floorPromptTokens + policy.floorNewTokens - 1
+        let above =
+            declaredBudgetBytes > policy.minimumBudgetBytes
+            ? (declaredBudgetBytes - policy.minimumBudgetBytes) / publishedContextBytesPerPosition
+            : 0
+        let positions = UInt64(floorContext) + above
+        return Int(min(positions, UInt64(publishedPositionCount)))
+    }
+
+
+    /// Bytes the plan adds for each position of context, at the published
+    /// geometry's shape: the retained state, the one block whose index keys
+    /// an append replaces, and the pass's scoring transient. The sum of the
+    /// three slopes below, for documentation and for a device table; the plan
+    /// itself prices each term exactly at its position count.
+    ///
+    /// At the published configuration: 3,200 B retained (three ratio-2 KV
+    /// sources at 640 B each, the ratio-1 source at 1,280 B), 256 B of
+    /// replaced index keys on the ratio-1 source, and 1,182 B of scoring
+    /// transient, 4,638 B a position.
+    public static func contextBytesPerPosition(config: DeepSeekV41Config) throws -> UInt64 {
+        let span = 4_096
+        func at(_ positions: Int) throws -> UInt64 {
+            let state = try stateBytes(
+                config: config, promptTokenCount: 1, maximumNewTokens: positions)
+            let transient = try contextTransientBytes(
+                config: config, positions: positions, transientExecutionBytes: .max)
+            return state.total + state.widestBlock + transient
+        }
+        let longer = try at(2 * span)
+        let shorter = try at(span)
+        return (longer - shorter) / UInt64(span)
+    }
+
+    /// The pass's context-proportional transient, from the configuration.
+    ///
+    /// One decode pass scores every compressed key of each selecting block
+    /// (`DeepSeekV41Indexer.scores`) and frees the intermediates before the
+    /// next block; the widest is the ratio-1 source, whose keys are as many
+    /// as the positions. Per key, summed over every intermediate as an upper
+    /// bound on what is alive at once:
+    ///
+    /// | intermediate | bytes a key |
+    /// | --- | ---: |
+    /// | the keys widened to float32 | `index_head_dim x 4` (512) |
+    /// | `[heads, keys]` float32: the einsum, the rectified, the weighted product, its float32 copy | `index_n_heads x 4 x 4` (512) |
+    /// | `[heads, keys]` bfloat16: the einsum and the weighted product rounded | `index_n_heads x 2 x 2` (128) |
+    /// | the head sum, float32 and bfloat16 | 6 |
+    /// | host rows: the flat copy, the masked rows, the rows kept for diagnostics, the candidate scores | 16 |
+    /// | the consumed token id the state keeps, one a position (`Int`) | 8 |
+    ///
+    /// 1,182 B a key at the published geometry. Before 2026-12-05 the same
+    /// pass also joined the window ring and the whole compressed cache on
+    /// every block with a compression ratio, 1,024 B a key on each of 38
+    /// blocks, and nothing priced it.
+    ///
+    /// A session snapshot is written between passes, when this transient has
+    /// been freed, and its payload is the state; it is covered by the
+    /// transient envelope until the state outgrows it, and the excess is
+    /// added here.
+    public static func contextTransientBytes(
+        config: DeepSeekV41Config, positions: Int, transientExecutionBytes: UInt64
+    ) throws -> UInt64 {
+        guard positions >= 0 else {
+            throw DeepSeekV41Error.configuration("a context of \(positions) positions")
+        }
+        var widestKeys: UInt64 = 0
+        for block in 0..<config.numberOfLayers {
+            let ratio = try config.compressionRatio(block: block)
+            guard ratio > 0 else { continue }
+            widestKeys = max(widestKeys, UInt64(positions) / UInt64(ratio))
+        }
+        let heads = UInt64(config.indexHeadCount)
+        let perKey =
+            UInt64(config.indexHeadDimension) * 4
+            + heads * 4 * 4
+            + heads * 2 * 2
+            + 6
+            + 16
+            + 8
+        var total = PlanningUInt64Sum()
+        let scoring = widestKeys.multipliedReportingOverflow(by: perKey)
+        total.add(scoring.overflow ? .max : scoring.partialValue)
+        if positions > 0 {
+            let state = try stateBytes(
+                config: config, promptTokenCount: 1, maximumNewTokens: positions)
+            if state.total > transientExecutionBytes {
+                total.add(state.total - transientExecutionBytes)
+            }
+        }
+        guard !total.didOverflow else {
+            throw DeepSeekV41Error.configuration("the V4.1 context transient exceeds UInt64.max")
+        }
+        return total.value
+    }
+
+    /// The most positions (prompt plus reply, less one) a run at this
+    /// budget can hold, with these reservations: the largest `n` at which
+    /// the plan for a one-id prompt and an `n`-id reply is admitted. Zero
+    /// when not even one position fits; the checkpoint's position count at
+    /// most.
+    ///
+    /// Nothing here knows which device it runs on: a 512 GB Mac and an 8 GB
+    /// phone differ only in the budget they declare and the policy they
+    /// carry. See `docs/experiments/2026-12-05-v41-context-transient.md` for
+    /// the table this gives.
+    public static func maximumContextPositions(
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        expertPoolBytes: UInt64,
+        mlxCacheBytes: UInt64,
+        pinnedDeterministicBytes: UInt64 = 0,
+        expertTileStrideBytes: UInt64 = 0,
+        retainedHostBytes: UInt64 = 0,
+        policy: Policy = currentPolicy,
+        gatherStacksOperands: Bool = true
+    ) throws -> Int {
+        func admits(_ positions: Int) throws -> Bool {
+            try plan(
+                declaredBudgetBytes: declaredBudgetBytes, config: config,
+                promptTokenCount: 1, maximumNewTokens: positions,
+                expertPoolBytes: expertPoolBytes, mlxCacheBytes: mlxCacheBytes,
+                pinnedDeterministicBytes: pinnedDeterministicBytes,
+                expertTileStrideBytes: expertTileStrideBytes,
+                retainedHostBytes: retainedHostBytes, policy: policy,
+                gatherStacksOperands: gatherStacksOperands
+            ).isAdmitted
+        }
+        let most = config.maximumPositionCount
+        guard most >= 1, try admits(1) else { return 0 }
+        if try admits(most) { return most }
+        var low = 1
+        var high = most
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if try admits(middle) { low = middle } else { high = middle }
+        }
+        return low
+    }
 
     /// The routed gather's live operands, exactly.
     ///
     /// Three projections — `w1`, `w3`, `w2` — each stacking `expertsPerToken`
-    /// half-tiles, for every token whose operands are alive at once.
-    /// `stack` is called once per token per projection per block and nothing
-    /// evaluates between the calls, so the count of live tokens is the count of
-    /// tokens the pass has reached: the whole prompt when nothing bounds it,
-    /// and ``Policy/liveGatherOperandTokens`` when something does.
+    /// half-tiles, for every stack whose operands are alive at once.
+    ///
+    /// What a stack is depends on the pass. A decode step stacks its one
+    /// token's routed set. A multi-token pass is expert-major
+    /// (``DeepSeekV41ExpertSchedule``): it stacks runs of at most
+    /// `expertsPerToken` of the block's experts, in file order, and evaluates
+    /// each run before it builds the next, so one run is alive whatever the
+    /// prompt length and whatever `boundsLiveOperands` says. That is the same
+    /// number of bytes as one token's stacks, so a policy's
+    /// ``Policy/liveGatherOperandTokens`` of one prices it exactly and the
+    /// figures below did not move.
+    ///
+    /// The token-major loop, still reachable for comparison, stacks once per
+    /// token per projection per block, and with nothing evaluating between the
+    /// calls the count of live stacks is the count of tokens the pass has
+    /// reached: the whole prompt when nothing bounds it, and one when
+    /// `boundsLiveOperands` does.
+    ///
+    /// Not in this term, on either schedule: the `[tokens, slots, dim]` float32
+    /// contribution table a pass builds before it sums the slots, 94,371,840 B
+    /// a copy at 768 tokens on the published geometry (768 x 6 x 5,120 x 4).
+    /// It grows with the pass, and ``DeepSeekV41PassTransient/feedForwardBytes``
+    /// prices it, three copies, in the prefill pass term.
     ///
     /// Returns zero when the policy folds the term into its measured envelope,
     /// which is what stops it being counted twice on macOS.
+    ///
+    /// Zero, too, when the gather does not stack (`gatherStacksOperands`
+    /// false): a slab run's operand *is* the pool's slab, which
+    /// ``plan(declaredBudgetBytes:config:promptTokenCount:maximumNewTokens:expertPoolBytes:mlxCacheBytes:pinnedDeterministicBytes:expertTileStrideBytes:retainedHostBytes:policy:gatherStacksOperands:firstBlockTokenCount:prefillPassTokens:)``
+    /// already prices as the expert pool. Counting it again here would price
+    /// the same bytes twice.
     public static func liveGatherOperandBytes(
         config: DeepSeekV41Config,
         promptTokenCount: Int,
         expertTileStrideBytes: UInt64,
-        policy: Policy = currentPolicy
+        policy: Policy = currentPolicy,
+        gatherStacksOperands: Bool = true
     ) throws -> UInt64 {
+        guard gatherStacksOperands else { return 0 }
         guard let liveTokens = policy.liveGatherOperandTokens else { return 0 }
         guard expertTileStrideBytes > 0 else {
             throw DeepSeekV41Error.configuration(
@@ -480,6 +1010,99 @@ public enum DeepSeekV41ProductMemoryBudget {
         return product.value
     }
 
+    /// What a prefill pass of `passTokens` over a first block of
+    /// `blockTokens` holds beyond the pass the policy's envelope holds
+    /// (``Policy/envelopePassTokens``): ``DeepSeekV41PassTransient`` at the
+    /// pass and the block's whole context, less the same at the envelope's
+    /// pass. Zero when the block is no longer than that pass.
+    ///
+    /// The pass is priced at the block's whole context because every pass of
+    /// it ends at or before that context and every term grows with it, so the
+    /// last pass bounds them all.
+    public static func prefillPassTransientBytes(
+        config: DeepSeekV41Config, passTokens: Int, blockTokens: Int,
+        policy: Policy = currentPolicy
+    ) throws -> UInt64 {
+        guard passTokens >= 1, blockTokens >= 1 else {
+            throw DeepSeekV41Error.configuration(
+                "a prefill pass of \(passTokens) ids over a \(blockTokens)-id block")
+        }
+        let pass = Swift.min(passTokens, blockTokens)
+        let held = DeepSeekV41PassTransient(
+            config: config, tokens: pass, context: blockTokens,
+            laterPosition: pass < blockTokens
+        ).totalBytes
+        let covered = DeepSeekV41PassTransient(
+            config: config, tokens: policy.envelopePassTokens,
+            context: policy.envelopePassTokens, laterPosition: false
+        ).totalBytes
+        return held > covered ? held - covered : 0
+    }
+
+    /// What a pass of `passTokens` over a later turn's block of `blockTokens`
+    /// ids holds beyond the pass the policy's envelope holds: the same
+    /// ``DeepSeekV41PassTransient`` at a later position, priced at
+    /// `contextTokens`, the whole prompt, because a later block ends at or
+    /// before it and every term grows with the context. Zero when that is no
+    /// more than the envelope's pass.
+    public static func laterBlockPassTransientBytes(
+        config: DeepSeekV41Config, passTokens: Int, blockTokens: Int, contextTokens: Int,
+        policy: Policy = currentPolicy
+    ) throws -> UInt64 {
+        guard passTokens >= 1, blockTokens >= 1, contextTokens >= blockTokens else {
+            throw DeepSeekV41Error.configuration(
+                "a pass of \(passTokens) ids over a \(blockTokens)-id later block in a "
+                    + "\(contextTokens)-position prompt")
+        }
+        let held = DeepSeekV41PassTransient(
+            config: config, tokens: Swift.min(passTokens, blockTokens), context: contextTokens,
+            laterPosition: true
+        ).totalBytes
+        let covered = DeepSeekV41PassTransient(
+            config: config, tokens: policy.envelopePassTokens,
+            context: policy.envelopePassTokens, laterPosition: false
+        ).totalBytes
+        return held > covered ? held - covered : 0
+    }
+
+    /// The dense read-ahead a run of this policy holds: `requestedBytes`, one
+    /// block's widest dense read, when the envelope's unmeasured part
+    /// (``Policy/transientExecutionBytes`` minus ``Policy/measuredTransientBytes``)
+    /// covers it, and zero when it does not. Zero never refuses a run; it
+    /// reads each block when it reaches it, as every run did before.
+    ///
+    /// For the published 1017 checkpoint the term is the widest block's
+    /// dense read, about 344 MB (an Engram block), against 600,000,000 B
+    /// lendable on iOS and 2,100,000,000 B on the Mac; for a run that pins
+    /// (`pinning`), 600,000,000 B on iOS (the base of its per-block envelope
+    /// less the base's measured part; 400,000,000 B under the flat 4.0 GB
+    /// envelope) and 1,600,000,000 B on the Mac.
+    public static func heldDenseReadAheadBytes(
+        _ requestedBytes: UInt64, policy: Policy = currentPolicy, pinning: Bool = false
+    ) -> UInt64 {
+        let envelope =
+            pinning ? policy.pinnedTransientExecutionBytes : policy.transientExecutionBytes
+        let measured =
+            pinning ? policy.measuredPinnedTransientBytes : policy.measuredTransientBytes
+        let lendable = envelope >= measured ? envelope - measured : 0
+        return requestedBytes <= lendable ? requestedBytes : 0
+    }
+
+    /// - Parameters:
+    ///   - firstBlockTokenCount: the block the run prefills at position 0: a
+    ///     conversation's first turn (ADR 0023), or the whole prompt of a run
+    ///     that keeps no state. Nil is the whole prompt.
+    ///   - prefillPassTokens: the pass to price that block in; nil lets the
+    ///     plan take the longest pass, up to the longest block and the policy's
+    ///     ``Policy/maximumPassTokens``, whose plan the declared budget
+    ///     admits, and one id when none does. Every other term does not
+    ///     depend on the pass, and this one grows with it, so it is a
+    ///     bisection.
+    ///   - laterBlockTokenCount: the longest later turn the run may take as
+    ///     one block at its offset (``DeepSeekV41LaterTurnShape/block``); 0
+    ///     when every later id goes one pass each. Its pass is the same pass,
+    ///     priced at the whole prompt's context; the plan's pass term is the
+    ///     larger of the two, since a run takes them one after the other.
     public static func plan(
         declaredBudgetBytes: UInt64,
         config: DeepSeekV41Config,
@@ -489,35 +1112,37 @@ public enum DeepSeekV41ProductMemoryBudget {
         mlxCacheBytes: UInt64,
         pinnedDeterministicBytes: UInt64 = 0,
         expertTileStrideBytes: UInt64 = 0,
+        retainedHostBytes: UInt64 = 0,
         policy: Policy = currentPolicy,
-        enforcesProductLimits: Bool = true
+        gatherStacksOperands: Bool = true,
+        firstBlockTokenCount: Int? = nil,
+        prefillPassTokens: Int? = nil,
+        laterBlockTokenCount: Int = 0,
+        denseReadAheadBytes: UInt64 = 0
     ) throws -> DeepSeekV41ProductMemoryPlan {
-        if enforcesProductLimits {
-            guard promptTokenCount <= policy.maximumPromptTokens else {
-                throw DeepSeekV41Error.configuration(
-                    "product prompt has \(promptTokenCount) tokens; the verified limit is "
-                        + "\(policy.maximumPromptTokens)")
-            }
-            guard maximumNewTokens <= policy.maximumNewTokens else {
-                throw DeepSeekV41Error.configuration(
-                    "product response requests \(maximumNewTokens) tokens; the verified "
-                        + "limit is \(policy.maximumNewTokens)")
-            }
-        }
+        let block = Swift.max(1, Swift.min(firstBlockTokenCount ?? promptTokenCount, promptTokenCount))
+        let laterBlock = Swift.max(0, Swift.min(laterBlockTokenCount, promptTokenCount))
+        let readAhead = heldDenseReadAheadBytes(denseReadAheadBytes, policy: policy)
         let state = try stateBytes(
             config: config, promptTokenCount: promptTokenCount,
             maximumNewTokens: maximumNewTokens)
         let gather = try liveGatherOperandBytes(
             config: config, promptTokenCount: promptTokenCount,
-            expertTileStrideBytes: expertTileStrideBytes, policy: policy)
+            expertTileStrideBytes: expertTileStrideBytes, policy: policy,
+            gatherStacksOperands: gatherStacksOperands)
+        let context = try contextTransientBytes(
+            config: config, positions: promptTokenCount + maximumNewTokens - 1,
+            transientExecutionBytes: policy.transientExecutionBytes)
         var exact = policy.transientExecutionBytes
         for (name, value) in [
+            ("context transient", context),
             ("generation state", state.total),
             ("one-block state replacement", state.widestBlock),
             ("routed-expert pool", expertPoolBytes),
             ("MLX cache", mlxCacheBytes),
             ("pinned deterministic weights", pinnedDeterministicBytes),
             ("live routed-gather operands", gather),
+            ("retained host buffers", retainedHostBytes),
         ] {
             let next = exact.addingReportingOverflow(value)
             guard !next.overflow else {
@@ -526,7 +1151,53 @@ public enum DeepSeekV41ProductMemoryBudget {
             }
             exact = next.partialValue
         }
-        let required = max(policy.minimumBudgetBytes, exact)
+        let base = exact
+        func required(_ pass: Int) throws -> (pass: UInt64, total: UInt64) {
+            var bytes = try prefillPassTransientBytes(
+                config: config, passTokens: pass, blockTokens: block, policy: policy)
+            if laterBlock > 1 {
+                bytes = Swift.max(
+                    bytes,
+                    try laterBlockPassTransientBytes(
+                        config: config, passTokens: pass, blockTokens: laterBlock,
+                        contextTokens: promptTokenCount, policy: policy))
+            }
+            let next = base.addingReportingOverflow(bytes)
+            guard !next.overflow else {
+                throw DeepSeekV41Error.configuration(
+                    "a V4.1 prefill pass makes the product memory requirement exceed UInt64.max")
+            }
+            return (bytes, Swift.max(policy.minimumBudgetBytes, next.partialValue))
+        }
+        let widest = Swift.max(block, laterBlock)
+        let longest = Swift.min(widest, policy.maximumPassTokens ?? widest)
+        let pass: Int
+        if let prefillPassTokens {
+            guard prefillPassTokens >= 1 else {
+                throw DeepSeekV41Error.configuration(
+                    "a prefill pass of \(prefillPassTokens) ids")
+            }
+            pass = Swift.min(prefillPassTokens, widest)
+        } else if try required(longest).total <= declaredBudgetBytes {
+            pass = longest
+        } else {
+            var low = 1
+            var high = longest
+            if try required(low).total <= declaredBudgetBytes {
+                while high - low > 1 {
+                    let middle = low + (high - low) / 2
+                    if try required(middle).total <= declaredBudgetBytes {
+                        low = middle
+                    } else {
+                        high = middle
+                    }
+                }
+            }
+            pass = low
+        }
+        let passTerm = try required(pass)
+        exact = base + passTerm.pass
+        let requiredBytes = passTerm.total
         let plan = DeepSeekV41ProductMemoryPlan(
             declaredBudgetBytes: declaredBudgetBytes,
             transientExecutionBytes: policy.transientExecutionBytes,
@@ -536,15 +1207,124 @@ public enum DeepSeekV41ProductMemoryBudget {
             mlxCacheBytes: mlxCacheBytes,
             pinnedDeterministicBytes: pinnedDeterministicBytes,
             liveGatherOperandBytes: gather,
-            productFloorPaddingBytes: required - exact,
-            requiredBudgetBytes: required,
-            headroomBytes: declaredBudgetBytes >= required
-                ? declaredBudgetBytes - required : 0)
+            retainedHostBytes: retainedHostBytes,
+            contextTransientBytes: context,
+            prefillPassTokens: pass,
+            prefillPassTransientBytes: passTerm.pass,
+            productFloorPaddingBytes: requiredBytes - exact,
+            requiredBudgetBytes: requiredBytes,
+            headroomBytes: declaredBudgetBytes >= requiredBytes
+                ? declaredBudgetBytes - requiredBytes : 0,
+            denseReadAheadBytes: readAhead)
         guard !plan.isAdmitted || plan.accountsForDeclaredBudget else {
             throw DeepSeekV41Error.configuration(
                 "the V4.1 product memory plan does not account for the declared budget")
         }
         return plan
+    }
+
+    /// What a slab pool reserves at the published geometry, by the same
+    /// arithmetic the run prices it with
+    /// (``DeepSeekV41ExpertSlabPool/reservedBytes(slotsPerProjection:membersPerSlot:packedBytes:scaleBytes:pageSize:)``),
+    /// for a pool that reads halves: three projections, each a packed array and
+    /// a scale array, each rounded the way MLX's allocator rounds it.
+    ///
+    /// ## What changed in the pricing, and why both floors still hold
+    ///
+    /// A slab replaces two terms of a copying run, not one. The pool term is
+    /// the slab's own bytes instead of `expertPoolSlots x stride`, and the live
+    /// gather operands are **zero**, because there are no stacks: a gather
+    /// reads the slab. At the policies' eight slots a projection, one expert
+    /// 5,898,240 packed and 368,640 scale bytes, an even slot count has no
+    /// rounding, so the slab is 24 x 6,266,880 = **150,405,120 B**, 25,067,520 B
+    /// more than the copying pool's 125,337,600.
+    ///
+    /// - **macOS, 3.41 GB**: the envelope already contains the operands it
+    ///   measured and the policy does not price them, so the slab only adds:
+    ///   3,335,744,866 + 25,067,520 = 3,360,812,386 B required at 768 + 256
+    ///   (2026-12-05 terms), 3,365,727,586 B with its scale scratch, inside the
+    ///   floor with 44,272,414 B of padding. The envelope is not
+    ///   reduced by the stacks a slab no longer builds; that would need an arm.
+    /// - **iOS, 1.9 GB**: the policy prices one run's operands, 112,803,840 B,
+    ///   and a slab has none, so 1,846,470,882 - 112,803,840 + 25,067,520 =
+    ///   1,758,734,562 B, with 141,265,438 B of padding.
+    ///
+    /// Eight is one routed set (six) plus two: the slab cannot reclaim a slot
+    /// while an operand naming it is alive, so a decode step's read-ahead of
+    /// its own six needs six, and the two spare slots are the reuse and the
+    /// read-ahead of the next expert-major run that fit inside the Mac floor.
+    /// Twelve, which would let an expert-major run read all of the next run
+    /// ahead, is 225,607,680 B and does **not** fit the Mac floor
+    /// (3,440,506,368 B with the scale scratch). A budget above the floor gets it by
+    /// ``budgetExpertSlabSlotsPerProjection(declaredBudgetBytes:config:mlxCacheBytes:slabBytes:retainedHostBytes:policy:)``,
+    /// and any run can state a width with `expertSlabSlots`.
+    public static func slabExpertPoolBytes(
+        slotsPerProjection: Int, packedBytes: Int = 5_898_240, scaleBytes: Int = 368_640
+    ) -> UInt64? {
+        guard let one = DeepSeekV41ExpertSlabPool.reservedBytes(
+            slotsPerProjection: slotsPerProjection, membersPerSlot: 1,
+            packedBytes: packedBytes, scaleBytes: scaleBytes)
+        else { return nil }
+        let projections = UInt64(DeepSeekV41ExpertProjection.allCases.count)
+        let total = one.multipliedReportingOverflow(by: projections)
+        return total.overflow ? nil : total.partialValue
+    }
+
+    /// The slab width of a run that states none: the widest rung of the
+    /// policy's ``Policy/expertSlabSlotLadder`` whose extra bytes over the
+    /// floor width fit in the **headroom** the floor-width plan leaves.
+    ///
+    /// The plan is the product plan at the policy's floor conversation, so the
+    /// width is a function of the declared budget and the
+    /// policy alone: it does not change from one turn of a chat to the next.
+    /// The floor's padding is not headroom, so neither floor buys a wider slab
+    /// and neither floor's arithmetic moves.
+    ///
+    /// At the published geometry a slot costs 3 x 6,266,880 B, so the rungs
+    /// above eight cost 75,202,560 B (twelve) and 225,607,680 B (twenty) more,
+    /// and with nothing pinned and no MLX cache:
+    ///
+    /// | policy | floor-width plan requires | twelve from | twenty from |
+    /// | --- | ---: | ---: | ---: |
+    /// | macOS | 3,410,000,000 | 3,485,202,560 | 3,635,607,680 |
+    /// | iOS | 1,900,000,000 | 1,975,202,560 | 2,125,607,680 |
+    ///
+    /// A stated run's MLX cache is a term of the same plan and raises each
+    /// step by its size. The slab run's retained host term, its scale scratch
+    /// (4,915,200 B at the published geometry), is a term of it too; at both
+    /// floors it fits inside the padding, so the steps above do not move.
+    ///
+    /// - Parameter slabBytes: what a width reserves, from the artifact's own
+    ///   geometry (``DeepSeekV41ModelArtifact``'s `expertSlabWidth`), or nil
+    ///   when that exceeds `UInt64.max`.
+    public static func budgetExpertSlabSlotsPerProjection(
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        mlxCacheBytes: UInt64,
+        slabBytes: (Int) -> UInt64?,
+        retainedHostBytes: UInt64 = 0,
+        policy: Policy = currentPolicy
+    ) throws -> Int {
+        let floorWidth = policy.expertSlabSlotsPerProjection
+        guard let floorBytes = slabBytes(floorWidth) else {
+            throw DeepSeekV41Error.configuration(
+                "the V4.1 expert slab's reservation exceeds UInt64.max")
+        }
+        let atFloorWidth = try plan(
+            declaredBudgetBytes: declaredBudgetBytes, config: config,
+            promptTokenCount: policy.floorPromptTokens,
+            maximumNewTokens: policy.floorNewTokens,
+            expertPoolBytes: floorBytes, mlxCacheBytes: mlxCacheBytes,
+            retainedHostBytes: retainedHostBytes, policy: policy,
+            gatherStacksOperands: false)
+        var chosen = floorWidth
+        for slots in policy.expertSlabSlotLadder where slots > floorWidth {
+            guard let bytes = slabBytes(slots), bytes >= floorBytes,
+                bytes - floorBytes <= atFloorWidth.headroomBytes
+            else { break }
+            chosen = slots
+        }
+        return chosen
     }
 
     /// Exactly what a bounded V4.1 run retains, from the configuration and the
@@ -562,6 +1342,13 @@ public enum DeepSeekV41ProductMemoryBudget {
     /// - the **indexer keys** beside them, `index_head_dim` wide;
     /// - the compressor's **partial group**, `ratio x head_dim` float32 twice
     ///   (the latent and its score), on the ratio-2 sources.
+    ///
+    /// `widestBlock` is what one pass replaces at once on the block that
+    /// replaces most: a pass rebuilds its ring and its partial group, grows
+    /// its index keys by a copy, and appends to its main KV in blocks of
+    /// ``DeepSeekV41CompressedRows/defaultBlockRows`` rows, so the KV copy is
+    /// one block whatever the context. Before 2026-12-05 the main KV grew by
+    /// a copy too and this term held the whole of it.
     public static func stateBytes(
         config: DeepSeekV41Config,
         promptTokenCount: Int,
@@ -571,36 +1358,47 @@ public enum DeepSeekV41ProductMemoryBudget {
             throw DeepSeekV41Error.configuration(
                 "a bounded V4.1 run needs at least one prompt token and one new token")
         }
-        let positions = UInt64(promptTokenCount + maximumNewTokens - 1)
-        guard positions <= UInt64(config.maximumPositionCount) else {
+        let reached = promptTokenCount.addingReportingOverflow(maximumNewTokens - 1)
+        guard !reached.overflow,
+            UInt64(reached.partialValue) <= UInt64(config.maximumPositionCount)
+        else {
             throw DeepSeekV41Error.configuration(
-                "\(positions) positions exceed the verified V4.1 position limit "
-                    + "\(config.maximumPositionCount)")
+                "\(promptTokenCount) + \(maximumNewTokens) - 1 positions exceed the verified "
+                    + "V4.1 position limit \(config.maximumPositionCount)")
         }
+        let positions = UInt64(reached.partialValue)
         let headDimension = UInt64(config.attentionHeadDimension)
         let indexDimension = UInt64(config.indexHeadDimension)
         var total = PlanningUInt64Sum()
         var widest: UInt64 = 0
         for block in 0..<config.numberOfLayers {
             var perBlock = PlanningUInt64Sum()
+            var replaced = PlanningUInt64Sum()
             // The ring, on every block: bounded by the window, not the context.
-            perBlock.add(UInt64(config.slidingWindow) * headDimension * 2)
+            let ring = UInt64(config.slidingWindow) * headDimension * 2
+            perBlock.add(ring)
+            replaced.add(ring)
             let ratio = try config.compressionRatio(block: block)
             if ratio > 0, config.keyValueSourceLayers.contains(block) {
                 let rows = (positions + UInt64(ratio) - 1) / UInt64(ratio)
                 perBlock.add(rows * headDimension * 2)
                 perBlock.add(rows * indexDimension * 2)
+                replaced.add(
+                    min(rows, UInt64(DeepSeekV41CompressedRows.defaultBlockRows))
+                        * headDimension * 2)
+                replaced.add(rows * indexDimension * 2)
                 if ratio > 1 {
                     // The partial group: the latent and its gate score, both
                     // float32, both `ratio` entries wide.
                     perBlock.add(2 * UInt64(ratio) * headDimension * 4)
+                    replaced.add(2 * UInt64(ratio) * headDimension * 4)
                 }
             }
-            guard !perBlock.didOverflow else {
+            guard !perBlock.didOverflow, !replaced.didOverflow else {
                 throw DeepSeekV41Error.configuration(
                     "the V4.1 generation state of block \(block) exceeds UInt64.max")
             }
-            widest = max(widest, perBlock.value)
+            widest = max(widest, replaced.value)
             total.add(perBlock.value)
         }
         guard !total.didOverflow else {

@@ -84,6 +84,8 @@ public struct DeepSeekV41SessionSnapshotSummary: Sendable, Equatable {
 /// | Engram n-gram history | the generation's index source | header `engramIndexState` |
 /// | positions consumed, token ids consumed | ``DeepSeekV41GenerationState`` | header `positions`, `tokens`, and `tokens` |
 /// | the length of the position-0 prefill block | same | header `firstBlockTokens` |
+/// | the longest pass that block was prefilled in | same | header `prefillPassTokens` (absent: one pass) |
+/// | every later turn's block: start, ids, longest pass | same | header `laterBlocks` (absent: every later id one pass) |
 ///
 /// The hyper-connection carry is **not** state: every pass starts from
 /// `make_identity_pre_mix` and threads `pre_mix` through its own blocks only.
@@ -119,6 +121,24 @@ public struct DeepSeekV41SessionSnapshotSummary: Sendable, Equatable {
 /// every later id one pass each), so the block length is part of what the state
 /// *is*: two states over the same ids with different blocks are different
 /// computations. A version 1 file does not say, and is refused by version.
+///
+/// `prefillPassTokens` (2026-12-05) is the longest pass that block went in,
+/// when the memory plan split it (``DeepSeekV41Model/prefill(tokenIDs:decodePositionLimit:passTokens:cancellationCheck:onBlockCompleted:)``).
+/// It is recorded, not compared: a continuation reuses the state whatever
+/// pass made it, and a file that does not carry it was written by a build
+/// that prefilled every block in one pass, which is what an absent key means.
+/// The format version does not move.
+///
+/// `laterBlocks` (2026-12-05, ADR 0023's amendment of that date) lists every
+/// later turn the state took as one block at its offset
+/// (``DeepSeekV41Model/extend(tokenIDs:state:passTokens:cancellationCheck:onBlockCompleted:)``):
+/// its first position, its ids and its longest pass. Every other id after the
+/// first block went one pass of its own, which is all an absent key can mean,
+/// since no earlier build took a later block. Recorded and checked for sense,
+/// not compared: a state written in one shape is continued in the other, both
+/// computing every later row as its decode step would, and the record of the
+/// run that continues it names the shape it ran. The format version does not
+/// move.
 public enum DeepSeekV41SessionState {
     public static let format = "minirun.deepseek-v41.session-state"
     public static let version = 2
@@ -189,6 +209,10 @@ public enum DeepSeekV41SessionState {
         /// Optional only so that an older file reaches the version check and
         /// is refused there by name, rather than failing to decode.
         let firstBlockTokens: Int?
+        /// Absent in a file written before passes existed: one pass.
+        let prefillPassTokens: Int?
+        /// Absent when every later id went one pass of its own.
+        let laterBlocks: [DeepSeekV41LaterBlock]?
         let engramIndexState: [Int64]?
         let tensors: [TensorEntry]
         let payloadBytes: UInt64
@@ -255,7 +279,7 @@ public enum DeepSeekV41SessionState {
         var writer = PayloadWriter()
         for (block, caches) in state.caches.enumerated() {
             try writer.append("block.\(block).window", caches.window)
-            if let compressed = caches.compressed {
+            if let compressed = caches.compressedRows {
                 try writer.append("block.\(block).compressed", compressed)
             }
             if let keys = caches.indexKeys {
@@ -267,7 +291,7 @@ public enum DeepSeekV41SessionState {
             }
         }
         let shared = state.shared
-        if let compressed = shared.compressedKeyValues {
+        if let compressed = shared.publishedCompressed {
             try writer.append("shared.compressedKeyValues", compressed)
         }
         if let keys = shared.indexKeys {
@@ -314,6 +338,9 @@ public enum DeepSeekV41SessionState {
             positionLimit: state.positionLimit,
             tokens: TokenDigest(count: state.consumedTokenIDs.count, sha256: tokenDigest),
             firstBlockTokens: state.firstBlockTokenCount,
+            prefillPassTokens: state.prefillPassTokenCount == state.firstBlockTokenCount
+                ? nil : state.prefillPassTokenCount,
+            laterBlocks: state.laterBlockSpans.isEmpty ? nil : state.laterBlockSpans,
             engramIndexState: engramWords,
             tensors: writer.entries,
             payloadBytes: UInt64(writer.payload.count),
@@ -462,6 +489,23 @@ public enum DeepSeekV41SessionState {
                     + "\(header.firstBlockTokens.map(String.init) ?? "no") ids for "
                     + "\(header.positions) positions")
         }
+        let passTokens = header.prefillPassTokens ?? firstBlock
+        try require(
+            passTokens >= 1 && passTokens <= firstBlock, "prefillPassTokens",
+            "the header records passes of \(passTokens) ids for a \(firstBlock)-id first block")
+        let laterBlocks = header.laterBlocks ?? []
+        var laterEnd = firstBlock
+        for later in laterBlocks {
+            try require(
+                later.start >= laterEnd && later.tokens > 1
+                    && later.start + later.tokens <= header.positions
+                    && later.passTokens >= 1 && later.passTokens <= later.tokens,
+                "laterBlocks",
+                "the header records a later block of \(later.tokens) ids at position "
+                    + "\(later.start) in passes of \(later.passTokens), after position \(laterEnd), "
+                    + "for \(header.positions) positions")
+            laterEnd = later.start + later.tokens
+        }
         if let expectedFirstBlock {
             try require(
                 firstBlock == expectedFirstBlock, "firstBlockTokens",
@@ -560,7 +604,9 @@ public enum DeepSeekV41SessionState {
             nextPosition: header.positions,
             positionLimit: decodePositionLimit,
             consumedTokenIDs: tokens,
-            firstBlockTokenCount: firstBlock)
+            firstBlockTokenCount: firstBlock,
+            prefillPassTokenCount: passTokens,
+            laterBlockSpans: laterBlocks)
     }
 
     // MARK: - Pieces
@@ -619,6 +665,29 @@ public enum DeepSeekV41SessionState {
                 shape: data.shape, bytes: data.data)
         }
 
+        /// Block storage as one `[rows, width]` entry, block by block: the
+        /// same bytes as the joined table, without joining it on the device.
+        mutating func append(_ name: String, _ rows: DeepSeekV41CompressedRows) throws {
+            var bytes = Data()
+            var dtype: String?
+            for block in rows.blocks {
+                let data = block.asData(access: .copy)
+                let blockType = try DeepSeekV41SessionState.name(of: data.dType)
+                guard dtype == nil || dtype == blockType else {
+                    throw DeepSeekV41SessionRefusal(
+                        field: name, detail: "blocks of \(dtype!) and \(blockType)")
+                }
+                dtype = blockType
+                bytes.append(data.data)
+            }
+            guard let dtype else {
+                // No rows: the same empty entry the joined table wrote.
+                try append(name, rows.joined)
+                return
+            }
+            appendRaw(name, dtype: dtype, shape: [rows.count, rows.width], bytes: bytes)
+        }
+
         /// A ragged list as two entries: `<name>.values`, every row
         /// concatenated, and `<name>.rowLengths`, int64.
         mutating func appendRows<Element>(
@@ -657,11 +726,10 @@ public enum DeepSeekV41SessionState {
                     throw DeepSeekV41SessionRefusal(
                         field: entry.name, detail: "unknown dtype \(entry.dtype)")
                 }
-                let elements = entry.shape.reduce(1) { $0 * $1 }
-                guard entry.shape.allSatisfy({ $0 >= 0 }),
-                    UInt64(elements * width) == entry.bytes,
-                    entry.offset.addingReportingOverflow(entry.bytes).partialValue
-                        <= UInt64(payload.count)
+                guard
+                    Self.byteCount(shape: entry.shape, width: width) == entry.bytes,
+                    Self.fits(
+                        offset: entry.offset, bytes: entry.bytes, payloadBytes: payload.count)
                 else {
                     throw DeepSeekV41SessionRefusal(
                         field: entry.name,
@@ -672,6 +740,32 @@ public enum DeepSeekV41SessionState {
                 entries[entry.name] = entry
             }
             self.entries = entries
+        }
+
+        /// The bytes `shape` elements of `width` bytes take, or nil when a
+        /// dimension is negative or a product overflows. A session file is
+        /// data read from disk: every size derived from its header is checked,
+        /// so a malformed one is refused and never traps.
+        static func byteCount(shape: [Int], width: Int) -> UInt64? {
+            guard width > 0 else { return nil }
+            var elements = 1
+            for dimension in shape {
+                guard dimension >= 0 else { return nil }
+                let next = elements.multipliedReportingOverflow(by: dimension)
+                guard !next.overflow else { return nil }
+                elements = next.partialValue
+            }
+            let bytes = elements.multipliedReportingOverflow(by: width)
+            guard !bytes.overflow else { return nil }
+            return UInt64(bytes.partialValue)
+        }
+
+        /// Whether `bytes` at `offset` lie inside a payload of `payloadBytes`,
+        /// with the end representable as an `Int` so it can index the payload.
+        static func fits(offset: UInt64, bytes: UInt64, payloadBytes: Int) -> Bool {
+            let end = offset.addingReportingOverflow(bytes)
+            return !end.overflow && end.partialValue <= UInt64(Int64.max)
+                && payloadBytes >= 0 && end.partialValue <= UInt64(payloadBytes)
         }
 
         func raw(_ name: String, dtype: String) throws -> (shape: [Int], data: Data) {
@@ -736,12 +830,29 @@ public enum DeepSeekV41SessionState {
             }
             let values = try raw(valuesName, dtype: dtype)
             let lengths = try raw(lengthsName, dtype: "int64")
+            guard values.shape.count == 1, lengths.shape.count == 1,
+                values.data.count == values.shape[0] * width,
+                lengths.data.count == lengths.shape[0] * 8
+            else {
+                throw DeepSeekV41SessionRefusal(
+                    field: name, detail: "values \(values.shape) and row lengths "
+                        + "\(lengths.shape) are not one-dimensional lists of their width")
+            }
             let counts: [Int] = lengths.data.withUnsafeBytes { raw in
                 (0..<lengths.shape[0]).map {
                     Int(Int64(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 8, as: Int64.self)))
                 }
             }
-            guard counts.allSatisfy({ $0 >= 0 }), counts.reduce(0, +) == values.shape[0] else {
+            var total = 0
+            for count in counts {
+                let next = total.addingReportingOverflow(count)
+                guard count >= 0, !next.overflow else {
+                    throw DeepSeekV41SessionRefusal(
+                        field: name, detail: "a row length is negative or the lengths overflow")
+                }
+                total = next.partialValue
+            }
+            guard total == values.shape[0] else {
                 throw DeepSeekV41SessionRefusal(
                     field: name, detail: "row lengths do not add up to the stored values")
             }

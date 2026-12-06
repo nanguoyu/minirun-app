@@ -35,10 +35,20 @@ public struct ProcessFootprint: Codable, Equatable, Sendable {
     /// reporting that as "0 bytes left" would invert its meaning.
     public let availableBytes: UInt64?
 
-    public init(footprintBytes: UInt64, peakFootprintBytes: UInt64, availableBytes: UInt64?) {
+    /// `compressed` from `task_vm_info`: this task's pages the system has
+    /// compressed rather than kept resident. Part of ``footprintBytes``; a
+    /// page in it costs a decompression the next time it is touched. Nil when
+    /// the platform did not say.
+    public let compressedBytes: UInt64?
+
+    public init(
+        footprintBytes: UInt64, peakFootprintBytes: UInt64, availableBytes: UInt64?,
+        compressedBytes: UInt64? = nil
+    ) {
         self.footprintBytes = footprintBytes
         self.peakFootprintBytes = peakFootprintBytes
         self.availableBytes = availableBytes
+        self.compressedBytes = compressedBytes
     }
 
     public static func current() -> ProcessFootprint? {
@@ -68,7 +78,8 @@ public struct ProcessFootprint: Codable, Equatable, Sendable {
             // A peak the kernel reports below the current value is not a peak;
             // prefer the reading we know is live.
             peakFootprintBytes: max(peak, footprint),
-            availableBytes: Self.availableMemory()
+            availableBytes: Self.availableMemory(),
+            compressedBytes: UInt64(info.compressed)
         )
     }
 

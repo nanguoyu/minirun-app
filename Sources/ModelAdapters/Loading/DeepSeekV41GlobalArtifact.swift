@@ -40,6 +40,10 @@ public final class DeepSeekV41GlobalArtifact: @unchecked Sendable {
     public let manifestBytes: UInt64
 
     private let fileAccess: ModelFileAccess
+    /// How many `pread`s one tensor's read keeps in flight
+    /// (``DeepSeekV41ConcurrentRead``): the head's row windows above all. One
+    /// reads serially; a run states its own.
+    var readDepth = 1
     private let records: [String: TensorRecord]
     /// The largest row window one read is allowed to materialize.
     private let maximumRowsPerRead: Int
@@ -288,6 +292,58 @@ public final class DeepSeekV41GlobalArtifact: @unchecked Sendable {
         count: Int,
         cancellationCheck: () throws -> Void = {}
     ) throws -> MLXArray {
+        try Self.array(
+            readRows(tensor, first: first, count: count, cancellationCheck: cancellationCheck))
+    }
+
+    /// One row window's bytes, read into the allocation the window's array
+    /// will own (``array(_:)``), and not yet an array.
+    ///
+    /// The read is split from the array so the head walk can read the next
+    /// window on another thread while the pass's thread multiplies this one
+    /// (``DeepSeekV41Head``): a read touches only the file and this
+    /// allocation, and every MLX call stays on the pass's thread. A window
+    /// that is never made an array must be ``RowBytes/discard()``ed.
+    public final class RowBytes: @unchecked Sendable {
+        let pointer: UnsafeMutableRawPointer
+        let shape: [Int]
+        let dtype: DeepSeekV41PlainDType
+        public let byteCount: Int
+        private var owned = true
+
+        init(
+            pointer: UnsafeMutableRawPointer, byteCount: Int, shape: [Int],
+            dtype: DeepSeekV41PlainDType
+        ) {
+            self.pointer = pointer
+            self.byteCount = byteCount
+            self.shape = shape
+            self.dtype = dtype
+        }
+
+        /// Hand the allocation to whoever frees it next; false if it was
+        /// already handed over.
+        func release() -> Bool {
+            defer { owned = false }
+            return owned
+        }
+
+        /// Free a window that will not become an array.
+        public func discard() {
+            if release() { pointer.deallocate() }
+        }
+
+        deinit { if owned { pointer.deallocate() } }
+    }
+
+    /// The bytes of `count` consecutive rows, checked as
+    /// ``loadRows(_:first:count:cancellationCheck:)`` checks them.
+    public func readRows(
+        _ tensor: DeepSeekV41GlobalTensor,
+        first: Int,
+        count: Int,
+        cancellationCheck: () throws -> Void = {}
+    ) throws -> RowBytes {
         guard tensor == .embed || tensor == .head else {
             throw DeepSeekV41Error.artifact(
                 "\(tensor.rawValue) is not a row table; read it with loadVector(_:)")
@@ -312,8 +368,21 @@ public final class DeepSeekV41GlobalArtifact: @unchecked Sendable {
             bytes: UInt64(count) * rowBytes, reference: record.reference,
             fileBytes: record.fileBytes,
             offset: record.offset + UInt64(first) * rowBytes)
-        return try load(
-            windowed, shape: [count, columns], cancellationCheck: cancellationCheck)
+        return try read(windowed, shape: [count, columns], cancellationCheck: cancellationCheck)
+    }
+
+    /// The array over a window's bytes, which it now owns. On the pass's
+    /// thread.
+    public static func array(_ rows: RowBytes) throws -> MLXArray {
+        guard rows.release() else {
+            throw DeepSeekV41Error.artifact("a row window was made an array twice")
+        }
+        let pointer = rows.pointer
+        let array = MLXArray(
+            rawPointer: pointer, rows.shape, dtype: rows.dtype.mlxDType,
+            finalizer: { pointer.deallocate() })
+        array.eval()
+        return array
     }
 
     /// One embedding row, by token id.
@@ -373,58 +442,42 @@ public final class DeepSeekV41GlobalArtifact: @unchecked Sendable {
     private func load(
         _ record: TensorRecord, shape: [Int], cancellationCheck: () throws -> Void
     ) throws -> MLXArray {
-        let data = try fileAccess.withDescriptor(record.reference) { descriptor -> Data in
-            let actual = try DeepSeekV41BlockArtifact.fileLength(
-                descriptor, reference: record.reference)
-            guard actual == record.fileBytes else {
-                throw DeepSeekV41Error.artifact(
-                    "\(record.reference) changed length after manifest reconciliation")
-            }
-            guard let length = Int(exactly: record.bytes) else {
-                throw DeepSeekV41Error.artifact(
-                    "\(record.tensor) byte length is not representable by this process")
-            }
-            var data = Data(count: length)
-            try data.withUnsafeMutableBytes { buffer in
-                guard let base = buffer.baseAddress else {
-                    throw DeepSeekV41Error.artifact(
-                        "\(record.reference) could not allocate its read buffer")
-                }
-                var completed = 0
-                let chunk = 4 * 1_024 * 1_024
-                guard let start = off_t(exactly: record.offset) else {
-                    throw DeepSeekV41Error.artifact(
-                        "\(record.reference) has an unrepresentable read range")
-                }
-                while completed < length {
-                    try cancellationCheck()
-                    let take = min(chunk, length - completed)
-                    let result = pread(
-                        descriptor, base + completed, take, start + off_t(completed))
-                    if result < 0 {
-                        if errno == EINTR { continue }
-                        throw StorageCoreError.posix(
-                            operation: "pread", path: record.reference, code: errno)
-                    }
-                    guard result > 0 else {
-                        throw StorageCoreError.shortTransfer(
-                            operation: "pread", path: record.reference,
-                            offset: record.offset + UInt64(completed),
-                            expected: take, actual: 0)
-                    }
-                    completed += result
-                }
-            }
-            return data
+        try Self.array(read(record, shape: shape, cancellationCheck: cancellationCheck))
+    }
+
+    /// Read `record` straight into the allocation its array will own.
+    ///
+    /// Until 2026-12-05 the bytes went into a zero-filled `Data` first and
+    /// were then copied into that allocation: for the head, 1.32 GB zero-filled
+    /// and 1.32 GB copied on every streamed pass, and two windows alive at
+    /// the moment of the copy. The bytes, the reads and their order are the
+    /// same; the array is the same.
+    private func read(
+        _ record: TensorRecord, shape: [Int], cancellationCheck: () throws -> Void
+    ) throws -> RowBytes {
+        guard let length = Int(exactly: record.bytes), length > 0 else {
+            throw DeepSeekV41Error.artifact(
+                "\(record.tensor) byte length is not representable by this process")
         }
-        let pointer = UnsafeMutableRawPointer.allocate(
-            byteCount: data.count, alignment: 16)
-        data.copyBytes(to: pointer.assumingMemoryBound(to: UInt8.self), count: data.count)
-        let array = MLXArray(
-            rawPointer: pointer, shape, dtype: record.dtype.mlxDType,
-            finalizer: { pointer.deallocate() })
-        array.eval()
-        return array
+        let pointer = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 16)
+        do {
+            try fileAccess.withDescriptor(record.reference) { descriptor in
+                let actual = try DeepSeekV41BlockArtifact.fileLength(
+                    descriptor, reference: record.reference)
+                guard actual == record.fileBytes else {
+                    throw DeepSeekV41Error.artifact(
+                        "\(record.reference) changed length after manifest reconciliation")
+                }
+                try DeepSeekV41ConcurrentRead.readExactly(
+                    descriptor: descriptor, reference: record.reference,
+                    offset: record.offset, length: length, destination: pointer,
+                    depth: readDepth, cancellationCheck: cancellationCheck)
+            }
+        } catch {
+            pointer.deallocate()
+            throw error
+        }
+        return RowBytes(pointer: pointer, byteCount: length, shape: shape, dtype: record.dtype)
     }
 
     private static func record(

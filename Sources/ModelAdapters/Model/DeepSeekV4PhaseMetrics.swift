@@ -1,4 +1,5 @@
 import Foundation
+import MLXBridge
 import MinirunKit
 import StorageCore
 
@@ -82,7 +83,8 @@ import StorageCore
 ///   adoption fast path: it still measures whatever adoption still does, so a
 ///   later arm reads the saving off the same term rather than off a term that
 ///   moved. ``packedFinitenessMemoHitCount`` says how many of those adoptions
-///   skipped the scan entirely.
+///   skipped the scan entirely. V4.1's `DeepSeekV41BlockArtifact.loadBlockFP8`
+///   charges the same term, carved out of the block read that encloses it.
 /// - ``activationScaleSyncSeconds`` is `exactPowerOfTwoScales` in the FP8 and
 ///   FP4 activation references: `eval()` + `asArray` to the host, the scale
 ///   loop, and the re-upload. The audit estimated 400–500 of these per token
@@ -195,7 +197,8 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
     /// scan. Stated for the reason ``tileDigestSkippedUnderAuthorityCount`` is:
     /// a fallen ``tileAdoptionSeconds`` should be readable as "the scan stopped
     /// repeating" rather than as an unexplained speedup. Under
-    /// ``TileDigestPolicy/verifyEveryLoad`` this is always zero.
+    /// ``TileDigestPolicy/verifyEveryLoad`` this is always zero, and so is it
+    /// for a V4.1 dense load that recomputes the digest or opens by path.
     public var packedFinitenessMemoHitCount: Int = 0
     /// `exactPowerOfTwoScales` calls. The audit's static estimate was 400–500
     /// per token; this is the number that actually ran.
@@ -298,7 +301,18 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
     /// buffers into the stack the gather multiplies. Zero under expert tile
     /// adoption, where no such copy exists — which is why it is reported
     /// separately from the operand build it would otherwise hide inside.
+    ///
+    /// Since 2026-12-04 this is the copy alone. Obtaining the host buffers the
+    /// copy writes into, which until then was inside this bracket (two
+    /// zero-filled Swift arrays a stack), is ``expertStackAllocationSeconds``;
+    /// a record written before the split carries both in this term, and the
+    /// sum of the two is the comparable number.
     public var expertStackCopySeconds: Double = 0
+    /// Of ``expertPhaseSeconds``, obtaining the host buffers one copied stack
+    /// is assembled in: a fresh allocation, or the pool's retained scratch.
+    /// Split out of ``expertStackCopySeconds`` on 2026-12-04 so the allocation
+    /// and its fill have their own seconds.
+    public var expertStackAllocationSeconds: Double = 0
     /// Of ``expertPhaseSeconds``, turning those bytes into an `MXFP4Weights`:
     /// MLX's own copy into array storage under the copying path, and the
     /// `MLXArray(rawPointer:)` wrap under adoption.
@@ -319,6 +333,12 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
     public var expertPrefetchCount: Int = 0
     /// Half tiles copied out of the pool. Zero under adoption.
     public var expertStackCopyCount: Int = 0
+    /// Copied stacks whose host buffers were obtained, one per stack.
+    public var expertStackAllocationCount: Int = 0
+    /// Of ``expertStackAllocationCount``, the stacks that had to allocate
+    /// rather than reuse the pool's retained scratch. Equal to the stack count
+    /// on every record written before the scratch existed.
+    public var expertStackFreshAllocationCount: Int = 0
     /// `MXFP4Weights` operands built. One per projection per token per block.
     public var expertOperandBuildCount: Int = 0
     /// Operands that were **adopted** rather than copied — of
@@ -340,6 +360,24 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
     public var expertTileCollisionCount: Int = 0
     /// Routed sets seen, one per block per pass — the denominator above.
     public var expertRoutedSetCount: Int = 0
+
+    // MARK: Contained terms (2026-12-04)
+    //
+    // Seconds that already sit inside one of the terms above and are stated
+    // again here so a pass can say how much of that term they are. They are
+    // deliberately **not** in ``attributedSeconds``: adding a contained term to
+    // the identity would count its seconds twice.
+
+    /// Expanding block-FP8 scale grids into MLX's one-scale-per-32-columns form
+    /// and MLX's copy of the result (`BlockFP8Weights`), for the loads that
+    /// bind the accounting as ``BlockFP8ScaleExpansion/observer``. Today that is
+    /// V4.1's streamed block load, so the term is inside
+    /// ``deterministicReadSeconds``, where the whole block load is bracketed.
+    /// A pinned block expands once, when it is pinned, and adds nothing per
+    /// pass. Zero for V4, which does not bind it.
+    public var scaleExpansionSeconds: Double = 0
+    /// Scale grids expanded, one per block-FP8 matrix loaded.
+    public var scaleExpansionCount: Int = 0
 
     /// Sticky. Saturated nanosecond totals cannot prove the identity above.
     public var timingAccountingOverflowed: Bool = false
@@ -424,7 +462,8 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
     /// Zero for every V4 pass: these six brackets are on V4.1's gather, and V4
     /// records the same kinds of work in the pass-level terms above.
     public var expertGatherHostSeconds: Double {
-        expertRouteSeconds + expertPrefetchSeconds + expertStackCopySeconds
+        expertRouteSeconds + expertPrefetchSeconds + expertStackAllocationSeconds
+            + expertStackCopySeconds
             + expertOperandBuildSeconds + expertActivationRoundSeconds
             + expertExpressionSeconds
     }
@@ -464,9 +503,11 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
             lightningIndexerSeconds,
             gpuWaitSeconds, gpuSubmitSeconds,
             expertIOWaitSeconds, expertGatherComputeSeconds,
-            expertRouteSeconds, expertPrefetchSeconds, expertStackCopySeconds,
+            expertRouteSeconds, expertPrefetchSeconds, expertStackAllocationSeconds,
+            expertStackCopySeconds,
             expertOperandBuildSeconds, expertActivationRoundSeconds,
             expertExpressionSeconds,
+            scaleExpansionSeconds,
         ]
         guard terms.allSatisfy({ $0 >= 0 }) else { return false }
         guard expertUnattributedSeconds >= -1e-6 else { return false }
@@ -513,8 +554,10 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
             \.gpuWaitSeconds, \.gpuSubmitSeconds,
             \.expertIOWaitSeconds, \.expertGatherComputeSeconds,
             \.expertRouteSeconds, \.expertPrefetchSeconds,
+            \.expertStackAllocationSeconds,
             \.expertStackCopySeconds, \.expertOperandBuildSeconds,
             \.expertActivationRoundSeconds, \.expertExpressionSeconds,
+            \.scaleExpansionSeconds,
         ]
         for path in seconds {
             let current = self[keyPath: path]
@@ -535,9 +578,11 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
             \.lightningIndexerCount,
             \.gpuWaitCount, \.gpuSubmitCount,
             \.expertRouteCount, \.expertPrefetchCount, \.expertStackCopyCount,
+            \.expertStackAllocationCount, \.expertStackFreshAllocationCount,
             \.expertOperandBuildCount, \.expertOperandAdoptedCount,
             \.expertActivationRoundCount, \.expertExpressionCount,
             \.expertTileCollisionCount, \.expertRoutedSetCount,
+            \.scaleExpansionCount,
         ]
         for path in counts {
             let current = self[keyPath: path]
@@ -691,19 +736,26 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
         guard expertExpressionCount > 0 || expertOperandBuildCount > 0 else { return nil }
         return String(
             format: "[v41 gather] expert phase %.2f s = %.2f s io wait + %.2f s route "
-                + "+ %.2f s prefetch + %.2f s stack copy + %.2f s operand build "
-                + "+ %.2f s activation round + %.2f s expression + %.2f s other; "
-                + "%d routes, %d prefetches, %d copies, %d operands (%d adopted), "
+                + "+ %.2f s prefetch + %.2f s stack alloc + %.2f s stack copy "
+                + "+ %.2f s operand build "
+                + "+ %.2f s activation round + %.2f s expression + %.2f s gather wait "
+                + "+ %.2f s other; "
+                + "%d routes, %d prefetches, %d stack allocs (%d fresh), %d copies, "
+                + "%d operands (%d adopted), "
                 + "%d activation rounds, %d tokens expressed; "
-                + "tile collisions %d of %d routed sets",
+                + "tile collisions %d of %d routed sets; "
+                + "scale expansion %.3f s over %d matrices",
             expertPhaseSeconds, expertIOWaitSeconds, expertRouteSeconds,
-            expertPrefetchSeconds, expertStackCopySeconds, expertOperandBuildSeconds,
+            expertPrefetchSeconds, expertStackAllocationSeconds, expertStackCopySeconds,
+            expertOperandBuildSeconds,
             expertActivationRoundSeconds, expertExpressionSeconds,
-            expertUnattributedSeconds + expertGatherComputeSeconds,
-            expertRouteCount, expertPrefetchCount, expertStackCopyCount,
+            expertGatherComputeSeconds, expertUnattributedSeconds,
+            expertRouteCount, expertPrefetchCount, expertStackAllocationCount,
+            expertStackFreshAllocationCount, expertStackCopyCount,
             expertOperandBuildCount, expertOperandAdoptedCount,
             expertActivationRoundCount, expertExpressionCount,
-            expertTileCollisionCount, expertRoutedSetCount)
+            expertTileCollisionCount, expertRoutedSetCount,
+            scaleExpansionSeconds, scaleExpansionCount)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -731,10 +783,13 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
         case expertRouteSeconds, expertPrefetchSeconds, expertStackCopySeconds
         case expertOperandBuildSeconds, expertActivationRoundSeconds
         case expertExpressionSeconds
+        case expertStackAllocationSeconds
         case expertRouteCount, expertPrefetchCount, expertStackCopyCount
+        case expertStackAllocationCount, expertStackFreshAllocationCount
         case expertOperandBuildCount, expertOperandAdoptedCount
         case expertActivationRoundCount, expertExpressionCount
         case expertTileCollisionCount, expertRoutedSetCount
+        case scaleExpansionSeconds, scaleExpansionCount
         case timingAccountingOverflowed, eventAccountingOverflowed
         case evalCensus
         case attributedSeconds, unattributedSeconds, expertUnattributedSeconds
@@ -858,6 +913,19 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
             Int.self, forKey: .expertTileCollisionCount) ?? 0
         expertRoutedSetCount = try container.decodeIfPresent(
             Int.self, forKey: .expertRoutedSetCount) ?? 0
+        // Added 2026-12-04. A record written before carries the allocation
+        // inside `expertStackCopySeconds` and no scale-expansion split, and
+        // zero is what it attributed to each.
+        expertStackAllocationSeconds = try container.decodeIfPresent(
+            Double.self, forKey: .expertStackAllocationSeconds) ?? 0
+        expertStackAllocationCount = try container.decodeIfPresent(
+            Int.self, forKey: .expertStackAllocationCount) ?? 0
+        expertStackFreshAllocationCount = try container.decodeIfPresent(
+            Int.self, forKey: .expertStackFreshAllocationCount) ?? 0
+        scaleExpansionSeconds = try container.decodeIfPresent(
+            Double.self, forKey: .scaleExpansionSeconds) ?? 0
+        scaleExpansionCount = try container.decodeIfPresent(
+            Int.self, forKey: .scaleExpansionCount) ?? 0
         timingAccountingOverflowed = try container.decodeIfPresent(
             Bool.self, forKey: .timingAccountingOverflowed) ?? false
         eventAccountingOverflowed = try container.decodeIfPresent(
@@ -930,6 +998,13 @@ public struct DeepSeekV4PhaseMetrics: Codable, Sendable, Equatable {
         try container.encode(expertExpressionCount, forKey: .expertExpressionCount)
         try container.encode(expertTileCollisionCount, forKey: .expertTileCollisionCount)
         try container.encode(expertRoutedSetCount, forKey: .expertRoutedSetCount)
+        try container.encode(
+            expertStackAllocationSeconds, forKey: .expertStackAllocationSeconds)
+        try container.encode(expertStackAllocationCount, forKey: .expertStackAllocationCount)
+        try container.encode(
+            expertStackFreshAllocationCount, forKey: .expertStackFreshAllocationCount)
+        try container.encode(scaleExpansionSeconds, forKey: .scaleExpansionSeconds)
+        try container.encode(scaleExpansionCount, forKey: .scaleExpansionCount)
         try container.encode(timingAccountingOverflowed, forKey: .timingAccountingOverflowed)
         try container.encode(eventAccountingOverflowed, forKey: .eventAccountingOverflowed)
         // Omitted entirely when the census was not armed, which is what every
@@ -1082,6 +1157,12 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
     private var expertRoute = Bracket()
     private var expertPrefetch = Bracket()
     private var expertStackCopy = Bracket()
+    private var expertStackAllocation = Bracket()
+    /// Of the allocations above, those that could not reuse a retained buffer.
+    private var expertStackFreshAllocations = 0
+    private var expertStackFreshAllocationsOverflowed = false
+    /// Contained in another term; see ``DeepSeekV4PhaseMetrics/scaleExpansionSeconds``.
+    private var scaleExpansion = Bracket()
     private var expertOperandBuild = Bracket()
     private var expertActivationRound = Bracket()
     private var expertExpression = Bracket()
@@ -1211,6 +1292,11 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
         metrics.expertExpressionCount = expertExpression.count
         metrics.expertTileCollisionCount = expertTileCollisions
         metrics.expertRoutedSetCount = expertRoutedSets
+        metrics.expertStackAllocationSeconds = expertStackAllocation.seconds
+        metrics.expertStackAllocationCount = expertStackAllocation.count
+        metrics.expertStackFreshAllocationCount = expertStackFreshAllocations
+        metrics.scaleExpansionSeconds = scaleExpansion.seconds
+        metrics.scaleExpansionCount = scaleExpansion.count
         for bracket in [
             deterministicRead, tileDigest, expertPhase, expertIOWait,
             expertGatherCompute, engramPageRead, outputHeadRead, outputHeadCompute,
@@ -1221,6 +1307,7 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
             sparseAttention, lightningIndexer, gpuWait, gpuSubmit,
             expertRoute, expertPrefetch, expertStackCopy, expertOperandBuild,
             expertActivationRound, expertExpression,
+            expertStackAllocation, scaleExpansion,
         ] {
             metrics.timingAccountingOverflowed =
                 metrics.timingAccountingOverflowed || bracket.nanoseconds.didOverflow
@@ -1231,6 +1318,7 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
             metrics.eventAccountingOverflowed || tileDigestSkippedOverflowed
                 || pinnedServedOverflowed || packedFinitenessMemoOverflowed
                 || expertOperandAdoptedOverflowed || expertCollisionOverflowed
+                || expertStackFreshAllocationsOverflowed
         // Nil when the census is off. Deliberately not folded into
         // `eventAccountingOverflowed`: a saturated census says the sync counts
         // are unusable, not that the seconds are.
@@ -1347,6 +1435,20 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// One copied stack's host buffers obtained. `fresh` says whether they had
+    /// to be allocated rather than taken from the pool's retained scratch.
+    func recordExpertStackAllocation(nanoseconds: UInt64, fresh: Bool) {
+        lock.lock()
+        expertStackAllocation.add(nanoseconds)
+        if fresh {
+            let next = expertStackFreshAllocations.addingReportingOverflow(1)
+            expertStackFreshAllocations = next.overflow ? .max : next.partialValue
+            expertStackFreshAllocationsOverflowed =
+                expertStackFreshAllocationsOverflowed || next.overflow
+        }
+        lock.unlock()
+    }
+
     /// One `MXFP4Weights` built. `adopted` says whether it duplicated bytes.
     func recordExpertOperandBuild(nanoseconds: UInt64, adopted: Bool) {
         lock.lock()
@@ -1378,15 +1480,19 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
     }
 
     /// The totals of every bracket that can be entered inside one token's
-    /// gather expression: the tile waits, the prefetch submit, the copy, the
-    /// operand build and the activation round trip.
+    /// gather expression: the tile waits, the prefetch submit, the stack's
+    /// allocation and copy, the operand build, the activation round trip, and
+    /// the blocking `eval` that forces the routed products
+    /// (``waitingForExpertGather(_:_:)``).
     var expertNestedNanoseconds: UInt64 {
         lock.lock()
         defer { lock.unlock() }
         return expertIOWait.nanoseconds.value &+ expertPrefetch.nanoseconds.value
+            &+ expertStackAllocation.nanoseconds.value
             &+ expertStackCopy.nanoseconds.value
             &+ expertOperandBuild.nanoseconds.value
             &+ expertActivationRound.nanoseconds.value
+            &+ expertGatherCompute.nanoseconds.value
     }
 
     /// One routed set, and how many of its pair tiles it named both halves of.
@@ -1480,6 +1586,16 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
         return deterministicRead.nanoseconds.value &+ tileDigest.nanoseconds.value
     }
 
+    /// The tile-adoption total so far, for V4.1's block read, which brackets a
+    /// whole block's loads as one deterministic read and adopts its matrices
+    /// inside that bracket. Read at both ends of it so the adoptions keep their
+    /// own term rather than being charged twice.
+    var tileAdoptionNanoseconds: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return tileAdoption.nanoseconds.value
+    }
+
     /// One layer's artifact setup, less the reads and digests inside it.
     ///
     /// A saturating subtraction rather than a signed one: the excluded total
@@ -1492,6 +1608,31 @@ public final class DeepSeekV4PhaseAccounting: @unchecked Sendable {
         layerArtifactSetup.add(nanoseconds > excluded ? nanoseconds &- excluded : 0)
         lock.unlock()
     }
+}
+
+/// Bracket one V4.1 block's dense load as a deterministic read, **less** the
+/// GPU boundaries and the tile adoptions inside it.
+///
+/// V4.1 reads a block's tensors as one unit and adopts each FP8 matrix inside
+/// that read. The adoptions are V4's ``DeepSeekV4PhaseMetrics/tileAdoptionSeconds``
+/// (with ``DeepSeekV4PhaseMetrics/packedFinitenessMemoHitCount`` beside it), so
+/// they are subtracted here rather than charged twice, and an arm reads the
+/// finiteness scan off the same field for both models.
+@inline(__always)
+func measuringBlockRead<Result>(
+    _ accounting: DeepSeekV4PhaseAccounting?,
+    _ body: () throws -> Result
+) rethrows -> Result {
+    guard let accounting else { return try body() }
+    let adoptionAtStart = accounting.tileAdoptionNanoseconds
+    return try measuringPhase(
+        accounting,
+        excludingGPUBoundaryFrom: { elapsed in
+            let adoption = accounting.tileAdoptionNanoseconds &- adoptionAtStart
+            accounting.recordDeterministicRead(
+                nanoseconds: elapsed > adoption ? elapsed &- adoption : 0)
+        },
+        body)
 }
 
 /// Bracket one layer's artifact-execution setup, excluding the deterministic
@@ -1544,6 +1685,37 @@ func measuringExpertExpression<Result>(
             nanoseconds: MonotonicClock.now() &- start, excluding: nested)
     }
     return try body()
+}
+
+/// Bracket one **blocking** `eval` that forces V4.1's routed-expert products.
+///
+/// Until 2026-12-04 these evals were bracketed by nothing, so their GPU drain
+/// was charged to ``DeepSeekV4PhaseMetrics/expertExpressionSeconds`` — the
+/// one term whose name says it forces nothing. They are the routed gather's own
+/// forcing point, which is what ``DeepSeekV4PhaseMetrics/expertGatherComputeSeconds``
+/// has meant since v0.6.18, and they are counted at the census's `.expertGather`
+/// site. The expression bracket excludes them through
+/// ``DeepSeekV4PhaseAccounting/expertNestedNanoseconds``.
+@inline(__always)
+func waitingForExpertGather<Result>(
+    _ accounting: DeepSeekV4PhaseAccounting?,
+    _ body: () throws -> Result
+) rethrows -> Result {
+    guard let accounting else { return try body() }
+    accounting.recordExpertGatherEval()
+    let start = MonotonicClock.now()
+    defer { accounting.recordExpertGatherCompute(nanoseconds: MonotonicClock.now() &- start) }
+    return try body()
+}
+
+extension DeepSeekV4PhaseAccounting: BlockFP8ScaleExpansionObserver {
+    /// One block-FP8 scale grid expanded. A contained term: see
+    /// ``DeepSeekV4PhaseMetrics/scaleExpansionSeconds``.
+    public func recordScaleExpansion(nanoseconds: UInt64) {
+        lock.lock()
+        scaleExpansion.add(nanoseconds)
+        lock.unlock()
+    }
 }
 
 extension DeepSeekV4PhaseAccounting: RoutedExpertPhaseObserver {

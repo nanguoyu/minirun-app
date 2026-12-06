@@ -31,6 +31,15 @@ public enum DeepSeekV41UpstreamInference {
     /// No safetensors file differs between the two revisions.
     public static let revision = "314113f8a7dadb388215396ba5fbee2c610a04d6"
 
+    /// The highest sequence position at which this build's runner has been
+    /// compared with DeepSeek's own code at ``revision``, teacher-forced in
+    /// ADR 0023's shape: `docs/experiments/2026-11-10-v41-long-sequence.md`,
+    /// 700 positions to position 717. A recorded fact, written into every run
+    /// record beside the highest position the run reached; it limits nothing.
+    /// It moves when a longer comparison is recorded
+    /// (`docs/design/v41-reference-4096.md`).
+    public static let referenceComparedThroughPosition = 717
+
     /// SHA-256 of `inference/model.py` at ``revision``.
     public static let modelSourceSHA256 =
         "e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d"

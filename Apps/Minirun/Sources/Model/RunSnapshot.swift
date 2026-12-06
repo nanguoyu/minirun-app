@@ -168,17 +168,7 @@ struct RunSnapshot: Equatable, Sendable {
     }
 
     var bytesPerToken: UInt64? {
-        guard telemetry?.reportsByteAccounting != false else { return nil }
-        let count = decodeTokensCompleted
-        guard count > 0 else { return nil }
-        if let reported = telemetry?.bytesPerToken {
-            return reported
-        }
-        guard let completed = telemetry?.completedTokenBytes,
-            let prefill = telemetry?.prefillBytes,
-            let decode = completed.subtracting(prefill)
-        else { return nil }
-        return decode.totalBytesRead / UInt64(count)
+        telemetry?.decodeBytesPerToken(decodeTokens: decodeTokensCompleted)
     }
 
     var byteSplitPerToken: (deterministic: UInt64, expert: UInt64)? {
@@ -245,6 +235,31 @@ struct RunSnapshot: Equatable, Sendable {
         "Restoring the conversation, token \(progress.token) of \(progress.of)"
     }
 
+    // MARK: Reading the message in
+
+    /// Whether the run is reading its prompt in: the prefill stage, or a
+    /// phase named so by a runner that states no stage.
+    private var isReadingPrompt: Bool {
+        guard state.isRunning else { return false }
+        if let stage = generationStage { return stage == .prefill }
+        return phase?.name == "prefill"
+    }
+
+    /// The line under the pending reply and the Instruments stage detail
+    /// while the prompt is read in, for a first message and every later one
+    /// alike: the replay sentence while a conversation is rebuilt, otherwise
+    /// what the run is doing in the App's own words, with the part it is on
+    /// when the message is read in several. Nil outside that stage.
+    var readingSentence: String? {
+        guard isReadingPrompt else { return nil }
+        return replaySentence ?? Self.readingSentence(phase?.promptPass)
+    }
+
+    static func readingSentence(_ pass: RunPromptPassProgress?) -> String {
+        guard let pass, pass.of > 1 else { return "Reading your message" }
+        return "Reading your message, part \(min(pass.pass, pass.of)) of \(pass.of)"
+    }
+
     // MARK: The prefill pass
     //
     // Prompt ingestion is minutes long on a flagship artifact, and for all of
@@ -282,10 +297,12 @@ struct RunSnapshot: Equatable, Sendable {
     /// enough layers have finished for that ratio to mean anything, and nil
     /// once the pass is complete.
     var prefillRemainingSecondsEstimate: Double? {
-        // A replay is one pass per token of the conversation, and this ratio
-        // knows only the pass in flight, so it would promise the end of one
-        // token as the end of the prompt.
+        // A replay is one pass per token of the conversation, and a message
+        // read in parts is several passes; this ratio knows only the pass in
+        // flight, so it would promise the end of one pass as the end of the
+        // prompt.
         guard generationStage == .prefill, replayProgress == nil,
+            (phase?.promptPass?.of ?? 1) <= 1,
             let progress = passLayerProgress,
             progress.completed >= 2, progress.completed < progress.total,
             let elapsed = telemetry?.elapsed, elapsed.isFinite, elapsed > 0
@@ -789,5 +806,23 @@ extension RunError {
         case .cancelled:
             return .stopped
         }
+    }
+}
+
+extension RunTelemetry {
+    /// Bytes read per decode token, prefill excluded: the Instruments panel's
+    /// "data/token" and the transcript footer's "/token", one figure.
+    ///
+    /// The runner's own decode figure when it reports one, else the bytes
+    /// read since prefill ended over the decode tokens completed. Nil when
+    /// the run did not measure its reads or has no decode token yet: a
+    /// prefill's bytes over its one token are a prompt's cost, not a token's.
+    func decodeBytesPerToken(decodeTokens: Int) -> UInt64? {
+        guard reportsByteAccounting, decodeTokens > 0 else { return nil }
+        if let bytesPerToken { return bytesPerToken }
+        guard let completed = completedTokenBytes, let prefill = prefillBytes,
+            let decode = completed.subtracting(prefill)
+        else { return nil }
+        return decode.totalBytesRead / UInt64(decodeTokens)
     }
 }

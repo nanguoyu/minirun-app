@@ -215,23 +215,58 @@ public struct FlagshipLayerStreams {
         let experts: Int
         let slotToExpert: [Int]
         let containers: [Container]
-        let deterministic: Deterministic
+        /// `nil` only for a format version this reader does not know, which
+        /// the loader refuses by name before looking at anything else.
+        let deterministic: Deterministic?
+        let formatVersion: Int?
 
         enum CodingKeys: String, CodingKey {
             case layer, experts, containers, deterministic
             case slotToExpert = "slot_to_expert"
+            case formatVersion = "format_version"
+        }
+
+        /// A manifest states no `format_version`, or 1; any other is a
+        /// format this reader does not know and is refused by name.
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            formatVersion = try container.decodeIfPresent(Int.self, forKey: .formatVersion)
+            switch formatVersion {
+            case nil, .some(1):
+                break
+            default:
+                deterministic = nil
+                layer = (try? container.decode(Int.self, forKey: .layer)) ?? -1
+                experts = 0
+                slotToExpert = []
+                containers = []
+                return
+            }
+            layer = try container.decode(Int.self, forKey: .layer)
+            experts = try container.decode(Int.self, forKey: .experts)
+            slotToExpert = try container.decode([Int].self, forKey: .slotToExpert)
+            containers = try container.decode([Container].self, forKey: .containers)
+            deterministic = try container.decode(Deterministic.self, forKey: .deterministic)
         }
     }
 
     /// Load one layer from its manifest. Container headers are re-opened and
     /// re-derived rather than trusted, exactly as the tiny adapter does.
+    ///
+    /// A format version this reader does not know is refused by name.
     public init(
-        manifestPath: String, fileAccess rootedAccess: ModelFileAccess? = nil
+        manifestPath: String, fileAccess rootedAccess: ModelFileAccess? = nil,
+        digestPolicy: TileDigestPolicy = .verifyEveryLoad
     ) throws {
         let directory = URL(fileURLWithPath: manifestPath).deletingLastPathComponent()
         let fileAccess = rootedAccess ?? .filesystem
         let manifest = try JSONDecoder().decode(
             Manifest.self, from: try Data(contentsOf: URL(fileURLWithPath: manifestPath)))
+        guard let deterministicRecord = manifest.deterministic else {
+            throw TinyK3Error.configuration(
+                "\(manifestPath) states format_version \(manifest.formatVersion ?? -1), "
+                    + "which this build does not read")
+        }
 
         guard manifest.layer >= 0, UInt64(manifest.layer) <= UInt64.max >> 8 else {
             throw TinyK3Error.configuration(
@@ -305,7 +340,8 @@ public struct FlagshipLayerStreams {
                 outFeaturesPerExpert: record.outFeaturesPerExpert,
                 inFeatures: record.inFeatures,
                 sourceID: Self.sourceID(layer: manifest.layer, projection: projection),
-                fileAccess: fileAccess)
+                fileAccess: fileAccess,
+            )
         }
         guard containers.isEmpty || containers.count == ExpertProjection.allCases.count else {
             throw TinyK3Error.configuration(
@@ -328,8 +364,8 @@ public struct FlagshipLayerStreams {
         }
 
         let blobPath = rootedAccess == nil
-            ? Self.resolve(manifest.deterministic.file, relativeTo: directory)
-            : manifest.deterministic.file
+            ? Self.resolve(deterministicRecord.file, relativeTo: directory)
+            : deterministicRecord.file
         // `stat(2)`, not `attributesOfItem`: the latter does not traverse
         // symbolic links, and every path that actually *reads* this blob —
         // `TileReader`'s `open(2)`, and `MXFP4TileContainer.open`'s `stat` for
@@ -338,21 +374,21 @@ public struct FlagshipLayerStreams {
         // rejected here while reading perfectly well, which is how a manifest
         // whose files are linked rather than copied gets refused for no reason.
         let actual = try fileAccess.withDescriptor(blobPath) { descriptor in
-            var status = stat()
-            guard fstat(descriptor, &status) == 0, status.st_size >= 0 else {
-                throw StorageCoreError.posix(operation: "fstat", path: blobPath, code: errno)
+                var status = stat()
+                guard fstat(descriptor, &status) == 0, status.st_size >= 0 else {
+                    throw StorageCoreError.posix(operation: "fstat", path: blobPath, code: errno)
+                }
+                return Int(status.st_size)
             }
-            return Int(status.st_size)
-        }
-        guard manifest.deterministic.bytes >= 0,
-            actual >= manifest.deterministic.bytes
+        guard deterministicRecord.bytes >= 0,
+            actual >= deterministicRecord.bytes
         else {
             throw TinyK3Error.configuration(
-                "\(manifest.deterministic.file) is \(actual), "
-                    + "manifest declares \(manifest.deterministic.bytes)")
+                "\(deterministicRecord.file) is \(actual), "
+                    + "manifest declares \(deterministicRecord.bytes)")
         }
         try Self.validateDeterministic(
-            manifest.deterministic, layer: manifest.layer, actualBytes: actual)
+            deterministicRecord, layer: manifest.layer, actualBytes: actual)
 
         self.layer = manifest.layer
         self.experts = manifest.experts
@@ -361,11 +397,12 @@ public struct FlagshipLayerStreams {
         self.manifestPath = manifestPath
         self.deterministic = DeterministicStream(
             path: blobPath,
-            bytes: manifest.deterministic.bytes,
-            units: manifest.deterministic.units,
+            bytes: deterministicRecord.bytes,
+            units: deterministicRecord.units,
             sourceID: Self.sourceID(layer: manifest.layer, projection: nil),
-            bytesByRole: manifest.deterministic.bytesByRole,
-            fileAccess: fileAccess)
+            bytesByRole: deterministicRecord.bytesByRole,
+            fileAccess: fileAccess,
+        )
     }
 
     private static func validateDeterministic(
@@ -523,8 +560,12 @@ public struct FlagshipLayerStreams {
     }
 
     /// Load every `layer*-manifest.json` in a directory, lowest layer first.
+    ///
+    /// `digestPolicy` is passed to every layer; see
+    /// ``init(manifestPath:fileAccess:digestPolicy:)``.
     public static func loadAll(
-        directory: String, fileAccess: ModelFileAccess? = nil
+        directory: String, fileAccess: ModelFileAccess? = nil,
+        digestPolicy: TileDigestPolicy = .verifyEveryLoad
     ) throws -> [FlagshipLayerStreams] {
         let names = try FileManager.default.contentsOfDirectory(atPath: directory)
             .filter { $0.hasPrefix("layer") && $0.hasSuffix("-manifest.json") }
@@ -532,12 +573,14 @@ public struct FlagshipLayerStreams {
         guard !names.isEmpty else {
             throw TinyK3Error.configuration("no layer manifest in \(directory)")
         }
-        return try names
+        let layers = try names
             .map { try FlagshipLayerStreams(
                 manifestPath: URL(fileURLWithPath: directory).appendingPathComponent($0).path,
-                fileAccess: fileAccess)
+                fileAccess: fileAccess,
+                digestPolicy: digestPolicy)
             }
             .sorted { $0.layer < $1.layer }
+        return layers
     }
 }
 

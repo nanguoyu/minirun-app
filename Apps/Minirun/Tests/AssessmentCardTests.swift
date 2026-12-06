@@ -18,7 +18,7 @@ final class AssessmentCardTests: XCTestCase {
     func testAFitShowsWhatItNeedsAndWhatIsLeft() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "Kimi K3", catalogBytes: k3Bytes, bytesOnDisk: nil,
-            availableBytes: 2_000_000_000_000)
+            availableBytes: 2_000_000_000_000, marginBytes: FreeSpaceHeadroom.standardBytes)
         // `MRFormat`'s precision rule: three significant-ish digits, so a
         // 431 GB remainder loses its decimals and a 1.56 TB total keeps two.
         XCTAssertEqual(AssessmentFormat.fitValue(fit), "1.56 TB needed, 431 GB spare")
@@ -27,7 +27,7 @@ final class AssessmentCardTests: XCTestCase {
     func testAVolumeTooSmallShowsHowFarShort() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "Kimi K3", catalogBytes: k3Bytes, bytesOnDisk: nil,
-            availableBytes: 500_000_000_000)
+            availableBytes: 500_000_000_000, marginBytes: FreeSpaceHeadroom.standardBytes)
         XCTAssertEqual(AssessmentFormat.fitValue(fit), "1.07 TB short")
         XCTAssertFalse(fit.fits)
     }
@@ -37,7 +37,8 @@ final class AssessmentCardTests: XCTestCase {
     func testAnArtifactAlreadyHereReadsAsMeasured() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "Kimi K3", catalogBytes: k3Bytes,
-            bytesOnDisk: 1_559_000_000_000, availableBytes: 100_000_000_000)
+            bytesOnDisk: 1_559_000_000_000, availableBytes: 100_000_000_000,
+            marginBytes: FreeSpaceHeadroom.standardBytes)
         XCTAssertEqual(AssessmentFormat.fitValue(fit), "1.56 TB here")
         XCTAssertTrue(fit.requiredIsMeasured)
     }
@@ -45,7 +46,7 @@ final class AssessmentCardTests: XCTestCase {
     func testAnUnprobeableVolumeSaysSoRatherThanShowingAZero() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "Kimi K3", catalogBytes: k3Bytes, bytesOnDisk: nil,
-            availableBytes: nil)
+            availableBytes: nil, marginBytes: FreeSpaceHeadroom.standardBytes)
         XCTAssertEqual(AssessmentFormat.fitValue(fit), "free space unknown")
     }
 
@@ -168,7 +169,8 @@ final class AssessmentCardTests: XCTestCase {
                 ModelVerdict(
                     fit: FitCheck.check(
                         model: .kimiK3, displayName: "Kimi K3", catalogBytes: k3Bytes,
-                        bytesOnDisk: nil, availableBytes: 400_000_000_000),
+                        bytesOnDisk: nil, availableBytes: 400_000_000_000,
+                        marginBytes: FreeSpaceHeadroom.standardBytes),
                     projection: nil)
             ])
         XCTAssertNil(report.measuredBytesPerSecond)

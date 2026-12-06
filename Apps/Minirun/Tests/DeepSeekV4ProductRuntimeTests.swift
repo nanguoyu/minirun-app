@@ -76,7 +76,7 @@ final class DeepSeekV4ProductRuntimeTests: XCTestCase {
                 ModelRuntimeRegistry.product.runtime(for: .deepseekV4Flash))
             XCTAssertEqual(
                 ModelRuntimeRegistry.product.registeredModelIDs,
-                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash])
+                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .qwen4_35BA3B])
             XCTAssertEqual(
                 runtime.capabilities.minimumBudgetBytes,
                 DeepSeekV4ProductMemoryBudget.minimumBudgetBytes)
@@ -114,7 +114,6 @@ final class DeepSeekV4ProductRuntimeTests: XCTestCase {
 
     func testRunnerScaleFollowsTheStatedBudgetAndNeverStatesBelowTheFloor() {
         let floor = DeepSeekV4ProductMemoryBudget.minimumBudgetBytes
-        let ceiling = DeepSeekV4ProductMemoryBudget.maximumNewTokens
 
         XCTAssertEqual(
             DeepSeekV4ProductRuntimeProvider.runnerScale(statedBudgetBytes: floor), .product,
@@ -127,13 +126,13 @@ final class DeepSeekV4ProductRuntimeTests: XCTestCase {
             DeepSeekV4ProductRuntimeProvider.runnerScale(statedBudgetBytes: 0), .product)
         XCTAssertEqual(
             DeepSeekV4ProductRuntimeProvider.runnerScale(statedBudgetBytes: floor + 1),
-            .stated(minimumBudgetBytes: floor + 1, maximumNewTokens: ceiling))
+            .dial(budgetBytes: floor + 1))
         XCTAssertEqual(
             DeepSeekV4ProductRuntimeProvider.runnerScale(statedBudgetBytes: 8_000_000_000),
-            .stated(minimumBudgetBytes: 8_000_000_000, maximumNewTokens: ceiling))
+            .dial(budgetBytes: 8_000_000_000))
         XCTAssertEqual(
             DeepSeekV4ProductRuntimeProvider.runnerScale(statedBudgetBytes: 20_000_000_000),
-            .stated(minimumBudgetBytes: 20_000_000_000, maximumNewTokens: ceiling))
+            .dial(budgetBytes: 20_000_000_000))
     }
 
     func testPreparedRunnerCarriesTheConversationBudgetWhileCapabilitiesStayProduct() throws {
@@ -160,12 +159,12 @@ final class DeepSeekV4ProductRuntimeTests: XCTestCase {
             XCTAssertEqual(try preparedScale(budgetBytes: floor), .product)
             XCTAssertEqual(
                 try preparedScale(budgetBytes: 8_000_000_000),
-                .stated(minimumBudgetBytes: 8_000_000_000, maximumNewTokens: ceiling),
+                .dial(budgetBytes: 8_000_000_000),
                 "the dial's 8 GB must reach the runner; before this it did not and 2 GB and "
                     + "8 GB ran identically")
             XCTAssertEqual(
                 try preparedScale(budgetBytes: 20_000_000_000),
-                .stated(minimumBudgetBytes: 20_000_000_000, maximumNewTokens: ceiling))
+                .dial(budgetBytes: 20_000_000_000))
             XCTAssertEqual(
                 try preparedScale(budgetBytes: floor / 2), .product,
                 "a sub-floor persisted budget keeps the product path and the existing refusal")

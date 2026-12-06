@@ -126,6 +126,11 @@ enum MinirunInitialModel: Equatable {
     ) -> AppModel {
         switch self {
         case .live:
+            #if DEBUG
+                if let recorded = RecordedHubTransport.fromLaunchArguments(arguments) {
+                    return AppModel.live(userDefaults: userDefaults, hubTransport: recorded)
+                }
+            #endif
             return AppModel.live(userDefaults: userDefaults)
         case .launchRefused:
             return AppModel.refusingUnsafeReviewLaunch(userDefaults: userDefaults)
@@ -294,6 +299,11 @@ struct MinirunApp: App {
                 height: ConversationWorkspaceLayout.defaultWindowHeight)
             .windowStyle(.hiddenTitleBar)
             .commands { MinirunCommands(model: model, updater: updater) }
+        #else
+            // The Mac's shortcuts for an iPad's hardware keyboard. Without a
+            // keyboard attached nothing here is reachable, so the phone's
+            // touch interface is unchanged.
+            .commands { IPadCommands(model: model) }
         #endif
 
         // There is deliberately no separate `Settings` scene: Settings is a

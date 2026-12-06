@@ -66,7 +66,7 @@ final class DeepSeekV4LogitsDump: @unchecked Sendable {
     /// files is self-describing: a dump directory that has been moved, renamed,
     /// or half-copied still says which knobs produced the vector beside it.
     private let knobs: [String: String]
-    private let directory: URL
+    let directory: URL
     private let lock = NSLock()
 
     init?(directoryPath: String, environment: [String: String]) {

@@ -1,4 +1,5 @@
 import Foundation
+import MLXBridge
 import MinirunKit
 import ModelAdapters
 import StorageCore
@@ -22,11 +23,13 @@ import StorageCore
 /// | a dense block | ~176 MB | ~170 MB | ~0.969 |
 /// | blocks 1 and 14 | ~338 / ~355 MB | 328 / 344 MB | ~0.969 |
 /// | output head | 1.324 GB | 1.324 GB | 1.000 |
+/// | one projection of one block's routed experts | 2.406 GB | 37.6 MB | 0.0156 |
 /// | embedding table | 1.324 GB | 10,240 B | 0.0000077 |
 ///
-/// so the ladder is forty blocks, then the head, and the embedding table is
-/// censused and never ranked — the same verdict V4 and K3 reached from the same
-/// column.
+/// so the ladder is forty blocks, then the head, then the hundred and twenty
+/// routed-expert parts up to what the device's GPU keeps resident
+/// (`docs/design/expert-residency.md`), and the embedding table is censused and
+/// never ranked — the same verdict V4 and K3 reached from the same column.
 public enum DeepSeekV41MemoryDialInputs {
 
     /// Held back from the pin budget on top of every named term, exactly as
@@ -62,8 +65,8 @@ public enum DeepSeekV41MemoryDialInputs {
     ///
     /// 5.2 GB rounds above that observation exactly as the product floor's
     /// 3.2 GB rounds above its own. It is used **only by the ladder**: the
-    /// product floor is a claim about a run that pins nothing and stays 3.4 GB,
-    /// which phase 3 measured and this does not touch.
+    /// product floor is a claim about a run that pins nothing, 3.41 GB, whose
+    /// envelope phase 3 measured and which this does not touch.
     ///
     /// Since the iPhone-dial work the number lives on the **platform policy**
     /// rather than here, because a ladder is a claim about this platform's run
@@ -76,8 +79,9 @@ public enum DeepSeekV41MemoryDialInputs {
 
     /// A **lower bound** on the smallest budget at which this platform's ladder
     /// can pin anything at all, priced from the policy and the dial's own
-    /// stated terms — the pinned envelope, the saturated MLX cache a stated run
-    /// is allowed, and the pin margin.
+    /// stated terms — the pinned envelope at one block (its base plus one
+    /// block's ``DeepSeekV41ProductMemoryBudget/Policy/pinnedTransientBytesPerBlock``),
+    /// the saturated MLX cache a stated run is allowed, and the pin margin.
     ///
     /// It is a lower bound and is documented as one: a real floor also carries
     /// the routed-expert pool and the bounded state, both of which are read
@@ -90,7 +94,7 @@ public enum DeepSeekV41MemoryDialInputs {
             .currentPolicy
     ) -> UInt64 {
         let sum = UInt64Accounting.saturatingSum([
-            policy.pinnedTransientExecutionBytes,
+            policy.pinnedTransientBytes(pinnedBlocks: 1),
             DeepSeekV41EffectiveKnobs.maximumDefaultMLXCacheBytes,
             statedPinMarginBytes,
         ])
@@ -103,7 +107,7 @@ public enum DeepSeekV41MemoryDialInputs {
     /// The transient execution envelope takes the "widest resident layer" slot
     /// for the same reason it does in V4: it is the same quantity — the widest
     /// moment the run has evidence for — and it was measured rather than
-    /// derived. The 3.4 GB product floor is deliberately absent; that is the
+    /// derived. The 3.41 GB product floor is deliberately absent; that is the
     /// product scale's policy, and a stated run declares its own.
     ///
     /// It is ``pinnedTransientExecutionBytes`` and not the plan's own, because a
@@ -111,21 +115,32 @@ public enum DeepSeekV41MemoryDialInputs {
     /// pins. The plan's term describes the floor arm, and using it produced two
     /// recorded chats that pinned everything the dial promised and were then
     /// stopped by the budget the dial had chosen.
+    ///
+    /// The floor carries the policy's per-block term
+    /// (``WorkingSetFloor/transientBytesPerPinnedLayer``): the envelope here is
+    /// the base, a run with nothing pinned, and the dial charges each block
+    /// it holds the term beside its residency.
     public static func floor(
         pricing plan: DeepSeekV41ProductMemoryPlan,
         policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget
             .currentPolicy
     ) -> WorkingSetFloor? {
+        // The retained host buffers are part of the reserve: a run at any rung
+        // keeps them for its whole life, beside the state and the cache. So is
+        // the pass's context transient, which grows with the conversation,
+        // and what a first block's prefill pass holds beyond the envelope's.
         let reserve = UInt64Accounting.saturatingSum([
             plan.retainedStateBytes, plan.replacementBlockStateBytes,
-            plan.mlxCacheBytes, statedPinMarginBytes,
+            plan.contextTransientBytes, plan.prefillPassTransientBytes,
+            plan.mlxCacheBytes, plan.retainedHostBytes, statedPinMarginBytes,
         ])
         guard !reserve.didOverflow else { return nil }
         return WorkingSetFloor(
             widestResidentLayerBytes: max(
                 plan.transientExecutionBytes, policy.pinnedTransientExecutionBytes),
             expertPoolBytes: plan.expertPoolBytes,
-            workingReserveBytes: reserve.value)
+            workingReserveBytes: reserve.value,
+            transientBytesPerPinnedLayer: policy.pinnedTransientBytesPerBlock)
     }
 
     /// Everything a screen needs to draw V4.1's ladder for an artifact that is
@@ -150,8 +165,11 @@ public enum DeepSeekV41MemoryDialInputs {
         census: DeepSeekV4MemoryDial.Census, floor: WorkingSetFloor
     ) -> UInt64 {
         let blocks = UInt64Accounting.saturatingSum(census.layerResidentBytes)
+        // Each block's transient where the floor states one (V4.1 on iOS).
+        guard let pricedFloor = floor.pricedForPinnedLayers(census.layerResidentBytes.count)
+        else { return .max }
         let sum = UInt64Accounting.saturatingSum([
-            floor.totalBytes, blocks.value, census.globals.headResidentBytes,
+            pricedFloor.totalBytes, blocks.value, census.globals.headResidentBytes,
         ])
         return sum.didOverflow ? .max : sum.value
     }
@@ -178,13 +196,13 @@ public enum DeepSeekV41MemoryDialInputs {
     /// manifest that disagrees with its header is refused there, when the run
     /// opens it, rather than smoothed over here.
     ///
-    /// The floor is priced at the **policy's product ceilings** — 768 prompt
+    /// The floor is priced at the **policy's floor conversation** — 768 prompt
     /// tokens and 256 generated on a Mac, 512 and 64 on an iPhone — and at the
-    /// saturated MLX cache, for V4's reason: a ladder is
-    /// a statement about every budget rather than about one request, and pricing
-    /// it at the largest state this product will ever hold is the conservative
-    /// direction. A preset chosen off this ladder is never short of what the run
-    /// then reserves.
+    /// saturated MLX cache. Since 2026-12-05 that conversation is not the
+    /// longest a run may hold: a run that pins prices its own conversation
+    /// (`planPinnedTier` in the run engine), so a longer chat at the same
+    /// budget pins less rather than overruns. A preset chosen off this ladder
+    /// holds at least the floor conversation with everything it pins.
     public static func inspect(_ artifact: ArtifactReference) throws -> ArtifactProfile {
         try inspect(artifact, policy: DeepSeekV41ProductMemoryBudget.currentPolicy)
     }
@@ -216,15 +234,30 @@ public enum DeepSeekV41MemoryDialInputs {
         var readBytes = [UInt64]()
         var residentBytes = [UInt64]()
         var widestExpertStride: UInt64 = 0
+        var widestScaleGrid: UInt64 = 0
+        var expertParts = [DeepSeekV4MemoryDial.RoutedExpertPart]()
+        var expertReads: UInt64 = 0
+        let maximumBufferBytes = GPUResidencyLimits.current().maximumBufferBytes
         readBytes.reserveCapacity(index.blockUnits.count)
         residentBytes.reserveCapacity(index.blockUnits.count)
-        for unit in index.blockUnits {
+        for (ordinal, unit) in index.blockUnits.enumerated() {
             let manifest = try authority.openFile("\(unit.id)/manifest.json").readAll(
                 maximumBytes: 8 << 20)
             let block = try blockCensus(manifestData: manifest, unitReference: unit.id)
             readBytes.append(block.readBytesPerPass)
             residentBytes.append(block.pinnedResidentBytes)
             widestExpertStride = max(widestExpertStride, block.widestExpertSlotBytes)
+            widestScaleGrid = max(widestScaleGrid, block.widestExpandedScaleGridBytes)
+            guard let parts = routedExpertParts(
+                block: ordinal, census: block,
+                expertsPerToken: try config.expertsPerToken(block: ordinal),
+                maximumBufferBytes: maximumBufferBytes)
+            else {
+                throw RunError.artifactNotReady(
+                    "\(unit.id)'s whole-projection expert residency exceeds UInt64.max")
+            }
+            expertParts += parts.parts
+            expertReads &+= parts.readBytesPerToken
         }
         let globalUnit = index.globalUnit.id
         let globals = try self.globals(
@@ -237,13 +270,14 @@ public enum DeepSeekV41MemoryDialInputs {
             layerReadBytes: readBytes,
             layerResidentBytes: residentBytes,
             globals: globals,
-            // Routed-expert reads are not addressed by this tier — no budget
-            // any device here can offer reaches an expert rung — and the run
-            // reports its own expert accounting rather than a projection.
-            expertBytesPerToken: 0)
+            // What a decode pass reads of the routed experts, and the rungs
+            // that hold them whole, after every block and the head. The run
+            // prices the same parts from the opened artifact.
+            expertBytesPerToken: expertReads,
+            routedExpertParts: expertParts)
 
         // Every floor term below is the **policy's**, not a constant: the pool
-        // is its slot count, the prompt and reply ceilings are its own, and the
+        // is its slot count, the conversation is the one its floor is priced at, and the
         // pinned envelope reaches the floor through `floor(pricing:policy:)`.
         // A ladder priced with another platform's terms is the defect this
         // threading exists to stop.
@@ -256,19 +290,104 @@ public enum DeepSeekV41MemoryDialInputs {
         let priced = try DeepSeekV41ProductMemoryBudget.plan(
             declaredBudgetBytes: .max,
             config: config,
-            promptTokenCount: policy.maximumPromptTokens,
-            maximumNewTokens: policy.maximumNewTokens,
+            promptTokenCount: policy.floorPromptTokens,
+            maximumNewTokens: policy.floorNewTokens,
             expertPoolBytes: pool.partialValue,
             mlxCacheBytes: DeepSeekV41EffectiveKnobs.maximumDefaultMLXCacheBytes,
             pinnedDeterministicBytes: 0,
             expertTileStrideBytes: widestExpertStride,
-            policy: policy,
-            enforcesProductLimits: false)
+            retainedHostBytes: try ladderRetainedHostMemory(
+                config: config, entryBytes: widestExpertStride,
+                scaleGridBytes: widestScaleGrid, policy: policy
+            ).totalBytes,
+            policy: policy)
         guard let floor = floor(pricing: priced, policy: policy) else {
             throw RunError.artifactNotReady("the V4.1 working-set floor exceeds UInt64.max")
         }
         return ArtifactProfile(
             census: census, floor: floor, expertPoolBytes: pool.partialValue)
+    }
+
+    /// What a run at any rung of the ladder keeps in host buffers between
+    /// reads, from the manifests before anything is opened.
+    ///
+    /// The copying pool's default under the named policy: its
+    /// ``DeepSeekV41ProductMemoryBudget/Policy/expertSpareEntryBuffers``
+    /// spares, a stack of the widest routed set and the widest scale grid. The
+    /// entry and the stack slot are both priced at the widest half-tile slot,
+    /// which is what one expert's packed and scale runs occupy in the
+    /// published container and an upper bound on them in any other. At the
+    /// published geometry this is 5 x 6,266,880 + 6 x 6,266,880 + 4,915,200 =
+    /// 73,850,880 B on the Mac and 48,783,360 B (one spare) on the iPhone.
+    static func ladderRetainedHostMemory(
+        config: DeepSeekV41Config, entryBytes: UInt64, scaleGridBytes: UInt64,
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget
+            .currentPolicy
+    ) throws -> DeepSeekV41HostRetainedMemory {
+        var expertsPerStack = 0
+        for block in 0..<config.numberOfLayers {
+            expertsPerStack = max(expertsPerStack, try config.expertsPerToken(block: block))
+        }
+        return DeepSeekV41HostRetainedMemory.capped(
+            path: .copiedStacks,
+            spareEntryBuffers: min(
+                policy.expertSpareEntryBuffers,
+                DeepSeekV41EffectiveKnobs.defaultQueueDepth + 1),
+            entryBytes: Int(clamping: entryBytes), expertsPerStack: expertsPerStack,
+            expertBytes: Int(clamping: entryBytes), operandBytes: 0,
+            scaleGridBytes: Int(clamping: scaleGridBytes))
+    }
+
+    /// ``ladderRetainedHostMemory(config:entryBytes:scaleGridBytes:policy:)``
+    /// at the published geometry: 6,266,880 B an entry and a stack slot, six
+    /// experts a stack, a 4,915,200 B widest scale grid. For a ladder drawn
+    /// before a copy is read, such as the catalog entry's; `inspect` prices the
+    /// artifact's own manifests. 73,850,880 B on the Mac, 48,783,360 B on the
+    /// iPhone.
+    public static func publishedRetainedHostBytes(
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget
+            .currentPolicy
+    ) -> UInt64 {
+        DeepSeekV41HostRetainedMemory.capped(
+            path: .copiedStacks,
+            spareEntryBuffers: min(
+                policy.expertSpareEntryBuffers,
+                DeepSeekV41EffectiveKnobs.defaultQueueDepth + 1),
+            entryBytes: 6_266_880, expertsPerStack: 6, expertBytes: 6_266_880,
+            operandBytes: 0, scaleGridBytes: 4_915_200
+        ).totalBytes
+    }
+
+    /// The whole-projection rungs at the published geometry, for a ladder
+    /// drawn before a copy is read (the catalog entry's): forty blocks of 384
+    /// experts, each projection's expert 5,898,240 packed and 368,640 scale
+    /// bytes, six routed a token. Each part holds 2,406,481,920 B and saves
+    /// 37,601,280 B a decode pass; the hundred and twenty parts hold
+    /// 288,777,830,400 B and a pass reads 4,512,153,600 B of routed experts.
+    /// `inspect` prices the artifact's own manifests the same way.
+    public static func publishedRoutedExpertParts(
+        maximumBufferBytes: UInt64? = GPUResidencyLimits.current().maximumBufferBytes
+    ) -> (parts: [DeepSeekV4MemoryDial.RoutedExpertPart], readBytesPerToken: UInt64) {
+        let projections = DeepSeekV41ExpertProjection.allCases.indices.map {
+            BlockCensus.ExpertProjection(
+                projection: $0, experts: 384, membersPerTile: 2, packedBytes: 5_898_240,
+                scaleBytes: 368_640)
+        }
+        var parts = [DeepSeekV4MemoryDial.RoutedExpertPart]()
+        var reads: UInt64 = 0
+        for block in 0..<40 {
+            let census = BlockCensus(
+                readBytesPerPass: 0, pinnedResidentBytes: 0, widestExpertSlotBytes: 6_266_880,
+                expertProjections: projections)
+            if let priced = routedExpertParts(
+                block: block, census: census, expertsPerToken: 6,
+                maximumBufferBytes: maximumBufferBytes)
+            {
+                parts += priced.parts
+                reads &+= priced.readBytesPerToken
+            }
+        }
+        return (parts, reads)
     }
 
     /// One block's two ladder columns, and the pool granularity beside them.
@@ -289,6 +408,53 @@ public enum DeepSeekV41MemoryDialInputs {
         /// either column — the pool is its own floor term, and this is only the
         /// granularity it is priced in.
         let widestExpertSlotBytes: UInt64
+        /// The widest scale grid one of the block's dense matrices expands
+        /// into when it is loaded, one exponent per row per 32 columns: what
+        /// the run's scale scratch must hold for this block.
+        var widestExpandedScaleGridBytes: UInt64 = 0
+        /// One entry per routed-expert projection container, in projection
+        /// order: what one expert's packed and scale runs are and how many
+        /// experts the container holds. The geometry the whole-projection
+        /// rungs are priced from.
+        var expertProjections: [ExpertProjection] = []
+
+        struct ExpertProjection: Equatable {
+            /// ``DeepSeekV41ExpertProjection``'s index: `w1`, `w2`, `w3`.
+            let projection: Int
+            let experts: Int
+            let membersPerTile: Int
+            let packedBytes: Int
+            let scaleBytes: Int
+        }
+    }
+
+    /// The whole-projection rungs one block offers, priced exactly as the
+    /// artifact reserves them (``DeepSeekV41ResidentExperts``) for a run that
+    /// reads halves, which is what the product runs. A part whose packed
+    /// array would not fit in one buffer of `maximumBufferBytes` is left out.
+    static func routedExpertParts(
+        block: Int, census: BlockCensus, expertsPerToken: Int, maximumBufferBytes: UInt64?
+    ) -> (parts: [DeepSeekV4MemoryDial.RoutedExpertPart], readBytesPerToken: UInt64)? {
+        var parts = [DeepSeekV4MemoryDial.RoutedExpertPart]()
+        var reads: UInt64 = 0
+        for entry in census.expertProjections {
+            let read = UInt64(expertsPerToken) * UInt64(entry.packedBytes + entry.scaleBytes)
+            reads &+= read
+            guard let resident = DeepSeekV41ResidentExperts.reservedBytes(
+                routedExpertCount: entry.experts, membersPerTile: entry.membersPerTile,
+                verifiesTileDigests: false, packedBytes: entry.packedBytes,
+                scaleBytes: entry.scaleBytes),
+                let largest = DeepSeekV41ResidentExperts.largestArrayBytes(
+                    routedExpertCount: entry.experts, membersPerTile: entry.membersPerTile,
+                    verifiesTileDigests: false, packedBytes: entry.packedBytes)
+            else { return nil }
+            if let maximumBufferBytes, largest > maximumBufferBytes { continue }
+            parts.append(
+                DeepSeekV4MemoryDial.RoutedExpertPart(
+                    layer: block, projection: entry.projection, residentBytes: resident,
+                    readBytesPerToken: read))
+        }
+        return (parts, reads)
     }
 
     static func blockCensus(
@@ -299,6 +465,8 @@ public enum DeepSeekV41MemoryDialInputs {
         var read = UInt64Accounting.SaturatingSum()
         var resident = UInt64Accounting.SaturatingSum()
         var widestSlot: UInt64 = 0
+        var widestGrid: UInt64 = 0
+        var experts = [BlockCensus.ExpertProjection]()
 
         for file in document.files {
             switch file.kind {
@@ -315,6 +483,28 @@ public enum DeepSeekV41MemoryDialInputs {
                     // of the pair the tile publishes.
                     let members = UInt64(max(1, file.membersPerTile ?? 1))
                     widestSlot = max(widestSlot, stride / members)
+                    // The whole-projection geometry, when the manifest states
+                    // it: an MXFP4 expert is `rows_per_member x cols` at four
+                    // bits with one scale byte per `group` columns.
+                    if let index = DeepSeekV41ExpertProjection.allCases.firstIndex(where: {
+                        file.name.hasSuffix("-\($0.rawValue).mxfp4tile")
+                    }),
+                        let rows = file.rowsPerMember, let columns = file.cols,
+                        let group = file.group, let bits = file.elementBits,
+                        rows > 0, columns > 0, group > 0, bits > 0
+                    {
+                        let packed = rows * columns * bits / 8
+                        let scale = rows * columns / group
+                        guard UInt64(packed + scale) * members <= stride else {
+                            throw DeepSeekV41Error.artifact(
+                                "\(file.name) states experts larger than its tiles")
+                        }
+                        experts.append(
+                            .init(
+                                projection: index, experts: tiles * Int(members),
+                                membersPerTile: Int(members), packedBytes: packed,
+                                scaleBytes: scale))
+                    }
                     continue
                 }
                 guard let rows = file.rows, let columns = file.cols, let group = file.group,
@@ -327,6 +517,13 @@ public enum DeepSeekV41MemoryDialInputs {
                 resident.add(UInt64(rows) * UInt64(columns) * UInt64(bits) / 8)
                 // The expanded grid: one exponent per row per `group` columns.
                 resident.add(UInt64(rows) * UInt64(columns / group))
+                // What the scale scratch holds while this matrix loads, at the
+                // width MLX's operator reads it in.
+                widestGrid = max(
+                    widestGrid,
+                    BlockFP8Weights.expandedScaleByteCount(
+                        outFeatures: rows, inFeatures: columns
+                    ).map(UInt64.init) ?? .max)
 
             case "blob":
                 // A bundled blob's members partition its bytes exactly — the
@@ -351,7 +548,9 @@ public enum DeepSeekV41MemoryDialInputs {
         return BlockCensus(
             readBytesPerPass: read.value,
             pinnedResidentBytes: resident.value,
-            widestExpertSlotBytes: widestSlot)
+            widestExpertSlotBytes: widestSlot,
+            widestExpandedScaleGridBytes: widestGrid,
+            expertProjections: experts.sorted { $0.projection < $1.projection })
     }
 
     /// The globals rung, from `global00`'s own manifest.
@@ -437,6 +636,7 @@ public enum DeepSeekV41MemoryDialInputs {
             let group: Int?
             let elementBits: Int?
             let membersPerTile: Int?
+            let rowsPerMember: Int?
             let sourceTensor: String?
             let shape: [Int]?
             /// Present on a bundled blob. The same key carries an integer on a
@@ -448,6 +648,7 @@ public enum DeepSeekV41MemoryDialInputs {
                 case name, kind, bytes, rows, cols, count, group, shape, members
                 case elementBits = "element_bits"
                 case membersPerTile = "members_per_tile"
+                case rowsPerMember = "rows_per_member"
                 case sourceTensor = "source_tensor"
             }
 
@@ -463,6 +664,7 @@ public enum DeepSeekV41MemoryDialInputs {
                 elementBits = try container.decodeIfPresent(Int.self, forKey: .elementBits)
                 membersPerTile = try container.decodeIfPresent(
                     Int.self, forKey: .membersPerTile)
+                rowsPerMember = try container.decodeIfPresent(Int.self, forKey: .rowsPerMember)
                 sourceTensor = try container.decodeIfPresent(String.self, forKey: .sourceTensor)
                 shape = try container.decodeIfPresent([Int].self, forKey: .shape)
                 members = try? container.decodeIfPresent([Member].self, forKey: .members)

@@ -224,10 +224,13 @@ public protocol ArtifactVerificationLedger: Sendable {
     /// The stored positive record for this root, returned without asking
     /// whether it answers any current question, and without mutating anything.
     ///
-    /// This is deliberately narrow. It exists for one caller — ``ArtifactVerifier``,
+    /// This is deliberately narrow. It exists for two uses: ``ArtifactVerifier``
     /// deciding whether a file it is about to digest was already digested
-    /// against the same published digest at an earlier revision (ADR 0014) —
-    /// and it is never an answer to a UI or a runtime. Nothing here has been
+    /// against the same published digest at an earlier revision (ADR 0014), and
+    /// choosing which commit of a retained publication a container answers to
+    /// (``ModelCatalogSnapshot/publication(for:index:recorded:)``), a question
+    /// that ``record(matching:)`` then answers against the files. It is never
+    /// an answer to a UI or a runtime. Nothing here has been
     /// checked against the filesystem; the verifier opens every file beneath
     /// its rooted descriptor and matches the recorded physical identity before
     /// it spends a single entry.

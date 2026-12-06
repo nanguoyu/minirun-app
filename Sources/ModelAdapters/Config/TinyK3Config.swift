@@ -66,6 +66,12 @@ public struct TinyK3Config: Sendable, Equatable {
     public let routedScalingFactor: Float
     public let latentMoEUseNorm: Bool
 
+    /// `text_config.max_position_embeddings`: the most positions the model
+    /// itself addresses, and therefore the end of any reply ceiling. Nil for a
+    /// configuration that does not state one (the tiny fixtures), where the
+    /// declared budget is the only bound.
+    public let maximumPositionCount: Int?
+
     /// `qk_nope_head_dim + qk_rope_head_dim`, the full query width. The
     /// attention scale is `1/sqrt` of *this*, not of the nope part.
     public var mlaQueryHeadDim: Int { qkNopeHeadDim + qkRopeHeadDim }
@@ -193,6 +199,15 @@ public struct TinyK3Config: Sendable, Equatable {
         moeRenormalize = try bool("moe_renormalize")
         routedScalingFactor = try float("routed_scaling_factor")
         latentMoEUseNorm = try bool("latent_moe_use_norm")
+        switch text["max_position_embeddings"] {
+        case nil, is NSNull:
+            maximumPositionCount = nil
+        case let value as Int where value > 0:
+            maximumPositionCount = value
+        case let other?:
+            throw TinyK3Error.configuration(
+                "'max_position_embeddings' is present but not a positive integer (\(other))")
+        }
 
         guard let router = text["moe_router_activation_func"] as? String, router == "sigmoid" else {
             throw TinyK3Error.unsupportedArchitecture(

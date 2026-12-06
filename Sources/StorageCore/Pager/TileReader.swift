@@ -137,6 +137,19 @@ public final class TileReader: @unchecked Sendable {
     /// instead of guessing with a wall-clock sleep.
     private var waitingConsumers = 0
 
+    /// Synchronization points for deterministic concurrency tests: each lets a
+    /// test hold one thread at a named step while another interleaving is
+    /// forced. Both run outside `monitor`. Empty in every product path.
+    struct TestHooks {
+        /// On the dispatcher, after it took a region off the queue and before
+        /// it asks the pool for a slot.
+        var dispatcherWillAcquireSlot: (@Sendable (RegionIdentity) -> Void)?
+        /// On a consumer in ``acquire(_:)``, after it woke from its wait and
+        /// before it looks at its region's state again.
+        var consumerDidWake: (@Sendable () -> Void)?
+    }
+    private var testHooks = TestHooks()
+
     private var statisticsAccumulator = TileReaderStatistics()
     private var latencySamplesNs: [UInt64] = []
 
@@ -144,7 +157,7 @@ public final class TileReader: @unchecked Sendable {
         path: String,
         pool: BufferPool,
         configuration: TileReaderConfiguration = TileReaderConfiguration(),
-        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil
+        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil,
     ) throws {
         let descriptor = open(path, O_RDONLY)
         guard descriptor >= 0 else {
@@ -153,7 +166,8 @@ public final class TileReader: @unchecked Sendable {
         try self.init(
             owningFileDescriptor: descriptor, path: path, pool: pool,
             configuration: configuration,
-            successfulReadObserver: successfulReadObserver)
+            successfulReadObserver: successfulReadObserver,
+        )
     }
 
     /// Build a reader around a descriptor supplied by a rooted authority.
@@ -165,7 +179,7 @@ public final class TileReader: @unchecked Sendable {
         path: String,
         pool: BufferPool,
         configuration: TileReaderConfiguration = TileReaderConfiguration(),
-        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil
+        successfulReadObserver: (@Sendable (UInt64) -> Void)? = nil,
     ) throws {
         guard descriptor >= 0 else {
             throw StorageCoreError.posix(operation: "open", path: path, code: EBADF)
@@ -312,8 +326,18 @@ public final class TileReader: @unchecked Sendable {
                 monitor.broadcast()
                 monitor.unlock()
                 throw error
-            case .delivered, .abandoned:
+            case .delivered:
                 monitor.unlock()
+                throw PagerError.regionNotScheduled(identity: region.identity)
+            case .abandoned:
+                // Only the dispatcher abandons an entry, and only after
+                // shutdown or cancellation stopped it. `cancel` wakes this
+                // waiter and the dispatcher together, and the dispatcher can
+                // take the monitor first; the caller is owed the cancellation
+                // either way, not a claim that its region was never scheduled.
+                let reason = cancellationReason
+                monitor.unlock()
+                if let reason { throw PagerError.cancelled(reason: reason) }
                 throw PagerError.regionNotScheduled(identity: region.identity)
             case .queued, .dispatched:
                 if let reason = cancellationReason {
@@ -323,6 +347,11 @@ public final class TileReader: @unchecked Sendable {
                 waitingConsumers += 1
                 monitor.broadcast()
                 monitor.wait()
+                if let hook = testHooks.consumerDidWake {
+                    monitor.unlock()
+                    hook()
+                    monitor.lock()
+                }
                 waitingConsumers -= 1
                 monitor.broadcast()
             }
@@ -431,6 +460,26 @@ public final class TileReader: @unchecked Sendable {
         return waitingConsumers > 0
     }
 
+    /// Wait until the dispatcher and every worker have returned, which after
+    /// ``cancel(reason:)`` means each region the dispatcher had taken is
+    /// settled. Internal, for the same reason as the helper above.
+    func waitUntilThreadsHaveExited(timeout: TimeInterval) -> Bool {
+        monitor.lock()
+        defer { monitor.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while liveThreads > 0 {
+            if !monitor.wait(until: deadline) { break }
+        }
+        return liveThreads == 0
+    }
+
+    /// Install ``TestHooks`` before the first region is scheduled.
+    func installTestHooks(_ hooks: TestHooks) {
+        monitor.lock()
+        defer { monitor.unlock() }
+        testHooks = hooks
+    }
+
     public func resetStatistics() {
         monitor.lock()
         defer { monitor.unlock() }
@@ -488,7 +537,9 @@ public final class TileReader: @unchecked Sendable {
             }
             let entry = pending.removeFirst()
             inFlight += 1
+            let willAcquireSlot = testHooks.dispatcherWillAcquireSlot
             monitor.unlock()
+            willAcquireSlot?(entry.region.identity)
 
             let waitStart = MonotonicClock.now()
             let slot: BufferSlot
@@ -554,7 +605,9 @@ public final class TileReader: @unchecked Sendable {
             monitor.unlock()
 
             switch performRead(region: region, into: slot) {
-            case .success(let latencyNs, let bytes):
+            case .success(
+                let latencyNs, let bytes,
+            ):
                 // Completion means the entire requested payload is now in this
                 // process. Count here, not when it was scheduled or acquired:
                 // prefetched-and-discarded bytes remain real traffic, while a
@@ -670,7 +723,9 @@ public final class TileReader: @unchecked Sendable {
             }
             total += bytes
         }
-        return .success(latencyNs: MonotonicClock.now() &- start, bytes: total)
+        return .success(
+            latencyNs: MonotonicClock.now() &- start, bytes: total,
+        )
     }
 
     private func recordErrorLocked(_ error: Error) {

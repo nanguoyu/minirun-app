@@ -1,0 +1,1 @@
+../ModelAdaptersTests/Qwen4ModelFixture.swift

@@ -109,26 +109,32 @@ private enum K3ProductRuntimePaths {
     }
 }
 
-private enum K3ProductRuntimeProvider {
-    static let registration = ProductModelRuntimeProvider(model: .kimiK3) {
-        let runner = K3DecodeRunner()
-        return ModelRuntime.verified(
+enum K3ProductRuntimeProvider {
+    static let registration = provider()
+    
+    /// Whether `index` is a published K3 container.
+    static func accepts(_ index: ArtifactIndexIdentity) -> Bool {
+        guard index.shape == .singleSourceTotals,
+            index.format == "quantized_tile_container",
+            index.relationship == "byte_preserving_repack",
+            (index.declaredFileCount ?? 0) > 0,
+            (index.declaredBytes ?? 0) > 0,
+            index.repositories.contains(where: {
+                $0.repoID.caseInsensitiveCompare("moonshotai/Kimi-K3") == .orderedSame
+            }),
+            let tokenizer = index.tokenizer
+        else { return false }
+        return tokenizer.sourceRepo.caseInsensitiveCompare("moonshotai/Kimi-K3")
+                == .orderedSame
+            && tokenizer.file == "tiktoken.model"
+    }
+
+    static func provider() -> ProductModelRuntimeProvider {
+        ProductModelRuntimeProvider(model: .kimiK3) {
+            let runner = K3DecodeRunner()
+            return ModelRuntime.verified(
             capabilities: runner.capabilities,
-            acceptsArtifact: { index in
-                guard index.shape == .singleSourceTotals,
-                    index.format == "quantized_tile_container",
-                    index.relationship == "byte_preserving_repack",
-                    (index.declaredFileCount ?? 0) > 0,
-                    (index.declaredBytes ?? 0) > 0,
-                    index.repositories.contains(where: {
-                        $0.repoID.caseInsensitiveCompare("moonshotai/Kimi-K3") == .orderedSame
-                    }),
-                    let tokenizer = index.tokenizer
-                else { return false }
-                return tokenizer.sourceRepo.caseInsensitiveCompare("moonshotai/Kimi-K3")
-                        == .orderedSame
-                    && tokenizer.file == "tiktoken.model"
-            },
+            acceptsArtifact: { accepts($0) },
             inspectArtifact: {
                 let profile = try K3DecodeRunner.inspectArtifactRuntimeProfile(
                     $0, workingDirectory: K3ProductRuntimePaths.preparationDirectory)
@@ -138,7 +144,21 @@ private enum K3ProductRuntimeProvider {
                         try K3ProductMemoryBudget.workingReserveBytes(
                             state: profile.generationState,
                             promptTokenCount: promptTokens,
-                            maximumNewTokens: maximumNewTokens)
+                            maximumNewTokens: maximumNewTokens,
+                        )
+                    },
+                    // The reply the conversation's budget holds with nothing
+                    // pinned: the widest resident layer, the routed-expert
+                    // pool and the request's own reserve.
+                    responseTokenCeiling: { budget, promptTokens in
+                        let floor = WorkingSetFloor.measuredFlagship(profile.census)
+                        let fixed = floor.widestResidentLayerBytes.addingReportingOverflow(
+                            floor.expertPoolBytes)
+                        guard !fixed.overflow else { return 0 }
+                        return try K3ProductMemoryBudget.maximumNewTokens(
+                            budgetBytes: budget, promptTokenCount: promptTokens,
+                            state: profile.generationState, fixedBytes: fixed.partialValue,
+                        )
                     })
             },
             makeTokenizer: { try K3ProductTokenizer(artifact: $0) },
@@ -159,19 +179,21 @@ private enum K3ProductRuntimeProvider {
             // under a weaker gate than one that left it alone. Every K3 turn
             // therefore stays on the flagship product boundary.
             makeRunner: { _ in K3DecodeRunner() })
+        }
     }
 }
 
 /// The single composition point for shipping model families. Providers own
 /// their complete tokenizer/runner/evidence contract; this list only composes
 /// them. H3 is intentionally not a Minirun chat product target.
-private enum ProductRuntimeProviders {
+enum ProductRuntimeProviders {
     static var all: [ProductModelRuntimeProvider] {
         #if arch(arm64)
             return [
                 K3ProductRuntimeProvider.registration,
                 DeepSeekV4ProductRuntimeProvider.registration,
                 DeepSeekV41ProductRuntimeProvider.registration,
+                Qwen4ProductRuntimeProvider.registration,
             ]
         #else
             // Both shipping runners require MLX. Keep the universal macOS

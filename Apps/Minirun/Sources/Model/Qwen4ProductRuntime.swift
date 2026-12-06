@@ -1,0 +1,193 @@
+import Foundation
+import MinirunKit
+import MinirunRunners
+import ModelAdapters
+
+/// Whether a new Qwen4 conversation thinks before it answers: the chat
+/// template's switch (`reasoning_effort`), per conversation, starting here.
+///
+/// The publisher's default is `high`, which thinks; the gates run `off`, which
+/// answers at once. A conversation that never set it takes this value.
+enum Qwen4ThinkingDefault {
+    static let reasoningEffort: Qwen4ReasoningEffort = .off
+    /// What the switch sets when it is turned on.
+    static let thinkingEffort: Qwen4ReasoningEffort = .high
+}
+
+extension ConversationSettings {
+    /// This conversation's Qwen4 reasoning effort: the one it stated, or
+    /// ``Qwen4ThinkingDefault/reasoningEffort``.
+    var qwen4ReasoningEffort: Qwen4ReasoningEffort {
+        reasoningEffort.flatMap(Qwen4ReasoningEffort.init(rawValue:))
+            ?? Qwen4ThinkingDefault.reasoningEffort
+    }
+}
+
+/// The Qwen4 tokenizer loaded from the same fully verified container the
+/// runner reads, with one conversation's chat template setting.
+final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable {
+    let verifiedIdentity: VerifiedTokenizerIdentity
+    let provenance: String
+    let appliesChatTemplate = true
+    let reasoningEffort: Qwen4ReasoningEffort
+
+    private let tokenizer: Qwen4Tokenizer
+
+    init(artifact: ArtifactReference, reasoningEffort: Qwen4ReasoningEffort) throws {
+        guard let authority = artifact.runtimeAuthority else {
+            throw RunError.artifactNotReady(
+                "Qwen4 tokenizer loading requires complete rooted verification authority")
+        }
+        let tokenizer = try Self.tokenizer(beneath: authority)
+        let evidence = authority.evidence
+        guard let identity = evidence.index.tokenizer else {
+            throw RunError.artifactNotReady("the container states no Qwen4 tokenizer")
+        }
+        self.tokenizer = tokenizer
+        self.reasoningEffort = reasoningEffort
+        self.verifiedIdentity = VerifiedTokenizerIdentity(
+            model: .qwen4_35BA3B,
+            artifactRepository: evidence.repository.repoID,
+            artifactRevision: evidence.repository.revision,
+            sourceRepository: identity.sourceRepo,
+            sourceRevision: identity.sourceRevision,
+            sha256: identity.sha256)
+        self.provenance =
+            "Qwen4 chat, reasoning effort \(reasoningEffort.rawValue), artifact "
+            + "\(evidence.repository.repoID)@\(evidence.repository.revision.prefix(12)), "
+            + "tokenizer \(identity.sourceRepo)@\(identity.sourceRevision.prefix(12)), SHA-256 "
+            + "\(identity.sha256.prefix(12))…"
+    }
+
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cached: (key: String, tokenizer: Qwen4Tokenizer)?
+
+    /// The verified tokenizer of this exact tree, parsed once: every
+    /// preparation of a turn asks for it, and the tree it was read from is
+    /// part of the key.
+    private static func tokenizer(beneath authority: ArtifactRuntimeAuthority) throws
+        -> Qwen4Tokenizer
+    {
+        let key = Qwen4ProductArtifact.artifactKey(authority)
+        if let hit = cacheLock.withLock({ cached?.key == key ? cached?.tokenizer : nil }) {
+            try authority.validateCurrentBinding()
+            return hit
+        }
+        let tokenizer = try Qwen4ProductArtifact.loadTokenizer(authority)
+        cacheLock.withLock { cached = (key, tokenizer) }
+        return tokenizer
+    }
+
+    /// An assistant reply as the chat records it: the answer, preceded by its
+    /// reasoning and `</think>` when the model thought before answering.
+    static func message(for turn: PromptTurn) -> Qwen4ChatMessage {
+        switch turn.role {
+        case .user:
+            return .user(turn.text)
+        case .assistant:
+            let marker = "</think>"
+            if let range = turn.text.range(of: marker) {
+                return .assistant(
+                    String(turn.text[range.upperBound...]),
+                    reasoning: String(turn.text[..<range.lowerBound]))
+            }
+            return .assistant(turn.text)
+        }
+    }
+
+    func encode(turns: [PromptTurn]) throws -> [Int] {
+        try Qwen4ChatEncoding(
+            messages: turns.map(Self.message(for:)), reasoningEffort: reasoningEffort
+        ).encode(using: tokenizer)
+    }
+
+    /// The ids a continued turn feeds after the previous answer's closing:
+    /// the newline, `text` as the user turn and the generation prompt.
+    func continuation(user text: String) throws -> [Int] {
+        try Qwen4ChatEncoding.continuation(
+            user: text, reasoningEffort: reasoningEffort, using: tokenizer)
+    }
+
+    /// The reply's text, up to the end of the turn. A reply that thought
+    /// keeps `</think>` between its reasoning and its answer, so the next
+    /// turn renders both where the template puts them.
+    func decode(tokenIDs: [Int]) -> String {
+        tokenizer.decode(
+            Array(tokenIDs.prefix { !Qwen4Tokenizer.stopTokenIDs.contains($0) }))
+    }
+}
+
+extension Qwen4DecodeRunner: ProductRunnerFacade {}
+
+enum Qwen4ProductRuntimeProvider {
+    static let registration = ProductModelRuntimeProvider(model: .qwen4_35BA3B) {
+        ModelRuntime.verified(
+            capabilities: Qwen4DecodeRunner().capabilities,
+            acceptsArtifact: { Qwen4ProductArtifact.accepts($0) },
+            inspectArtifact: { artifact in
+                guard let authority = artifact.runtimeAuthority else {
+                    throw RunError.artifactNotReady(
+                        "Qwen4 requires complete verification and a rooted runtime authority")
+                }
+                let container = try Qwen4ProductArtifact.openContainer(authority)
+                let ladder = try Qwen4DialLadder(
+                    container: container, residencyCeilingBytes: AppModel.residencyCeilingBytes)
+                return PreparedArtifactRuntimeInspection(
+                    census: nil,
+                    qwen4Ladder: ladder,
+                    progressLayerCount: container.config.numberOfLayers,
+                    // The model's own positions; how much of it a
+                    // conversation reaches is what its plan admits at its
+                    // budget, and the runner refuses past that with the
+                    // budget that would hold it.
+                    promptTokenCeiling: container.config.maximumPositionCount - 1,
+                    // The reply the conversation's budget holds after its
+                    // prompt, from the same ladder the run admits against.
+                    responseTokenCeiling: { budget, promptTokens in
+                        ladder.replyCeiling(budgetBytes: budget, promptTokens: promptTokens)
+                    })
+            },
+            makeConversationTokenizer: { artifact, conversation in
+                try Qwen4ProductTokenizer(
+                    artifact: artifact,
+                    reasoningEffort: conversation.settings.qwen4ReasoningEffort)
+            },
+            makeConversationRunner: { conversation, context in
+                Qwen4DecodeRunner(
+                    chat: try chatContext(for: conversation, tokenizer: context.tokenizer),
+                    residencyCeilingBytes: AppModel.residencyCeilingBytes)
+            })
+    }
+
+    /// What a turn tells the runner about its conversation (``Qwen4ChatContext``):
+    /// the history before and with the message it answers, the ids a continued
+    /// turn feeds, and the text the chat will record for an answer. Nil when
+    /// the conversation does not end with a user message, which no turn
+    /// answers.
+    static func chatContext(
+        for conversation: Conversation, tokenizer: any PromptTokenizing
+    ) throws -> Qwen4ChatContext? {
+        guard let last = conversation.messages.last, last.role == .user else { return nil }
+        let effort = conversation.settings.qwen4ReasoningEffort
+        let before = historyKey(
+            conversation.messages.dropLast().map { PromptTurn(role: $0.role, text: $0.text) },
+            reasoningEffort: effort)
+        let continuation = try (tokenizer as? Qwen4ProductTokenizer)?.continuation(user: last.text)
+        return Qwen4ChatContext(
+            conversationID: conversation.id.uuidString,
+            historyKeyBeforeUser: before,
+            historyKeyThroughUser: Qwen4ChatHistory.adding(
+                role: Message.Role.user.rawValue, text: last.text, to: before),
+            continuationTokenIDs: continuation ?? [],
+            decodeAnswer: { [tokenizer] in tokenizer.decode(tokenIDs: $0) })
+    }
+
+    /// ``Qwen4ChatHistory`` over `turns` under one reasoning effort.
+    static func historyKey(
+        _ turns: [PromptTurn], reasoningEffort: Qwen4ReasoningEffort
+    ) -> String {
+        turns.reduce(Qwen4ChatHistory.start(template: reasoningEffort.rawValue)) {
+            Qwen4ChatHistory.adding(role: $1.role.rawValue, text: $1.text, to: $0)
+        }
+    }
+}

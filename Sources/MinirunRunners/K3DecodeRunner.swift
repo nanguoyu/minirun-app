@@ -30,12 +30,14 @@ public struct K3DecodeRunner: RunnerFacade {
     /// Which K3 artifact this runner is pointed at, and therefore what it may
     /// be asked for.
     ///
-    /// The floor and the ceiling are not preferences. 5.8 GB remains the
-    /// historical one-token scenario budget. Product chat uses a separate
-    /// 8.0 GB floor because the second pass overlaps the complete KDA/MLA state
-    /// with the next widened layer; longer prompts add their exact MLA cache
-    /// term at request preparation. The 64-token API ceiling is a safety bound,
-    /// not a speed claim.
+    /// The floor is not a preference. 5.8 GB remains the historical one-token
+    /// scenario budget. Product chat uses a separate 8.0 GB floor because the
+    /// second pass overlaps the complete KDA/MLA state with the next widened
+    /// layer. Longer prompts and longer replies add their exact MLA cache term
+    /// at request preparation, so on the Mac the reply ceiling is whatever the
+    /// declared budget holds (``K3ProductMemoryBudget/maximumNewTokens(budgetBytes:promptTokenCount:state:fixedBytes:policy:)``)
+    /// up to the configuration's position limit; a request above it is
+    /// refused with its shortfall.
     public enum Scale: Sendable, Equatable {
         /// The published 1.56 TB artifact.
         case flagship
@@ -53,8 +55,10 @@ public struct K3DecodeRunner: RunnerFacade {
     ]
 
     public let scale: Scale
-
-    public init(scale: Scale = .flagship) { self.scale = scale }
+    
+    public init(scale: Scale = .flagship) {
+        self.scale = scale
+    }
 
     /// Derive the memory planner's exact K3 census from verified artifact
     /// metadata, without reading a weight payload.
@@ -112,7 +116,8 @@ public struct K3DecodeRunner: RunnerFacade {
 
         let metadata = try ArtifactWeightSource.inspectMetadataCensus(
             translated: translated.path, config: resolved.config,
-            fileAccess: fileAccess)
+            fileAccess: fileAccess,
+        )
         let recorded = try ArtifactCensus.measuredFlagship()
         var deterministicBytes = recorded.globalsBytesReadPerToken
         for bytes in metadata.layerStoredBytes {
@@ -141,13 +146,16 @@ public struct K3DecodeRunner: RunnerFacade {
     public var capabilities: RunnerCapabilities {
         let minimum: UInt64
         let tokens: Int
+        let defaultTokens: Int
         switch scale {
         case .flagship:
             minimum = K3ProductMemoryBudget.minimumBudgetBytes
             tokens = K3ProductMemoryBudget.maximumNewTokens
+            defaultTokens = K3ProductMemoryBudget.defaultNewTokens
         case .stated(let minimumBudgetBytes, let maximumNewTokens):
             minimum = minimumBudgetBytes
             tokens = maximumNewTokens
+            defaultTokens = maximumNewTokens
         }
         return RunnerCapabilities(
             model: .kimiK3,
@@ -155,6 +163,7 @@ public struct K3DecodeRunner: RunnerFacade {
             supportedKnobs: Self.knobs,
             minimumBudgetBytes: minimum,
             maximumNewTokens: tokens,
+            defaultNewTokens: defaultTokens,
             // No vocabulary travels with this runner. The prompt ids are the
             // experiment's input and a guessed tokenization would change it.
             acceptsTextPrompts: false,
@@ -236,7 +245,8 @@ public struct K3DecodeRunner: RunnerFacade {
             request: request, capabilities: capabilities, knobs: knobs, handle: handle,
             latch: latch, continuation: continuation,
             payloadFlow: payloadFlow,
-            usesProductMemoryBudget: scale == .flagship)
+            usesProductMemoryBudget: scale == .flagship,
+        )
 
         // The consuming Task's cancellation is the second door onto the same
         // latch. `onTermination` also fires on a normal finish, where closing a
@@ -259,12 +269,7 @@ public struct K3DecodeRunner: RunnerFacade {
     }
 }
 
-/// The knobs after defaults are filled in — what the run will actually use.
-///
-/// The defaults are read off a `K3DecodeScenario` instance rather than restated
-/// here. They are the values every number in the M9C and M10 records was
-/// measured with, and a second copy of them is a second thing to forget to
-/// update.
+
 struct K3EffectiveKnobs {
 
     private static let scenarioDefaults = K3DecodeScenario(

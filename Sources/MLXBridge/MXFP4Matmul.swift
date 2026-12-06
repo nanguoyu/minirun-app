@@ -67,10 +67,15 @@ public func mxfp4MM(
 /// ## `sortedIndices`
 ///
 /// MLX documents it as "may allow a faster implementation if the passed indices
-/// are sorted", which says nothing about what happens when they are not. On
-/// mlx-swift 0.31.4 it was measured to have no effect on results even for
-/// unsorted indices — but that is an implementation detail of one version, not
-/// a promise, so this wrapper defaults it off and leaves sorting to the caller.
+/// are sorted", which says nothing about what happens when they are not. This
+/// wrapper defaults it off and leaves sorting to the caller.
+///
+/// With the hint set and more than one slot, this wrapper gives every index its
+/// own row of `x` as a broadcast view (`gatherLeftOperand`). The pinned MLX's
+/// sorted kernel otherwise computes only the first `tokens` of the
+/// `tokens * expertsPerToken` products and leaves the rest unwritten, on the
+/// GPU only. The fixtures' batch case (two products per expert) stays below
+/// the threshold of that kernel; `SortedGatherBroadcastTests` reaches it.
 public func mxfp4GatherMM(
     _ x: MLXArray,
     _ weights: MXFP4Weights,
@@ -94,7 +99,9 @@ public func mxfp4GatherMM(
     // `gatherQuantizedMM`, not `gatherQuantizedMatmul`: same deprecated-alias
     // situation as above. Same function, current name.
     let result = gatherQuantizedMM(
-        x.reshaped([tokens, 1, 1, weights.inFeatures]),
+        gatherLeftOperand(
+            x, inFeatures: weights.inFeatures, slots: expertsPerToken,
+            sortedIndices: sortedIndices, stream: stream),
         weights.packed,
         scales: weights.scales,
         biases: nil,

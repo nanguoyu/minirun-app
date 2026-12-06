@@ -62,6 +62,7 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
                 // literal made the review build promise an iPhone 64 output
                 // tokens where the product policy admits 2 (ADR 0011).
                 maximumNewTokens: K3ProductMemoryBudget.maximumNewTokens,
+                defaultNewTokens: K3ProductMemoryBudget.defaultNewTokens,
                 acceptsTextPrompts: false, requiresMLX: true,
                 supportsPinPlan: true,
                 tokenEventGranularity: .perPass)
@@ -71,6 +72,7 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
                 supportedKnobs: DeepSeekV4DecodeRunner.knobs,
                 minimumBudgetBytes: DeepSeekV4ProductMemoryBudget.minimumBudgetBytes,
                 maximumNewTokens: DeepSeekV4ProductMemoryBudget.maximumNewTokens,
+                defaultNewTokens: DeepSeekV4ProductMemoryBudget.defaultNewTokens,
                 acceptsTextPrompts: false, requiresMLX: true,
                 tokenEventGranularity: .perPass)
         case .deepseekV41Flash:
@@ -79,7 +81,7 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
             //
             // A published row carries a single `minimumBudgetBytes` and the two
             // platforms do not share one: V4.1's row states the Mac's
-            // 3,400,000,000 B, while the iPhone policy admits the model at
+            // 3,410,000,000 B, while the iPhone policy admits the model at
             // 1,900,000,000 B. A preview or review build on a phone that read
             // the row would name the Mac's floor — the exact number a phone was
             // twice killed at — on a device whose own runner floor is lower.
@@ -91,9 +93,14 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
                     "expertPoolSlots", "expertsPerDispatch", "captureRoutingMargins",
                 ],
                 minimumBudgetBytes: DeepSeekV41ProductMemoryBudget.minimumBudgetBytes,
-                maximumNewTokens: DeepSeekV41ProductMemoryBudget.maximumNewTokens,
+                maximumNewTokens: DeepSeekV41ProductMemoryBudget.replyCeiling(
+                    declaredBudgetBytes: DeepSeekV41ProductMemoryBudget.deviceMemoryBytes),
                 acceptsTextPrompts: false, requiresMLX: true,
                 tokenEventGranularity: .perToken)
+        case .qwen4_35BA3B:
+            // The product runner's own statement: no knobs, the model's
+            // position limit, and the plan refusing what a budget cannot hold.
+            capabilities = Qwen4DecodeRunner(residencyCeilingBytes: nil).capabilities
         default:
             // A fixture with no product runner of its own. It states only the
             // geometry its own descriptor carries rather than borrowing a

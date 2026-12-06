@@ -175,6 +175,8 @@ struct MemoryDialView: View {
                             Text(MRFormat.bytesDecimal(target))
                                 .font(MRType.micro)
                                 .foregroundStyle(MRColor.tertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
                         Spacer(minLength: 0)
                         if isSelected {
@@ -210,6 +212,7 @@ struct MemoryDialView: View {
                     } ?? explanation)
                 .accessibilityHint(explanation)
                 .accessibilityValue(isSelected ? "selected" : "not selected")
+                .accessibilityIdentifier("budget-preset")
             }
         }
     }
@@ -238,7 +241,24 @@ struct MemoryDialView: View {
     /// Values wrap as rows rather than competing for three fixed columns.
     private var compactSummary: some View {
         VStack(alignment: .leading, spacing: MRSpace.s2) {
-            if plan.strategy == .boundedLayerStreaming {
+            if plan.strategy == .rungLadder {
+                HStack(alignment: .top, spacing: MRSpace.s3) {
+                    compactMetric("Held resident", plan.residentUnitsLabel)
+                    compactMetric(
+                        plan.pinnedBytes == 0 ? "Read per token" : "Later-token read",
+                        MRFormat.bytesDecimal(plan.bytesReadPerToken))
+                }
+                if let tokens = plan.conversationTokenCeiling {
+                    compactMetric("Longest chat", "\(MRFormat.grouped(tokens)) tokens")
+                }
+                if let next = plan.nextPinSentence {
+                    Text(next)
+                        .font(MRType.micro)
+                        .foregroundStyle(MRColor.tertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if plan.strategy == .boundedLayerStreaming {
                 HStack(alignment: .top, spacing: MRSpace.s3) {
                     compactMetric("Held resident", plan.residentUnitsLabel)
                     compactMetric(
@@ -247,7 +267,8 @@ struct MemoryDialView: View {
                 }
                 Text(
                     "\(plan.modelName) holds the deterministic layers this budget can pay for "
-                        + "— and the output head above them — and streams the rest, replacing "
+                        + "— then the output head, then whole projections of routed experts — "
+                        + "and streams the rest, replacing "
                         + "each layer's old causal cache before advancing. The runner stops "
                         + "rather than crossing this budget."
                 )

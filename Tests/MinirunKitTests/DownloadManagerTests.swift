@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import StorageCore
 import XCTest
 import iOSBench
 
@@ -1174,7 +1175,7 @@ final class DownloadManagerTests: XCTestCase {
         invalidOptions.chunkBytes = 1
         let invalidPlan = publicPlan([publicFile("../outside.bin", size: 1)])
         var refusedOptions = testOptions()
-        refusedOptions.freeSpaceHeadroomBytes = UInt64(Int64.max / 2)
+        refusedOptions.freeSpaceHeadroomOverrideBytes = UInt64(Int64.max / 2)
         let cases: [(DownloadPlan, DownloadOptions)] = [
             (valid, invalidOptions),
             (invalidPlan, testOptions()),
@@ -1928,6 +1929,64 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(coding.balance, 0)
     }
 
+    /// Records written before 2026-12-05 carry `freeSpaceHeadroomBytes` with
+    /// 8 GiB in their options. Such a job restores and resumes to the end on a
+    /// volume that refuses every capacity question: nothing after the start
+    /// asks one or compares a headroom, and the old key decodes the same on
+    /// every read, so the restore check that a job's options did not change
+    /// holds.
+    func testAJobPersistedWithTheOldEightGiBHeadroomResumesWithoutRefusing() async throws {
+        let coding = ScriptedURLCoding()
+        let plan = try await makeManager().plan(for: descriptor())
+        let fresh = try persistedState(plan: plan, coding: coding)
+        var options = fresh.options
+        options.freeSpaceHeadroomOverrideBytes = nil
+        let saved = DownloadJobState(
+            job: fresh.job, plan: fresh.plan, destinationPath: fresh.destinationPath,
+            destinationBookmark: fresh.destinationBookmark,
+            artifactRootPath: fresh.artifactRootPath,
+            artifactRootDevice: fresh.artifactRootDevice,
+            artifactRootInode: fresh.artifactRootInode,
+            options: options, fileStates: fresh.fileStates, runState: .paused,
+            createdAt: fresh.createdAt, updatedAt: fresh.updatedAt)
+
+        let encoded = String(
+            decoding: try MinirunKitJSON.encoder().encode(saved), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("freeSpaceHeadroom"))
+        let legacy = encoded.replacingOccurrences(
+            of: #""options"\s*:\s*\{"#,
+            with: #""options" : { "freeSpaceHeadroomBytes" : 8589934592,"#,
+            options: .regularExpression)
+        XCTAssertTrue(legacy.contains(#""freeSpaceHeadroomBytes" : 8589934592"#))
+
+        let storeDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("legacy-headroom-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeDirectory) }
+        try FileManager.default.createDirectory(
+            at: storeDirectory, withIntermediateDirectories: true)
+        try Data(legacy.utf8).write(
+            to: storeDirectory.appendingPathComponent("\(saved.job.rawValue.uuidString).json"))
+        let store = FileDownloadStateStore(directory: storeDirectory)
+        let before = try XCTUnwrap(store.load(saved.job))
+        XCTAssertNil(before.options.freeSpaceHeadroomOverrideBytes)
+        XCTAssertEqual(before.options, options)
+
+        let storage = CapacityRefusingStorage(base: scriptedStorage(coding))
+        let manager = makeManager(stateStore: store, storage: storage)
+        let restore = try await manager.restorePersistedJobs()
+        XCTAssertEqual(restore.restoredJobs, [saved.job])
+        XCTAssertTrue(restore.failures.isEmpty, "\(restore.failures)")
+        XCTAssertEqual(try store.load(saved.job)?.options, before.options)
+
+        try await manager.resume(saved.job, scope: nil)
+        let events = await drainEvents(of: manager, job: saved.job)
+        XCTAssertNil(events.failure, "\(events)")
+        let summary = try XCTUnwrap(events.summary, "\(events)")
+        XCTAssertTrue(summary.verification.isComplete)
+        XCTAssertEqual(storage.capacityQuestions, 0)
+        XCTAssertEqual(try store.load(saved.job)?.options, before.options)
+    }
+
     func testPauseStopsAtAChunkBoundaryAndResumeFinishesTheJob() async throws {
         origin.delayResponses(by: 0.05)
         let manager = makeManager()
@@ -2181,7 +2240,7 @@ final class DownloadManagerTests: XCTestCase {
         var options = testOptions()
         // Ask for more headroom than any volume has, so the refusal is about
         // space and not about this machine.
-        options.freeSpaceHeadroomBytes = UInt64(Int64.max / 2)
+        options.freeSpaceHeadroomOverrideBytes = UInt64(Int64.max / 2)
         let check = try await manager.preflight(
             plan, into: DownloadDestination(directory: destination), options: options)
         XCTAssertFalse(check.fits)
@@ -2195,7 +2254,7 @@ final class DownloadManagerTests: XCTestCase {
         let manager = makeManager()
         let plan = try await manager.plan(for: descriptor())
         var options = testOptions()
-        options.freeSpaceHeadroomBytes = UInt64(Int64.max / 2)
+        options.freeSpaceHeadroomOverrideBytes = UInt64(Int64.max / 2)
         do {
             _ = try await manager.start(
                 plan, into: DownloadDestination(directory: destination), options: options)
@@ -2403,5 +2462,45 @@ final class DownloadManagerTests: XCTestCase {
                 actual, bytes, "a refused repair (\(context)) changed '\(path)'",
                 file: file, line: line)
         }
+    }
+}
+
+/// A volume that refuses every capacity question, so a test can show that a
+/// path asks none. Everything else is the wrapped manager's.
+private final class CapacityRefusingStorage: StorageManaging, @unchecked Sendable {
+    private let base: StorageManager
+    private let lock = NSLock()
+    private var questions = 0
+
+    init(base: StorageManager) { self.base = base }
+
+    var capacityQuestions: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return questions
+    }
+
+    func volumes() throws -> [VolumeDescriptor] { try base.volumes() }
+    func describe(_ url: URL) -> StorageInfo { base.describe(url) }
+    func freeSpace(at url: URL) -> FreeSpace { base.freeSpace(at: url) }
+    func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
+        lock.lock()
+        questions += 1
+        lock.unlock()
+        return .refused(
+            .insufficientFreeSpace(
+                needBytes: bytes, headroomBytes: headroomBytes, availableBytes: 0, volume: nil))
+    }
+    func scope(for url: URL) throws -> StorageScope { try base.scope(for: url) }
+    func remember(_ url: URL, as key: StorageKey) throws -> StorageBookmark {
+        try base.remember(url, as: key)
+    }
+    func resolve(_ key: StorageKey) throws -> StorageScope { try base.resolve(key) }
+    func bookmark(_ key: StorageKey) -> StorageBookmark? { base.bookmark(key) }
+    func forget(_ key: StorageKey) { base.forget(key) }
+    func knownLocations() -> [StorageKey] { base.knownLocations() }
+    func bookmarkData(for url: URL) throws -> Data { try base.bookmarkData(for: url) }
+    func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark {
+        try base.resolveBookmarkData(data)
     }
 }

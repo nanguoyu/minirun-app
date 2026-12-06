@@ -58,11 +58,37 @@ public enum AffineBridgeError: Error, CustomStringConvertible {
 /// therefore accepts any floating-point scale dtype and requires only that
 /// scales and biases agree with each other.
 ///
-/// ## Group size 64, not 32
+/// ## Group size and width are the tensor's own
 ///
-/// MX fixes the group at 32; affine does not, and this checkpoint uses 64. It is
-/// an instance property rather than a static constant for that reason.
+/// MX fixes the group at 32; affine does not. Qwen3 uses 64, and Qwen4's two
+/// sources mix groups of 32, 64 and 128 with widths of 4, 5, 6 and 8 bits
+/// (ADR 0026), so both are instance properties, read from the tensor, never
+/// derived.
+///
+/// The accepted values are the ones the pinned MLX (mlx-swift 0.31.4, MLX
+/// v0.31.1 at `ce45c52`) quantizes and multiplies: `affine_quantize` admits
+/// groups 32, 64 and 128 and widths 2, 3, 4, 5, 6 and 8 (`mlx/ops.cpp`
+/// 4584 and 4591), and every affine Metal kernel template is defined for
+/// exactly those widths (`kernels/quantized.h` static asserts). mlx-swift
+/// builds those kernels from source at run time for the requested group and
+/// width (its `Package.swift` excludes the prebuilt `kernels` folder and
+/// `nojit_kernels.cpp`), so no width in the list is missing a kernel.
+///
+/// ## Packing at 3, 5 and 6 bits
+///
+/// Value `j` of a row is bits `j * bits` to `j * bits + bits - 1` of the row's
+/// little-endian bit stream, so a 5-bit or 6-bit value can cross a byte and a
+/// word boundary: 8 values in 5 bytes at 5 bits, 4 values in 3 bytes at 6 bits
+/// (`get_pack_factor` and `get_bytes_per_pack`, `kernels/quantized.h` 17 to
+/// 26; the unpacking in `dequantize`, 529 to 554). A packed row is therefore
+/// `inFeatures * bits / 32` whole words, and `32 / bits` elements per word is
+/// meaningful only for 2, 4 and 8 bits.
 public struct AffineWeights {
+
+    /// Element widths MLX's affine kernels pack.
+    public static let supportedBits: [Int] = [2, 3, 4, 5, 6, 8]
+    /// Group sizes MLX's affine quantizer produces.
+    public static let supportedGroupSizes: [Int] = [32, 64, 128]
 
     /// `uint32`, `[experts?, outFeatures, inFeatures * bits / 32]`.
     public let packed: MLXArray
@@ -106,12 +132,15 @@ public struct AffineWeights {
         else {
             throw AffineBridgeError.wrongRank(packed: packedShape, scales: scalesShape)
         }
-        guard bits > 0, 32 % bits == 0 else {
+        guard Self.supportedBits.contains(bits) else {
             throw AffineBridgeError.shapeMismatch(
-                reason: "bits \(bits) must divide 32 for the uint32 packing")
+                reason: "bits \(bits) is not an affine width MLX packs "
+                    + "(\(Self.supportedBits.map(String.init).joined(separator: ", ")))")
         }
-        guard groupSize > 0 else {
-            throw AffineBridgeError.shapeMismatch(reason: "group size must be positive")
+        guard Self.supportedGroupSizes.contains(groupSize) else {
+            throw AffineBridgeError.shapeMismatch(
+                reason: "group size \(groupSize) is not one MLX's affine quantizer produces "
+                    + "(\(Self.supportedGroupSizes.map(String.init).joined(separator: ", ")))")
         }
 
         let experts = packedShape.count == 3 ? packedShape[0] : nil
@@ -128,7 +157,17 @@ public struct AffineWeights {
                     """)
         }
 
-        let inFeatures = packedShape[packedShape.count - 1] * (32 / bits)
+        // Whole words of `bits`-bit values: `* 32 / bits`, not `* (32 / bits)`,
+        // which truncates to 6 at 5 bits and 5 at 6 bits.
+        let packedBits = packedShape[packedShape.count - 1] * 32
+        guard packedBits % bits == 0 else {
+            throw AffineBridgeError.shapeMismatch(
+                reason: """
+                    \(packedShape[packedShape.count - 1]) packed words a row are not a whole \
+                    number of \(bits)-bit values
+                    """)
+        }
+        let inFeatures = packedBits / bits
         guard inFeatures % groupSize == 0 else {
             throw AffineBridgeError.shapeMismatch(
                 reason: """
@@ -193,6 +232,14 @@ public struct AffineWeights {
             rawPointer: scalesPointer, scalesShape, dtype: scaleDType, finalizer: scalesFinalizer)
         let biases = MLXArray(
             rawPointer: biasesPointer, scalesShape, dtype: scaleDType, finalizer: biasesFinalizer)
+        // Checked after the adoptions, so the arrays own the pointers whichever
+        // way this goes. A row that is not whole words would have been
+        // truncated to `words` above and could otherwise validate as a
+        // narrower matrix.
+        guard (inFeatures * bits) % 32 == 0 else {
+            throw AffineBridgeError.shapeMismatch(
+                reason: "\(inFeatures) input features at \(bits) bits are not whole uint32 words")
+        }
         return try AffineWeights(
             packed: packed, scales: scales, biases: biases, groupSize: groupSize, bits: bits)
     }
@@ -280,6 +327,13 @@ public func affineMM(
 /// eight or more tokens takes a different path there than a single decode step
 /// does. That is a property of the reference worth knowing when comparing
 /// prefill against decode, not a correctness requirement here.
+///
+/// With the hint set and more than one slot, this wrapper gives every index its
+/// own row of `x` as a broadcast view (`gatherLeftOperand`). The pinned MLX's
+/// sorted kernel otherwise computes only the first `tokens` of the
+/// `tokens * expertsPerToken` products and leaves the rest unwritten:
+/// `AffineWidthParityTests` measured relative errors of 0.7 to 1.3 at every
+/// width, 4 and 8 bits included, on the GPU only.
 public func affineGatherMM(
     _ x: MLXArray,
     _ weights: AffineWeights,
@@ -301,7 +355,9 @@ public func affineGatherMM(
     let expertsPerToken = rhsIndices.shape[1]
 
     let result = gatherQuantizedMM(
-        x.reshaped([tokens, 1, 1, weights.inFeatures]),
+        gatherLeftOperand(
+            x, inFeatures: weights.inFeatures, slots: expertsPerToken,
+            sortedIndices: sortedIndices, stream: stream),
         weights.packed,
         scales: weights.scales,
         biases: weights.biases,

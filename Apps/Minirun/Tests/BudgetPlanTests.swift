@@ -387,9 +387,11 @@ final class BudgetPlanTests: XCTestCase {
     /// V4.1's dial floor: the 5.2 GB transient envelope of a run that **pins**
     /// (phase 3's stated arm, not the 3.2 GB the floor arm measured with nothing
     /// resident), the 20-slot routed-expert pool at one expert's half-tile, the
-    /// saturated 512 MiB MLX cache and the stated 256 MiB pin margin.
+    /// saturated 512 MiB MLX cache, the stated 256 MiB pin margin, and since
+    /// 2026-12-04 the 73,850,880 B of host buffers a run keeps between reads
+    /// (five spare entries, the stack scratch and the scale scratch).
     private let v41LadderFloor: UInt64 =
-        5_200_000_000 + 20 * 6_266_880 + 536_870_912 + 268_435_456
+        5_200_000_000 + 20 * 6_266_880 + 536_870_912 + 268_435_456 + 73_850_880
     /// Every dense block, as the loaded `BlockFP8Weights` form — the column the
     /// dial spends budget on. The phase 3 record's 8,729,882,048 B of resident
     /// weights at 15 GB is this plus the head below.
@@ -400,9 +402,15 @@ final class BudgetPlanTests: XCTestCase {
     private let v41EveryBlockReadBytes: UInt64 = 7_206_792_640
     private var v41EveryBlockBudget: UInt64 { v41LadderFloor + v41EveryBlockResidentBytes }
     private var v41FullResidencyBudget: UInt64 { v41EveryBlockBudget + v41OutputHeadBytes }
+    /// One projection of one block's routed experts, held whole: 384 experts
+    /// of 6,266,880 B. A decode pass reads six of them, 37,601,280 B.
+    private let v41ExpertPartBytes: UInt64 = 2_406_481_920
+    private let v41ExpertPartReadBytes: UInt64 = 37_601_280
+    /// Every routed expert a decode pass reads when none is held.
+    private let v41ExpertReadBytes: UInt64 = 4_512_153_600
 
     /// The Mac's V4.1 profile, named for the reason ``profile`` is: the floor
-    /// these tests assert is 3.4 GB, which is the macOS policy's and not the
+    /// these tests assert is 3.41 GB, which is the macOS policy's and not the
     /// iPhone's 1.9 GB. The phone's own dial is asserted at the byte in
     /// `DeepSeekV41ProductRuntimeTests`.
     private var v41Profile: MemoryProfile {
@@ -415,7 +423,8 @@ final class BudgetPlanTests: XCTestCase {
         return BudgetPlan(
             model: .deepseekV41Flash, modelName: entry.descriptor.displayName,
             profile: v41Profile, budgetBytes: budget, maximumNewTokens: 64,
-            deviceCeilingBytes: ceiling, readAheadDepth: 1)
+            deviceCeilingBytes: ceiling,
+            residencyCeilingBytes: AppModel.testHostResidencyCeilingBytes, readAheadDepth: 1)
     }
 
     /// **V4.1 plans like V4 and not like K3.**
@@ -432,18 +441,24 @@ final class BudgetPlanTests: XCTestCase {
     }
 
     /// The snap points are V4.1's own rungs: the floor, then each of the forty
-    /// blocks in schedule order, then the output head. Forty-two positions, and
-    /// the last one is the whole ladder.
-    func testV41SnapPointsAreFortyBlocksThenTheHead() throws {
+    /// blocks in schedule order, then the output head, then the hundred and
+    /// twenty routed-expert parts. On the reference Mac, whose GPU keeps
+    /// 26,800,603,136 B resident, four of the parts are reachable.
+    func testV41SnapPointsAreFortyBlocksThenTheHeadThenTheExperts() throws {
         let ladder = try XCTUnwrap(v41Profile.deepSeekLadder)
         let points = v41Profile.snapPoints
 
-        XCTAssertEqual(points.count, 42)
+        XCTAssertEqual(points.count, 42 + 120)
         XCTAssertEqual(points.first, v41LadderFloor)
         XCTAssertEqual(points[40], v41EveryBlockBudget)
-        XCTAssertEqual(points.last, v41FullResidencyBudget)
+        XCTAssertEqual(points[41], v41FullResidencyBudget)
+        XCTAssertEqual(points.last, v41FullResidencyBudget + 120 * v41ExpertPartBytes)
+        let reachable = v41Profile.snapPoints(
+            residencyCeilingBytes: AppModel.testHostResidencyCeilingBytes)
+        XCTAssertEqual(reachable.count, 42 + 4)
+        XCTAssertEqual(reachable.last, v41FullResidencyBudget + 4 * v41ExpertPartBytes)
         XCTAssertEqual(
-            points.last,
+            points[41],
             DeepSeekV41MemoryDialInputs.budgetThatPinsEverything(
                 census: ladder.census, floor: ladder.floor),
             "the dial's last rung and the kit's own answer must be one number")
@@ -462,7 +477,8 @@ final class BudgetPlanTests: XCTestCase {
             let candidate = v41Plan(budget: budget)
             let reference = try DeepSeekV4MemoryDial.plan(
                 budgetBytes: budget, census: ladder.census, floor: ladder.floor,
-                maximumNewTokens: candidate.maximumNewTokens)
+                maximumNewTokens: candidate.maximumNewTokens,
+                residencyCeilingBytes: AppModel.testHostResidencyCeilingBytes)
 
             XCTAssertEqual(candidate.pinnedBytes, reference.pinnedBytes, "pinned at \(budget)")
             XCTAssertEqual(
@@ -473,27 +489,33 @@ final class BudgetPlanTests: XCTestCase {
                 candidate.freeBytes, reference.unusedBudgetBytes, "free at \(budget)")
             XCTAssertEqual(
                 candidate.stagedBytes, 0, "V4.1 replaces one block's state at a time")
-            XCTAssertEqual(candidate.hotSetBytes, 0)
+            XCTAssertEqual(candidate.hotSetBytes, reference.expertHotSetBytes, "experts")
             XCTAssertTrue(candidate.tiersAccountForBudget, "tiers ≠ budget at \(budget)")
         }
     }
 
-    /// **Balanced on this owner's Mac holds all forty blocks and the head.**
+    /// **Balanced on this owner's Mac holds all forty blocks and the head, and
+    /// no routed expert.**
     ///
-    /// The arms this is chosen against: at the 3.4 GB floor a decode token
-    /// reads 11.72 GB and takes 7.49 s; at 15 GB, with all forty blocks and the
-    /// head pinned, it reads 4.51 GB and takes 3.40 s
-    /// (`docs/experiments/2026-09-11-v41-phase3-runner.md` §3). Before this,
-    /// Balanced *was* the floor.
-    func testV41BalancedHoldsEveryBlockAndTheHeadOnTheOwnersMac() {
+    /// The arms the deterministic part is chosen against: at the 3.4 GB floor
+    /// of the day a decode token reads 11.72 GB and takes 7.49 s; at 15 GB,
+    /// with all forty blocks and the head pinned, it reads 4.51 GB and takes
+    /// 3.40 s (`docs/experiments/2026-09-11-v41-phase3-runner.md` §3). Three
+    /// fifths of this Mac's 34.4 GB would also buy two routed-expert parts,
+    /// and Balanced takes neither: on the M1 Max, 19.8 GB with two parts held
+    /// decoded slower than 15 GB with none, because held parts fill on first
+    /// use. The parts stay on the dial, the next rung up.
+    func testV41BalancedHoldsEveryBlockAndTheHeadAndNoExpertOnTheOwnersMac() {
         let candidate = v41Plan(budget: DeepSeekV41ProductMemoryBudget.minimumBudgetBytes)
 
-        XCTAssertEqual(candidate.budget(for: .floor), 3_400_000_000)
+        XCTAssertEqual(candidate.budget(for: .floor), 3_410_000_000)
+        XCTAssertEqual(v41FullResidencyBudget, 14_934_376_896)
         XCTAssertEqual(candidate.budget(for: .balanced), v41FullResidencyBudget)
         XCTAssertEqual(candidate.budget(for: .generous), 34_400_000_000)
-        XCTAssertLessThanOrEqual(
-            candidate.budget(for: .balanced), 34_400_000_000 * 3 / 5,
-            "full residency has to be inside the 60 % rule to be chosen by it")
+        XCTAssertLessThan(
+            v41FullResidencyBudget + 2 * v41ExpertPartBytes, 34_400_000_000 * 3 / 5,
+            "three fifths would reach two expert parts; Balanced stops before them")
+        XCTAssertEqual(candidate.deterministicSnapPoints.last, v41FullResidencyBudget)
 
         let balanced = candidate.with(budgetBytes: candidate.budget(for: .balanced))
         XCTAssertEqual(balanced.pinnedLayerCount, 40)
@@ -504,31 +526,61 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(
             balanced.pinnedBytes, 8_729_882_048,
             "the resident weights the 15 GB arm actually held")
-        // One embedding row is what a token still reads at the top of the
-        // ladder. The table it comes from is the same 1.32 GB as the head and
-        // is never a rung.
-        XCTAssertEqual(balanced.bytesReadPerToken, 10_240)
-        XCTAssertEqual(balanced.freeBytes, 0, "the last snap point spends the whole ladder")
+        XCTAssertEqual(balanced.hotSetBytes, 0)
+        XCTAssertEqual(balanced.residentExpertPartCount, 0)
+        // The routed experts and one embedding row are what a token still
+        // reads. The embedding table is never a rung.
+        XCTAssertEqual(balanced.bytesReadPerToken, v41ExpertReadBytes + 10_240)
+        XCTAssertEqual(balanced.freeBytes, 0, "a snap point spends its whole budget")
         XCTAssertEqual(
             balanced.bytesSavedPerToken, v41EveryBlockReadBytes + v41OutputHeadBytes)
         XCTAssertEqual(
             candidate.explanation(for: .balanced),
             "All 40 layers + output head resident — about 8.53 GB fewer bytes per token.")
+        // The expert rungs are still the dial's next stops.
+        XCTAssertEqual(
+            balanced.nextPinSentence,
+            "+2.41 GB pins every routed expert of layer 0, projection 1 of 3.")
+        let twoParts = candidate.with(budgetBytes: v41FullResidencyBudget + 2 * v41ExpertPartBytes)
+        XCTAssertTrue(candidate.snapPoints.contains(twoParts.budgetBytes))
+        XCTAssertEqual(twoParts.residentUnitsLabel, "40 of 40 + output head + experts 2/120")
+        XCTAssertEqual(twoParts.hotSetBytes, 2 * v41ExpertPartBytes)
+        XCTAssertEqual(
+            twoParts.bytesReadPerToken,
+            v41ExpertReadBytes - 2 * v41ExpertPartReadBytes + 10_240)
+    }
+
+    /// **Budgets past a thousand gigabytes are written in terabytes.** A
+    /// value that rounds up to the next unit or width is written in it:
+    /// 999.6 GB was printed "1000 GB" and 99.97 GB "100.0 GB".
+    func testBudgetsOfTerabytesFormatInTerabytes() {
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(303_712_207_296)), "304 GB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(999_000_000_000)), "999 GB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(999_600_000_000)), "1.00 TB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(1_200_000_000_000)), "1.20 TB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(1_099_511_627_776)), "1.10 TB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(17_592_186_044_416)), "17.6 TB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(99_970_000_000)), "100 GB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(9_996_000_000)), "10.0 GB")
+        XCTAssertEqual(MRFormat.bytesDecimal(UInt64(14_934_376_896)), "14.9 GB")
+        XCTAssertEqual(MRFormat.bytesDecimal(Int64(-999_600_000_000)), "-1.00 TB")
+        XCTAssertEqual(MRFormat.bytesBinary(UInt64(1_048_570) << 20), "1.00 TiB")
     }
 
     /// The floor is the product floor, it pins nothing, and it reads the whole
     /// deterministic census every token — which is what makes Balanced worth
     /// stating.
     func testV41FloorIsTheProductFloorAndPinsNothing() {
-        let candidate = v41Plan(budget: 3_400_000_000)
+        let candidate = v41Plan(budget: 3_410_000_000)
 
-        XCTAssertEqual(candidate.budget(for: .floor), 3_400_000_000)
+        XCTAssertEqual(candidate.budget(for: .floor), 3_410_000_000)
         XCTAssertTrue(candidate.isRunnable)
-        XCTAssertNil(candidate.pinPlan, "3.4 GB is below the dial floor and pins nothing")
+        XCTAssertNil(candidate.pinPlan, "3.41 GB is below the dial floor and pins nothing")
         XCTAssertEqual(candidate.pinnedLayerCount, 0)
         XCTAssertEqual(candidate.residentUnitsLabel, "None")
         XCTAssertEqual(
-            candidate.bytesReadPerToken, v41EveryBlockReadBytes + v41OutputHeadBytes + 10_240)
+            candidate.bytesReadPerToken,
+            v41EveryBlockReadBytes + v41OutputHeadBytes + v41ExpertReadBytes + 10_240)
         XCTAssertEqual(
             candidate.explanation(for: .floor),
             "The minimum envelope this model is admitted at. Nothing is held resident: every "
@@ -539,11 +591,11 @@ final class BudgetPlanTests: XCTestCase {
     /// A budget below the product floor is refused in the dial rather than
     /// inside the run. The entry used to state no minimum at all.
     func testV41BelowTheProductFloorIsRefusedByTheDial() throws {
-        let refused = v41Plan(budget: 3_399_999_999)
+        let refused = v41Plan(budget: 3_409_999_999)
 
         XCTAssertFalse(refused.isRunnable)
         let refusal = try XCTUnwrap(refused.refusal)
-        XCTAssertEqual(refusal.suggestedBudgetBytes, 3_400_000_000)
+        XCTAssertEqual(refusal.suggestedBudgetBytes, 3_410_000_000)
         XCTAssertEqual(refused.floorBytes, 0)
         XCTAssertTrue(refused.tiersAccountForBudget)
     }
@@ -557,7 +609,8 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(candidate.pinnedLayerCount, 40)
         XCTAssertFalse(candidate.pinsOutputHead)
         XCTAssertEqual(candidate.residentUnitsLabel, "40 of 40")
-        XCTAssertEqual(candidate.bytesReadPerToken, v41OutputHeadBytes + 10_240)
+        XCTAssertEqual(
+            candidate.bytesReadPerToken, v41OutputHeadBytes + v41ExpertReadBytes + 10_240)
         XCTAssertEqual(candidate.nextPinSentence, "+1.32 GB pins the output head.")
     }
 
@@ -566,7 +619,7 @@ final class BudgetPlanTests: XCTestCase {
         var previous: UInt64 = 0
         var sawAnIncrease = false
         for budget in stride(
-            from: UInt64(3_400_000_000), through: 14_000_000_000, by: 199_000_000)
+            from: UInt64(3_410_000_000), through: 14_000_000_000, by: 199_000_000)
         {
             let candidate = v41Plan(budget: budget)
             XCTAssertGreaterThanOrEqual(
@@ -579,18 +632,17 @@ final class BudgetPlanTests: XCTestCase {
     }
 
     /// **The phone.** A 4.50 GB process ceiling runs V4.1 at its floor and
-    /// cannot pin a single block: the first rung is the 6.13 GB dial floor plus
+    /// cannot pin a single block: the first rung is the 6.20 GB dial floor plus
     /// block 2, which is more than the whole device offers. Balanced is shown
     /// over the ceiling with its deficit rather than quietly becoming the floor,
-    /// and the chat starts at Floor.
-    // Main-actor: the iOS half asks `AppModel.defaultPreset(for:)`, which is
-    // main-actor isolated, and a nonisolated test cannot call it on that platform.
+    /// and the chat starts at Floor (`AppModel.defaultBudgetPlan` falls back
+    /// when the preset is over the ceiling).
     @MainActor
     func testV41OnAPhoneRunsAtTheFloorAndIsToldWhatBalancedWouldCost() throws {
-        let candidate = v41Plan(budget: 3_400_000_000, ceiling: 4_500_000_000)
+        let candidate = v41Plan(budget: 3_410_000_000, ceiling: 4_500_000_000)
         let balanced = candidate.budget(for: .balanced)
 
-        XCTAssertEqual(candidate.budget(for: .floor), 3_400_000_000)
+        XCTAssertEqual(candidate.budget(for: .floor), 3_410_000_000)
         XCTAssertTrue(candidate.isRunnable, "the product floor still runs on a phone")
         XCTAssertEqual(candidate.pinnedLayerCount, 0)
         XCTAssertFalse(candidate.deviceCannotHostModel)
@@ -601,9 +653,8 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertLessThan(balanced, v41FullResidencyBudget)
         XCTAssertEqual(
             try XCTUnwrap(candidate.presetDeficit(.balanced)), balanced - 4_500_000_000)
-        #if os(iOS)
-            XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV41Flash), .floor)
-        #endif
+        XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV41Flash), .balanced)
+        XCTAssertGreaterThan(balanced, candidate.deviceCeilingBytes)
     }
 
     /// **Generous on a phone is the first rung, not the ceiling.**
@@ -612,7 +663,7 @@ final class BudgetPlanTests: XCTestCase {
     /// own explanation called it "the first pin boundary this ladder has". Both
     /// halves were wrong. Every byte above the floor buys nothing on a device
     /// that cannot reach the first rung — the dial floor of a run that *pins* is
-    /// 6.13 GB before a single block is held — so a preset that spent the whole
+    /// 6.20 GB before a single block is held — so a preset that spent the whole
     /// device on it was the dial offering a residency it has no rung for, and
     /// on the phone that is the direction that gets an app killed.
     ///
@@ -621,7 +672,7 @@ final class BudgetPlanTests: XCTestCase {
     /// sentence. On any device that *can* reach the first rung, Generous is the
     /// ceiling exactly as before.
     func testV41GenerousOnAPhoneIsTheFirstRungItCannotReach() {
-        let candidate = v41Plan(budget: 3_400_000_000, ceiling: 4_500_000_000)
+        let candidate = v41Plan(budget: 3_410_000_000, ceiling: 4_500_000_000)
         let generous = candidate.budget(for: .generous)
 
         XCTAssertEqual(generous, v41LadderFloor + 191_312_088)
@@ -630,7 +681,7 @@ final class BudgetPlanTests: XCTestCase {
             try? XCTUnwrap(candidate.presetDeficit(.generous)), generous - 4_500_000_000)
 
         // A Mac reaches the first rung, so its Generous is still the ceiling.
-        let mac = v41Plan(budget: 3_400_000_000, ceiling: 34_400_000_000)
+        let mac = v41Plan(budget: 3_410_000_000, ceiling: 34_400_000_000)
         XCTAssertEqual(mac.budget(for: .generous), 34_400_000_000)
         XCTAssertNil(mac.presetDeficit(.generous))
     }
@@ -851,22 +902,316 @@ final class BudgetPlanTests: XCTestCase {
 
     // MARK: The default a new chat starts from
 
-    /// Mac and phone start a streamed DeepSeek chat in different places, and the
-    /// reason is evidence rather than taste: the Mac's ladder reaches full
-    /// residency well inside the device, and no pinned arm of either model has
-    /// ever been run on a phone.
+    /// Every device starts a streamed DeepSeek chat at Balanced, and the device
+    /// ceiling decides where that lands: until 2026-12-05 an iPhone or iPad
+    /// started at Floor because no pinned arm had run on one, which is a fact
+    /// for a run record and not a reason to hold back a device that can state
+    /// the budget.
     @MainActor
-    func testTheDefaultPresetIsPlatformConditionalForTheStreamedModels() {
-        #if os(macOS)
-            XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV4Flash), .balanced)
-            XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV41Flash), .balanced)
-        #else
-            XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV4Flash), .floor)
-            XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV41Flash), .floor)
-        #endif
+    func testTheDefaultPresetIsTheSameOnEveryDevice() {
+        XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV4Flash), .balanced)
+        XCTAssertEqual(AppModel.defaultPreset(for: .deepseekV41Flash), .balanced)
         XCTAssertEqual(AppModel.defaultPreset(for: .kimiK3), .floor)
         XCTAssertEqual(AppModel.defaultPreset(for: .minimaxH3), .floor)
         XCTAssertEqual(AppModel.defaultPreset(for: ModelID("future-model")), .floor)
+    }
+
+    /// **Row 11, on the iOS policy's own ladder.** Since the iOS pinned
+    /// envelope came from the device runs (2026-12-05; priced per block, 1.6 GB
+    /// plus 80 MB a block held), the 8 GB
+    /// iPhone's 5.80 GB ceiling reaches V4.1's first pinning rung, so its
+    /// Balanced pins inside the ceiling, as the iPad mini's 11.60 GB and a
+    /// 16 GiB device's 15.47 GB do, and each larger device pins more. Where
+    /// a new chat starts is `AppModel.newChatPreset`'s rule, tested below.
+    func testV41BalancedOnTheIOSLadderPinsInsideEachDeviceCeiling() {
+        let entry = CatalogFixtures.deepseekV41Flash
+        let profile = CatalogFixtures.deepSeekV41Memory(
+            policy: DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
+        func plan(ceiling: UInt64) -> BudgetPlan {
+            BudgetPlan(
+                model: .deepseekV41Flash, modelName: entry.descriptor.displayName,
+                profile: profile, budgetBytes: 1_900_000_000, maximumNewTokens: 64,
+                deviceCeilingBytes: ceiling, readAheadDepth: 1)
+        }
+        let firstRung = DeepSeekV41MemoryDialInputs.smallestPinningBudgetBytes(
+            policy: DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
+
+        XCTAssertLessThanOrEqual(firstRung, StatedDeviceCeiling.iPhone8GBBytes)
+
+        var pinned = 0
+        for limit in [6 << 30, StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes, 16 << 30]
+            as [UInt64]
+        {
+            let device = plan(ceiling: StatedDeviceCeiling.statedCeiling(forProcessLimit: limit))
+            let balanced = device.budget(for: .balanced)
+            XCTAssertGreaterThanOrEqual(balanced, firstRung, "\(limit)")
+            XCTAssertLessThanOrEqual(balanced, device.deviceCeilingBytes, "\(limit)")
+            let layers = device.with(budgetBytes: balanced).pinnedLayerCount
+            XCTAssertGreaterThan(layers, pinned, "\(limit)")
+            pinned = layers
+            let generous = device.budget(for: .generous)
+            print(
+                "[v41-ios-ladder] \(limit >> 30) GiB limit: ceiling \(device.deviceCeilingBytes) B, "
+                    + "Balanced \(balanced) B with \(layers) of 40 blocks pinned, Generous "
+                    + "\(generous) B with \(device.with(budgetBytes: generous).pinnedLayerCount)")
+        }
+    }
+
+    /// V4 Flash has one policy on every device, so on iOS its Balanced is the
+    /// Mac rule at the device's ceiling. Printed for the design note; held only
+    /// to the rule that a new chat never starts above the ceiling.
+    func testV4BalancedAtTheIOSCeilings() {
+        let entry = CatalogFixtures.deepseekV4Flash
+        for ceiling: UInt64 in [5_800_000_000, 11_600_000_000, 15_466_666_666] {
+            let plan = BudgetPlan(
+                model: .deepseekV4Flash, modelName: entry.descriptor.displayName,
+                profile: entry.memory, budgetBytes: entry.memory.refusalThresholdBytes,
+                maximumNewTokens: 64, deviceCeilingBytes: ceiling, readAheadDepth: 1)
+            let balanced = plan.budget(for: .balanced)
+            let start = balanced <= ceiling ? balanced : entry.memory.refusalThresholdBytes
+            print(
+                "V4 at a \(ceiling) B ceiling: floor \(entry.memory.refusalThresholdBytes) B, "
+                    + "Balanced \(balanced) B, a new chat starts at \(start) B pinning "
+                    + "\(plan.with(budgetBytes: start).pinnedLayerCount) layers")
+            XCTAssertLessThanOrEqual(start, ceiling)
+        }
+    }
+
+    /// The iOS V4.1 policy as it stood on 2026-12-05 before its pinned
+    /// envelope was priced per block: a flat 4.0 GB, 3.6 GB of it measured.
+    /// Kept so the two changes of that day can be printed against it.
+    static var flatEnvelopeIOSPolicy: DeepSeekV41ProductMemoryBudget.Policy {
+        let p = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
+        return DeepSeekV41ProductMemoryBudget.Policy(
+            name: "iOS, flat 4.0 GB", transientExecutionBytes: p.transientExecutionBytes,
+            pinnedTransientExecutionBytes: 4_000_000_000,
+            minimumBudgetBytes: p.minimumBudgetBytes, floorPromptTokens: p.floorPromptTokens,
+            floorNewTokens: p.floorNewTokens, envelopePassTokens: p.envelopePassTokens,
+            maximumPassTokens: p.maximumPassTokens, boundsLiveOperands: p.boundsLiveOperands,
+            liveGatherOperandTokens: p.liveGatherOperandTokens,
+            expertReadAhead: p.expertReadAhead, expertPoolSlots: p.expertPoolSlots,
+            headWindowRows: p.headWindowRows,
+            budgetOvershootAllowanceBytes: p.budgetOvershootAllowanceBytes,
+            isExperimental: p.isExperimental,
+            expertSlabSlotsPerProjection: p.expertSlabSlotsPerProjection,
+            widerExpertSlabSlots: Array(p.expertSlabSlotLadder.dropFirst()),
+            expertSpareEntryBuffers: p.expertSpareEntryBuffers,
+            measuredTransientBytes: p.measuredTransientBytes,
+            measuredPinnedTransientBytes: 3_600_000_000)
+    }
+
+    /// **Where a new chat starts, before and after the share rule of
+    /// 2026-12-05, on every device the notes name**, at that day's flat
+    /// 4.0 GB iOS envelope (``flatEnvelopeIOSPolicy``). Before: Balanced
+    /// wherever the ceiling held it. After: Balanced only where it is a stop
+    /// inside three fifths of the ceiling (`AppModel.newChatPreset`). Printed
+    /// for `docs/design/ios-device-limits.md` section 3. Held: the 8 GB
+    /// iPhone's V4.1 chat moves to Floor, 1.90 GB; V4 stays where it was on
+    /// every device; on Macs of 16 GiB and more nothing moves.
+    @MainActor
+    func testWhereANewChatStartsBeforeAndAfterTheShareRule() {
+        let gib: UInt64 = 1 << 30
+        let v41iOS = CatalogFixtures.deepSeekV41Memory(policy: Self.flatEnvelopeIOSPolicy)
+        let v41Mac = CatalogFixtures.deepSeekV41Memory(
+            policy: DeepSeekV41ProductMemoryBudget.macOSProductPolicy)
+        let v4 = CatalogFixtures.deepseekV4Flash.memory
+        struct Device {
+            let name: String
+            let ceiling: UInt64
+            let limit: UInt64?
+            let residency: UInt64?
+        }
+        var devices = [
+            Device(
+                name: "8 GB iPhone", ceiling: StatedDeviceCeiling.iPhone8GBBytes,
+                limit: 6 * gib, residency: nil),
+            Device(
+                name: "iPad mini", ceiling: StatedDeviceCeiling.iPadMiniBytes,
+                limit: 12 * gib, residency: nil),
+            Device(
+                name: "16 GiB limit",
+                ceiling: StatedDeviceCeiling.statedCeiling(forProcessLimit: 16 * gib),
+                limit: 16 * gib, residency: nil),
+        ]
+        for memory: UInt64 in [8, 16, 24, 32, 36, 48, 64, 128] {
+            devices.append(
+                Device(
+                    name: "Mac \(memory) GiB", ceiling: memory * gib, limit: nil,
+                    residency: memory * gib * 3 / 4))
+        }
+        var rows = ["device | model | share | Balanced (pinned) | before (pinned) | after (pinned)"]
+        for device in devices {
+            for (id, profile) in [
+                (ModelID.deepseekV41Flash, device.limit == nil ? v41Mac : v41iOS),
+                (ModelID.deepseekV4Flash, v4),
+            ] {
+                let plan = BudgetPlan(
+                    model: id, modelName: id.rawValue, profile: profile,
+                    budgetBytes: profile.refusalThresholdBytes, maximumNewTokens: 64,
+                    deviceCeilingBytes: device.ceiling, residencyCeilingBytes: device.residency,
+                    readAheadDepth: 1)
+                let balanced = plan.budget(for: .balanced)
+                let floor = plan.budget(for: .floor)
+                let before = balanced <= device.ceiling ? balanced : floor
+                let preset = AppModel.newChatPreset(
+                    for: id, processLimitBytes: device.limit, plan: plan)
+                let after = plan.budget(for: preset)
+                XCTAssertLessThanOrEqual(after, device.ceiling, "\(device.name) \(id)")
+                func pins(_ budget: UInt64) -> Int {
+                    plan.with(budgetBytes: budget).pinnedLayerCount
+                }
+                rows.append(
+                    "\(device.name) | \(id.rawValue) | \(plan.balancedShareBytes) | "
+                        + "\(balanced) (\(pins(balanced))) | \(before) (\(pins(before))) | "
+                        + "\(after) (\(pins(after)))")
+                if id == .deepseekV4Flash {
+                    XCTAssertEqual(after, before, "V4 keeps its default on \(device.name)")
+                }
+                if device.limit == nil, device.ceiling >= 16 * gib {
+                    XCTAssertEqual(after, before, "\(device.name) \(id) is unchanged")
+                }
+            }
+        }
+        print("[new-chat-before-after]\n" + rows.joined(separator: "\n"))
+
+        let phone = BudgetPlan(
+            model: .deepseekV41Flash, modelName: "V4.1", profile: v41iOS,
+            budgetBytes: v41iOS.refusalThresholdBytes, maximumNewTokens: 64,
+            deviceCeilingBytes: StatedDeviceCeiling.iPhone8GBBytes, readAheadDepth: 1)
+        XCTAssertEqual(
+            AppModel.newChatPreset(for: .deepseekV41Flash, processLimitBytes: 6 * gib, plan: phone),
+            .floor)
+        XCTAssertEqual(phone.budget(for: .floor), 1_900_000_000)
+        XCTAssertEqual(
+            AppModel.newChatPreset(for: .kimiK3, processLimitBytes: 6 * gib, plan: phone), .floor)
+    }
+
+    /// **What each stop pins and costs, before and after the iOS pinned
+    /// envelope was priced per block** (2026-12-05): before, a flat 4.0 GB;
+    /// after, 1.6 GB plus 80 MB for each block held. On the 8 GB iPhone, the
+    /// iPad mini, a device that reports 16 GiB, and Macs of 16 and 32 GiB,
+    /// whose policy states no per-block term and does not move. Each stop is
+    /// "bytes (blocks pinned, + head)". Printed for
+    /// `docs/design/ios-device-limits.md` section 2; the new chat follows
+    /// `AppModel.newChatPreset`.
+    @MainActor
+    func testWhatEachStopPinsAndCostsBeforeAndAfterThePerBlockEnvelope() {
+        let gib: UInt64 = 1 << 30
+        let iOSNow = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
+        let mac = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
+        let devices: [(String, UInt64, UInt64?, UInt64?)] = [
+            ("8 GB iPhone", StatedDeviceCeiling.iPhone8GBBytes, 6 * gib, nil),
+            ("iPad mini", StatedDeviceCeiling.iPadMiniBytes, 12 * gib, nil),
+            ("16 GiB limit", StatedDeviceCeiling.statedCeiling(forProcessLimit: 16 * gib),
+             16 * gib, nil),
+            ("Mac 16 GiB", 16 * gib, nil, 12 * gib),
+            ("Mac 32 GiB", 32 * gib, nil, AppModel.testHostResidencyCeilingBytes),
+        ]
+        func stop(_ plan: BudgetPlan, _ budget: UInt64) -> String {
+            let at = plan.with(budgetBytes: budget)
+            let head = at.pinPlan?.pinnedGlobals != nil ? " + head" : ""
+            return "\(budget) (\(at.pinnedLayerCount)\(head))"
+        }
+        var rows = [
+            "device | pricing | floor | first stop | Balanced | Generous | every block + head | new chat"
+        ]
+        var results = [String: [String: (balanced: UInt64, pinned: Int, newChat: UInt64)]]()
+        for (name, ceiling, limit, residency) in devices {
+            let pricings: [(String, DeepSeekV41ProductMemoryBudget.Policy)] =
+                limit == nil
+                ? [("before", mac), ("after", mac)]
+                : [("before", Self.flatEnvelopeIOSPolicy), ("after", iOSNow)]
+            for (label, policy) in pricings {
+                let profile = CatalogFixtures.deepSeekV41Memory(policy: policy)
+                let plan = BudgetPlan(
+                    model: .deepseekV41Flash, modelName: "DeepSeek V4.1 Flash",
+                    profile: profile, budgetBytes: policy.minimumBudgetBytes,
+                    maximumNewTokens: policy.floorNewTokens, deviceCeilingBytes: ceiling,
+                    residencyCeilingBytes: residency, readAheadDepth: 1)
+                let points = plan.deterministicSnapPoints
+                let balanced = plan.budget(for: .balanced)
+                let newChat = plan.budget(
+                    for: AppModel.newChatPreset(
+                        for: .deepseekV41Flash, processLimitBytes: limit, plan: plan))
+                XCTAssertTrue(plan.with(budgetBytes: balanced).tiersAccountForBudget, name)
+                XCTAssertLessThanOrEqual(newChat, ceiling, name)
+                results[name, default: [:]][label] = (
+                    balanced, plan.with(budgetBytes: balanced).pinnedLayerCount, newChat
+                )
+                rows.append(
+                    "\(name) | \(label) | \(plan.budget(for: .floor)) | "
+                        + "\(stop(plan, points[1])) | \(stop(plan, balanced)) | "
+                        + "\(stop(plan, plan.budget(for: .generous))) | "
+                        + "\(stop(plan, points.last!)) | \(stop(plan, newChat))")
+            }
+        }
+        print("[v41-stops-per-block]\n" + rows.joined(separator: "\n"))
+
+        // Both floors stay where they were.
+        XCTAssertEqual(iOSNow.minimumBudgetBytes, 1_900_000_000)
+        XCTAssertEqual(mac.minimumBudgetBytes, 3_410_000_000)
+        // The Mac does not move: 14.93 GB still holds every block and the head.
+        for name in ["Mac 16 GiB", "Mac 32 GiB"] {
+            XCTAssertEqual(results[name]?["before"]?.balanced, results[name]?["after"]?.balanced)
+        }
+        XCTAssertEqual(results["Mac 32 GiB"]?["after"]?.balanced, 14_934_376_896)
+        // The 8 GB iPhone's Balanced becomes a stop inside its 3.48 GB share,
+        // three blocks, and a new chat starts there by the share rule.
+        XCTAssertEqual(results["8 GB iPhone"]?["before"]?.newChat, 1_900_000_000)
+        XCTAssertEqual(results["8 GB iPhone"]?["after"]?.balanced, 3_388_120_712)
+        XCTAssertEqual(results["8 GB iPhone"]?["after"]?.pinned, 3)
+        XCTAssertEqual(results["8 GB iPhone"]?["after"]?.newChat, 3_388_120_712)
+        // The iPad mini's Balanced holds more blocks inside the same share.
+        XCTAssertGreaterThan(
+            results["iPad mini"]?["after"]?.pinned ?? 0,
+            results["iPad mini"]?["before"]?.pinned ?? .max)
+    }
+
+    /// End to end through `AppModel`: New chat with V4.1 opens at Balanced
+    /// where Balanced is a stop inside three fifths of the device ceiling, and
+    /// at Floor where it is only the first stop shown above that share
+    /// (`AppModel.newChatPreset`, owner's rule, 2026-12-05).
+    @MainActor
+    func testTheNewChatBudgetFollowsTheDeviceCeiling() throws {
+        func newChatBudget(processLimit: UInt64) throws -> (UInt64, BudgetPlan) {
+            let device = MinirunDeviceProfile.resolve(
+                base: DeviceProfile(
+                    platform: .iOS, processMemoryBudgetBytes: processLimit - 6_669_960,
+                    hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                    processLimitBytes: processLimit))
+            let app = AppModel.freshForTests(installedModels: [.deepseekV41Flash], device: device)
+            let id = try XCTUnwrap(app.newConversation(modelID: .deepseekV41Flash))
+            let conversation = try XCTUnwrap(app.conversation(id))
+            let plan = try XCTUnwrap(app.budgetPlan(for: conversation))
+            return (conversation.settings.memoryBudgetBytes, plan)
+        }
+        let (phoneBudget, phone) = try newChatBudget(
+            processLimit: StatedDeviceCeiling.evidencedProcessLimitBytes)
+        // Balanced where it is a stop inside its share, Floor where it is
+        // not. The ladder is priced by the policy of the process running the
+        // test: the iOS policy on a device, the Mac's on a Mac or in the
+        // Simulator (no process limit).
+        func expected(_ plan: BudgetPlan) -> UInt64 {
+            plan.budget(for: .balanced) <= plan.balancedShareBytes
+                ? plan.budget(for: .balanced) : plan.profile.refusalThresholdBytes
+        }
+        XCTAssertEqual(phone.deviceCeilingBytes, 5_800_000_000)
+        XCTAssertEqual(phoneBudget, expected(phone))
+        XCTAssertLessThanOrEqual(phoneBudget, phone.deviceCeilingBytes)
+
+        let (padBudget, pad) = try newChatBudget(
+            processLimit: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes)
+        XCTAssertEqual(pad.deviceCeilingBytes, 11_600_000_000)
+        XCTAssertNil(pad.presetDeficit(.balanced))
+        XCTAssertEqual(padBudget, expected(pad))
+        for (name, budget, plan) in [("8 GB iPhone", phoneBudget, phone), ("iPad mini", padBudget, pad)] {
+            print(
+                "[v41-new-chat] \(name): ceiling \(plan.deviceCeilingBytes) B, new chat "
+                    + "\(budget) B, \(plan.pinnedLayerCount) of 40 blocks pinned; Generous "
+                    + "\(plan.budget(for: .generous)) B, "
+                    + "\(plan.with(budgetBytes: plan.budget(for: .generous)).pinnedLayerCount) "
+                    + "blocks")
+        }
     }
 
     func testPresetsClimbAndAreReportedRatherThanHiddenWhenTheyDoNotFit() {

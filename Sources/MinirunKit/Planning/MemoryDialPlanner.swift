@@ -339,13 +339,45 @@ public struct WorkingSetFloor: Sendable, Equatable, Codable {
     /// KV, session, MLX's own cache and process overhead: 500,000,000 B, the
     /// term `K3DecodeScenario.workingSetReserveBytes` already declares.
     public let workingReserveBytes: UInt64
+    /// What each pinned deterministic layer adds to the run's transient
+    /// beside its own residency, or nil where the floor's
+    /// ``widestResidentLayerBytes`` already prices every residency the ladder
+    /// offers (K3, V4, and V4.1 on the Mac).
+    ///
+    /// ``totalBytes`` is the floor with nothing pinned and does not contain
+    /// it. ``DeepSeekV4MemoryDial`` charges it to each layer the fill pins, so
+    /// a ladder whose run's transient grows with the blocks held is priced
+    /// rung by rung, and a plan records the floor it was priced at
+    /// (``pricedForPinnedLayers(_:)``). Absent from records written before it
+    /// existed.
+    public let transientBytesPerPinnedLayer: UInt64?
 
     public init(
-        widestResidentLayerBytes: UInt64, expertPoolBytes: UInt64, workingReserveBytes: UInt64
+        widestResidentLayerBytes: UInt64, expertPoolBytes: UInt64, workingReserveBytes: UInt64,
+        transientBytesPerPinnedLayer: UInt64? = nil
     ) {
         self.widestResidentLayerBytes = widestResidentLayerBytes
         self.expertPoolBytes = expertPoolBytes
         self.workingReserveBytes = workingReserveBytes
+        self.transientBytesPerPinnedLayer =
+            transientBytesPerPinnedLayer == 0 ? nil : transientBytesPerPinnedLayer
+    }
+
+    /// The per-layer term, zero where there is none.
+    public var perPinnedLayerTransientBytes: UInt64 { transientBytesPerPinnedLayer ?? 0 }
+
+    /// The floor a plan that pins `layers` deterministic layers runs on: the
+    /// transient grown by each layer's term, with no term left to charge
+    /// again. Nil when the sum cannot be represented.
+    public func pricedForPinnedLayers(_ layers: Int) -> WorkingSetFloor? {
+        guard layers >= 0 else { return nil }
+        let grown = PlanningUInt64Arithmetic.multiply(
+            perPinnedLayerTransientBytes, UInt64(layers))
+        let widest = PlanningUInt64Arithmetic.add(widestResidentLayerBytes, grown.value)
+        guard !grown.overflow, !widest.overflow else { return nil }
+        return WorkingSetFloor(
+            widestResidentLayerBytes: widest.value, expertPoolBytes: expertPoolBytes,
+            workingReserveBytes: workingReserveBytes)
     }
 
     /// Saturating rather than trapping: a nonsensical census must produce a
@@ -446,6 +478,37 @@ public enum ExpertHotSetOption: Sendable, Equatable, Codable {
     case measured(expertsPerLayer: Int, hitRate: Double, traceLabel: String)
 }
 
+/// Whether a ladder can hold **every** routed expert of its artifact, and at
+/// what budget: the one expert stop the dial's Balanced preset may take.
+///
+/// Balanced takes expert rungs only as a whole (owner, 2026-12-05,
+/// `docs/design/expert-residency.md` section 5): a partial set costs memory
+/// and a fill and saves little, while every expert held leaves a pass
+/// reading almost nothing. Whether the whole set is reachable is a property of
+/// the ladder and the device's own limits, never of a device size, so the
+/// same answer holds for any amount of memory.
+public enum FullExpertResidency: Sendable, Equatable {
+    /// Every routed expert is held at `budgetBytes`, the ladder's last point.
+    case reachable(budgetBytes: UInt64)
+    /// The ladder has no expert rung: the model's runner holds none.
+    case noExpertRungs
+    /// The ladder's expert rungs hold only part of the experts: a measured hot
+    /// set smaller than every expert, or whole-projection parts the census
+    /// left out because their arrays exceed the device's largest GPU buffer.
+    case notEveryExpertOffered
+    /// Every expert is offered, but holding them all, `requiredBytes`, goes
+    /// past what the device's GPU keeps resident, `ceilingBytes`.
+    case aboveResidencyCeiling(requiredBytes: UInt64, ceilingBytes: UInt64)
+    /// Holding every expert is more bytes than `UInt64` counts.
+    case unrepresentable
+
+    /// The budget that holds every expert, when one does.
+    public var budgetBytes: UInt64? {
+        if case .reachable(let budget) = self { return budget }
+        return nil
+    }
+}
+
 /// Whether layer *i+1* is read while layer *i* computes.
 public enum ReadAheadOption: Sendable, Equatable, Codable {
     case off
@@ -476,6 +539,27 @@ public struct PinDecision: Sendable, Equatable, Codable {
         /// the half that is worth pinning.
         case outputHead
         case expertHotSet(expertsPerLayer: Int)
+        /// Every routed expert of one projection of one layer, held for the
+        /// run. `projection` is the model's own projection index (V4.1:
+        /// `w1`, `w2`, `w3` in that order).
+        ///
+        /// Not a hot set: it holds the whole projection of the layer, so after
+        /// the first pass touches an expert every later read of it is a hit by
+        /// construction, and no measured trace is needed to admit it. It ranks
+        /// below every deterministic layer and the head because a decode pass
+        /// reads only `expertsPerToken` of the layer's experts.
+        case routedExperts(layer: Int, projection: Int)
+
+        /// A rung that holds routed experts (a measured hot set or whole
+        /// projections) rather than a deterministic unit. Every ladder ranks
+        /// these after its deterministic rungs, and the dial's Balanced
+        /// preset takes them only all together (``FullExpertResidency``).
+        public var isExpertRung: Bool {
+            switch self {
+            case .expertHotSet, .routedExperts: return true
+            case .deterministicLayer, .globalsBundle, .outputHead: return false
+            }
+        }
     }
 
     public let unit: Unit
@@ -540,11 +624,17 @@ public struct PinPlan: Sendable, Equatable, Codable {
     public let pinnedLayers: [PinDecision]
     public let pinnedGlobals: PinDecision?
     public let expertHotSet: PinDecision?
+    /// Whole projections of layers' routed experts held for the run, in
+    /// layer and projection order (``PinDecision/Unit/routedExperts(layer:projection:)``).
+    /// Nil, and absent from the JSON, when the plan holds none; a plan holds
+    /// either these or ``expertHotSet``, never both.
+    public let residentExperts: [PinDecision]?
     /// Resident bytes of the pinned deterministic tier: layers (stored form)
     /// plus the globals bundle if it is pinned.
     public let pinnedBytes: UInt64
-    /// Resident bytes of the pinned expert set, kept separate because it is
-    /// handed to a different engine.
+    /// Resident bytes of the expert tier, kept separate because it is handed
+    /// to a different engine: the measured hot set, or the sum of
+    /// ``residentExperts``.
     public let expertHotSetBytes: UInt64
     /// `budget − floor − pinned − hot set`. The dial's slack.
     public let unusedBudgetBytes: UInt64
@@ -659,14 +749,18 @@ public struct PinPlan: Sendable, Equatable, Codable {
             // residency and per-token identities are concerned.
             switch pinnedGlobals.unit {
             case .globalsBundle, .outputHead: break
-            case .deterministicLayer, .expertHotSet:
+            case .deterministicLayer, .expertHotSet, .routedExperts:
                 return "the globals tier contains a non-globals unit"
             }
             guard pinnedGlobals.rank >= 0, seenRanks.insert(pinnedGlobals.rank).inserted else {
                 return "the memory plan contains an invalid or duplicate pin rank"
             }
         }
+        let residentExperts = self.residentExperts ?? []
         if let expertHotSet {
+            guard residentExperts.isEmpty else {
+                return "the plan holds both a measured hot set and whole expert projections"
+            }
             guard case .expertHotSet(let experts) = expertHotSet.unit, experts > 0 else {
                 return "the expert tier contains an invalid expert-hot-set unit"
             }
@@ -676,8 +770,28 @@ public struct PinPlan: Sendable, Equatable, Codable {
             guard expertHotSet.residentBytes == expertHotSetBytes else {
                 return "the expert hot-set decision disagrees with its resident byte total"
             }
-        } else if expertHotSetBytes != 0 {
+        } else if residentExperts.isEmpty, expertHotSetBytes != 0 {
             return "the plan reserves expert hot-set bytes without an expert decision"
+        }
+        var seenParts = Set<[Int]>()
+        for decision in residentExperts {
+            guard case .routedExperts(let layer, let projection) = decision.unit, layer >= 0,
+                layer < layerCount, projection >= 0
+            else {
+                return "the resident expert tier contains an invalid routed-expert unit"
+            }
+            guard seenParts.insert([layer, projection]).inserted else {
+                return "the memory plan holds layer \(layer)'s routed experts more than once"
+            }
+            guard decision.rank >= 0, seenRanks.insert(decision.rank).inserted else {
+                return "the memory plan contains an invalid or duplicate pin rank"
+            }
+        }
+        if !residentExperts.isEmpty {
+            let held = PlanningUInt64Arithmetic.sum(residentExperts.lazy.map(\.residentBytes))
+            guard !held.overflow, held.value == expertHotSetBytes else {
+                return "the resident expert decisions disagree with their resident byte total"
+            }
         }
 
         let streamed = projectedStagedLayerCount.addingReportingOverflow(
@@ -717,6 +831,7 @@ public struct PinPlan: Sendable, Equatable, Codable {
         let decisions = pinnedLayers
             + (pinnedGlobals.map { [$0] } ?? [])
             + (expertHotSet.map { [$0] } ?? [])
+            + residentExperts
         let saved = PlanningUInt64Arithmetic.sum(decisions.lazy.map(\.bytesSavedPerToken))
         guard !saved.overflow, saved.value == projectedBytesPerTokenSaved,
             saved.value == pinnedBytesPerToken
@@ -858,9 +973,13 @@ public enum MemoryDialError: Error, CustomStringConvertible, LocalizedError, Equ
         expertsPerLayer: Int, routedExpertsPerToken: Int, moeLayerCount: Int)
     case invalidMaximumNewTokens(Int)
     case byteCountUnrepresentable(context: String)
+    /// A whole-projection expert rung the census cannot offer, and why.
+    case routedExpertPartRefused(String)
 
     public var description: String {
         switch self {
+        case .routedExpertPartRefused(let reason):
+            return "routed-expert rung refused: \(reason)"
         case .budgetBelowWorkingFloor(
             let budget, let floor, let shortfall, let widest, let pool, let reserve):
             return """
@@ -992,6 +1111,10 @@ public enum MemoryDialPlanner {
                 pinnedGlobals = decision
             case .expertHotSet:
                 hotSet = decision
+            case .routedExperts:
+                // K3's ladder ranks no whole-projection rung; see
+                // `docs/design/expert-residency.md` for what it would need.
+                continue
             }
         }
 
@@ -1115,6 +1238,7 @@ public enum MemoryDialPlanner {
             pinnedLayers: pinnedLayers,
             pinnedGlobals: pinnedGlobals,
             expertHotSet: hotSet,
+            residentExperts: nil,
             pinnedBytes: pinnedBytes,
             expertHotSetBytes: hotSetBytes,
             unusedBudgetBytes: fill.remainingBytes,
@@ -1149,11 +1273,15 @@ public enum MemoryDialPlanner {
     /// cannot configure ``plan(budgetBytes:census:floor:readAhead:expertHotSet:calibration:)``
     /// one way and the dial's stops another: staging decides which bucket a byte
     /// lands in, never whether a unit is pinnable.
+    ///
+    /// `includingExpertRungs: false` stops at the last deterministic rung
+    /// (``PinDecision/Unit/isExpertRung``).
     public static func snapPoints(
         census: ArtifactCensus,
         floor: WorkingSetFloor,
         readAhead: ReadAheadOption = .depthOne,
-        expertHotSet: ExpertHotSetOption = .none
+        expertHotSet: ExpertHotSetOption = .none,
+        includingExpertRungs: Bool = true
     ) -> [UInt64] {
         guard let ranked = try? candidates(census: census, expertHotSet: expertHotSet) else {
             return [floor.totalBytes]
@@ -1161,12 +1289,34 @@ public enum MemoryDialPlanner {
         var points = [floor.totalBytes]
         var running = floor.totalBytes
         for candidate in ranked {
+            if !includingExpertRungs, candidate.unit.isExpertRung { break }
             let next = running.addingReportingOverflow(candidate.residentBytes)
             guard !next.overflow else { break }
             running = next.partialValue
             points.append(running)
         }
         return points
+    }
+
+    /// Whether this ladder holds every routed expert of the artifact, and at
+    /// what budget. K3's only expert rung is a hot set; it is the whole set
+    /// only when it names every expert of a layer, never a measured subset.
+    /// This planner states no GPU residency ceiling, so the whole set is
+    /// reachable whenever the ladder offers it and its sum is representable.
+    public static func fullExpertResidency(
+        census: ArtifactCensus,
+        floor: WorkingSetFloor,
+        expertHotSet: ExpertHotSetOption = .none
+    ) -> FullExpertResidency {
+        guard case .measured(let experts, _, _) = expertHotSet, census.moeLayerCount > 0,
+            let ranked = try? candidates(census: census, expertHotSet: expertHotSet),
+            ranked.contains(where: { $0.unit.isExpertRung })
+        else { return .noExpertRungs }
+        guard experts == census.expertsPerLayer else { return .notEveryExpertOffered }
+        let held = PlanningUInt64Arithmetic.sum(ranked.map(\.residentBytes))
+        let total = PlanningUInt64Arithmetic.add(floor.totalBytes, held.value)
+        guard !held.overflow, !total.overflow else { return .unrepresentable }
+        return .reachable(budgetBytes: total.value)
     }
 
     // MARK: Ranking and fill
@@ -1509,6 +1659,8 @@ enum MemoryDialFormat {
         case .globalsBundle: return "the globals bundle"
         case .outputHead: return "the output head"
         case .expertHotSet(let experts): return "an expert hot set of \(experts)/layer"
+        case .routedExperts(let layer, let projection):
+            return "layer \(layer)'s routed experts, projection \(projection + 1)"
         }
     }
 }

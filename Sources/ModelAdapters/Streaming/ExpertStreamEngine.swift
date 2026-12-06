@@ -580,7 +580,8 @@ public final class ExpertStreamEngine {
                     queueDepth: configuration.queueDepth,
                     readAhead: configuration.readAhead,
                     noCache: configuration.noCache,
-                    slotAcquireTimeout: configuration.slotAcquireTimeout))
+                    slotAcquireTimeout: configuration.slotAcquireTimeout),
+            )
         }
     }
 
@@ -592,7 +593,8 @@ public final class ExpertStreamEngine {
                     queueDepth: configuration.queueDepth,
                     readAhead: configuration.readAhead,
                     noCache: configuration.noCache,
-                    slotAcquireTimeout: configuration.slotAcquireTimeout))
+                    slotAcquireTimeout: configuration.slotAcquireTimeout),
+            )
         }
     }
 

@@ -210,7 +210,7 @@ final class DeepSeekV41PreparationMemoryTests: XCTestCase {
             (DeepSeekV41ProductMemoryBudget.macOSProductPolicy, 10_475_520),
             (DeepSeekV41ProductMemoryBudget.iOSProductPolicy, 5_888_000),
         ] {
-            let widest = policy.maximumPromptTokens + policy.maximumNewTokens - 1
+            let widest = policy.floorPromptTokens + policy.floorNewTokens - 1
             let widestBytes = DeepSeekV41Model.rotaryTableBytes(
                 positionCount: widest, config: config)
             XCTAssertEqual(widestBytes, expected, policy.name)
@@ -247,7 +247,7 @@ final class DeepSeekV41PreparationMemoryTests: XCTestCase {
     func testBuildingAChatsRotaryTablesBarelyMovesThePhysFootprint() throws {
         let config = try publishedConfig()
         let policy = DeepSeekV41ProductMemoryBudget.currentPolicy
-        let positions = policy.maximumPromptTokens + policy.maximumNewTokens - 1
+        let positions = policy.floorPromptTokens + policy.floorNewTokens - 1
 
         // Warm the reading: the first `task_info` in a process, and the first
         // `pow`/`cos` through libm, are not what this measures.

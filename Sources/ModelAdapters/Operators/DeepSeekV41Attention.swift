@@ -293,6 +293,32 @@ public enum DeepSeekV41WindowIndices {
         let ring = Array(oldest..<windowSize) + Array(0..<oldest)
         return [ring.map { $0 > startPosition ? -1 : $0 }]
     }
+
+    /// The window rows of a block of `sequenceLength` tokens at a later
+    /// position, into the table `[ring as the pass found it, the pass's own
+    /// rows]`: row `i` is the decode step at `startPosition + i`'s own row,
+    /// in the same order and with the same empty slots, except that a slot
+    /// whose newest position the pass itself carries names the pass's row
+    /// (`windowSize + position - startPosition`) instead of the ring's.
+    public static func extendingRows(
+        windowSize: Int, sequenceLength: Int, startPosition: Int
+    ) throws -> [[Int]] {
+        guard windowSize > 0, sequenceLength > 0, startPosition > 0 else {
+            throw DeepSeekV41Error.configuration(
+                "a block at a later position needs a positive window, length and start; got "
+                    + "\(windowSize), \(sequenceLength), \(startPosition)")
+        }
+        return try (0..<sequenceLength).map { row in
+            let position = startPosition + row
+            return try rows(windowSize: windowSize, sequenceLength: 1, startPosition: position)[0]
+                .map { slot in
+                    guard slot >= 0 else { return -1 }
+                    let newest =
+                        position - ((position - slot) % windowSize + windowSize) % windowSize
+                    return newest >= startPosition ? windowSize + newest - startPosition : slot
+                }
+        }
+    }
 }
 
 /// `sparse_attn` from `inference/kernel.py`, with the learned sink.

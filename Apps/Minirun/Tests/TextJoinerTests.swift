@@ -62,12 +62,12 @@ final class TextJoinerTests: XCTestCase {
             atPath: repositoryRoot.appendingPathComponent("PUBLIC_SOURCE_MANIFEST.json").path)
     }
     static let designRecord = "Apps/Minirun/DESIGN.md"
+    /// The public workflow, read here in the tree the export is made from and
+    /// at its own place in the export.
+    static let publicWorkflow = ".github/workflows/ci.yml"
     static var singleFiles: [String] {
-        isPublicExport ? ["README.md"] : [designRecord, "README.md"]
+        isPublicExport ? ["README.md", publicWorkflow] : [designRecord, "README.md"]
     }
-    /// The public repository's ruleset requires a status check by this job's
-    /// exact name, so the name changes together with that ruleset or not at all.
-    static let requiredCheckName = "Tools/public_release/templates/.github/workflows/ci.yml"
 
     static func files() -> [URL] {
         let root = repositoryRoot
@@ -82,7 +82,6 @@ final class TextJoinerTests: XCTestCase {
                 if let only = entry.only, !only.contains(where: { name.hasPrefix($0) }) {
                     continue
                 }
-                if url.path.hasSuffix(requiredCheckName) { continue }
                 found.append(url)
             }
         }
@@ -117,16 +116,23 @@ final class TextJoinerTests: XCTestCase {
         let files = Self.files()
         let root = Self.repositoryRoot.path + "/"
         // The scan has to be reading the product, or a moved directory would
-        // make it pass by reading nothing. The last two exist only where the
-        // export is made from, so the exported tree is not asked for them.
+        // make it pass by reading nothing. The release templates and the
+        // design record exist only where the export is made from, and the
+        // workflow sits at its own place in the export.
         var expectations = [
             "Apps/Minirun/Sources/DesignSystem/Components/Instruments.swift",
             "Apps/Minirun/Sources/Screens/ModelDetailView.swift",
             "Sources/MinirunKit/Runner/RunnerFacade.swift",
             "Sources/MinirunRunners/K3DecodeRunner.swift",
         ]
-        if !Self.isPublicExport {
-            expectations += ["Tools/public_release/templates/README.md", Self.designRecord]
+        if Self.isPublicExport {
+            expectations += [Self.publicWorkflow]
+        } else {
+            expectations += [
+                "Tools/public_release/templates/README.md",
+                "Tools/public_release/templates/" + Self.publicWorkflow,
+                Self.designRecord,
+            ]
         }
         for expected in expectations {
             XCTAssertTrue(

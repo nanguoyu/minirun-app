@@ -405,34 +405,161 @@ final class TileReaderTests: XCTestCase {
         try reader.schedule([descriptors[0]])
         try reader.acquire(descriptors[0]).releaseChecked()
 
-        let woke = expectation(description: "waiter woke with cancellation")
         // Hold both slots so the dispatcher cannot make progress on the region
         // the waiter wants.
         let blocker = try pool.acquire()
         let blocker2 = try pool.acquire()
         try reader.schedule([descriptors[1]])
 
-        let thread = Thread {
-            do {
-                _ = try reader.acquire(descriptors[1])
-                XCTFail("acquire should not have succeeded")
-            } catch PagerError.cancelled {
-                woke.fulfill()
-            } catch {
-                XCTFail("expected cancelled, got \(error)")
-            }
-        }
-        thread.start()
+        // Either the waiter or the dispatcher takes the monitor first after
+        // `cancel`; both orders must end in the cancellation. The forced form
+        // of the second order is the next test.
+        let waiter = AcquireOnAThread(reader, descriptors[1])
         XCTAssertTrue(
-            reader.waitUntilConsumerIsWaiting(timeout: 2),
+            reader.waitUntilConsumerIsWaiting(timeout: 10),
             "the consumer never entered TileReader.acquire's condition wait")
         reader.cancel(reason: "cancelled while waiting")
-        wait(for: [woke], timeout: 10)
+        waiter.assertCancelled(reason: "cancelled while waiting")
 
         try pool.discard(blocker)
         try pool.discard(blocker2)
         reader.shutdown()
         XCTAssertEqual(pool.census.inUse, 0)
+    }
+
+    /// The interleaving behind the intermittent failure of the test above,
+    /// forced: `cancel` wakes the waiter and, through the pool, the dispatcher
+    /// blocked in `pool.acquire` for the waiter's region; the dispatcher takes
+    /// the reader's monitor first and marks the region abandoned; only then does
+    /// the waiter look again. It used to report "never scheduled" here, and the
+    /// test above then sat out its expectation's timeout.
+    func testCancellationTheDispatcherSettlesFirstStillReachesTheWaiter() throws {
+        let regionBytes = 4096
+        let path = try makeFile(regionCount: 2, regionBytes: regionBytes)
+        let pool = try makePool(slots: 2, bytes: regionBytes)
+        let reader = try TileReader(
+            path: path, pool: pool,
+            configuration: TileReaderConfiguration(queueDepth: 1, readAhead: 1))
+        let region = regions(count: 2, bytes: regionBytes)[1]
+
+        let dispatcherTookTheRegion = DispatchSemaphore(value: 0)
+        let waiterMayLookAgain = DispatchSemaphore(value: 0)
+        reader.installTestHooks(
+            TileReader.TestHooks(
+                dispatcherWillAcquireSlot: { _ in dispatcherTookTheRegion.signal() },
+                consumerDidWake: { waiterMayLookAgain.wait() }))
+
+        let blocker = try pool.acquire()
+        let blocker2 = try pool.acquire()
+        try reader.schedule([region])
+        XCTAssertEqual(
+            dispatcherTookTheRegion.wait(timeout: .now() + 10), .success,
+            "the dispatcher never took the scheduled region")
+
+        let waiter = AcquireOnAThread(reader, region)
+        XCTAssertTrue(
+            reader.waitUntilConsumerIsWaiting(timeout: 10),
+            "the consumer never entered TileReader.acquire's condition wait")
+        reader.cancel(reason: "dispatcher first")
+        XCTAssertTrue(
+            reader.waitUntilThreadsHaveExited(timeout: 10),
+            "the dispatcher did not leave pool.acquire after cancellation")
+        waiterMayLookAgain.signal()
+        waiter.assertCancelled(reason: "dispatcher first")
+
+        try pool.discard(blocker)
+        try pool.discard(blocker2)
+        reader.shutdown()
+        XCTAssertEqual(pool.census.inUse, 0)
+    }
+
+    /// The same settled state reached by a consumer that arrives only after
+    /// the cancellation: its region is scheduled and abandoned, and what it is
+    /// owed is still the cancellation.
+    func testAcquireAfterTheDispatcherAbandonedTheRegionReportsTheCancellation() throws {
+        let regionBytes = 4096
+        let path = try makeFile(regionCount: 2, regionBytes: regionBytes)
+        let pool = try makePool(slots: 2, bytes: regionBytes)
+        let reader = try TileReader(
+            path: path, pool: pool,
+            configuration: TileReaderConfiguration(queueDepth: 1, readAhead: 1))
+        let region = regions(count: 2, bytes: regionBytes)[1]
+
+        let dispatcherTookTheRegion = DispatchSemaphore(value: 0)
+        reader.installTestHooks(
+            TileReader.TestHooks(
+                dispatcherWillAcquireSlot: { _ in dispatcherTookTheRegion.signal() }))
+
+        let blocker = try pool.acquire()
+        let blocker2 = try pool.acquire()
+        try reader.schedule([region])
+        XCTAssertEqual(
+            dispatcherTookTheRegion.wait(timeout: .now() + 10), .success,
+            "the dispatcher never took the scheduled region")
+        reader.cancel(reason: "before the consumer came")
+        XCTAssertTrue(
+            reader.waitUntilThreadsHaveExited(timeout: 10),
+            "the dispatcher did not leave pool.acquire after cancellation")
+
+        XCTAssertThrowsError(try reader.acquire(region)) { error in
+            guard case PagerError.cancelled(let reason) = error else {
+                return XCTFail("expected cancelled, got \(error)")
+            }
+            XCTAssertEqual(reason, "before the consumer came")
+        }
+
+        try pool.discard(blocker)
+        try pool.discard(blocker2)
+        reader.shutdown()
+        XCTAssertEqual(pool.census.inUse, 0)
+    }
+
+    /// One `acquire` on its own thread, its outcome kept for the test thread to
+    /// judge, so a wrong outcome is reported as itself and not as a timeout.
+    private final class AcquireOnAThread: @unchecked Sendable {
+        private let finished = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var outcome: Result<Void, Error>?
+
+        init(_ reader: TileReader, _ region: RegionDescriptor) {
+            let thread = Thread { [self] in
+                let result: Result<Void, Error>
+                do {
+                    try reader.acquire(region).releaseChecked()
+                    result = .success(())
+                } catch {
+                    result = .failure(error)
+                }
+                lock.lock()
+                outcome = result
+                lock.unlock()
+                finished.signal()
+            }
+            // The test thread waits on this one, and the reader's threads on
+            // the monitor it holds: at a lower class the runtime's thread
+            // performance checker reports each wait as a priority inversion.
+            thread.qualityOfService = .userInteractive
+            thread.start()
+        }
+
+        func assertCancelled(
+            reason expected: String, file: StaticString = #filePath, line: UInt = #line
+        ) {
+            // Bounds a hang only: every path above returns well inside it.
+            guard finished.wait(timeout: .now() + 30) == .success else {
+                return XCTFail("acquire never returned", file: file, line: line)
+            }
+            lock.lock()
+            let result = outcome
+            lock.unlock()
+            guard case .failure(let error) = result else {
+                return XCTFail("acquire should not have succeeded", file: file, line: line)
+            }
+            guard case PagerError.cancelled(let reason) = error else {
+                return XCTFail("expected cancelled, got \(error)", file: file, line: line)
+            }
+            XCTAssertEqual(reason, expected, file: file, line: line)
+        }
     }
 
     /// A second run on a fresh reader over the same pool and file must work,

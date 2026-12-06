@@ -94,9 +94,9 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
         let options = try options.validated()
         let storage = StorageManager()
         let info = storage.describe(destination.directory)
+        let headroom = options.freeSpaceHeadroomBytes(for: FreeSpace(info))
         let verdict = storage.canHold(
-            bytes: plan.totalBytes, at: destination.directory,
-            headroomBytes: options.freeSpaceHeadroomBytes)
+            bytes: plan.totalBytes, at: destination.directory, headroomBytes: headroom)
 
         var refusals: [DownloadError] = []
         var fits = false
@@ -122,7 +122,7 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
             storage: StorageInfoSnapshot(info),
             requiredBytes: plan.totalBytes,
             alreadyPresentBytes: 0,
-            headroomBytes: options.freeSpaceHeadroomBytes,
+            headroomBytes: headroom,
             dependableFreeBytes: info.volumeAvailableBytes,
             fits: fits,
             refusals: refusals,
@@ -359,7 +359,8 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
                 underlying: reason)
         case .spaceExhausted(let deficit):
             error = .insufficientFreeSpace(
-                needBytes: deficit, headroomBytes: 8 << 30,
+                needBytes: deficit,
+                headroomBytes: FreeSpaceHeadroom.bytes(onDeviceStorage: true),
                 availableBytes: 0, volume: nil)
         case .thermal:
             error = .interrupted(

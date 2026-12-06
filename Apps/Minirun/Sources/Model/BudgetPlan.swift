@@ -1,6 +1,7 @@
 import Foundation
 import MinirunKit
 import MinirunRunners
+import ModelAdapters
 import StorageCore
 
 /// The per-model arithmetic the memory dial is drawn from.
@@ -74,6 +75,9 @@ struct MemoryProfile: Equatable, Sendable {
     /// in ``DeepSeekV4MemoryDial`` are about a storage-native decode rather than
     /// about one checkpoint, and V4.1 rides them with its own census.
     let deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile?
+    /// Qwen4's rung ladder at one conversation's length, when this profile
+    /// describes Qwen4 (``Qwen4DialProfile``). Nil for every other model.
+    let qwen4: Qwen4DialProfile?
 
     init(
         census: ArtifactCensus,
@@ -82,7 +86,8 @@ struct MemoryProfile: Equatable, Sendable {
         requiredMinimumBudgetBytes: UInt64?,
         onRecordMinimumBudgetBytes: UInt64?,
         provenance: Provenance,
-        deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile? = nil
+        deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile? = nil,
+        qwen4: Qwen4DialProfile? = nil
     ) {
         self.census = census
         self.expertPoolBytes = expertPoolBytes
@@ -91,6 +96,18 @@ struct MemoryProfile: Equatable, Sendable {
         self.onRecordMinimumBudgetBytes = onRecordMinimumBudgetBytes
         self.provenance = provenance
         self.deepSeekLadder = deepSeekLadder
+        self.qwen4 = qwen4
+    }
+
+    /// Qwen4's profile: nothing but the ladder. The floor rung's plan at the
+    /// conversation's length is the boundary the dial refuses below, so the
+    /// refusal threshold every screen reads is the run's own.
+    static func forQwen4(_ dial: Qwen4DialProfile, provenance: Provenance = .measured) -> MemoryProfile {
+        MemoryProfile(
+            census: CatalogFixtures.unknownGeometryCensus, expertPoolBytes: 0,
+            workingSetReserveBytes: 0,
+            requiredMinimumBudgetBytes: dial.floorBytes, onRecordMinimumBudgetBytes: nil,
+            provenance: provenance, qwen4: dial)
     }
 
     /// The planner's floor, built from this profile's own terms.
@@ -128,7 +145,10 @@ struct MemoryProfile: Equatable, Sendable {
             max(requiredMinimumBudgetBytes ?? 0, onRecordMinimumBudgetBytes ?? 0))
     }
 
-    var layerCount: Int { deepSeekLadder?.layerCount ?? census.layerStoredBytes.count }
+    var layerCount: Int {
+        qwen4?.ladder.config.numberOfLayers
+            ?? deepSeekLadder?.layerCount ?? census.layerStoredBytes.count
+    }
     var routedLayerCount: Int { census.moeLayerCount }
     var denseLayerCount: Int { max(0, layerCount - routedLayerCount) }
     /// One expert as stored — the granularity a hot set would pin at.
@@ -151,11 +171,40 @@ struct MemoryProfile: Equatable, Sendable {
     /// Both branches ask a planner in the kit; neither computes a ladder here.
     /// That is the property the K3 relocation was for, and V4 keeps it: the
     /// screen cannot arrive at a boundary the run would not.
-    var snapPoints: [UInt64] {
-        if let ladder = deepSeekLadder {
-            return DeepSeekV4MemoryDial.snapPoints(census: ladder.census, floor: ladder.floor)
+    var snapPoints: [UInt64] { snapPoints(residencyCeilingBytes: nil) }
+
+    /// The same points on a device whose GPU keeps at most
+    /// `residencyCeilingBytes` resident: a routed-expert point above it is not
+    /// one any budget reaches there.
+    /// `includingExpertRungs: false` stops at the last deterministic rung.
+    func snapPoints(residencyCeilingBytes: UInt64?, includingExpertRungs: Bool = true)
+        -> [UInt64]
+    {
+        if let qwen4 {
+            return qwen4.snapPoints
+                .filter { includingExpertRungs || $0.rung != .everything }
+                .map(\.bytes)
         }
-        return MemoryDialPlanner.snapPoints(census: census, floor: floor)
+        if let ladder = deepSeekLadder {
+            return DeepSeekV4MemoryDial.snapPoints(
+                census: ladder.census, floor: ladder.floor,
+                residencyCeilingBytes: residencyCeilingBytes,
+                includingExpertRungs: includingExpertRungs)
+        }
+        return MemoryDialPlanner.snapPoints(
+            census: census, floor: floor, includingExpertRungs: includingExpertRungs)
+    }
+
+    /// Whether this ladder holds every routed expert on a device whose GPU
+    /// keeps at most `residencyCeilingBytes` resident, from the kit planner
+    /// that owns the ladder.
+    func fullExpertResidency(residencyCeilingBytes: UInt64?) -> FullExpertResidency {
+        if let ladder = deepSeekLadder {
+            return DeepSeekV4MemoryDial.fullExpertResidency(
+                census: ladder.census, floor: ladder.floor,
+                residencyCeilingBytes: residencyCeilingBytes)
+        }
+        return MemoryDialPlanner.fullExpertResidency(census: census, floor: floor)
     }
 
     /// The smallest budget at which the ladder reaches an expert at all: full
@@ -366,6 +415,9 @@ struct BudgetPlan: Equatable, Sendable {
     enum Strategy: Equatable, Sendable {
         case residency
         case boundedLayerStreaming
+        /// Qwen4: whole classes of weights held by rung, the rest streamed,
+        /// and what is left over holding a longer conversation.
+        case rungLadder
     }
 
     /// The models whose dial draws a bounded streaming envelope rather than a
@@ -389,6 +441,11 @@ struct BudgetPlan: Equatable, Sendable {
     let maximumNewTokens: Int
     /// `os_proc_available_memory()`, or physical RAM on the Mac.
     let deviceCeilingBytes: UInt64
+    /// The most of a plan this device's GPU keeps resident: the smaller of
+    /// Metal's recommended working set and MLX's memory limit, read on the
+    /// device (`GPUResidencyLimits`). The routed-expert rungs stay under it;
+    /// nothing else consults it. Nil: no ceiling beyond the budget.
+    let residencyCeilingBytes: UInt64?
     let readAheadDepth: Int
     let strategy: Strategy
     /// Non-nil only for a K3-style residency plan whose saved depth cannot be
@@ -404,10 +461,15 @@ struct BudgetPlan: Equatable, Sendable {
     /// deterministic layers out of its own headroom, so the plan exists for
     /// both strategies and the tiers below read it for both.
     let pinPlan: PinPlan?
+    /// Qwen4's plan at this budget: the rung the run takes for this
+    /// conversation, from the ladder the runner reads. Nil for every other
+    /// model and for a refused budget.
+    let qwen4Plan: Qwen4MemoryPlan?
 
     init(
         model: ModelID, modelName: String, profile: MemoryProfile, budgetBytes: UInt64,
-        maximumNewTokens: Int, deviceCeilingBytes: UInt64, readAheadDepth: Int
+        maximumNewTokens: Int, deviceCeilingBytes: UInt64,
+        residencyCeilingBytes: UInt64? = nil, readAheadDepth: Int
     ) {
         self.model = model
         self.modelName = modelName
@@ -415,9 +477,12 @@ struct BudgetPlan: Equatable, Sendable {
         self.budgetBytes = budgetBytes
         self.maximumNewTokens = maximumNewTokens
         self.deviceCeilingBytes = deviceCeilingBytes
+        self.residencyCeilingBytes = residencyCeilingBytes
         self.readAheadDepth = readAheadDepth
-        let strategy: Strategy = Self.streamedModels.contains(model)
-            ? .boundedLayerStreaming : .residency
+        let strategy: Strategy =
+            profile.qwen4 != nil
+            ? .rungLadder
+            : Self.streamedModels.contains(model) ? .boundedLayerStreaming : .residency
         self.strategy = strategy
         self.readAheadRefusal = strategy == .residency
             ? ReadAheadSetting.explicit(readAheadDepth).refusal
@@ -430,11 +495,14 @@ struct BudgetPlan: Equatable, Sendable {
         // first, and the plan is only asked for after all gates pass.
         let refusal = Self.refusal(
             budgetBytes: budgetBytes, deviceCeilingBytes: deviceCeilingBytes, profile: profile)
-        if refusal != nil || readAheadRefusal != nil {
+        self.qwen4Plan = refusal == nil
+            ? profile.qwen4.flatMap { $0.ladder.choice(budgetBytes: budgetBytes, positions: $0.positions) }
+            : nil
+        if refusal != nil || readAheadRefusal != nil || profile.qwen4 != nil {
             self.pinPlan = nil
         } else if let ladder = profile.deepSeekLadder {
             // The dial floor sits above the product floor for both of these
-            // models — 2 GB against V4's, 3.4 GB against V4.1's — and a budget
+            // models — 2 GB against V4's, 3.41 GB against V4.1's — and a budget
             // between the two is a real, runnable configuration that pins
             // nothing. The planner refuses it by name; `try?` is that refusal
             // becoming "no pinned tier", which is exactly what the run does.
@@ -442,7 +510,8 @@ struct BudgetPlan: Equatable, Sendable {
                 budgetBytes: budgetBytes,
                 census: ladder.census,
                 floor: ladder.floor,
-                maximumNewTokens: maximumNewTokens)
+                maximumNewTokens: maximumNewTokens,
+                residencyCeilingBytes: residencyCeilingBytes)
         } else if strategy == .residency {
             self.pinPlan = try? MemoryDialPlanner.plan(
                 budgetBytes: budgetBytes,
@@ -465,6 +534,10 @@ struct BudgetPlan: Equatable, Sendable {
     /// as empty hatching would be two answers to the same question.
     /// The floor, less whatever the staged pair is currently occupying of it.
     var floorBytes: UInt64 {
+        if strategy == .rungLadder {
+            guard let plan = qwen4Plan else { return 0 }
+            return plan.requiredBytes - plan.pinnedBytes
+        }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
             // Above V4's dial floor the plan states the envelope exactly, in
@@ -506,13 +579,24 @@ struct BudgetPlan: Equatable, Sendable {
     /// This is the tier the dial was missing. At 1.000 bytes saved per resident
     /// byte it outranks every other candidate, which is why raising the budget
     /// buys layers long before it buys anything else.
-    var pinnedBytes: UInt64 { pinPlan?.pinnedBytes ?? 0 }
+    var pinnedBytes: UInt64 {
+        if let plan = qwen4Plan { return plan.pinnedBytes - plan.pinnedExpertBytes }
+        return pinPlan?.pinnedBytes ?? 0
+    }
 
-    var pinnedLayerCount: Int { pinPlan?.pinnedLayers.count ?? 0 }
+    var pinnedLayerCount: Int {
+        if let plan = qwen4Plan {
+            return plan.pinnedLayerDenseBytes > 0 ? profile.layerCount : 0
+        }
+        return pinPlan?.pinnedLayers.count ?? 0
+    }
 
     /// Whether the plan reached the ladder's globals rung: V4's output head,
     /// the `[vocabulary, hidden]` table a pass walks for every token.
-    var pinsOutputHead: Bool { pinPlan?.pinnedGlobals?.unit == .outputHead }
+    var pinsOutputHead: Bool {
+        if let plan = qwen4Plan { return plan.pinnedHeadBytes > 0 }
+        return pinPlan?.pinnedGlobals?.unit == .outputHead
+    }
 
     /// What is held, in units — the sentence the panel's metric shows.
     ///
@@ -520,9 +604,40 @@ struct BudgetPlan: Equatable, Sendable {
     /// different per-token reads, and the difference is 1.06 GB, so the head is
     /// named wherever the layer count is.
     var residentUnitsLabel: String {
-        guard pinnedLayerCount > 0 || pinsOutputHead else { return "None" }
+        guard pinnedLayerCount > 0 || pinsOutputHead || residentExpertPartCount > 0 else {
+            return "None"
+        }
         let layers = "\(pinnedLayerCount) of \(profile.layerCount)"
-        return pinsOutputHead ? "\(layers) + output head" : layers
+        let held = pinsOutputHead ? "\(layers) + output head" : layers
+        guard residentExpertPartCount > 0 else { return held }
+        return "\(held) + experts \(residentExpertPartCount)/\(expertPartCount)"
+    }
+
+    /// Whole projections of layers' routed experts the plan holds: the rung
+    /// after every layer and the head. Each is every expert of one of a
+    /// layer's three projections.
+    var residentExpertPartCount: Int {
+        if let plan = qwen4Plan { return plan.pinnedExpertBytes > 0 ? profile.layerCount : 0 }
+        return pinPlan?.residentExperts?.count ?? 0
+    }
+
+    /// How many such parts the ladder has on this device. Qwen4's are its
+    /// layers, held all at once.
+    var expertPartCount: Int {
+        if profile.qwen4 != nil { return profile.layerCount }
+        return profile.deepSeekLadder?.census.routedExpertParts.count ?? 0
+    }
+
+    /// The share of a decode pass's routed-expert reads the held parts serve
+    /// from memory: what they save over what the census says the experts
+    /// read. Zero without a ladder that states its experts.
+    var residentExpertReadFraction: Double {
+        if let plan = qwen4Plan { return plan.pinnedExpertBytes > 0 ? 1 : 0 }
+        guard let census = profile.deepSeekLadder?.census, census.expertBytesPerToken > 0,
+            let parts = pinPlan?.residentExperts, !parts.isEmpty
+        else { return 0 }
+        let saved = parts.reduce(UInt64(0)) { $0 &+ $1.bytesSavedPerToken }
+        return min(1, Double(saved) / Double(census.expertBytesPerToken))
     }
 
     /// Bytes read once to populate the deterministic resident tier. This is
@@ -551,16 +666,22 @@ struct BudgetPlan: Equatable, Sendable {
     /// The layers held, as ranges — the shape the legend prints.
     var pinnedLayerRanges: [ClosedRange<Int>] { pinPlan?.pinnedLayerRanges ?? [] }
 
-    /// The pinned expert hot set. Zero at every budget any device here can
-    /// offer: the ladder reaches an expert only after all 93 deterministic
-    /// layers *and* the globals bundle, because the best hot set ever measured
-    /// returns 0.230 bytes per resident byte against a layer's 1.000.
-    var hotSetBytes: UInt64 { pinPlan?.expertHotSetBytes ?? 0 }
+    /// The expert tier: K3's measured hot set, which no plan reaches without a
+    /// trace, or the streamed models' whole expert projections, which come
+    /// after every layer and the head.
+    var hotSetBytes: UInt64 {
+        if let plan = qwen4Plan { return plan.pinnedExpertBytes }
+        return pinPlan?.expertHotSetBytes ?? 0
+    }
 
     /// Headroom the run declared but does not allocate. Below full
     /// deterministic residency this is only ever the remainder under the next
     /// layer's size — the ladder spends surplus on layers, not on slack.
     var freeBytes: UInt64 {
+        if strategy == .rungLadder {
+            guard let plan = qwen4Plan else { return 0 }
+            return budgetBytes - plan.requiredBytes
+        }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
             if let plan = pinPlan { return plan.unusedBudgetBytes }
@@ -603,11 +724,31 @@ struct BudgetPlan: Equatable, Sendable {
     var refusedPairCount: Int { pinPlan?.projectedRefusedPairCount ?? 0 }
 
     /// What the next GB of budget would actually buy, from the plan itself.
-    var nextPinBudgetBytes: UInt64? { pinPlan?.nextPinBudgetBytes }
+    var nextPinBudgetBytes: UInt64? {
+        if let qwen4 = profile.qwen4 {
+            return qwen4.snapPoints.first { $0.bytes > budgetBytes }?.bytes
+        }
+        return pinPlan?.nextPinBudgetBytes
+    }
 
     /// The sentence the dial puts under the composition bar: which unit the next
     /// increase admits, and what it costs.
     var nextPinSentence: String? {
+        if let qwen4 = profile.qwen4 {
+            // A rung past what the device offers is not one a budget buys here.
+            guard isRunnable,
+                let next = qwen4.snapPoints.first(where: { $0.bytes > budgetBytes }),
+                next.bytes <= deviceCeilingBytes
+            else { return nil }
+            let name: String
+            switch next.rung {
+            case .layerDense: name = "every layer's dense weights"
+            case .layerDenseAndHead: name = "the output head"
+            case .everything: name = "every routed expert"
+            case .floor, .mtpDense: return nil
+            }
+            return "+\(MRFormat.bytesDecimal(next.bytes - budgetBytes)) pins \(name)."
+        }
         guard let plan = pinPlan, let budget = plan.nextPinBudgetBytes, budget > budgetBytes,
             let unit = plan.nextPinUnit
         else { return nil }
@@ -617,6 +758,8 @@ struct BudgetPlan: Equatable, Sendable {
         case .globalsBundle: name = "the globals bundle"
         case .outputHead: name = "the output head"
         case .expertHotSet(let experts): name = "an expert hot set of \(experts)/layer"
+        case .routedExperts(let layer, let projection):
+            name = "every routed expert of layer \(layer), projection \(projection + 1) of 3"
         }
         return "+\(MRFormat.bytesDecimal(budget - budgetBytes)) pins \(name)."
     }
@@ -624,6 +767,7 @@ struct BudgetPlan: Equatable, Sendable {
     /// Per-token bytes this plan still reads, and what it saves. Both come from
     /// the plan, so the dial and a run's JSON cannot disagree.
     var bytesReadPerToken: UInt64 {
+        if let plan = qwen4Plan { return plan.readBytesPerToken }
         if let plan = pinPlan { return plan.projectedBytesPerTokenRead }
         // A streamed budget between the product floor and the dial's floor is
         // runnable and has no plan, because it pins nothing. It still reads,
@@ -634,7 +778,20 @@ struct BudgetPlan: Equatable, Sendable {
         }
         return 0
     }
-    var bytesSavedPerToken: UInt64 { pinPlan?.projectedBytesPerTokenSaved ?? 0 }
+    var bytesSavedPerToken: UInt64 {
+        if let plan = qwen4Plan, let qwen4 = profile.qwen4 {
+            let floor = qwen4.ladder.plan(.floor, positions: qwen4.positions).readBytesPerToken
+            return floor > plan.readBytesPerToken ? floor - plan.readBytesPerToken : 0
+        }
+        return pinPlan?.projectedBytesPerTokenSaved ?? 0
+    }
+
+    /// The longest conversation, in tokens, this budget holds at the rung it
+    /// buys; nil for every model but Qwen4.
+    var conversationTokenCeiling: Int? {
+        guard let plan = qwen4Plan, let qwen4 = profile.qwen4 else { return nil }
+        return qwen4.ladder.largestContext(rung: plan.rung, budgetBytes: budgetBytes)
+    }
 
     // MARK: Decision and refusal
 
@@ -716,18 +873,81 @@ struct BudgetPlan: Equatable, Sendable {
         if strategy == .boundedLayerStreaming {
             return streamedBudget(for: preset)
         }
-        let points = profile.snapPoints
+        if strategy == .rungLadder {
+            return rungBudget(for: preset)
+        }
+        let points = snapPoints
         let pad = profile.stagedPairPeakBytes
         switch preset {
         case .floor:
             return profile.refusalThresholdBytes
         case .balanced:
-            return boundary(in: points, atOrBelow: deviceCeilingBytes * 3 / 5, fallbackIndex: 1)
-                &+ pad
+            return boundary(
+                in: balancedSnapPoints, atOrBelow: balancedShareBytes, fallbackIndex: 1) &+ pad
         case .generous:
             return boundary(
                 in: points, atOrBelow: deviceCeilingBytes > pad ? deviceCeilingBytes - pad : 0,
                 fallbackIndex: 4) &+ pad
+        }
+    }
+
+    /// The budgets at which this plan's ladder changes on this device: the
+    /// profile's, with the routed-expert points past the GPU residency
+    /// ceiling left out.
+    var snapPoints: [UInt64] {
+        profile.snapPoints(residencyCeilingBytes: residencyCeilingBytes)
+    }
+
+    /// The same points up to the last deterministic rung: no expert rung.
+    var deterministicSnapPoints: [UInt64] {
+        profile.snapPoints(
+            residencyCeilingBytes: residencyCeilingBytes, includingExpertRungs: false)
+    }
+
+    /// Whether this plan's ladder holds every routed expert on this device,
+    /// and at what budget.
+    var fullExpertResidency: FullExpertResidency {
+        profile.fullExpertResidency(residencyCeilingBytes: residencyCeilingBytes)
+    }
+
+    /// The points Balanced chooses from, on every model (owner's decision,
+    /// 2026-12-05, `docs/design/expert-residency.md` section 5): every
+    /// deterministic rung, then one expert stop, every routed expert held,
+    /// where this device's GPU can hold them all. Never a partial expert set.
+    var balancedSnapPoints: [UInt64] {
+        var points = deterministicSnapPoints
+        if let full = fullExpertResidency.budgetBytes, full > (points.last ?? 0) {
+            points.append(full)
+        }
+        return points
+    }
+
+    /// Balanced's share of the device: three fifths of its ceiling, computed
+    /// without an intermediate product that could overflow.
+    var balancedShareBytes: UInt64 {
+        let (fifths, remainder) = deviceCeilingBytes.quotientAndRemainder(dividingBy: 5)
+        return fifths * 3 + remainder * 3 / 5
+    }
+
+    /// Why Balanced does not hold every routed expert on a device whose
+    /// Balanced share would: the GPU's residency ceiling, or expert arrays
+    /// larger than its largest buffer. Nil when the share itself is what
+    /// stops it, or when nothing does.
+    var balancedFullResidencyLimit: FullExpertResidency? {
+        let verdict = fullExpertResidency
+        switch verdict {
+        case .aboveResidencyCeiling(let required, _):
+            return required <= balancedShareBytes ? verdict : nil
+        case .notEveryExpertOffered:
+            // The parts the ladder does offer fit in the share, so the share
+            // is not what leaves the rest out.
+            guard profile.deepSeekLadder != nil,
+                let offered = profile.snapPoints(residencyCeilingBytes: nil).last,
+                offered <= balancedShareBytes
+            else { return nil }
+            return verdict
+        case .reachable, .noExpertRungs, .unrepresentable:
+            return nil
         }
     }
 
@@ -738,18 +958,25 @@ struct BudgetPlan: Equatable, Sendable {
     /// a flat three-fifths of whatever the device offered, and its label called
     /// that "a moderate hard ceiling with additional headroom". Both were true
     /// then and neither is now. Since the dial merged, a stated budget pins
-    /// deterministic layers out of its own headroom, so 20.6 GB on a 34.4 GB
-    /// Mac is ~11 GB the run cannot spend: **every byte above the last rung
-    /// buys nothing today**, because the ladder ends there — V4's rungs are the
-    /// 43 deterministic layers and then the output head, V4.1's are its 40
-    /// blocks and then its own head, and no expert hot set is reachable at any
-    /// budget these devices offer.
+    /// deterministic layers out of its own headroom. V4's rungs are its 43
+    /// deterministic layers and then the output head; V4.1's are its 40 blocks,
+    /// its own head, and since 2026-12-05 every projection of every block's
+    /// routed experts held whole, up to what the device's GPU keeps resident
+    /// (`docs/design/expert-residency.md`).
     ///
-    /// So Balanced is the point where all of them are held. On a device that
-    /// cannot reach it, the rule is K3's unchanged: the largest snap point
-    /// under three-fifths of the ceiling, and if not even the first pin fits,
-    /// the first pin boundary anyway — over the ceiling, shown disabled with
-    /// its deficit rather than quietly collapsing onto the floor.
+    /// So Balanced takes expert rungs only as a whole. When three fifths of
+    /// the ceiling hold every routed expert (and the device's GPU can hold
+    /// them all), Balanced is that stop. Otherwise it is the point where every
+    /// deterministic rung is held, when that is under three fifths, and
+    /// takes no expert rung: a partial set stays on the dial for dragging and
+    /// for Generous. On the M1 Max on 2026-12-05, 15 GB with nothing held
+    /// decoded at 1.20 s a pass and 19.8 GB with two parts held at 1.75 s,
+    /// because held parts fill on first use.
+    /// Otherwise the rule is K3's
+    /// unchanged: the largest snap point under three-fifths of the ceiling,
+    /// and if not even the first pin fits, the first pin boundary anyway —
+    /// over the ceiling, shown disabled with its deficit rather than quietly
+    /// collapsing onto the floor.
     ///
     /// There is no staged pair to pad with. Neither model builds a deterministic
     /// read-ahead — V4's is named and not built
@@ -763,11 +990,11 @@ struct BudgetPlan: Equatable, Sendable {
             // touched the dial carries. Nothing is pinned here.
             return profile.refusalThresholdBytes
         case .balanced:
-            let points = profile.snapPoints
+            let points = balancedSnapPoints
             guard points.count > 1 else { return profile.refusalThresholdBytes }
-            let target = deviceCeilingBytes * 3 / 5
-            // The last snap point is the whole ladder: every deterministic
-            // layer and then the output head, which is the last rung there is.
+            let target = balancedShareBytes
+            // The last of these is every routed expert held where the device
+            // can hold them all, else every deterministic layer and the head.
             if let everyUnit = points.last, everyUnit <= target { return everyUnit }
             return boundary(in: points, atOrBelow: target, fallbackIndex: 1)
         case .generous:
@@ -775,16 +1002,66 @@ struct BudgetPlan: Equatable, Sendable {
             // it. On a device that cannot reach the **first** rung, every byte
             // above the floor buys nothing at all, and a preset that quietly
             // became "all of it, pinning nothing" would be the dial offering a
-            // residency it has no rung for. That is the iPhone today: the
-            // pinned envelope is 5.2 GB before a single block is held, and
-            // `os_proc_available_memory()` offers about 5 GB. So the preset
+            // residency it has no rung for. That was every iPhone while the
+            // pinned envelope was 5.2 GB, and is still any device whose
+            // ceiling is under its first pinning rung. So the preset
             // reports the boundary instead, and the dial draws it disabled with
             // its deficit — the same thing Balanced does, because on such a
             // device they are the same sentence.
-            let points = profile.snapPoints
+            let points = snapPoints
             if let firstPin = points.dropFirst().first, firstPin > deviceCeilingBytes {
                 return firstPin
             }
+            return max(profile.refusalThresholdBytes, deviceCeilingBytes)
+        }
+    }
+
+    /// The conversation Qwen4's Balanced is priced for, in tokens: a new chat
+    /// at Balanced runs this long before its budget needs raising. A
+    /// default, not a ceiling: the dial still reaches the device's, and a
+    /// longer chat is the budget's to buy. The owner's choice, 2026-12-05.
+    static let qwen4BalancedConversationTokens = 32_768
+
+    /// Qwen4's three positions.
+    ///
+    /// Floor is the floor rung's plan at the conversation's length and the
+    /// next turn's, with the widest head window and the read-ahead where the
+    /// device holds them (`Qwen4DialLadder.floorPreset`), so a message sent at
+    /// it is admitted and reads ahead. Balanced
+    /// is the highest rung whose plan at that length fits three fifths of the
+    /// device's ceiling (the every-expert rung only where the device holds
+    /// every expert), priced for a conversation of
+    /// ``qwen4BalancedConversationTokens``, or the share where that does not
+    /// fit. Generous is all the device offers: every routed expert where it
+    /// holds them, the longest conversation where it does not. A preset above
+    /// the ceiling is shown disabled with its deficit, as every model's is.
+    private func rungBudget(for preset: Preset) -> UInt64 {
+        switch preset {
+        case .floor:
+            // The floor at this conversation and the next turn, with the
+            // plan's widest head window and its read-ahead where the device
+            // holds them (`Qwen4DialLadder.floorPreset`). The refusal line
+            // stays the conversation's own minimum, which the dial reaches.
+            guard let qwen4 = profile.qwen4 else { return profile.refusalThresholdBytes }
+            return max(
+                profile.refusalThresholdBytes, qwen4.ladder.floorPreset(positions: qwen4.positions))
+        case .balanced:
+            // The rung: the highest whose price fits three fifths of the
+            // device, every expert only as a whole. The budget: that rung
+            // priced for a conversation of `qwen4BalancedConversationTokens`,
+            // or, where the share cannot hold that, the share itself, which is
+            // the longest chat the share holds at that rung. A rung is never
+            // dropped to keep the length.
+            let share = balancedShareBytes
+            let rungBytes = boundary(in: snapPoints, atOrBelow: share, fallbackIndex: 1)
+            guard rungBytes <= share, let qwen4 = profile.qwen4,
+                let rung = qwen4.snapPoints.first(where: { $0.bytes == rungBytes })?.rung
+            else { return rungBytes }
+            let conversation = qwen4.ladder.plan(
+                rung, positions: max(qwen4.positions, Self.qwen4BalancedConversationTokens)
+            ).requiredBytes
+            return max(rungBytes, min(conversation, share))
+        case .generous:
             return max(profile.refusalThresholdBytes, deviceCeilingBytes)
         }
     }
@@ -809,6 +1086,31 @@ struct BudgetPlan: Equatable, Sendable {
     /// contain.
     func explanation(for preset: Preset) -> String {
         let target = budget(for: preset)
+        if strategy == .rungLadder {
+            let candidate = with(budgetBytes: target)
+            guard candidate.isRunnable else {
+                return "More than this device offers."
+            }
+            let tokens = candidate.conversationTokenCeiling.map {
+                " Conversations up to \(MRFormat.grouped($0)) tokens."
+            } ?? ""
+            if candidate.pinnedLayerCount == 0 {
+                // The run's own plan prices the turn's pass, not the whole
+                // conversation's, so whether it reads ahead is the preset's
+                // test: the floor's minimum and the window and read-ahead.
+                let readsAhead = profile.qwen4.map {
+                    target >= $0.ladder.floorMinimum(positions: $0.positions)
+                        + $0.ladder.floorStreamBytes
+                } ?? false
+                return (readsAhead
+                    ? "Nothing held resident: every layer streams, read ahead of the one "
+                        + "computing."
+                    : "Nothing held resident: every layer streams, every token.") + tokens
+            }
+            return "\(candidate.residentUnitsLabel) resident, about "
+                + "\(MRFormat.bytesDecimal(candidate.bytesSavedPerToken)) fewer bytes per token."
+                + tokens
+        }
         if strategy == .boundedLayerStreaming {
             if case .floor = preset {
                 // Not "the V4 envelope": two models draw this sentence now, and
@@ -828,8 +1130,15 @@ struct BudgetPlan: Equatable, Sendable {
             // preset that reached it says so.
             let head = candidate.pinsOutputHead ? " + output head" : ""
             if layers >= total {
-                return "All \(total) layers\(head) resident — about \(saved) fewer bytes "
-                    + "per token."
+                let parts = candidate.residentExpertPartCount
+                let experts = parts > 0
+                    ? " and \(parts) of \(candidate.expertPartCount) expert projections" : ""
+                let sentence = "All \(total) layers\(head)\(experts) resident — about \(saved) "
+                    + "fewer bytes per token."
+                guard preset == .balanced, let limit = balancedFullResidencyLimit else {
+                    return sentence
+                }
+                return sentence + " " + Self.fullResidencyLimitSentence(limit)
             }
             return "\(layers) of \(total) layers\(head) resident — about \(saved) fewer bytes "
                 + "per token."
@@ -853,6 +1162,18 @@ struct BudgetPlan: Equatable, Sendable {
         }
     }
 
+    /// Why a share that would hold every routed expert holds none.
+    static func fullResidencyLimitSentence(_ limit: FullExpertResidency) -> String {
+        switch limit {
+        case .aboveResidencyCeiling(_, let ceiling):
+            return "Every routed expert would fit in this share, but this device's GPU keeps "
+                + "at most \(MRFormat.bytesDecimal(ceiling)) resident."
+        default:
+            return "Every routed expert would fit in this share, but some of their arrays are "
+                + "larger than the largest buffer this device's GPU allocates."
+        }
+    }
+
     /// A preset above the device ceiling is shown disabled with the deficit,
     /// never hidden.
     func presetDeficit(_ preset: Preset) -> UInt64? {
@@ -864,13 +1185,45 @@ struct BudgetPlan: Equatable, Sendable {
         BudgetPlan(
             model: model, modelName: modelName, profile: profile, budgetBytes: budgetBytes,
             maximumNewTokens: maximumNewTokens,
-            deviceCeilingBytes: deviceCeilingBytes, readAheadDepth: readAheadDepth)
+            deviceCeilingBytes: deviceCeilingBytes,
+            residencyCeilingBytes: residencyCeilingBytes, readAheadDepth: readAheadDepth)
     }
 
     func with(readAheadDepth: Int) -> BudgetPlan {
         BudgetPlan(
             model: model, modelName: modelName, profile: profile, budgetBytes: budgetBytes,
             maximumNewTokens: maximumNewTokens,
-            deviceCeilingBytes: deviceCeilingBytes, readAheadDepth: readAheadDepth)
+            deviceCeilingBytes: deviceCeilingBytes,
+            residencyCeilingBytes: residencyCeilingBytes, readAheadDepth: readAheadDepth)
     }
+}
+
+/// Qwen4's ladder at one conversation's length: what ``BudgetPlan`` draws
+/// for Qwen4.
+///
+/// `positions` is the conversation the next turn reaches, its prompt so far
+/// and the reply it asks for; every rung's price is its plan there, so the
+/// dial and the run read the same numbers.
+struct Qwen4DialProfile: Equatable, Sendable {
+    struct SnapPoint: Equatable, Sendable {
+        let rung: Qwen4MemoryRung
+        let bytes: UInt64
+    }
+
+    let ladder: Qwen4DialLadder
+    let positions: Int
+    /// The smallest budget of each rung the device offers, in order.
+    let snapPoints: [SnapPoint]
+
+    init(ladder: Qwen4DialLadder, positions: Int) {
+        self.ladder = ladder
+        self.positions = max(1, positions)
+        self.snapPoints = ladder.snapPoints(positions: max(1, positions)).map {
+            SnapPoint(rung: $0.rung, bytes: $0.bytes)
+        }
+    }
+
+    /// The floor rung's budget at the dial's positions: the least that runs
+    /// and the dial's lowest position. The Floor preset sits above it.
+    var floorBytes: UInt64 { snapPoints.first?.bytes ?? 0 }
 }

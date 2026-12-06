@@ -4,6 +4,29 @@ import MLX
 import MLXBridge
 import StorageCore
 
+/// The part of a run an expert pool counts its reads and hits against.
+///
+/// Set by the run between passes, never inside one: a pass leaves no read in
+/// flight (every entry its read-ahead queues is one of its own gathers'), so
+/// the phase in force when a counter moves is the phase of the pass that caused
+/// it. A pool nobody tells counts everything as prefill.
+public enum DeepSeekV41ExpertCountingPhase: Int, Sendable, CaseIterable {
+    case prefill
+    case decode
+}
+
+/// Entries one pool read from storage and entries a caller found resident, in
+/// one ``DeepSeekV41ExpertCountingPhase``.
+public struct DeepSeekV41ExpertTileCounts: Codable, Equatable, Sendable {
+    public var reads: Int
+    public var hits: Int
+
+    public init(reads: Int = 0, hits: Int = 0) {
+        self.reads = reads
+        self.hits = hits
+    }
+}
+
 /// A bounded, run-scoped residency for V4.1 routed-expert **pair tiles**.
 ///
 /// ## Why a slot is a tile and not an expert
@@ -106,12 +129,62 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         }
     }
 
+    /// Writes one request's bytes into `destination`, which is exactly
+    /// `request.byteCount(wholeTile:)` long, and must fill every byte of it or
+    /// throw. The pool's own reads are ``readFromContainer(fileAccess:request:wholeTile:destination:)``;
+    /// a test supplies its own so the buffer logic can be held to bytes it
+    /// controls.
+    typealias Read = (
+        _ request: Request, _ wholeTile: Bool, _ destination: UnsafeMutableRawBufferPointer
+    ) throws -> Void
+
+    /// The host memory one entry's bytes live in.
+    ///
+    /// ## The lifetime rule
+    ///
+    /// A buffer is always in exactly one state, changed only under the pool's
+    /// lock:
+    ///
+    /// - **reading**: owned by the one read that took it;
+    /// - **resident**: owned by its ``Entry``, and read by ``withTile(_:_:)``
+    ///   bodies while the entry's `readers` is above zero;
+    /// - **spare**: owned by the pool's free list, and read by nobody.
+    ///
+    /// It becomes spare only when its entry is evicted, which requires
+    /// `readers == 0`, or when the read or the one call that used an
+    /// unpublished buffer has finished with it. A spare is handed to the next
+    /// read, which writes every byte before any reader can see it (the read
+    /// fills its whole destination or throws, and a throw sends the buffer
+    /// back). So no body ever sees bytes another entry left behind; the poison
+    /// test in `DeepSeekV41HostReuseTests` holds that. Each transition checks
+    /// the state it leaves, so a buffer recycled twice or published while
+    /// resident stops the process rather than aliasing two entries.
+    ///
+    /// The allocation is uninitialised: every byte is the read's to write.
+    final class TileBuffer {
+        enum State { case reading, resident, spare }
+
+        let pointer: UnsafeMutableRawPointer
+        let count: Int
+        var state = State.reading
+
+        init(count: Int) {
+            self.count = count
+            self.pointer = UnsafeMutableRawPointer.allocate(
+                byteCount: Swift.max(1, count), alignment: 16)
+        }
+
+        deinit { pointer.deallocate() }
+
+        var bytes: UnsafeRawBufferPointer { UnsafeRawBufferPointer(start: pointer, count: count) }
+    }
+
     private final class Entry {
-        var bytes: [UInt8]
+        let buffer: TileBuffer
         var readers = 0
         var stamp: UInt64
-        init(bytes: [UInt8], stamp: UInt64) {
-            self.bytes = bytes
+        init(buffer: TileBuffer, stamp: UInt64) {
+            self.buffer = buffer
             self.stamp = stamp
         }
     }
@@ -126,9 +199,14 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     /// slot costs and the bytes a token reads.
     public var holdsWholeTiles: Bool { verifiesTileDigests }
 
-    private let fileAccess: ModelFileAccess
+    private let read: Read
     private let verifiesTileDigests: Bool
+    /// Reads that can hold a buffer at once: `queueDepth` workers and the
+    /// gather's own thread.
+    private let readConcurrency: Int
     private let readAccounting: DeepSeekV4ReadAccounting?
+    /// Where reads are timed, when a profile asked; nil takes no timestamps.
+    let readTimings: DeepSeekV41ExpertReadTimings?
     /// Not private: ``DeepSeekV41PooledExpertSource`` brackets the gather's own
     /// host work against the same accounting the pool charges its waits to, and
     /// a second reference threaded through the initializer could drift from it.
@@ -144,24 +222,193 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     /// Tiles read since the pool was opened, and tiles a caller found resident.
     public private(set) var tileReads = 0
     public private(set) var tileHits = 0
+    /// The same two counts, split by the phase in force when each moved.
+    private var phaseCounts = [DeepSeekV41ExpertTileCounts](
+        repeating: DeepSeekV41ExpertTileCounts(),
+        count: DeepSeekV41ExpertCountingPhase.allCases.count)
+    private var phase = DeepSeekV41ExpertCountingPhase.prefill
 
-    public init(
+    /// The phase reads and hits are counted against from now on.
+    public var countingPhase: DeepSeekV41ExpertCountingPhase {
+        get {
+            condition.lock()
+            defer { condition.unlock() }
+            return phase
+        }
+        set {
+            condition.lock()
+            phase = newValue
+            condition.unlock()
+        }
+    }
+
+    /// Reads and hits counted while `phase` was in force. The phases sum to
+    /// ``tileReads`` and ``tileHits``.
+    public func tileCounts(_ phase: DeepSeekV41ExpertCountingPhase) -> DeepSeekV41ExpertTileCounts {
+        condition.lock()
+        defer { condition.unlock() }
+        return phaseCounts[phase.rawValue]
+    }
+
+    // MARK: Host buffer reuse
+
+    /// Buffers spare after an eviction, by width, waiting for the next read.
+    private var spareTileBuffers: [Int: [TileBuffer]] = [:]
+    /// How many buffers ``spareTileBuffers`` holds, over every width, and
+    /// their bytes. Kept beside it so the cap is checked without a walk.
+    private var spareTileBufferCount = 0
+    private var spareTileBufferBytes = 0
+    /// Buffers the pool owns, in every state: resident, spare, being read, or
+    /// lent to one call unpublished. Exact at every moment, shutdown included:
+    /// ``shutdown()`` subtracts the resident and spare buffers it drops, and a
+    /// read or call still holding a buffer subtracts its own when it hands the
+    /// buffer back. A pool with nothing in flight after shutdown is at zero.
+    public var liveTileBuffers: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return liveTileBufferCount
+    }
+    private var liveTileBufferCount = 0
+    /// Entry buffers a read had to allocate, and buffers it took from the
+    /// free list instead. Their sum is ``tileReads`` plus failed reads.
+    public private(set) var tileBufferAllocations = 0
+    public private(set) var tileBufferReuses = 0
+
+    /// The most spare entry buffers the pool keeps between reads, over every
+    /// width. A buffer that would make one more is freed instead.
+    ///
+    /// The run states it, because each one is a whole entry of host memory
+    /// that the memory plan has to price (`DeepSeekV41HostRetainedMemory`).
+    /// Without a stated number it is one for each read that can be in flight,
+    /// `queueDepth + 1`: that is the widest the pool already is while it reads,
+    /// so it is the count at which no steady-state read allocates.
+    public let spareTileBufferLimit: Int
+
+    /// The widest copied-stack scratch the pool keeps between stacks. A stack
+    /// wider than this is assembled in an allocation that is freed when the
+    /// stack call returns. `Int.max` only for a pool built without a plan.
+    public let stackScratchLimitBytes: Int
+
+    /// The retained host buffer one copied stack is assembled in, and whether
+    /// a `stack` call holds it. See ``withStackScratch(byteCount:_:)``.
+    private var stackScratch: StackScratch?
+    private var stackScratchLeased = false
+    /// Copied stacks that had to allocate their host buffer, and stacks that
+    /// reused the retained one.
+    public private(set) var stackScratchAllocations = 0
+    public private(set) var stackScratchReuses = 0
+
+    /// The high-water mark of each retained pool, since the pool was opened.
+    /// Each is checked against its cap whenever it moves.
+    private var peakSpares = 0
+    private var peakSpareBytes = 0
+    private var peakStackScratch = 0
+    private var peakOperandSpareBytes = 0
+
+    /// Bytes the pool holds outside its stated slots between reads: spare
+    /// entry buffers, the retained stack scratch and the spare gather-operand
+    /// allocations.
+    public var retainedHostBytes: Int {
+        let retained = retainedHost
+        return retained.spareEntryBytes + retained.stackScratchBytes
+            + retained.operandSpareBytes
+    }
+
+    /// What the pool keeps between reads, pool by pool.
+    public struct RetainedHost: Equatable, Sendable {
+        public var spareEntryBuffers: Int
+        public var spareEntryBytes: Int
+        public var stackScratchBytes: Int
+        public var operandSpareBuffers: Int
+        public var operandSpareBytes: Int
+    }
+
+    /// What the pool keeps now.
+    public var retainedHost: RetainedHost {
+        condition.lock()
+        defer { condition.unlock() }
+        return RetainedHost(
+            spareEntryBuffers: spareTileBufferCount,
+            spareEntryBytes: spareTileBufferBytes,
+            stackScratchBytes: stackScratch?.count ?? 0,
+            operandSpareBuffers: spareOperandCount,
+            operandSpareBytes: spareOperandBytes)
+    }
+
+    /// The most each retained pool has held at once, since the pool was
+    /// opened. ``RetainedHost/operandSpareBuffers`` is not tracked and reads
+    /// zero.
+    public var peakRetainedHost: RetainedHost {
+        condition.lock()
+        defer { condition.unlock() }
+        return RetainedHost(
+            spareEntryBuffers: peakSpares, spareEntryBytes: peakSpareBytes,
+            stackScratchBytes: peakStackScratch, operandSpareBuffers: 0,
+            operandSpareBytes: peakOperandSpareBytes)
+    }
+
+    /// Fill every reused buffer with ``poisonByte`` before handing it out.
+    /// Off in a run; the poison tests switch it on to show that no caller ever
+    /// sees what the buffer held before.
+    var poisonsReusedBuffers = false
+    static let poisonByte: UInt8 = 0xA5
+
+    public convenience init(
         slots: Int,
         queueDepth: Int,
         fileAccess: ModelFileAccess,
         verifiesTileDigests: Bool,
         readAccounting: DeepSeekV4ReadAccounting? = nil,
-        phaseAccounting: DeepSeekV4PhaseAccounting? = nil
+        phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
+        spareTileBufferLimit: Int? = nil,
+        stackScratchLimitBytes: Int = .max,
+        readTimings: DeepSeekV41ExpertReadTimings? = nil
+    ) throws {
+        try self.init(
+            slots: slots, queueDepth: queueDepth, verifiesTileDigests: verifiesTileDigests,
+            readAccounting: readAccounting, phaseAccounting: phaseAccounting,
+            spareTileBufferLimit: spareTileBufferLimit,
+            stackScratchLimitBytes: stackScratchLimitBytes, readTimings: readTimings
+        ) { request, wholeTile, destination in
+            try DeepSeekV41ExpertTilePool.readFromContainer(
+                fileAccess: fileAccess, request: request, wholeTile: wholeTile,
+                destination: destination, timings: readTimings)
+        }
+    }
+
+    /// The pool with its storage replaced, so the buffer logic can be held to
+    /// a source of bytes a test controls.
+    init(
+        slots: Int,
+        queueDepth: Int,
+        verifiesTileDigests: Bool,
+        readAccounting: DeepSeekV4ReadAccounting? = nil,
+        phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
+        spareTileBufferLimit: Int? = nil,
+        stackScratchLimitBytes: Int = .max,
+        readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        read: @escaping Read
     ) throws {
         guard slots >= 1, queueDepth >= 1 else {
             throw DeepSeekV41Error.experts(
                 "an expert tile pool needs at least one slot and one worker; got "
                     + "\(slots) and \(queueDepth)")
         }
+        let spareLimit = spareTileBufferLimit ?? queueDepth + 1
+        guard (0...(queueDepth + 1)).contains(spareLimit), stackScratchLimitBytes >= 0 else {
+            throw DeepSeekV41Error.experts(
+                "an expert tile pool keeps 0...\(queueDepth + 1) spare entries and a "
+                    + "non-negative stack scratch; got \(spareLimit) and "
+                    + "\(stackScratchLimitBytes) bytes")
+        }
+        self.spareTileBufferLimit = spareLimit
+        self.stackScratchLimitBytes = stackScratchLimitBytes
         self.slots = slots
-        self.fileAccess = fileAccess
+        self.read = read
         self.verifiesTileDigests = verifiesTileDigests
+        self.readConcurrency = queueDepth + 1
         self.readAccounting = readAccounting
+        self.readTimings = readTimings
         self.phaseAccounting = phaseAccounting
         self.queue = DispatchQueue(
             label: "minirun.v41-expert-pool", qos: .userInitiated, attributes: .concurrent)
@@ -196,15 +443,28 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         }
         condition.unlock()
 
+        if let readTimings {
+            var tiles = Set<String>()
+            for request in queued { tiles.insert("\(request.fileReference)#\(request.key.tile)") }
+            let adjacent = queued.filter {
+                tiles.contains("\($0.fileReference)#\($0.key.tile - 1)")
+                    || tiles.contains("\($0.fileReference)#\($0.key.tile + 1)")
+            }.count
+            readTimings.recordBatch(requests: queued.count, adjacent: adjacent)
+        }
         for request in queued {
+            let submitted = readTimings == nil ? 0 : MonotonicClock.now()
             queue.async { [weak self] in
                 guard let self else { return }
                 self.semaphore.wait()
                 defer { self.semaphore.signal() }
-                let bytes = try? self.readTile(request)
+                self.readTimings?.recordQueueWait(nanoseconds: MonotonicClock.now() &- submitted)
+                let buffer = try? self.readTile(request)
                 self.condition.lock()
                 self.inFlight.remove(request.key)
-                if let bytes { self.publish(request.key, bytes: bytes) }
+                if let buffer, !self.publish(request.key, buffer: buffer) {
+                    self.recycle(buffer)
+                }
                 self.condition.broadcast()
                 self.condition.unlock()
             }
@@ -228,18 +488,19 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
             clock &+= 1
             entry.stamp = clock
             tileHits += 1
+            phaseCounts[phase.rawValue].hits += 1
             condition.unlock()
             phaseAccounting?.recordExpertIOWait(
                 nanoseconds: MonotonicClock.nanoseconds(MonotonicClock.seconds(since: started)))
             defer { release(request.key) }
-            return try entry.bytes.withUnsafeBytes(body)
+            return try body(entry.buffer.bytes)
         }
         inFlight.insert(request.key)
         condition.unlock()
 
-        let bytes: [UInt8]
+        let buffer: TileBuffer
         do {
-            bytes = try readTile(request)
+            buffer = try readTile(request, demand: true)
         } catch {
             condition.lock()
             inFlight.remove(request.key)
@@ -249,28 +510,140 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         }
         condition.lock()
         inFlight.remove(request.key)
-        publish(request.key, bytes: bytes)
-        let entry = resident[request.key]
-        entry?.readers += 1
+        let published = publish(request.key, buffer: buffer)
+        if published { resident[request.key]?.readers += 1 }
         condition.broadcast()
         condition.unlock()
         phaseAccounting?.recordExpertIOWait(
             nanoseconds: MonotonicClock.nanoseconds(MonotonicClock.seconds(since: started)))
-        defer { if entry != nil { release(request.key) } }
-        // `publish` may have refused to keep the tile (a pool of one whose
-        // single slot is held); the bytes are still this call's to use.
-        return try (entry?.bytes ?? bytes).withUnsafeBytes(body)
+        defer {
+            if published {
+                release(request.key)
+            } else {
+                // `publish` refused to keep the tile (a pool of one whose single
+                // slot is held). The bytes were this call's alone, and the body
+                // has returned, so the buffer goes back now.
+                condition.lock()
+                recycle(buffer)
+                condition.unlock()
+            }
+        }
+        return try body(buffer.bytes)
     }
 
-    /// Drop every resident tile. A pool that finished a run must not still hold
-    /// its slots — the same rule V4's expert residency follows at teardown.
+    /// Drop every resident tile and every retained host buffer. A pool that
+    /// finished a run must not still hold its slots — the same rule V4's
+    /// expert residency follows at teardown.
+    ///
+    /// The live count stays exact. The resident and spare buffers dropped here
+    /// leave it now; a buffer a read or an unpublished call still holds leaves
+    /// it when that read or call hands it back, which after shutdown always
+    /// frees it. A resident entry a reader is inside is dropped from the pool
+    /// here and freed when the reader's body returns.
     public func shutdown() {
         condition.lock()
         shuttingDown = true
+        let dropped = resident.count + spareTileBufferCount
+        precondition(
+            liveTileBufferCount >= dropped,
+            "the pool counted \(liveTileBufferCount) live entry buffers and holds \(dropped)")
+        liveTileBufferCount -= dropped
         resident.removeAll(keepingCapacity: false)
+        spareTileBuffers.removeAll(keepingCapacity: false)
+        spareTileBufferCount = 0
+        spareTileBufferBytes = 0
+        stackScratch = nil
         spareOperandBuffers.removeAll(keepingCapacity: false)
+        spareOperandCount = 0
+        spareOperandBytes = 0
         condition.broadcast()
         condition.unlock()
+    }
+
+    // MARK: - Copied-stack scratch
+
+    /// One copied stack's host buffer, uninitialised: the `stack` call that
+    /// holds it writes every byte it hands to MLX.
+    final class StackScratch {
+        let pointer: UnsafeMutableRawPointer
+        let count: Int
+
+        init(count: Int) {
+            self.count = count
+            self.pointer = UnsafeMutableRawPointer.allocate(
+                byteCount: Swift.max(1, count), alignment: 16)
+        }
+
+        deinit { pointer.deallocate() }
+    }
+
+    /// Lend `body` a host buffer of at least `byteCount` bytes to assemble one
+    /// copied stack in.
+    ///
+    /// ## The lifetime rule
+    ///
+    /// The buffer is lent for the duration of `body` and nothing else. `body`
+    /// copies the experts' bytes into it and hands it to
+    /// ``MXFP4Weights/init(packedBytes:scaleBytes:experts:outFeatures:inFeatures:)``,
+    /// whose `MLXArray`s copy the bytes into MLX's own storage before the
+    /// initializer returns (`mlx_array_new_data`, mlx 0.31.4). So when `body`
+    /// returns, nothing — no array, no graph — refers to the buffer, and the
+    /// next stack may overwrite it. The pointer never escapes `body`.
+    ///
+    /// One buffer is retained, so a pass allocates once rather than once per
+    /// stack. A second `stack` call while the first holds it is given an
+    /// allocation of its own and that one is not kept, so the lease is never
+    /// shared and nothing blocks. Neither is a stack wider than
+    /// ``stackScratchLimitBytes``, so the retained buffer never exceeds what
+    /// the memory plan priced. `fresh` says whether `body`'s buffer was newly
+    /// allocated, which the phase record counts.
+    func withStackScratch<R>(
+        byteCount: Int, _ body: (UnsafeMutableRawPointer, _ fresh: Bool) throws -> R
+    ) rethrows -> R {
+        condition.lock()
+        let scratch: StackScratch
+        let fresh: Bool
+        let keeps: Bool
+        if !stackScratchLeased, let retained = stackScratch, retained.count >= byteCount {
+            scratch = retained
+            fresh = false
+            keeps = true
+            stackScratchLeased = true
+            stackScratchReuses += 1
+        } else if !stackScratchLeased, byteCount <= stackScratchLimitBytes {
+            // Too small or not yet allocated: replace it, so the retained
+            // buffer is the widest stack the run has built.
+            stackScratch = nil
+            scratch = StackScratch(count: byteCount)
+            fresh = true
+            keeps = true
+            stackScratchLeased = true
+            stackScratchAllocations += 1
+        } else {
+            scratch = StackScratch(count: byteCount)
+            fresh = true
+            keeps = false
+            stackScratchAllocations += 1
+        }
+        let poison = poisonsReusedBuffers && !fresh
+        condition.unlock()
+        if poison { _ = memset(scratch.pointer, Int32(Self.poisonByte), scratch.count) }
+        defer {
+            if keeps {
+                condition.lock()
+                stackScratchLeased = false
+                if !shuttingDown {
+                    precondition(
+                        scratch.count <= stackScratchLimitBytes,
+                        "the stack scratch kept \(scratch.count) bytes against a stated "
+                            + "\(stackScratchLimitBytes)")
+                    stackScratch = scratch
+                    peakStackScratch = Swift.max(peakStackScratch, scratch.count)
+                }
+                condition.unlock()
+            }
+        }
+        return try body(scratch.pointer, fresh)
     }
 
     // MARK: - Gather operand buffers
@@ -291,13 +664,21 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     /// is the deadlock class ``PagedReadPlan`` exists to refuse for V4; this
     /// list simply allocates when it is empty. What it bounds is only how many
     /// allocations are *retained* after their arrays died — ``operandSpareCap``
-    /// of them, so the residency this adds is stated and small rather than the
-    /// high-water mark of a lazy graph.
+    /// of them over every width, so the residency this adds is stated and
+    /// small rather than the high-water mark of a lazy graph.
     private var spareOperandBuffers: [Int: [AlignedBuffer]] = [:]
+    private var spareOperandCount = 0
+    private var spareOperandBytes = 0
 
-    /// Retained spare allocations, per width. Four is three projections of one
-    /// token plus one, which is the concurrency a decode step actually reaches;
-    /// a run whose graph holds more allocates them and hands them back.
+    /// Retained spare allocations, over every width together. Four is three
+    /// projections of one token plus one, which is the concurrency a decode
+    /// step actually reaches; a run whose graph holds more allocates them and
+    /// hands them back.
+    ///
+    /// Over every width, not per width: an expert-major prefill stacks runs of
+    /// one to `expertsPerToken` experts, each run length its own width, and a
+    /// per-width cap would keep four of each, 526,516,224 B at the published
+    /// geometry against the 150,405,120 B four of the widest cost.
     public static let operandSpareCap = 4
 
     /// An allocation of `count` page-aligned bytes, reused when one is spare.
@@ -305,6 +686,8 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         condition.lock()
         if var spares = spareOperandBuffers[count], let buffer = spares.popLast() {
             spareOperandBuffers[count] = spares
+            spareOperandCount -= 1
+            spareOperandBytes -= buffer.count
             condition.unlock()
             return buffer
         }
@@ -316,11 +699,15 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     func returnOperandBuffer(_ buffer: AlignedBuffer) {
         condition.lock()
         defer { condition.unlock() }
-        guard !shuttingDown else { return }
-        var spares = spareOperandBuffers[buffer.count] ?? []
-        guard spares.count < Self.operandSpareCap else { return }
-        spares.append(buffer)
-        spareOperandBuffers[buffer.count] = spares
+        guard !shuttingDown, spareOperandCount < Self.operandSpareCap else { return }
+        spareOperandBuffers[buffer.count, default: []].append(buffer)
+        spareOperandCount += 1
+        spareOperandBytes += buffer.count
+        precondition(
+            spareOperandCount <= Self.operandSpareCap,
+            "the pool kept \(spareOperandCount) gather operands against a cap of "
+                + "\(Self.operandSpareCap)")
+        peakOperandSpareBytes = Swift.max(peakOperandSpareBytes, spareOperandBytes)
     }
 
     // MARK: - Internals
@@ -332,27 +719,118 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Called with the lock held.
-    private func publish(_ key: Key, bytes: [UInt8]) {
-        if tileStrideBytes == 0 { tileStrideBytes = bytes.count }
-        if resident[key] != nil { return }
+    /// Make `buffer` the entry for `key`, evicting the least recently used
+    /// unread entry if the pool is full. Returns false, and keeps nothing, when
+    /// the key is already resident, every slot is being read, or the pool has
+    /// shut down; the caller still owns `buffer` then. Called with the lock
+    /// held.
+    private func publish(_ key: Key, buffer: TileBuffer) -> Bool {
+        precondition(buffer.state == .reading, "a tile buffer was published twice")
+        if tileStrideBytes == 0 { tileStrideBytes = buffer.count }
+        guard !shuttingDown, resident[key] == nil else { return false }
         while resident.count >= slots {
             guard let victim = resident
                 .filter({ $0.value.readers == 0 })
                 .min(by: { $0.value.stamp < $1.value.stamp })?.key
-            else { return }
-            resident.removeValue(forKey: victim)
+            else { return false }
+            if let evicted = resident.removeValue(forKey: victim) {
+                precondition(evicted.readers == 0, "evicted a tile a gather is reading")
+                precondition(evicted.buffer.state == .resident)
+                recycle(evicted.buffer)
+            }
         }
         clock &+= 1
-        resident[key] = Entry(bytes: bytes, stamp: clock)
+        buffer.state = .resident
+        resident[key] = Entry(buffer: buffer, stamp: clock)
+        return true
+    }
+
+    /// A buffer nobody reads any more: onto the free list while it holds fewer
+    /// than ``spareTileBufferLimit``, and freed otherwise. Called with the lock
+    /// held.
+    private func recycle(_ buffer: TileBuffer) {
+        precondition(buffer.state != .spare, "a tile buffer was recycled twice")
+        buffer.state = .spare
+        guard !shuttingDown, spareTileBufferCount < spareTileBufferLimit else {
+            precondition(liveTileBufferCount >= 1, "the pool freed a buffer it did not count")
+            liveTileBufferCount -= 1
+            return
+        }
+        spareTileBuffers[buffer.count, default: []].append(buffer)
+        spareTileBufferCount += 1
+        spareTileBufferBytes += buffer.count
+        precondition(
+            spareTileBufferCount <= spareTileBufferLimit,
+            "the pool kept \(spareTileBufferCount) spare entries against a stated "
+                + "\(spareTileBufferLimit)")
+        peakSpares = Swift.max(peakSpares, spareTileBufferCount)
+        peakSpareBytes = Swift.max(peakSpareBytes, spareTileBufferBytes)
+    }
+
+    /// A buffer for one read: a spare of the right width if there is one, a
+    /// new uninitialised allocation if not.
+    private func takeTileBuffer(count: Int) -> TileBuffer {
+        condition.lock()
+        if var spares = spareTileBuffers[count], let buffer = spares.popLast() {
+            spareTileBuffers[count] = spares
+            spareTileBufferCount -= 1
+            spareTileBufferBytes -= buffer.count
+            precondition(buffer.state == .spare, "a spare tile buffer was in use")
+            buffer.state = .reading
+            tileBufferReuses += 1
+            let poison = poisonsReusedBuffers
+            condition.unlock()
+            if poison { _ = memset(buffer.pointer, Int32(Self.poisonByte), buffer.count) }
+            return buffer
+        }
+        tileBufferAllocations += 1
+        liveTileBufferCount += 1
+        condition.unlock()
+        return TileBuffer(count: count)
     }
 
     /// The bytes one entry holds: a whole pair tile when this pool verifies
     /// digests, and one expert's packed run followed by its scale run when it
-    /// does not.
-    private func readTile(_ request: Request) throws -> [UInt8] {
+    /// does not. The buffer is the read's until the caller publishes or
+    /// recycles it.
+    private func readTile(_ request: Request, demand: Bool = false) throws -> TileBuffer {
         let length = request.byteCount(wholeTile: verifiesTileDigests)
-        var buffer = [UInt8](repeating: 0, count: length)
+        let buffer = takeTileBuffer(count: length)
+        readTimings?.beginRead()
+        defer { readTimings?.endRead(bytes: length, demand: demand) }
+        do {
+            try read(
+                request, verifiesTileDigests,
+                UnsafeMutableRawBufferPointer(start: buffer.pointer, count: length))
+        } catch {
+            condition.lock()
+            recycle(buffer)
+            condition.unlock()
+            throw error
+        }
+        condition.lock()
+        tileReads += 1
+        phaseCounts[phase.rawValue].reads += 1
+        condition.unlock()
+        readAccounting?.recordExpert(UInt64(length), didOverflow: false)
+        return buffer
+    }
+
+    /// The pool's own read: the pair tile, digest-checked, or the half's two
+    /// byte runs, straight into `destination` with `pread`.
+    static func readFromContainer(
+        fileAccess: ModelFileAccess, request: Request, wholeTile: Bool,
+        destination: UnsafeMutableRawBufferPointer,
+        timings: DeepSeekV41ExpertReadTimings? = nil
+    ) throws {
+        guard let base = destination.baseAddress,
+            destination.count == request.byteCount(wholeTile: wholeTile)
+        else {
+            throw DeepSeekV41Error.experts(
+                "expert pool: a read of \(request.byteCount(wholeTile: wholeTile)) bytes was "
+                    + "given a \(destination.count)-byte buffer")
+        }
+        let opened = timings == nil ? 0 : MonotonicClock.now()
         try fileAccess.withDescriptor(request.fileReference) { descriptor in
             let layout = try QuantizedTileContainer.open(
                 fileDescriptor: descriptor, path: request.fileReference)
@@ -361,40 +839,40 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
                     "\(request.fileReference) no longer describes the tiles the manifest "
                         + "was reconciled against")
             }
-            try buffer.withUnsafeMutableBytes { destination in
-                guard let base = destination.baseAddress else { return }
-                if verifiesTileDigests {
-                    try Self.readExactly(
-                        descriptor: descriptor, reference: request.fileReference,
-                        offset: request.tileOffset, length: request.tileStride,
-                        destination: base)
-                } else {
-                    try Self.readExactly(
-                        descriptor: descriptor, reference: request.fileReference,
-                        offset: request.tileOffset + UInt64(request.packedOffsetInTile),
-                        length: request.packedBytes, destination: base)
-                    try Self.readExactly(
-                        descriptor: descriptor, reference: request.fileReference,
-                        offset: request.tileOffset + UInt64(request.scaleOffsetInTile),
-                        length: request.scaleBytes,
-                        destination: base + request.packedBytes)
+            let headerRead = timings == nil ? 0 : MonotonicClock.now()
+            if wholeTile {
+                try Self.readExactly(
+                    descriptor: descriptor, reference: request.fileReference,
+                    offset: request.tileOffset, length: request.tileStride,
+                    destination: base)
+                let tileRead = timings == nil ? 0 : MonotonicClock.now()
+                try TileDigestCheck.verify(
+                    UnsafeRawBufferPointer(destination), layout: layout, tile: request.key.tile)
+                if let timings {
+                    timings.recordPhases(
+                        header: headerRead &- opened, pread: tileRead &- headerRead,
+                        digest: MonotonicClock.now() &- tileRead)
                 }
-            }
-            if verifiesTileDigests {
-                try buffer.withUnsafeBytes { bytes in
-                    try QuantizedTileContainer.verifyTileDigest(
-                        bytes, layout: layout, tile: request.key.tile)
+            } else {
+                try Self.readExactly(
+                    descriptor: descriptor, reference: request.fileReference,
+                    offset: request.tileOffset + UInt64(request.packedOffsetInTile),
+                    length: request.packedBytes, destination: base)
+                try Self.readExactly(
+                    descriptor: descriptor, reference: request.fileReference,
+                    offset: request.tileOffset + UInt64(request.scaleOffsetInTile),
+                    length: request.scaleBytes,
+                    destination: base + request.packedBytes)
+                if let timings {
+                    timings.recordPhases(
+                        header: headerRead &- opened, pread: MonotonicClock.now() &- headerRead,
+                        digest: 0)
                 }
             }
         }
-        condition.lock()
-        tileReads += 1
-        condition.unlock()
-        readAccounting?.recordExpert(UInt64(length), didOverflow: false)
-        return buffer
     }
 
-    private static func readExactly(
+    static func readExactly(
         descriptor: Int32, reference: String, offset: UInt64, length: Int,
         destination: UnsafeMutableRawPointer
     ) throws {
@@ -431,7 +909,10 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
 /// the residency stays the pool's stated slots rather than the union of forty
 /// blocks' working sets.
 public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource {
-    private let artifact: DeepSeekV41BlockArtifact
+    private let unitID: String
+    private let placement: (Int, DeepSeekV41ExpertProjection) throws -> DeepSeekV41ExpertPlacement
+    /// Which pair tile and half hold an expert: the unit's `expert_order`.
+    private let pairOf: (Int) throws -> (tile: Int, half: Int)
     private let pool: DeepSeekV41ExpertTilePool
     private let adoptsOperands: Bool
     /// Called before each gather operand is allocated.
@@ -448,22 +929,64 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
     /// operand.
     private let operandGuard: (() throws -> Void)?
 
-    public init(
+    public convenience init(
         artifact: DeepSeekV41BlockArtifact, pool: DeepSeekV41ExpertTilePool,
         adoptsOperands: Bool = true,
         operandGuard: (() throws -> Void)? = nil
     ) {
-        self.artifact = artifact
+        self.init(
+            unitID: artifact.unitID, pool: pool, adoptsOperands: adoptsOperands,
+            operandGuard: operandGuard,
+            placement: { try artifact.expert($0, projection: $1) },
+            pairOf: { try artifact.expert($0) })
+    }
+
+    /// Over any placement function, so the pool can be held to the whole-model
+    /// fixture, whose experts are not in a container. The pair an expert sits
+    /// in is its `.gate` placement's, as ``DeepSeekV41SlabExpertSource`` takes
+    /// it.
+    convenience init(
+        unitID: String, pool: DeepSeekV41ExpertTilePool,
+        adoptsOperands: Bool = false,
+        placement: @escaping (Int, DeepSeekV41ExpertProjection) throws
+            -> DeepSeekV41ExpertPlacement
+    ) {
+        self.init(
+            unitID: unitID, pool: pool, adoptsOperands: adoptsOperands, operandGuard: nil,
+            placement: placement,
+            pairOf: { expert in
+                let placed = try placement(expert, .gate)
+                return (placed.tile, placed.half)
+            })
+    }
+
+    private init(
+        unitID: String, pool: DeepSeekV41ExpertTilePool, adoptsOperands: Bool,
+        operandGuard: (() throws -> Void)?,
+        placement: @escaping (Int, DeepSeekV41ExpertProjection) throws
+            -> DeepSeekV41ExpertPlacement,
+        pairOf: @escaping (Int) throws -> (tile: Int, half: Int)
+    ) {
+        self.unitID = unitID
         self.pool = pool
         self.adoptsOperands = adoptsOperands
         self.operandGuard = operandGuard
+        self.placement = placement
+        self.pairOf = pairOf
     }
+
+    /// The projections this source serves, and so the ones ``prefetch(_:)``
+    /// queues. All three unless a ``DeepSeekV41SplitExpertSource`` holds some
+    /// of them elsewhere, where reading them here would spend pool slots and
+    /// bytes on experts nobody will gather from this pool.
+    public var prefetchProjections: [DeepSeekV41ExpertProjection] =
+        DeepSeekV41ExpertProjection.allCases
 
     public func prefetch(_ experts: [Int]) throws {
         var requests = [DeepSeekV41ExpertTilePool.Request]()
         // All three projections, because all three read the same experts and a
         // block asks for every one of them before it finishes.
-        for projection in DeepSeekV41ExpertProjection.allCases {
+        for projection in prefetchProjections {
             for expert in experts {
                 requests.append(try request(expert, projection: projection))
             }
@@ -481,22 +1004,60 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
     private func request(
         _ expert: Int, projection: DeepSeekV41ExpertProjection
     ) throws -> DeepSeekV41ExpertTilePool.Request {
-        let placement = try artifact.expert(expert, projection: projection)
+        let placed = try placement(expert, projection)
         return .init(
             key: .init(
-                unit: artifact.unitID, projection: projection, tile: placement.tile,
-                half: pool.holdsWholeTiles ? nil : placement.half),
-            placement: placement)
+                unit: unitID, projection: projection, tile: placed.tile,
+                half: pool.holdsWholeTiles ? nil : placed.half),
+            placement: placed)
+    }
+
+    /// File order, from the unit's own `expert_order`, and one routed-set
+    /// record per token.
+    ///
+    /// The record is taken here because an expert-major pass never stacks a
+    /// token's own set: its stacks are runs of the block's union, and counting
+    /// a run of adjacent halves as a routing decision would report pairs the
+    /// file put together as collisions the router chose. Recorded per token
+    /// here, the collision rate is the same number whichever schedule a pass
+    /// took.
+    public func expertMajorRuns(routedSets: [[Int]], width: Int) throws -> [[Int]] {
+        if let accounting = pool.phaseAccounting {
+            for routedSet in routedSets {
+                var members = [Int: Int]()
+                for expert in routedSet {
+                    let tile = try pairOf(expert).tile
+                    members[tile, default: 0] += 1
+                }
+                accounting.recordExpertRoutedSet(
+                    collisions: members.values.filter { $0 > 1 }.count)
+            }
+        }
+        return try DeepSeekV41ExpertStaging.expertMajorRuns(
+            experts: routedSets.flatMap { $0 }, width: width
+        ) { try self.pairOf($0) }
     }
 
     public func stack(
         _ experts: [Int], projection: DeepSeekV41ExpertProjection
     ) throws -> MXFP4Weights {
+        try stack(experts, projection: projection, isRoutedSet: true)
+    }
+
+    public func stackRun(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection
+    ) throws -> MXFP4Weights {
+        try stack(experts, projection: projection, isRoutedSet: false)
+    }
+
+    private func stack(
+        _ experts: [Int], projection: DeepSeekV41ExpertProjection, isRoutedSet: Bool
+    ) throws -> MXFP4Weights {
         guard !experts.isEmpty else {
             throw DeepSeekV41Error.experts("expert source: asked for no experts")
         }
         try operandGuard?()
-        let placements = try experts.map { try artifact.expert($0, projection: projection) }
+        let placements = try experts.map { try self.placement($0, projection) }
         let first = placements[0]
         guard placements.allSatisfy({
             $0.fileReference == first.fileReference && $0.rows == first.rows
@@ -510,9 +1071,11 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
         // The collision rate, measured rather than drawn from a urn. One
         // record per token per block: `stack` is called with one token's own
         // routed set, and `.gate` is picked so the three projections of the
-        // same set count once. Phase 3's eighth open item.
+        // same set count once. Phase 3's eighth open item. A run of an
+        // expert-major pass is not a routed set; its tokens were recorded by
+        // ``expertMajorRuns(routedSets:width:)``.
         let accounting = pool.phaseAccounting
-        if projection == .gate, let accounting {
+        if isRoutedSet, projection == .gate, let accounting {
             var members = [Int: Int]()
             for placement in placements { members[placement.tile, default: 0] += 1 }
             accounting.recordExpertRoutedSet(
@@ -574,45 +1137,62 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
                 scalesFinalizer: { holder.release() })
         }
 
+        // One host buffer for the whole stack, packed runs first and scale
+        // runs after them, lent by the pool for this call only (see
+        // ``DeepSeekV41ExpertTilePool/withStackScratch(byteCount:_:)`` for the
+        // lifetime rule). It is not zero-filled: the loop below writes every
+        // byte of both regions, because each of the `experts.count` slots
+        // writes exactly one packed run and one scale run of the shared width.
+        let packedTotal = experts.count * first.packedBytes
+        let scaleTotal = experts.count * first.scaleBytes
         let allocationStart = MonotonicClock.now()
-        var packed = [UInt8](repeating: 0, count: experts.count * first.packedBytes)
-        var scales = [UInt8](repeating: 0, count: experts.count * first.scaleBytes)
-        copyNanoseconds &+= MonotonicClock.now() &- allocationStart
-        for slot in order {
-            let placement = placements[slot]
-            let whole = pool.holdsWholeTiles
-            try pool.withTile(try request(experts[slot], projection: projection)) { bytes in
-                // Inside the body, so the wait for the tile — which the pool
-                // charges to `expertIOWaitSeconds` before it calls this — is
-                // not in the copy's own bracket.
-                let copyStart = MonotonicClock.now()
-                defer { copyNanoseconds &+= MonotonicClock.now() &- copyStart }
-                let packedStart = whole ? placement.packedOffsetInTile : 0
-                let scaleStart = whole ? placement.scaleOffsetInTile : placement.packedBytes
-                packed.replaceSubrange(
-                    (slot * first.packedBytes)..<((slot + 1) * first.packedBytes),
-                    with: UnsafeRawBufferPointer(
-                        rebasing: bytes[packedStart..<(packedStart + placement.packedBytes)]))
-                scales.replaceSubrange(
-                    (slot * first.scaleBytes)..<((slot + 1) * first.scaleBytes),
-                    with: UnsafeRawBufferPointer(
-                        rebasing: bytes[scaleStart..<(scaleStart + placement.scaleBytes)]))
+        return try pool.withStackScratch(byteCount: packedTotal + scaleTotal) {
+            (base: UnsafeMutableRawPointer, fresh: Bool) throws -> MXFP4Weights in
+            accounting?.recordExpertStackAllocation(
+                nanoseconds: MonotonicClock.now() &- allocationStart, fresh: fresh)
+            let scaleBase = base + packedTotal
+            for slot in order {
+                let placement = placements[slot]
+                let whole = pool.holdsWholeTiles
+                try pool.withTile(try request(experts[slot], projection: projection)) { bytes in
+                    // Inside the body, so the wait for the tile — which the
+                    // pool charges to `expertIOWaitSeconds` before it calls
+                    // this — is not in the copy's own bracket.
+                    let copyStart = MonotonicClock.now()
+                    defer { copyNanoseconds &+= MonotonicClock.now() &- copyStart }
+                    let packedStart = whole ? placement.packedOffsetInTile : 0
+                    let scaleStart = whole ? placement.scaleOffsetInTile : placement.packedBytes
+                    // Checked once per expert rather than per byte: the two
+                    // runs must lie inside the entry the pool handed over.
+                    guard let source = bytes.baseAddress,
+                        packedStart >= 0, scaleStart >= 0,
+                        packedStart + placement.packedBytes <= bytes.count,
+                        scaleStart + placement.scaleBytes <= bytes.count
+                    else {
+                        throw DeepSeekV41Error.experts(
+                            "expert source: expert \(experts[slot]) does not lie inside its "
+                                + "\(bytes.count)-byte pool entry")
+                    }
+                    (base + slot * first.packedBytes).copyMemory(
+                        from: source + packedStart, byteCount: first.packedBytes)
+                    (scaleBase + slot * first.scaleBytes).copyMemory(
+                        from: source + scaleStart, byteCount: first.scaleBytes)
+                }
             }
-        }
-        accounting?.recordExpertStackCopy(nanoseconds: copyNanoseconds)
+            accounting?.recordExpertStackCopy(nanoseconds: copyNanoseconds)
 
-        let buildStart = MonotonicClock.now()
-        defer {
-            accounting?.recordExpertOperandBuild(
-                nanoseconds: MonotonicClock.now() &- buildStart, adopted: false)
-        }
-        return try packed.withUnsafeBytes { packedBytes in
-            try scales.withUnsafeBytes { scaleBytes in
-                try MXFP4Weights(
-                    packedBytes: packedBytes, scaleBytes: scaleBytes,
-                    experts: experts.count == 1 ? nil : experts.count,
-                    outFeatures: first.rows, inFeatures: first.columns)
+            let buildStart = MonotonicClock.now()
+            defer {
+                accounting?.recordExpertOperandBuild(
+                    nanoseconds: MonotonicClock.now() &- buildStart, adopted: false)
             }
+            // MLX copies both regions into its own storage before this
+            // returns, which is what lets the pool lend the buffer again.
+            return try MXFP4Weights(
+                packedBytes: UnsafeRawBufferPointer(start: base, count: packedTotal),
+                scaleBytes: UnsafeRawBufferPointer(start: scaleBase, count: scaleTotal),
+                experts: experts.count == 1 ? nil : experts.count,
+                outFeatures: first.rows, inFeatures: first.columns)
         }
     }
 

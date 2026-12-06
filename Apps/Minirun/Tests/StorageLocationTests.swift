@@ -1833,9 +1833,6 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(
             StorageCapacityPresentation.freeSpace(6_440_000_000),
             "6.44 GB free")
-        XCTAssertEqual(
-            StorageCapacityPresentation.reclaimableTotal(135_000_000_000),
-            "Up to 135 GB available after cleanup")
         XCTAssertNotEqual(
             StorageCapacityPresentation.value(nil), MRFormat.bytesDecimal(Int64(0)))
         XCTAssertEqual(
@@ -2819,7 +2816,9 @@ private final class AppDownloadManagerSpy: DownloadManaging, @unchecked Sendable
             destination: destination.directory.path,
             storage: StorageInfoSnapshot(StorageInfo.describing(path: destination.directory.path)),
             requiredBytes: plan.totalBytes, alreadyPresentBytes: 0,
-            headroomBytes: options.freeSpaceHeadroomBytes, dependableFreeBytes: nil,
+            headroomBytes: options.freeSpaceHeadroomBytes(
+                for: FreeSpace(StorageInfo.describing(path: destination.directory.path))),
+            dependableFreeBytes: nil,
             fits: true, refusals: [], estimatedDuration: nil)
     }
 

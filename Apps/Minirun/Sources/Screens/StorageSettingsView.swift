@@ -266,11 +266,12 @@ struct StorageSettingsPage: View {
         let assessments = model.assessments
         VStack(alignment: .leading, spacing: MRSpace.s3) {
             #if os(iOS)
-                // Read-only on the phone. Its port is the ceiling, and there is
-                // no second port to move the drive to.
+                // Read-only on the phone and the iPad. The port is the
+                // ceiling, and there is no second port to move the drive to.
                 if report == nil {
                     Text(
-                        "Drive assessment is available on Mac. On iPhone, Minirun reports "
+                        "Drive assessment is available on Mac. On "
+                            + "\(MinirunDeviceClass.current.displayName), Minirun reports "
                             + "capacity and access without claiming an unmeasured read rate."
                     )
                     .font(MRType.prose)
@@ -407,18 +408,11 @@ struct StorageSettingsPage: View {
             }
         } trailing: {
             VStack(alignment: .trailing, spacing: 1) {
-                Text(StorageCapacityPresentation.freeSpace(volume.space.dependableBytes))
+                Text(StorageCapacityPresentation.freeSpace(volume.space.downloadBytes))
                     .font(MRType.figure)
                     .foregroundStyle(
-                        volume.space.dependableBytes == nil
+                        volume.space.downloadBytes == nil
                             ? MRColor.caution : MRColor.primary)
-                if let optimistic = volume.space.optimisticBytes,
-                    let dependable = volume.space.dependableBytes, optimistic > dependable
-                {
-                    Text(StorageCapacityPresentation.reclaimableTotal(optimistic))
-                        .font(MRType.prose)
-                        .foregroundStyle(MRColor.tertiary)
-                }
             }
         }
         .padding(.vertical, MRSpace.s1)

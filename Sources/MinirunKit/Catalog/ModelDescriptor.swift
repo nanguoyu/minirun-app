@@ -12,6 +12,9 @@ public struct ModelID: RawRepresentable, Hashable, Codable, Sendable, CustomStri
     public static let kimiK3 = ModelID("kimi-k3")
     public static let deepseekV4Flash = ModelID("deepseek-v4-flash")
     public static let deepseekV41Flash = ModelID("deepseek-v41-flash")
+    /// Qwen4-35B-A3B in a Minirun container built from
+    /// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (ADR 0026, artifact A).
+    public static let qwen4_35BA3B = ModelID("qwen4-35b-a3b")
     public static let minimaxH3 = ModelID("minimax-h3")
 
     /// Stable identity for a repository discovered after this build shipped.
@@ -32,6 +35,10 @@ public enum ModelArchitecture: String, Codable, Sendable, CaseIterable {
     /// is a different thing to page than a matrix and so a different
     /// architecture to this catalog, not a version of the one above.
     case deepseekV41FlashMoE
+    /// Qwen4's hybrid trunk: Gated DeltaNet and sparse-attention layers,
+    /// routed experts in every layer, the hashed n-gram layer and four
+    /// hyper-connection streams (ADR 0026).
+    case qwen4MoE
     /// Retained only so a catalogue cached by an older build still decodes. No
     /// model of this architecture is published or offered by this build.
     case qwen3MoE
@@ -56,6 +63,11 @@ public enum ArtifactLayout: String, Codable, Sendable, CaseIterable {
     /// split into parts of fixed 4 KiB row pages, addressed by row number
     /// from the geometry in each unit's `manifest.json`.
     case v41FlashUnitBundle
+    /// `layerNN/`, `ple01/`, `global00/`, `mtp00/`: affine `.tile` files of
+    /// one tile per routed expert projection, the n-gram table as affine
+    /// `.rowpage`s, and `-deterministic.bin` streams, described by the
+    /// container's `manifest.json` (`docs/design/qwen4-35b-a3b.md` section 5).
+    case qwen4Container
     /// `dit-block-NN/`, `vae-*`, `adaln-cache/`; `.h3tile`, `.qstream`.
     case h3UnitBundle
     /// A locally built container set. Retained only so a catalogue cached by an
@@ -196,29 +208,55 @@ public struct DeviceProfile: Codable, Sendable, Equatable {
     public let processMemoryBudgetBytes: UInt64
     public let hasMLXGPU: Bool
     public let hasIncreasedMemoryLimitEntitlement: Bool
+    /// The per-process memory limit the system enforces on this process:
+    /// `os_proc_available_memory()` plus `phys_footprint`, read together.
+    /// Nil where the system enforces none, which is a Mac and an iPhone or
+    /// iPad app running on a Mac (`os_proc_available_memory()` returns 0
+    /// there).
+    ///
+    /// The sum is the limit, not a moment's headroom: as the footprint grows
+    /// the available figure falls by the same bytes. On the owner's iPad mini
+    /// (A20 Pro) two launches read 12,878,231,928 + 6,669,960 and
+    /// 12,878,215,544 + 6,686,344, both 12,884,901,888 B. It can be read from
+    /// the first line of the process, and it already includes what the
+    /// `com.apple.developer.kernel.increased-memory-limit` entitlement grants.
+    public let processLimitBytes: UInt64?
 
     public init(
         platform: Platform, processMemoryBudgetBytes: UInt64,
-        hasMLXGPU: Bool, hasIncreasedMemoryLimitEntitlement: Bool
+        hasMLXGPU: Bool, hasIncreasedMemoryLimitEntitlement: Bool,
+        processLimitBytes: UInt64? = nil
     ) {
         self.platform = platform
         self.processMemoryBudgetBytes = processMemoryBudgetBytes
         self.hasMLXGPU = hasMLXGPU
         self.hasIncreasedMemoryLimitEntitlement = hasIncreasedMemoryLimitEntitlement
+        self.processLimitBytes = processLimitBytes
+    }
+
+    /// `available + footprint`, or nil when either is missing or the sum
+    /// does not fit.
+    public static func processLimitBytes(
+        availableBytes: UInt64?, footprintBytes: UInt64?
+    ) -> UInt64? {
+        guard let availableBytes, let footprintBytes else { return nil }
+        let sum = availableBytes.addingReportingOverflow(footprintBytes)
+        return sum.overflow ? nil : sum.partialValue
     }
 
     public static func current() -> DeviceProfile {
         #if os(iOS)
-            let budget =
-                ProcessFootprint.availableMemory()
-                ?? ProcessInfo.processInfo.physicalMemory
+            let footprint = ProcessFootprint.current()
+            let available = footprint?.availableBytes ?? ProcessFootprint.availableMemory()
             return DeviceProfile(
                 platform: .iOS,
-                processMemoryBudgetBytes: budget,
+                processMemoryBudgetBytes: available ?? ProcessInfo.processInfo.physicalMemory,
                 hasMLXGPU: true,
                 // Read from the built app's entitlements, which this package
                 // cannot see; the app target overrides this when it knows.
-                hasIncreasedMemoryLimitEntitlement: false)
+                hasIncreasedMemoryLimitEntitlement: false,
+                processLimitBytes: processLimitBytes(
+                    availableBytes: available, footprintBytes: footprint?.footprintBytes))
         #else
             return DeviceProfile(
                 platform: .macOS,

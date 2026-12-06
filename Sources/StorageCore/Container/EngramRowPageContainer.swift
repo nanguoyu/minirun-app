@@ -17,8 +17,9 @@ public enum EngramContainerError: Error, CustomStringConvertible, LocalizedError
             return "not a minirun engram part: magic was '\(found)'"
         case .unsupportedVersion(let version):
             return
-                "engram part version \(version) is not supported (this build reads "
-                + "\(EngramRowPageContainer.readableVersions.map(String.init).joined(separator: " and ")))"
+                "engram part version \(version) is not supported by this reader (FP8 rows are "
+                + "version \(EngramRowPageContainer.readableVersions.map(String.init).joined(separator: " and ")), "
+                + "affine rows version \(EngramRowPageContainer.affineVersion), each with its own reader)"
         case .malformedHeader(let detail):
             return "engram part header is malformed: \(detail)"
         case .geometryUnsupported(let detail):
@@ -100,6 +101,10 @@ public enum EngramContainerError: Error, CustomStringConvertible, LocalizedError
 /// the same contract the writer states — `Tools/v41_flash/engram_container.py`
 /// — and `EngramRowPageContainerTests` reads a fixture that writer produced, so
 /// the two agree byte for byte rather than by description.
+///
+/// Version 2 of the same magic is the affine mode Qwen4's n-gram table uses
+/// (`EngramRowPageContainer+Affine.swift`). It has its own entry points, and
+/// the reader here refuses it by its version word.
 public enum EngramRowPageContainer {
     public static let magic = "MNRNENG1"
     public static let version: UInt32 = 1
@@ -230,6 +235,38 @@ public enum EngramRowPageContainer {
     /// Read a part through an already-authorized descriptor, which the caller
     /// keeps owning.
     public static func open(fileDescriptor descriptor: Int32, path: String) throws -> Layout {
+        let layout = try decodeHeader(readHeader(fileDescriptor: descriptor, path: path))
+        try checkLength(fileDescriptor: descriptor, path: path, expected: layout.totalBytes)
+        return layout
+    }
+
+    /// `ceil(rows / rowsPerPage)` without the `rows + rowsPerPage - 1` that
+    /// overflows for a row count near `UInt64.max`.
+    static func pagesHolding(_ rows: UInt64, rowsPerPage: Int) -> UInt64 {
+        let perPage = UInt64(rowsPerPage)
+        return rows / perPage + (rows % perPage == 0 ? 0 : 1)
+    }
+
+    /// Refuse a header whose file length, `firstPageOffset + pageCount *
+    /// pageBytes`, overflows or does not fit in an `off_t`.
+    ///
+    /// A part file is downloaded data. Without this, a hostile page count
+    /// traps in ``Layout/totalBytes`` or in an offset computed from it instead
+    /// of throwing; with it, every page offset a layout computes is in range.
+    static func checkFileBytes(pageCount: UInt64, pageBytes: Int, firstPageOffset: UInt64)
+        throws
+    {
+        let payload = pageCount.multipliedReportingOverflow(by: UInt64(pageBytes))
+        let total = firstPageOffset.addingReportingOverflow(payload.partialValue)
+        guard !payload.overflow, !total.overflow, total.partialValue <= UInt64(Int64.max) else {
+            throw EngramContainerError.malformedHeader(
+                "\(pageCount) pages of \(pageBytes) bytes after \(firstPageOffset) do not "
+                    + "fit in a file offset")
+        }
+    }
+
+    /// The fixed-size header of a part, in one read.
+    static func readHeader(fileDescriptor descriptor: Int32, path: String) throws -> [UInt8] {
         var header = [UInt8](repeating: 0, count: headerBytes)
         let read = header.withUnsafeMutableBytes { buffer -> Int in
             pread(descriptor, buffer.baseAddress, headerBytes, 0)
@@ -239,8 +276,13 @@ public enum EngramRowPageContainer {
                 path: path, expectedBytes: UInt64(headerBytes),
                 actualBytes: UInt64(max(read, 0)))
         }
-        let layout = try decodeHeader(header)
+        return header
+    }
 
+    /// Refuse a file whose length is not exactly what its header describes.
+    static func checkLength(
+        fileDescriptor descriptor: Int32, path: String, expected: UInt64
+    ) throws {
         var status = stat()
         guard fstat(descriptor, &status) == 0 else {
             throw StorageCoreError.posix(operation: "fstat", path: path, code: errno)
@@ -249,11 +291,10 @@ public enum EngramRowPageContainer {
         // Equality, not `>=`: a part is a whole number of pages after its
         // header by construction, so a longer file is as much a disagreement as
         // a shorter one.
-        guard actual == layout.totalBytes else {
+        guard actual == expected else {
             throw EngramContainerError.truncated(
-                path: path, expectedBytes: layout.totalBytes, actualBytes: actual)
+                path: path, expectedBytes: expected, actualBytes: actual)
         }
-        return layout
     }
 
     static func decodeHeader(_ header: [UInt8]) throws -> Layout {
@@ -352,7 +393,10 @@ public enum EngramRowPageContainer {
             throw EngramContainerError.geometryUnsupported(
                 "scaleGroupSize must be positive")
         }
-        guard rowValueBytes == rowScaleBytes * scaleGroupSize else {
+        // Checked: both factors are 32-bit header words, and a part file is
+        // downloaded data, so a hostile product must throw rather than trap.
+        let groupBytes = rowScaleBytes.multipliedReportingOverflow(by: scaleGroupSize)
+        guard !groupBytes.overflow, rowValueBytes == groupBytes.partialValue else {
             throw EngramContainerError.geometryUnsupported(
                 "\(rowValueBytes) value bytes over \(rowScaleBytes) scales is not a "
                     + "group of \(scaleGroupSize)")
@@ -361,8 +405,7 @@ public enum EngramRowPageContainer {
             throw EngramContainerError.geometryUnsupported(
                 "partIndex must not be negative")
         }
-        let derivedPageCount =
-            (partRows + UInt64(rowsPerPage) - 1) / UInt64(rowsPerPage)
+        let derivedPageCount = pagesHolding(partRows, rowsPerPage: rowsPerPage)
         guard pageCount == derivedPageCount else {
             throw EngramContainerError.malformedHeader(
                 "pageCount \(pageCount) contradicts \(partRows) rows at \(rowsPerPage) "
@@ -372,6 +415,8 @@ public enum EngramRowPageContainer {
             throw EngramContainerError.malformedHeader(
                 "firstPageOffset \(firstPageOffset) is not \(headerBytes)")
         }
+        try checkFileBytes(
+            pageCount: pageCount, pageBytes: pageBytes, firstPageOffset: firstPageOffset)
 
         return Layout(
             tableRows: tableRows,
@@ -405,7 +450,7 @@ public enum EngramRowPageContainer {
         let location = try layout.locate(row: row)
         var page = [UInt8](repeating: 0, count: layout.pageBytes)
         try readPage(
-            fileDescriptor: descriptor, path: path, layout: layout,
+            fileDescriptor: descriptor, path: path, pageBytes: layout.pageBytes,
             offset: location.pageOffset, into: &page)
         return makeRow(row, from: page, at: location, layout: layout)
     }
@@ -433,7 +478,7 @@ public enum EngramRowPageContainer {
         for offset in Set(locations.map(\.pageOffset)).sorted() {
             var page = [UInt8](repeating: 0, count: layout.pageBytes)
             try readPage(
-                fileDescriptor: descriptor, path: path, layout: layout,
+                fileDescriptor: descriptor, path: path, pageBytes: layout.pageBytes,
                 offset: offset, into: &page)
             pages[offset] = page
         }
@@ -468,10 +513,10 @@ public enum EngramRowPageContainer {
             scales: Array(page[scaleStart..<(scaleStart + layout.rowScaleBytes)]))
     }
 
-    private static func readPage(
+    static func readPage(
         fileDescriptor descriptor: Int32,
         path: String,
-        layout: Layout,
+        pageBytes: Int,
         offset: UInt64,
         into page: inout [UInt8]
     ) throws {
@@ -479,7 +524,7 @@ public enum EngramRowPageContainer {
             throw EngramContainerError.malformedHeader(
                 "page offset \(offset) is not representable by this process")
         }
-        let want = layout.pageBytes
+        let want = pageBytes
         var completed = 0
         try page.withUnsafeMutableBytes { buffer in
             guard let base = buffer.baseAddress else { return }

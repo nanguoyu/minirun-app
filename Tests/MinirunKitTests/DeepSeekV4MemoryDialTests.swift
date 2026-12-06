@@ -479,4 +479,87 @@ final class DeepSeekV4MemoryDialTests: XCTestCase {
                 floor.totalBytes + resident * 3,
             ])
     }
+
+    // MARK: A transient per pinned layer
+
+    /// **A floor that states a transient per pinned layer charges it to each
+    /// layer the fill holds**, and the plan runs on the floor grown by the
+    /// layers it pins (V4.1 on iOS since 2026-12-05). A rung that holds one
+    /// layer pays one layer's term, not forty's; the head pays none; both
+    /// identities hold against the grown floor and the plan validates.
+    func testATransientPerPinnedLayerIsChargedToEachLayerHeld() throws {
+        let census = try pinnableCensus(layers: 4)
+        let perLayer: UInt64 = 80_000_000
+        let floor = WorkingSetFloor(
+            widestResidentLayerBytes: 1_600_000_000, expertPoolBytes: 125_337_600,
+            workingReserveBytes: 854_089_728, transientBytesPerPinnedLayer: perLayer)
+        let resident = census.layerResidentBytes[0]
+        XCTAssertEqual(floor.totalBytes, 1_600_000_000 + 125_337_600 + 854_089_728)
+
+        let points = DeepSeekV4MemoryDial.snapPoints(census: census, floor: floor)
+        XCTAssertEqual(
+            points,
+            [
+                floor.totalBytes,
+                floor.totalBytes + (resident + perLayer),
+                floor.totalBytes + (resident + perLayer) * 2,
+                floor.totalBytes + (resident + perLayer) * 3,
+                floor.totalBytes + (resident + perLayer) * 4,
+                floor.totalBytes + (resident + perLayer) * 4 + Self.headTableBytes,
+            ])
+
+        // One byte short of the second rung holds one layer and charges one
+        // layer's term.
+        let oneLayer = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: points[2] - 1, census: census, floor: floor, maximumNewTokens: 64)
+        XCTAssertEqual(oneLayer.pinnedLayers.count, 1)
+        XCTAssertEqual(oneLayer.pinnedBytes, resident, "residency stays residency")
+        XCTAssertEqual(
+            oneLayer.floor.widestResidentLayerBytes, 1_600_000_000 + perLayer,
+            "the plan's floor carries the one layer it pins")
+        XCTAssertNil(oneLayer.floor.transientBytesPerPinnedLayer)
+        XCTAssertEqual(oneLayer.unusedBudgetBytes, resident + perLayer - 1)
+        XCTAssertEqual(oneLayer.nextPinBudgetBytes, points[2])
+        XCTAssertTrue(oneLayer.isResidencyBalanced)
+        XCTAssertNil(oneLayer.runtimeValidationError)
+
+        // Every layer and the head: four layers' terms, none for the head.
+        let everything = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: points.last!, census: census, floor: floor, maximumNewTokens: 64)
+        XCTAssertEqual(everything.pinnedLayers.count, 4)
+        XCTAssertNotNil(everything.pinnedGlobals)
+        XCTAssertEqual(everything.unusedBudgetBytes, 0)
+        XCTAssertEqual(everything.workingFloorBytes, floor.totalBytes + 4 * perLayer)
+        XCTAssertEqual(everything.projectedPeakBytes, points.last!)
+        XCTAssertTrue(everything.isResidencyBalanced)
+        XCTAssertNil(everything.runtimeValidationError)
+
+        // At the floor nothing is pinned and nothing is charged.
+        let none = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: floor.totalBytes, census: census, floor: floor, maximumNewTokens: 64)
+        XCTAssertTrue(none.pinnedLayers.isEmpty)
+        XCTAssertEqual(none.workingFloorBytes, floor.totalBytes)
+        XCTAssertEqual(none.nextPinBudgetBytes, points[1])
+    }
+
+    /// A floor without the term is the floor it always was, and a record
+    /// written before the term existed decodes without it.
+    func testAFloorWithoutTheTermIsUnchangedAndOldRecordsDecode() throws {
+        let plain = floor()
+        XCTAssertNil(plain.transientBytesPerPinnedLayer)
+        XCTAssertEqual(plain.pricedForPinnedLayers(43), plain)
+        XCTAssertNil(
+            WorkingSetFloor(
+                widestResidentLayerBytes: 1, expertPoolBytes: 1, workingReserveBytes: 1,
+                transientBytesPerPinnedLayer: 0
+            ).transientBytesPerPinnedLayer,
+            "a zero term is no term")
+        let json = Data(
+            #"{"widestResidentLayerBytes":1800000000,"expertPoolBytes":46792704,"workingReserveBytes":400000000}"#
+                .utf8)
+        XCTAssertEqual(try JSONDecoder().decode(WorkingSetFloor.self, from: json), plain)
+        let encoded = try JSONEncoder().encode(plain)
+        XCTAssertFalse(
+            String(decoding: encoded, as: UTF8.self).contains("transientBytesPerPinnedLayer"))
+    }
 }

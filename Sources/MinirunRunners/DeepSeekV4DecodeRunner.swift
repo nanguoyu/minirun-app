@@ -6,16 +6,32 @@ import StorageCore
 
 /// DeepSeek V4 Flash decoded from one completely verified unit-bundle artifact.
 ///
-/// The `.product` scale is the measured App boundary. The `.stated` scale
-/// remains available to explicit harnesses whose own gate declares a floor and
-/// token ceiling. Neither scale turns the machine's current free memory into a
-/// budget, and neither silently loads the whole model.
+/// The `.product` scale is the App's floor and `.dial` the App above it; both
+/// admit a request only when its complete product memory plan fits the
+/// declared budget, and neither caps a prompt or a reply by a count. The
+/// `.stated` scale remains available to explicit harnesses whose own gate
+/// declares a floor and token ceiling. No scale turns the machine's current
+/// free memory into a budget, and none silently loads the whole model.
 public struct DeepSeekV4DecodeRunner: RunnerFacade {
     public enum Scale: Sendable, Equatable {
         case stated(minimumBudgetBytes: UInt64, maximumNewTokens: Int)
-        /// The measured product boundary: 512 prompt tokens, 64 generated
-        /// tokens, and request-derived cache/pool arithmetic before acceptance.
+        /// The 2 GB product floor: nothing pinned, no MLX cache, and the
+        /// request's whole memory plan (``DeepSeekV4ProductMemoryBudget``)
+        /// priced before acceptance. A prompt or reply the budget cannot hold
+        /// is refused with its shortfall.
         case product
+        /// A conversation's own budget above the product floor: the same
+        /// complete plan, plus the pinned tier the memory dial plans from the
+        /// headroom and the budget-linked MLX cache.
+        case dial(budgetBytes: UInt64)
+
+        /// Whether a request is admitted against its complete product plan.
+        public var pricesProductPlan: Bool {
+            switch self {
+            case .product, .dial: return true
+            case .stated: return false
+            }
+        }
     }
 
     /// Only knobs the V4 pager and output head consume today.
@@ -46,13 +62,16 @@ public struct DeepSeekV4DecodeRunner: RunnerFacade {
     public var capabilities: RunnerCapabilities {
         let minimum: UInt64
         let maximum: Int
+        let defaultTokens: Int
         switch scale {
         case .stated(let minimumBudgetBytes, let maximumNewTokens):
             minimum = minimumBudgetBytes
             maximum = maximumNewTokens
-        case .product:
+            defaultTokens = maximumNewTokens
+        case .product, .dial:
             minimum = DeepSeekV4ProductMemoryBudget.minimumBudgetBytes
             maximum = DeepSeekV4ProductMemoryBudget.maximumNewTokens
+            defaultTokens = DeepSeekV4ProductMemoryBudget.defaultNewTokens
         }
         return RunnerCapabilities(
             model: .deepseekV4Flash,
@@ -60,9 +79,29 @@ public struct DeepSeekV4DecodeRunner: RunnerFacade {
             supportedKnobs: Self.knobs,
             minimumBudgetBytes: minimum,
             maximumNewTokens: maximum,
+            defaultNewTokens: defaultTokens,
             acceptsTextPrompts: false,
             requiresMLX: true,
             tokenEventGranularity: .perPass)
+    }
+
+    /// The largest reply a request at this scale, budget and prompt is
+    /// admitted for, with the scale's default MLX cache and nothing pinned
+    /// (the dial pins only from what the request leaves). 0 when not even one
+    /// token fits. A `.stated` scale answers with its own stated ceiling.
+    public static func replyCeiling(
+        scale: Scale, declaredBudgetBytes: UInt64, config: DeepSeekV4Config,
+        promptTokenCount: Int, expertPoolBytes: UInt64
+    ) throws -> Int {
+        guard scale.pricesProductPlan else {
+            return DeepSeekV4DecodeRunner(scale: scale).capabilities.maximumNewTokens
+        }
+        let cache = DeepSeekV4EffectiveKnobs.defaultMLXCacheLimitBytes(
+            scale: scale, declaredBudgetBytes: declaredBudgetBytes)
+        return try DeepSeekV4ProductMemoryBudget.maximumNewTokens(
+            declaredBudgetBytes: declaredBudgetBytes, config: config,
+            promptTokenCount: promptTokenCount, expertPoolBytes: expertPoolBytes,
+            mlxCacheBytes: UInt64(max(0, cache)))
     }
 
     public func validate(_ request: RunRequest) throws {
@@ -80,13 +119,13 @@ public struct DeepSeekV4DecodeRunner: RunnerFacade {
             if request.artifact.scope?.isReleased == true {
                 throw RunError.scopeRefused(path: request.artifact.root.path)
             }
-            if scale == .product,
-                case .tokenIDs(let tokenIDs) = request.prompt,
-                tokenIDs.count > DeepSeekV4ProductMemoryBudget.maximumPromptTokens
+            if case .dial(let budgetBytes) = scale,
+                budgetBytes != request.memoryBudgetBytes
             {
-                throw RunError.promptNotSupported(
-                    reason: "the verified V4 product runtime accepts at most "
-                        + "\(DeepSeekV4ProductMemoryBudget.maximumPromptTokens) prompt tokens")
+                throw RunError.runnerUnavailable(
+                    .deepseekV4Flash,
+                    reason: "this runner was built for a \(budgetBytes)-byte budget, and the "
+                        + "request declares \(request.memoryBudgetBytes)")
             }
             _ = try DeepSeekV4EffectiveKnobs.resolve(
                 request.knobs, scale: scale,
@@ -121,7 +160,8 @@ public struct DeepSeekV4DecodeRunner: RunnerFacade {
         let (events, continuation) = AsyncThrowingStream<RunEvent, Error>.makeStream()
         let engine = DeepSeekV4RunEngine(
             request: request, capabilities: capabilities, knobs: knobs,
-            enforcesProductMemoryPolicy: scale == .product,
+            enforcesProductMemoryPolicy: scale.pricesProductPlan,
+            plansPinnedTier: scale != .product,
             handle: handle, cancellation: cancellation, factory: factory,
             continuation: continuation)
 
@@ -253,6 +293,11 @@ struct DeepSeekV4EffectiveKnobs: Sendable, Equatable {
     /// `.stated` takes `min(declaredBudget / 10, 512 MiB)`. The budget is the
     /// operator's own declaration, so a tenth of it is memory the run was
     /// already given, and it is named in the plan rather than spent silently.
+    ///
+    /// `.dial` takes the same, but never more than the budget's share above
+    /// the 2 GB product floor. Its admission prices the whole plan, and the
+    /// floor is what the rest of a reference request costs, so a budget just
+    /// above the floor gets a cache it can hold instead of a refusal.
     static func defaultMLXCacheLimitBytes(
         scale: DeepSeekV4DecodeRunner.Scale, declaredBudgetBytes: UInt64
     ) -> Int {
@@ -262,6 +307,13 @@ struct DeepSeekV4EffectiveKnobs: Sendable, Equatable {
         case .stated:
             let derived = min(
                 declaredBudgetBytes / 10, maximumDefaultMLXCacheBytes)
+            return Int(clamping: derived)
+        case .dial:
+            let aboveFloor = declaredBudgetBytes
+                > DeepSeekV4ProductMemoryBudget.minimumBudgetBytes
+                ? declaredBudgetBytes - DeepSeekV4ProductMemoryBudget.minimumBudgetBytes : 0
+            let derived = min(
+                declaredBudgetBytes / 10, maximumDefaultMLXCacheBytes, aboveFloor)
             return Int(clamping: derived)
         }
     }
@@ -526,8 +578,7 @@ protocol DeepSeekV4RunWorkload: AnyObject {
         promptTokenCount: Int,
         maximumNewTokens: Int,
         mlxCacheBytes: UInt64,
-        pinnedDeterministicBytes: UInt64,
-        enforcesProductLimits: Bool
+        pinnedDeterministicBytes: UInt64
     ) throws -> DeepSeekV4ProductMemoryPlan
 
     /// The memory dial's census of this artifact, from the layer manifests.

@@ -384,7 +384,8 @@ public final class FlagshipRoutedExpertBackend: RoutedExpertBackend {
                     readAhead: configuration.readAhead,
                     noCache: configuration.noCache,
                     slotAcquireTimeout: configuration.slotAcquireTimeout),
-                successfulReadObserver: successfulReadObserver)
+                successfulReadObserver: successfulReadObserver,
+            )
         }
     }
 

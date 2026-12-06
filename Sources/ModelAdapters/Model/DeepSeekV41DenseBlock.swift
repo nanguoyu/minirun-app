@@ -150,17 +150,28 @@ public enum DeepSeekV41DenseBlock {
         moe: (MLXArray) throws -> MLXArray,
         engram: ((MLXArray) throws -> MLXArray)? = nil,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
-        diagnostics: DeepSeekV4Diagnostics = .validating
+        diagnostics: DeepSeekV4Diagnostics = .validating,
+        profile: DeepSeekV41DecodeProfile? = nil
     ) throws -> (stream: MLXArray, preMix: MLXArray) {
         guard stream.ndim == 3, stream.shape[1] == hyperGeometry.multiplicity else {
             throw DeepSeekV41Error.configuration(
                 "the residual stream must be [tokens, \(hyperGeometry.multiplicity), hidden]; "
                     + "got \(stream.shape)")
         }
+        // A multi-token pass evaluates the stream after Engram and after each
+        // half, so a part's arrays are freed before the next part makes its
+        // own and what a pass holds is the streams plus its largest part
+        // (``DeepSeekV41PassTransient``). No value changes. A decode step
+        // (one token) is left to the evaluations it already has.
+        let evaluatesParts = stream.shape[0] > 1
         // `Transformer.forward` runs Engram on the *expanded* stream, before the
         // block, and only on the two blocks that have one.
         var current = stream
-        if let engram { current = try engram(stream) }
+        if let engram {
+            current = try engram(stream)
+            if evaluatesParts { MLX.eval(current) }
+            profile?.charge(.engram, forcing: [current])
+        }
 
         var residual = current
         let attentionCoefficients = try DeepSeekV41HyperConnections.mixes(
@@ -177,9 +188,13 @@ public enum DeepSeekV41DenseBlock {
         let attentionInput = try DeepSeekV41RMSNorm.apply(
             try DeepSeekV41HyperConnections.contract(stream: current, preMix: preMix),
             weight: hyper.attentionNorm, epsilon: hyperGeometry.normEpsilon)
+        profile?.charge(.attentionMix, forcing: [attentionInput, attentionCoefficients.pre])
+        let attended = try attention(attentionInput)
+        profile?.charge(.attention, forcing: [attended])
         current = try DeepSeekV41HyperConnections.expand(
-            branch: try attention(attentionInput), residual: residual,
+            branch: attended, residual: residual,
             coefficients: attentionCoefficients)
+        if evaluatesParts { MLX.eval(current, attentionCoefficients.pre) }
 
         residual = current
         let feedForwardCoefficients = try DeepSeekV41HyperConnections.mixes(
@@ -199,9 +214,11 @@ public enum DeepSeekV41DenseBlock {
             try DeepSeekV41HyperConnections.contract(
                 stream: current, preMix: attentionCoefficients.pre),
             weight: hyper.feedForwardNorm, epsilon: hyperGeometry.normEpsilon)
+        profile?.charge(.feedForwardMix, forcing: [feedForwardInput, current])
         current = try DeepSeekV41HyperConnections.expand(
             branch: try moe(feedForwardInput), residual: residual,
             coefficients: feedForwardCoefficients)
+        if evaluatesParts { MLX.eval(current, feedForwardCoefficients.pre) }
         return (current, feedForwardCoefficients.pre)
     }
 
@@ -227,7 +244,8 @@ public enum DeepSeekV41DenseBlock {
         moe: (MLXArray) throws -> MLXArray,
         engram: ((MLXArray) throws -> MLXArray)? = nil,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
-        diagnostics: DeepSeekV4Diagnostics = .validating
+        diagnostics: DeepSeekV4Diagnostics = .validating,
+        profile: DeepSeekV41DecodeProfile? = nil
     ) throws -> Result {
         var attentionCaches = caches
         let threaded = try threading(
@@ -253,7 +271,8 @@ public enum DeepSeekV41DenseBlock {
             moe: moe,
             engram: engram,
             phaseAccounting: phaseAccounting,
-            diagnostics: diagnostics)
+            diagnostics: diagnostics,
+            profile: profile)
         return Result(
             stream: threaded.stream,
             preMix: threaded.preMix,

@@ -160,6 +160,7 @@ struct ModelCatalogList: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Opens model details")
+        .accessibilityIdentifier("model-row-\(entry.id.rawValue)")
     }
 
     private var pagePadding: CGFloat {
@@ -230,6 +231,7 @@ struct FindModelsButton: View {
         Button("Find Models") { isPresented = true }
             .help("Browse Minirun models published on Hugging Face")
             .accessibilityLabel("find models")
+            .accessibilityIdentifier("find-models")
             .sheet(isPresented: $isPresented) {
                 RemoteModelBrowserView()
             }
@@ -443,6 +445,7 @@ private struct RemoteModelBrowserView: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Opens model details")
+        .accessibilityIdentifier("published-model-row")
     }
 
     private var remoteEmptyState: some View {
@@ -488,6 +491,7 @@ private struct RemoteModelDetailLoader: View {
                         message: "No download or verification state was changed.",
                         namedError: failure,
                         tone: .caution)
+                    .accessibilityIdentifier("published-model-error")
                     Button("Try again") {
                         self.failure = nil
                         retryGeneration += 1

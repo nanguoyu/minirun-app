@@ -68,11 +68,9 @@ struct AssessmentFacts: View {
                         detail: "\(MRFormat.bytesDecimal(spot.totalBytesRead)) in total")
                 }
             }
-            if let free = report.space.dependableBytes {
+            if let free = report.space.downloadBytes {
                 MRFact(label: "Free space") {
-                    MRUnitValue(
-                        text: MRFormat.bytesDecimal(free),
-                        detail: "the dependable figure, not the purgeable one")
+                    MRUnitValue(text: MRFormat.bytesDecimal(free), detail: nil)
                 }
             }
             // A date is not a quantity, so it does not go through

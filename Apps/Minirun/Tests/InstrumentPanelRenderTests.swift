@@ -300,5 +300,67 @@
                     "\(scheme): the answer rendered as one flat run of source text")
             }
         }
+
+        /// The iPad mini's inspector in landscape broke `0:23 / token` after
+        /// the slash and wrapped `Byte counts balanced` inside its capsule. At
+        /// the column's narrowest content width each draws at the height it
+        /// has with all the room in the world: one line.
+        func testReadoutsAndChipsKeepOneLineAtTheInspectorsWidth() throws {
+            let column = IPadWorkspaceLayout.inspectorMinimumWidth - 2 * MRSpace.s4
+            func height<V: View>(_ view: V, width: CGFloat?) throws -> CGFloat {
+                let renderer = ImageRenderer(
+                    content: view.frame(width: width, alignment: .leading)
+                        .fixedSize(horizontal: width == nil, vertical: true))
+                renderer.scale = 1
+                return try XCTUnwrap(renderer.nsImage).size.height
+            }
+            let readout = MetricReadout(
+                label: "Decode rate", value: "0:23 / token",
+                provenance: "2 tokens done in 0:46 of decode")
+            // Stacked, the readout has the whole column: value and
+            // provenance one line each.
+            XCTAssertEqual(
+                try height(readout, width: column),
+                try height(readout.fixedSize(), width: nil), accuracy: 1,
+                "the readout's value and provenance stay one line each")
+            // The pair stacks when it cannot stand side by side.
+            let pair = ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: MRSpace.s4) {
+                    readout
+                    MetricReadout(label: "Decode data / token", value: "11.7 GB")
+                }
+                VStack(alignment: .leading, spacing: MRSpace.s3) {
+                    readout
+                    MetricReadout(label: "Decode data / token", value: "11.7 GB")
+                }
+            }
+            XCTAssertGreaterThan(
+                try height(pair, width: column), try height(readout.fixedSize(), width: nil) + 20,
+                "at the inspector's width the rate and the data stack")
+            let chip = StatusChip(
+                text: "Byte counts balanced", tone: .ok, systemImage: "checkmark.circle.fill")
+            XCTAssertEqual(
+                try height(chip, width: column / 2), try height(chip, width: nil), accuracy: 1,
+                "a chip is one line")
+
+            for scheme in [ColorScheme.light, ColorScheme.dark] {
+                let drawn = try render(
+                    VStack(alignment: .leading, spacing: MRSpace.s4) {
+                        HStack { StatusChip(text: "nominal", tone: .ok); Spacer(); chip }
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .top, spacing: MRSpace.s4) {
+                                readout
+                                MetricReadout(label: "Decode data / token", value: "11.7 GB")
+                            }
+                            VStack(alignment: .leading, spacing: MRSpace.s3) {
+                                readout
+                                MetricReadout(label: "Decode data / token", value: "11.7 GB")
+                            }
+                        }
+                    }, width: IPadWorkspaceLayout.inspectorMinimumWidth, scheme: scheme)
+                let url: URL = try write(drawn, named: "inspector-readouts-ipad-mini-\(scheme)")
+                XCTAssertGreaterThan(drawn.size.height, 0, url.path)
+            }
+        }
     }
 #endif

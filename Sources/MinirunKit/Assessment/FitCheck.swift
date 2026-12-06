@@ -13,12 +13,11 @@ public enum FitVerdict: Sendable, Equatable, Codable {
     case unknown(reason: String)
 }
 
-/// Model bytes plus a working margin against a volume's dependable free space.
+/// Model bytes plus a working margin against the free space a download may
+/// plan on (``FreeSpace/downloadBytes``).
 ///
-/// The margin is not decoration. `volumeAvailableCapacity` is what the caller
-/// gets to spend; a transfer that lands exactly on it leaves a volume with no
-/// room for the filesystem's own bookkeeping, and an artifact that only fits
-/// into purgeable space does not fit.
+/// The margin is not decoration: a transfer that lands exactly on the free
+/// space leaves a volume with no room for the filesystem's own bookkeeping.
 public struct FitCheck: Codable, Sendable, Equatable, Identifiable {
     public var id: String { model.rawValue }
     public let model: ModelID
@@ -46,11 +45,6 @@ public struct FitCheck: Codable, Sendable, Equatable, Identifiable {
         self.verdict = verdict
     }
 
-    /// The same 8 GiB the downloader keeps back
-    /// (``DownloadOptions/freeSpaceHeadroomBytes``). One number, so a fit check
-    /// on a settings screen cannot promise what a download then refuses.
-    public static let defaultMarginBytes: UInt64 = 8 << 30
-
     public var fits: Bool {
         switch verdict {
         case .alreadyHere, .fits: return true
@@ -70,9 +64,13 @@ public struct FitCheck: Codable, Sendable, Equatable, Identifiable {
     /// *on this volume*, when there is one. Present-and-counted wins over the
     /// catalog's expectation — files win over metadata, which is the same rule
     /// discovery keeps.
+    ///
+    /// `marginBytes` is the headroom the downloader keeps on the same volume,
+    /// ``FreeSpaceHeadroom/bytes(for:platform:)``, so a fit check on a settings
+    /// screen cannot promise what a download then refuses.
     public static func check(
         model: ModelID, displayName: String, catalogBytes: UInt64, bytesOnDisk: UInt64?,
-        availableBytes: Int64?, marginBytes: UInt64 = FitCheck.defaultMarginBytes
+        availableBytes: Int64?, marginBytes: UInt64
     ) -> FitCheck {
         if let bytesOnDisk {
             return FitCheck(

@@ -117,12 +117,36 @@ struct ModelRuntime {
             Conversation, RunnerContext
         ) throws -> any ProductRunnerFacade
     ) -> ModelRuntime {
+        verified(
+            capabilities: capabilities, acceptsArtifact: acceptsArtifact,
+            inspectArtifact: inspectArtifact,
+            makeConversationTokenizer: { artifact, _ in try makeTokenizer(artifact) },
+            makeConversationRunner: makeConversationRunner)
+    }
+
+    /// A runtime whose tokenizer also depends on the conversation: Qwen4's
+    /// chat template takes the conversation's thinking setting.
+    static func verified(
+        capabilities: RunnerCapabilities,
+        acceptsArtifact: @escaping @Sendable (ArtifactIndexIdentity) -> Bool = { _ in true },
+        inspectArtifact: @escaping @MainActor (
+            ArtifactReference
+        ) throws -> PreparedArtifactRuntimeInspection = { _ in
+            PreparedArtifactRuntimeInspection(census: nil)
+        },
+        makeConversationTokenizer: @escaping @MainActor (
+            ArtifactReference, Conversation
+        ) throws -> any VerifiedPromptTokenizing,
+        makeConversationRunner: @escaping @MainActor (
+            Conversation, RunnerContext
+        ) throws -> any ProductRunnerFacade
+    ) -> ModelRuntime {
         return ModelRuntime(
             capabilities: capabilities,
             trust: .verified,
             artifactCompatibility: acceptsArtifact,
             preparation: { artifact, conversation, sessionFile in
-                let tokenizer = try makeTokenizer(artifact)
+                let tokenizer = try makeConversationTokenizer(artifact, conversation)
                 precondition(
                     tokenizer.verifiedIdentity.model == capabilities.model,
                     "tokenizer and runner must name the same model")
@@ -134,9 +158,11 @@ struct ModelRuntime {
                         RunnerContext(tokenizer: tokenizer, sessionFile: sessionFile)),
                     artifactCensus: inspection.census,
                     deepSeekLadder: inspection.deepSeekLadder,
+                    qwen4Ladder: inspection.qwen4Ladder,
                     progressLayerCount: inspection.progressLayerCount,
                     workingSetReserveBytes: inspection.workingSetReserveBytes,
-                    promptTokenCeiling: inspection.promptTokenCeiling)
+                    promptTokenCeiling: inspection.promptTokenCeiling,
+                    responseTokenCeiling: inspection.responseTokenCeiling)
             })
     }
 
@@ -164,9 +190,11 @@ struct ModelRuntime {
                         tokenizer: tokenizer, runner: makeRunner(conversation),
                         artifactCensus: inspection.census,
                         deepSeekLadder: inspection.deepSeekLadder,
+                        qwen4Ladder: inspection.qwen4Ladder,
                         progressLayerCount: inspection.progressLayerCount,
                         workingSetReserveBytes: inspection.workingSetReserveBytes,
-                        promptTokenCeiling: inspection.promptTokenCeiling)
+                        promptTokenCeiling: inspection.promptTokenCeiling,
+                        responseTokenCeiling: inspection.responseTokenCeiling)
                 })
         }
     #endif
@@ -201,6 +229,9 @@ struct PreparedArtifactRuntimeInspection {
     /// and saved from one array, and a plan built through it is wrong by ~3% in
     /// whichever direction the caller picks.
     let deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile?
+    /// Qwen4's rung ladder, read from the verified container's census and
+    /// configuration. Nil for every other model.
+    let qwen4Ladder: Qwen4DialLadder?
     /// Exact execution layers from the verified model configuration.
     ///
     /// This is separate from `census`: a runtime can report honest progress
@@ -215,19 +246,29 @@ struct PreparedArtifactRuntimeInspection {
     /// past it is refused in a sentence before the transcript changes. Nil
     /// for runtimes with no such ceiling here.
     let promptTokenCeiling: Int?
+    /// The largest reply a declared budget holds for a prompt of this many
+    /// ids, from the same opened configuration, for a runtime whose reply
+    /// ceiling is computed from the budget. 0 when not even one token fits.
+    /// Nil for runtimes whose ceiling is a stated count.
+    let responseTokenCeiling: (@Sendable (_ budgetBytes: UInt64, _ promptTokens: Int) throws
+        -> Int)?
 
     init(
         census: ArtifactCensus?,
         deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile? = nil,
+        qwen4Ladder: Qwen4DialLadder? = nil,
         progressLayerCount: Int? = nil,
         workingSetReserveBytes: (@Sendable (Int, Int) throws -> UInt64)? = nil,
-        promptTokenCeiling: Int? = nil
+        promptTokenCeiling: Int? = nil,
+        responseTokenCeiling: (@Sendable (UInt64, Int) throws -> Int)? = nil
     ) {
         self.census = census
         self.deepSeekLadder = deepSeekLadder
+        self.qwen4Ladder = qwen4Ladder
         self.progressLayerCount = progressLayerCount
         self.workingSetReserveBytes = workingSetReserveBytes
         self.promptTokenCeiling = promptTokenCeiling
+        self.responseTokenCeiling = responseTokenCeiling
     }
 }
 
@@ -248,6 +289,8 @@ struct PreparedModelRuntime {
     let artifactCensus: ArtifactCensus?
     /// The same, for the streamed DeepSeek planner. Nil for every other model.
     let deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile?
+    /// Qwen4's rung ladder. Nil for every other model.
+    var qwen4Ladder: Qwen4DialLadder? = nil
     /// Exact layer count used by live progress, when it is independently
     /// available without a planner census.
     let progressLayerCount: Int?
@@ -257,6 +300,8 @@ struct PreparedModelRuntime {
     let workingSetReserveBytes: (@Sendable (Int, Int) throws -> UInt64)?
     /// See ``PreparedArtifactRuntimeInspection/promptTokenCeiling``.
     let promptTokenCeiling: Int?
+    /// See ``PreparedArtifactRuntimeInspection/responseTokenCeiling``.
+    var responseTokenCeiling: (@Sendable (UInt64, Int) throws -> Int)? = nil
 }
 
 /// One independently reviewable product runtime contribution.

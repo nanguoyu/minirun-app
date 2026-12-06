@@ -1,6 +1,7 @@
 import Foundation
 import MinirunKit
 import MinirunRunners
+import ModelAdapters
 import XCTest
 
 @testable import MinirunApp
@@ -264,4 +265,100 @@ final class ConversationSessionTests: XCTestCase {
                 for: conversation([], model: .deepseekV41Flash), tokenizer: tokenizer,
                 sessionFile: file))
     }
+
+    /// Two turns of a V4.1 chat as the App runs them (ADR 0023, amendment of
+    /// 2026-12-05): the second message goes in as one block, from the id
+    /// that closes the first answer to the end of its generation prefix, and
+    /// a turn that finds no file rebuilds the same block.
+    func testAV41SecondMessageIsOneBlockContinuedOrReplayed() throws {
+        let tokenizer = TemplateTokenizer()
+        let first = "what is the capital of austria"
+        let answer = "The capital of Austria is Vienna."
+        let second = "and of germany?"
+        let chat = conversation(
+            [
+                Message(role: .user, text: first),
+                Message(role: .assistant, text: answer),
+                Message(role: .user, text: second),
+            ], model: .deepseekV41Flash)
+        let options = try XCTUnwrap(
+            DeepSeekV41ProductRuntimeProvider.sessionOptions(
+                for: chat, tokenizer: tokenizer, sessionFile: nil))
+        let prompt = try PromptAssembler.assemble(conversation: chat, tokenizer: tokenizer)
+            .tokenIDs
+        let firstTurn = try tokenizer.encode(turns: [PromptTurn(role: .user, text: first)])
+        let throughAnswer = try tokenizer.encode(turns: [
+            PromptTurn(role: .user, text: first), PromptTurn(role: .assistant, text: answer),
+        ])
+        XCTAssertEqual(options.laterTurns, .block)
+        XCTAssertEqual(options.firstTurnTokenCount, firstTurn.count)
+        XCTAssertEqual(options.laterTurnBlocks, [(throughAnswer.count - 1)..<prompt.count])
+        XCTAssertEqual(prompt[throughAnswer.count - 1], TemplateTokenizer.endOfSentence)
+
+        // The first turn's run consumed its prompt and every answer id but
+        // the closing one, which the model generated and never fed.
+        let consumed = Array(prompt[..<(throughAnswer.count - 1)])
+        let continued = try DeepSeekV41PromptSchedule.make(
+            prompt: prompt, firstBlockTokens: firstTurn.count,
+            restored: (consumed, firstTurn.count), laterTurns: options.laterTurns,
+            laterTurnBlocks: options.laterTurnBlocks)
+        XCTAssertEqual(continued.groups, [Array(prompt[(throughAnswer.count - 1)...])])
+        XCTAssertEqual(continued.passCount(passTokens: 512), 1)
+
+        let replayed = try DeepSeekV41PromptSchedule.make(
+            prompt: prompt, firstBlockTokens: firstTurn.count, restored: nil,
+            laterTurns: options.laterTurns, laterTurnBlocks: options.laterTurnBlocks)
+        XCTAssertEqual(replayed.path, .replayed)
+        XCTAssertEqual(replayed.groups.last, continued.groups.last)
+        XCTAssertEqual(
+            replayed.groups.dropLast().map(\.count),
+            Array(repeating: 1, count: throughAnswer.count - 1 - firstTurn.count),
+            "the answer's ids go one pass each, as they were generated")
+
+        // A third message: one more block, the second's still named.
+        let longer = conversation(
+            chat.messages + [
+                Message(role: .assistant, text: "Berlin."),
+                Message(role: .user, text: "and of france?"),
+            ], model: .deepseekV41Flash)
+        let three = try XCTUnwrap(
+            DeepSeekV41ProductRuntimeProvider.sessionOptions(
+                for: longer, tokenizer: tokenizer, sessionFile: nil))
+        XCTAssertEqual(three.laterTurnBlocks.count, 2)
+        XCTAssertEqual(three.laterTurnBlocks.first, options.laterTurnBlocks.first)
+    }
+}
+
+/// A stand-in with the V4.1 chat encoding's shape and made-up ids: a
+/// beginning id, a user id and the text, an assistant id and a thinking-end
+/// id after every user turn, and an answer closed by an end-of-sentence id.
+private struct TemplateTokenizer: PromptTokenizing {
+    static let beginning = 0
+    static let endOfSentence = 1
+    static let user = 2
+    static let assistant = 3
+    static let thinkingEnd = 4
+
+    let provenance = "a test stand-in for the V4.1 chat encoding"
+    let appliesChatTemplate = true
+
+    func encode(turns: [PromptTurn]) throws -> [Int] {
+        var ids = [Self.beginning]
+        for (index, turn) in turns.enumerated() {
+            let text = turn.text.unicodeScalars.map { 10 + Int($0.value) % 1_000 }
+            switch turn.role {
+            case .user:
+                ids.append(Self.user)
+                ids += text
+                let next = index + 1 < turns.count ? turns[index + 1].role : nil
+                if next != .user { ids += [Self.assistant, Self.thinkingEnd] }
+            case .assistant:
+                ids += text
+                ids.append(Self.endOfSentence)
+            }
+        }
+        return ids
+    }
+
+    func decode(tokenIDs: [Int]) -> String { "" }
 }

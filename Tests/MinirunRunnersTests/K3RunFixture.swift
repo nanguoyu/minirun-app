@@ -25,20 +25,24 @@ enum K3RunFixture {
     static let minimumBudgetBytes: UInt64 = 1 << 30
     static let maximumNewTokens = 64
 
-    static func runner(maximumNewTokens: Int = maximumNewTokens) -> K3DecodeRunner {
+    static func runner(
+        maximumNewTokens: Int = maximumNewTokens,
+    ) -> K3DecodeRunner {
         K3DecodeRunner(
             scale: .stated(
-                minimumBudgetBytes: minimumBudgetBytes, maximumNewTokens: maximumNewTokens))
+                minimumBudgetBytes: minimumBudgetBytes, maximumNewTokens: maximumNewTokens),
+        )
     }
 
     static func request(
         root: URL, workingDirectory: URL, newTokens: Int,
         budgetBytes: UInt64 = declaredBudgetBytes, prompt: Prompt = .tokenIDs([3, 17, 200]),
         knobs: RunKnobs = RunKnobs(), scope: StorageScope? = nil,
-        runtimeAuthority: ArtifactRuntimeAuthority? = nil, pinPlan: PinPlan? = nil
+        runtimeAuthority: ArtifactRuntimeAuthority? = nil, pinPlan: PinPlan? = nil,
+        model: ModelID = .kimiK3
     ) -> RunRequest {
         RunRequest(
-            model: .kimiK3,
+            model: model,
             artifact: ArtifactReference(
                 root: root, scope: scope, runtimeAuthority: runtimeAuthority),
             prompt: prompt,

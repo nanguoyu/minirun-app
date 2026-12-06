@@ -39,9 +39,82 @@ struct RootView: View {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 model.transitionScene(to: phase.appSceneState)
             }
+            #if DEBUG
+                .background(ReviewLandscapeWindowProbe(enabled: shouldForceReviewLandscape))
+            #endif
         #endif
     }
+
+    #if os(iOS) && DEBUG
+        private var shouldForceReviewLandscape: Bool {
+            model.visualReviewNotice != nil
+                && MinirunLaunchArguments.value(
+                    for: "-MinirunReviewOrientation", in: ProcessInfo.processInfo.arguments
+                )?.lowercased() == "landscape"
+        }
+    #endif
 }
+
+#if os(iOS) && DEBUG
+    /// Headless Simulator runs (`simctl`) cannot send menu-bar rotation events
+    /// without GUI assistive permissions. In Debug visual-review launches only,
+    /// `-MinirunReviewOrientation landscape` rotates and resizes the host window
+    /// to the screen's landscape dimensions so `NavigationSplitView`,
+    /// `onGeometryChange` and `.inspector` lay out at full landscape width.
+    private struct ReviewLandscapeWindowProbe: UIViewRepresentable {
+        let enabled: Bool
+
+        final class ProbeView: UIView {
+            var enabled = false
+            private var isApplying = false
+
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                applyIfNeeded()
+            }
+
+            override func layoutSubviews() {
+                super.layoutSubviews()
+                applyIfNeeded()
+            }
+
+            func applyIfNeeded() {
+                guard enabled, !isApplying, let window else { return }
+                let screenBounds = window.windowScene?.screen.bounds ?? window.bounds
+                guard screenBounds.height > screenBounds.width else { return }
+                let targetBounds = CGRect(
+                    x: 0, y: 0, width: screenBounds.height, height: screenBounds.width)
+                let targetCenter = CGPoint(
+                    x: screenBounds.width / 2, y: screenBounds.height / 2)
+                let targetTransform = CGAffineTransform(rotationAngle: .pi / 2)
+                if window.bounds != targetBounds || window.center != targetCenter
+                    || window.transform != targetTransform
+                {
+                    isApplying = true
+                    window.transform = targetTransform
+                    window.bounds = targetBounds
+                    window.center = targetCenter
+                    window.setNeedsLayout()
+                    window.layoutIfNeeded()
+                    isApplying = false
+                }
+            }
+        }
+
+        func makeUIView(context: Context) -> ProbeView {
+            let view = ProbeView()
+            view.isUserInteractionEnabled = false
+            view.backgroundColor = .clear
+            view.enabled = enabled
+            return view
+        }
+
+        func updateUIView(_ view: ProbeView, context: Context) {
+            view.enabled = enabled
+            DispatchQueue.main.async { view.applyIfNeeded() }
+        }
+    }
+#endif
 
 #if os(iOS)
     private extension ScenePhase {
@@ -521,14 +594,10 @@ private struct LaunchRefusalView: View {
         static let topInset: CGFloat = MacColumnHeaderLayout.height + 1
     }
 
-    /// The right column is an operational console: it contains controls and
-    /// live instruments, not general information and not another sidebar.
-    /// Keep one stable symbol in the same top-right position for show/hide.
-    enum ConversationPanelToggleStyle {
-        static let symbolName = "slider.horizontal.3"
-        static let showHelp = "Show chat controls and instruments (⌥⌘I)"
-        static let hideHelp = "Hide chat controls and instruments (⌥⌘I)"
-    }
+    // The right column is an operational console: it contains controls and
+    // live instruments, not general information and not another sidebar. Its
+    // one show/hide symbol, `ConversationPanelToggleStyle`, is shared with the
+    // iPad's inspector and lives in `IPadWorkspace.swift`.
 
     private struct ConversationInspectorBodyBoundary: View {
         var body: some View {
@@ -643,7 +712,9 @@ private struct LaunchRefusalView: View {
                 case .chatSettings:
                     ConversationSettingsView(conversationID: conversationID)
                 case .instruments:
-                    InstrumentPanelView(snapshot: model.runSnapshot(for: conversationID))
+                    InstrumentPanelView(
+                        snapshot: model.runSnapshot(for: conversationID),
+                        runRecord: model.latestRunRecord(for: conversationID))
                 }
             }
             .mrWorkspaceSurface()
@@ -886,7 +957,9 @@ private struct LaunchRefusalView: View {
 // MARK: - iOS
 
 #if os(iOS)
-    /// Two tabs, matching the Mac's two sidebar destinations.
+    /// Two tabs, matching the Mac's two sidebar destinations. On an iPad the
+    /// same two tabs hold a sidebar and detail at regular width (see
+    /// `RegularChatsRoot`) and the phone's stacks in a compact window.
     ///
     /// Models was a third tab. It is a Settings section now for the same reason
     /// it left the Mac's sidebar — one information architecture, not two — and
@@ -927,9 +1000,15 @@ private struct LaunchRefusalView: View {
                 .tag(Tab.settings)
             }
             .tint(MRColor.tierPinned)
-            .onAppear { restoreOrInitializeSceneMirror() }
-            .onChange(of: model.destination) { _, _ in mirrorNavigation() }
-            .onChange(of: model.settingsNavigationPath) { _, _ in mirrorNavigation() }
+            .onAppear {
+                if model.persistsDefaults { restoreOrInitializeSceneMirror() }
+            }
+            .onChange(of: model.destination) { _, _ in
+                if model.persistsDefaults { mirrorNavigation() }
+            }
+            .onChange(of: model.settingsNavigationPath) { _, _ in
+                if model.persistsDefaults { mirrorNavigation() }
+            }
         }
 
         private var selectedTab: Binding<Tab> {
@@ -1039,21 +1118,46 @@ private struct LaunchRefusalView: View {
     /// push stack across a regular-width scene.
     private struct RegularChatsRoot: View {
         @Environment(AppModel.self) private var model
+        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        /// The whole window's width, measured outside the split so opening the
+        /// inspector or hiding the sidebar cannot move the decision it feeds.
+        @State private var windowWidth: CGFloat = 0
 
         var body: some View {
             NavigationSplitView {
-                ConversationListView(openSettings: model.openSettings)
-                    .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 380)
+                ConversationListView(openSettings: model.openSettings, isSidebar: true)
+                    .navigationSplitViewColumnWidth(
+                        min: IPadWorkspaceLayout.sidebarMinimumWidth,
+                        ideal: IPadWorkspaceLayout.sidebarIdealWidth,
+                        max: IPadWorkspaceLayout.sidebarMaximumWidth)
             } detail: {
-                NavigationStack {
-                    if case .conversation(let id) = model.destination,
-                        model.conversation(id) != nil
-                    {
-                        ConversationView(conversationID: id)
-                    } else {
-                        IOSChatHome()
-                    }
+                if case .conversation(let id) = model.destination,
+                    model.conversation(id) != nil
+                {
+                    // The inspector belongs to this column and to no other
+                    // container: attached inside the phone's pushed page it
+                    // hosted its content there while closed (see
+                    // `ConversationView`).
+                    ConversationView(conversationID: id)
+                        .inspector(isPresented: inspectorPresented) {
+                            IPadConversationInspector(conversationID: id)
+                        }
+                        // `.inspector` hosts the chat in a container of its
+                        // own, laid out below the navigation bar and backed by
+                        // the system background. The chat's `abyss` stopped at
+                        // that container's top, and the band under the bar was
+                        // the container's white (black in dark appearance)
+                        // beside a sidebar on `abyss`. The column's surface is
+                        // painted outside the container, under the bar too.
+                        .mrWorkspaceSurface()
+                } else {
+                    IOSChatHome()
                 }
+            }
+            .environment(\.conversationPanelPresentation, panelPresentation)
+            .mrTabSurface()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                windowWidth = width
             }
             .task(id: model.conversationNavigationActivationID) {
                 // iPad reads the destination directly, but the pending route
@@ -1063,6 +1167,24 @@ private struct LaunchRefusalView: View {
                 await Task.yield()
                 model.activatePendingConversationNavigation()
             }
+        }
+
+        private var panelPresentation: ConversationPanelPresentation {
+            ConversationPanelPresentation.resolve(
+                horizontalSizeClass: horizontalSizeClass, windowWidth: windowWidth)
+        }
+
+        /// Shown only when this window has room for it. Narrowing the window
+        /// hides the column without forgetting which tab it was on, so widening
+        /// it again brings the same panel back.
+        private var inspectorPresented: Binding<Bool> {
+            Binding(
+                get: { panelPresentation == .sideBySide && model.conversationPanel != nil },
+                set: { presented in
+                    if !presented, panelPresentation == .sideBySide {
+                        model.conversationPanel = nil
+                    }
+                })
         }
     }
 
@@ -1075,24 +1197,27 @@ private struct LaunchRefusalView: View {
                     .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 340)
             } detail: {
                 NavigationStack {
-                    if let section = model.settingsNavigationPath.last {
-                        SettingsSectionView(section: section)
-                    } else {
-                        ContentUnavailableView(
-                            "Settings", systemImage: "gearshape",
-                            description: Text("Choose a section from the sidebar."))
-                    }
+                    SettingsSectionView(section: shownSection)
                 }
             }
+            .mrTabSurface()
             .task(id: model.settingsNavigationActivationID) {
                 await Task.yield()
                 model.activatePendingSettingsNavigation()
             }
         }
 
+        /// A wide window always shows a section. Opening Settings from the tab
+        /// used to land on an empty detail column that only asked for a choice
+        /// from the sidebar beside it; with nothing chosen it shows General,
+        /// the first row, and the sidebar marks it.
+        private var shownSection: AppModel.SettingsSection {
+            model.settingsNavigationPath.last ?? .general
+        }
+
         private var selection: Binding<AppModel.SettingsSection?> {
             Binding(
-                get: { model.settingsNavigationPath.last },
+                get: { shownSection },
                 set: { section in
                     if let section {
                         model.openSettings(section)
@@ -1113,20 +1238,23 @@ private struct LaunchRefusalView: View {
 
         var body: some View {
             if let selection {
+                // The iPad's rail: the construction of the Chats sidebar
+                // beside it (`mrSidebarList()`), not the phone's grouped cards.
                 List(selection: selection) {
                     ForEach(visibleSections) { section in
                         Label(section.rawValue, systemImage: section.systemImage)
+                            .accessibilityIdentifier("settings-section-\(section.rawValue)")
                             .tag(section)
-                            .mrSettingsRow()
                     }
                 }
-                .mrSettingsList()
+                .mrSidebarList()
                 .navigationTitle("Settings")
             } else {
                 List(visibleSections) { section in
                     NavigationLink(value: section) {
                         Label(section.rawValue, systemImage: section.systemImage)
                     }
+                    .accessibilityIdentifier("settings-section-\(section.rawValue)")
                     .mrSettingsRow()
                 }
                 .mrSettingsList()
@@ -1141,54 +1269,14 @@ private struct LaunchRefusalView: View {
         }
     }
 
-    /// Honest empty/detail state for regular-width Chats. It projects the same
-    /// readiness enum as the Mac workspace and uses `newReadyConversation`, so
-    /// a runnable fallback model can create a chat without rewriting defaults.
+    /// The regular-width Chats detail when no chat is open: the same empty
+    /// state the phone's Chats tab draws, so a wide window has one, in one
+    /// wording, and the sidebar beside it does not repeat it.
     private struct IOSChatHome: View {
         @Environment(AppModel.self) private var model
 
         var body: some View {
-            switch model.chatReadiness {
-            case .ready(let modelID):
-                ContentUnavailableView {
-                    Label("Start a conversation", systemImage: "bubble.left.and.bubble.right")
-                } description: {
-                    Text("\(model.entry(modelID)?.descriptor.displayName ?? modelID.rawValue) is ready.")
-                } actions: {
-                    Button("New chat") { _ = model.newReadyConversation() }
-                        .buttonStyle(.borderedProminent)
-                }
-            case .loadingCatalog, .scanningStorage:
-                ContentUnavailableView {
-                    Label("Getting ready", systemImage: "arrow.triangle.2.circlepath")
-                } description: {
-                    Text("Checking model and storage availability.")
-                }
-            case .needsStorage:
-                ContentUnavailableView {
-                    Label("Add model storage", systemImage: "externaldrive.badge.plus")
-                } description: {
-                    Text("Choose the folder that contains your Minirun models.")
-                } actions: {
-                    Button("Storage") { model.openSettings(.storage) }
-                }
-            case .needsVerification(let modelID):
-                ContentUnavailableView {
-                    Label("Verify model files", systemImage: "checkmark.shield")
-                } description: {
-                    Text("Verify \(model.entry(modelID)?.descriptor.displayName ?? modelID.rawValue) before starting a chat.")
-                } actions: {
-                    Button("Models") { model.openSettings(.models) }
-                }
-            case .catalogUnavailable, .needsModel:
-                ContentUnavailableView {
-                    Label("Find a model", systemImage: "square.stack.3d.up")
-                } description: {
-                    Text("Open Models to find or manage a Minirun model.")
-                } actions: {
-                    Button("Models") { model.openSettings(.models) }
-                }
-            }
+            ChatsEmptyState(openSettings: model.openSettings)
         }
     }
 #endif

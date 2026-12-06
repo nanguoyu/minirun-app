@@ -279,6 +279,60 @@ final class ConversationTitleTests: XCTestCase {
 }
 
 final class ConversationPresentationTests: XCTestCase {
+    /// The footer's "/token" is the decode figure the Instruments panel
+    /// shows, prefill excluded. The numbers are the owner's iPad mini at
+    /// Balanced on 2026-12-05: 185.06 GB read in all, 33.26 GB of it by the
+    /// end of prefill, 18 ids of which 17 decode. Every byte over every id
+    /// is 10.28 GB; a decode token read 8.93.
+    func testTheFooterShowsBytesPerDecodeTokenAsThePanelDoes() throws {
+        func telemetry(reported: UInt64?, decodeTokens: Int?) -> RunTelemetry {
+            RunTelemetry(
+                at: Date(), elapsed: 348.1, phase: "finished", tokensPerSecond: 0.059,
+                generationStage: .decode,
+                bytes: ByteAccounting(totalBytesRead: 185_062_182_144),
+                bytesPerSecond: nil,
+                completedTokenBytes: ByteAccounting(totalBytesRead: 185_062_182_144),
+                prefillBytes: ByteAccounting(totalBytesRead: 33_264_619_072),
+                bytesPerToken: reported,
+                decodeTokensCompleted: decodeTokens,
+                declaredBudgetBytes: 6_733_862_242, footprintBytes: 1,
+                peakFootprintBytes: 4_544_563_936, residentBytes: 1, availableBytes: nil,
+                mlxActiveBytes: 0, mlxCacheBytes: 0, mlxPeakBytes: 0, thermalState: .nominal,
+                lowPowerMode: false, batteryLevel: nil)
+        }
+        let decode: UInt64 = (185_062_182_144 - 33_264_619_072) / 17
+        XCTAssertEqual(decode, 8_929_268_416)
+
+        // Derived from the boundaries, and the runner's own figure when given.
+        for final in [
+            telemetry(reported: nil, decodeTokens: 17),
+            telemetry(reported: nil, decodeTokens: nil),
+            telemetry(reported: 8_929_268_416, decodeTokens: 17),
+        ] {
+            let footer = try XCTUnwrap(
+                MessageTelemetry.decodeBytesPerToken(final, generatedTokens: 18))
+            XCTAssertEqual(footer, decode)
+            XCTAssertNotEqual(footer, 185_062_182_144 / 18, "not every byte over every id")
+            var snapshot = RunSnapshot()
+            snapshot.telemetry = final
+            if final.decodeTokensCompleted != nil {
+                XCTAssertEqual(snapshot.bytesPerToken, footer, "the panel's figure")
+            }
+        }
+        let message = MessageTelemetry(
+            wallSeconds: 348.1, tokensPerSecond: 0.059,
+            bytesPerToken: MessageTelemetry.decodeBytesPerToken(
+                telemetry(reported: nil, decodeTokens: 17), generatedTokens: 18),
+            peakFootprintBytes: 4_544_563_936, declaredBudgetBytes: 6_733_862_242,
+            budgetRespected: true)
+        XCTAssertTrue(message.figures.contains("8.93 GB/token"), "\(message.figures)")
+
+        // A reply of one id has no decode token: no figure, not the prompt's.
+        XCTAssertNil(
+            MessageTelemetry.decodeBytesPerToken(
+                telemetry(reported: nil, decodeTokens: 0), generatedTokens: 1))
+    }
+
     func testChatSettingHelpUsesProductLanguage() {
         for setting in [ReadAheadSetting.auto, .off, .explicit(2)] {
             let copy = setting.explanation.lowercased()
@@ -611,11 +665,20 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         model.defaults.model = .kimiK3
 
         XCTAssertEqual(model.chatReadiness, .ready(model: .deepseekV4Flash))
-        XCTAssertNil(model.newConversation(), "the defaults-only API stays strict")
+        XCTAssertEqual(model.newChatModel, .deepseekV4Flash)
+        XCTAssertTrue(model.canCreateConversation, "⌘N is not disabled by an absent default")
+        XCTAssertNil(model.newConversationUnavailableReason)
         let id = try XCTUnwrap(model.newReadyConversation())
 
         XCTAssertEqual(model.conversation(id)?.settings.model, .deepseekV4Flash)
         XCTAssertEqual(model.defaults.model, .kimiK3)
+
+        // The defaults API follows the same rule: a default that cannot run
+        // does not leave New chat doing nothing.
+        model.setDraft("used", in: id)
+        let second = try XCTUnwrap(model.newConversation())
+        XCTAssertEqual(model.conversation(second)?.settings.model, .deepseekV4Flash)
+        XCTAssertEqual(model.defaults.model, .kimiK3, "the stated choice is kept")
     }
 
     func testRelaunchAtomicallyRecordsAnUnansweredDurableTurnOnce() throws {
@@ -808,15 +871,18 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertEqual(automatic.settings.memoryBudgetBytes, 5_800_000_000)
         XCTAssertEqual(automatic.settings.maximumNewTokens, 2)
 
+        // An operator's budget and reply stay theirs: a reply is no longer a
+        // count on iOS, and one the budget does not hold is refused with the
+        // budget it needs.
         var operatorChoice = Conversation(
             settings: ConversationSettings(
                 model: .kimiK3, memoryBudgetBytes: 6_100_000_000,
                 maximumNewTokens: 64))
-        XCTAssertTrue(
+        XCTAssertFalse(
             AppModel.migrateK3Conversation(
                 &operatorChoice, to: K3ProductMemoryBudget.iOSExperimentalPolicy))
         XCTAssertEqual(operatorChoice.settings.memoryBudgetBytes, 6_100_000_000)
-        XCTAssertEqual(operatorChoice.settings.maximumNewTokens, 2)
+        XCTAssertEqual(operatorChoice.settings.maximumNewTokens, 64)
 
         var v4 = Conversation(
             settings: ConversationSettings(
@@ -884,20 +950,36 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertTrue(
             AppModel.migrateDeepSeekV41Conversation(
                 &fromPhone, to: DeepSeekV41ProductMemoryBudget.macOSProductPolicy))
-        XCTAssertEqual(fromPhone.settings.memoryBudgetBytes, 3_400_000_000)
+        XCTAssertEqual(fromPhone.settings.memoryBudgetBytes, 3_410_000_000)
+
+        // And the Mac's own floor before 2026-12-04, 3.4 GB, which it now
+        // refuses, moves to today's 3.41 GB on the Mac and to 1.9 GB on a phone.
+        for (policy, floor): (DeepSeekV41ProductMemoryBudget.Policy, UInt64) in [
+            (DeepSeekV41ProductMemoryBudget.macOSProductPolicy, 3_410_000_000),
+            (DeepSeekV41ProductMemoryBudget.iOSProductPolicy, 1_900_000_000),
+        ] {
+            var former = Conversation(
+                settings: ConversationSettings(
+                    model: .deepseekV41Flash, memoryBudgetBytes: 3_400_000_000,
+                    maximumNewTokens: 64))
+            XCTAssertTrue(AppModel.migrateDeepSeekV41Conversation(&former, to: policy))
+            XCTAssertEqual(former.settings.memoryBudgetBytes, floor, policy.name)
+        }
     }
 
-    /// **A stated response limit is the operator's, and a higher ceiling does
-    /// not migrate it.** The Mac's V4.1 reply ceiling went from 64 to 256 on
-    /// 2026-11-10. A Mac chat stored with 64 keeps 64; only a new chat starts
-    /// at the runner's ceiling. A chat carried to an iPhone is still held to
-    /// the phone's 64.
+    /// **A stated response limit is the operator's, on either platform.**
+    /// Since 2026-12-05 V4.1's length is what a run's plan admits at its
+    /// budget, so no stored limit is migrated: a Mac chat keeps 64, and a chat
+    /// carried to an iPhone keeps 256 (its run is admitted or refused by the
+    /// phone's plan at its budget). A new chat starts at the reply its
+    /// platform's floor is priced at, 256 on a Mac and 64 on an iPhone, and the
+    /// field offers up to the runner's ceiling.
     func testARaisedV41ReplyCeilingKeepsAStoredLimit() {
         let mac = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
-        XCTAssertEqual(mac.maximumNewTokens, 256)
+        XCTAssertEqual(mac.floorNewTokens, 256)
         var stored = Conversation(
             settings: ConversationSettings(
-                model: .deepseekV41Flash, memoryBudgetBytes: 3_400_000_000,
+                model: .deepseekV41Flash, memoryBudgetBytes: 3_410_000_000,
                 maximumNewTokens: 64))
         XCTAssertFalse(AppModel.migrateDeepSeekV41Conversation(&stored, to: mac))
         XCTAssertEqual(stored.settings.maximumNewTokens, 64)
@@ -906,16 +988,18 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             settings: ConversationSettings(
                 model: .deepseekV41Flash, memoryBudgetBytes: 1_900_000_000,
                 maximumNewTokens: 256))
-        XCTAssertTrue(
+        XCTAssertFalse(
             AppModel.migrateDeepSeekV41Conversation(
                 &fromMac, to: DeepSeekV41ProductMemoryBudget.iOSProductPolicy))
-        XCTAssertEqual(fromMac.settings.maximumNewTokens, 64)
+        XCTAssertEqual(fromMac.settings.maximumNewTokens, 256)
 
-        // What a new chat starts at is the runner's own ceiling, which is the
-        // policy's: 256 on this Mac build, 64 on an iPhone build.
+        let capabilities = DeepSeekV41DecodeRunner(scale: .product).capabilities
+        XCTAssertGreaterThan(
+            capabilities.maximumNewTokens,
+            DeepSeekV41ProductMemoryBudget.currentPolicy.floorNewTokens)
         XCTAssertEqual(
-            DeepSeekV41DecodeRunner(scale: .product).capabilities.maximumNewTokens,
-            DeepSeekV41ProductMemoryBudget.currentPolicy.maximumNewTokens)
+            capabilities.defaultNewTokens,
+            DeepSeekV41ProductMemoryBudget.currentPolicy.floorNewTokens)
     }
 
     /// The same rule for the seed a new chat inherits. Without it the migrated
@@ -940,17 +1024,60 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             ? DeepSeekV41ProductMemoryBudget.macOSProductPolicy
             : DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         let (migrated, store) = try loadedModel(stored: other.minimumBudgetBytes, schema: 4)
-        XCTAssertEqual(
-            migrated.defaults.budget(for: .deepseekV41Flash),
-            DeepSeekV41ProductMemoryBudget.minimumBudgetBytes)
+        // On an iPhone or iPad, schema 7 then drops the floor it moved to, an
+        // automatic seed, and the default is derived from the device ceiling.
+        let movedFloor: UInt64? = migrated.device.platform == .iOS
+            ? nil : DeepSeekV41ProductMemoryBudget.minimumBudgetBytes
+        XCTAssertEqual(migrated.defaults.budget(for: .deepseekV41Flash), movedFloor)
         let persisted = try XCTUnwrap(store.data(forKey: "minirun.newChatDefaults"))
         XCTAssertEqual(
             try JSONDecoder().decode(NewChatDefaults.self, from: persisted).budgetSchemaVersion,
             NewChatDefaults.currentBudgetSchemaVersion)
-        XCTAssertEqual(NewChatDefaults.currentBudgetSchemaVersion, 5)
+        XCTAssertEqual(NewChatDefaults.currentBudgetSchemaVersion, 7)
 
         let (choice, _) = try loadedModel(stored: 4_200_000_000, schema: 4)
         XCTAssertEqual(choice.defaults.budget(for: .deepseekV41Flash), 4_200_000_000)
+
+        // Schema 6: the former Mac floor, 3.4 GB, which the Mac now refuses,
+        // moves to this platform's floor even in a file that had already run
+        // schema 5; an operator's other numbers stay.
+        let (former, _) = try loadedModel(stored: 3_400_000_000, schema: 5)
+        XCTAssertEqual(former.defaults.budget(for: .deepseekV41Flash), movedFloor)
+        let (current, _) = try loadedModel(stored: 4_200_000_000, schema: 5)
+        XCTAssertEqual(current.defaults.budget(for: .deepseekV41Flash), 4_200_000_000)
+    }
+
+    /// Schema 7: an iPhone or iPad build seeded the streamed models' floors as
+    /// their stored defaults; on such a device the exact seed is dropped once,
+    /// so a new chat starts where the device ceiling puts it. A Mac's stored
+    /// floor, which the operator chose, and any other number stay.
+    func testAnIOSSeededStreamedFloorIsDerivedAgainOnce() throws {
+        let iPad = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS, processMemoryBudgetBytes: 12_878_231_928,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes))
+        let mac = DeviceProfile(
+            platform: .macOS, processMemoryBudgetBytes: 34_359_738_368,
+            hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: false)
+        func loaded(stored: UInt64, device: DeviceProfile) throws -> AppModel {
+            let suite = "minirun.ios-seed-tests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let legacy = NewChatDefaults(
+                budgetBytes: [ModelID.deepseekV41Flash.rawValue: stored],
+                budgetSchemaVersion: 6)
+            defaults.set(try JSONEncoder().encode(legacy), forKey: "minirun.newChatDefaults")
+            return AppModel.freshForTests(
+                installedModels: [.deepseekV41Flash], userDefaults: defaults, device: device)
+        }
+        let seed = try XCTUnwrap(
+            CatalogFixtures.deepseekV41Flash.memory.requiredMinimumBudgetBytes)
+        XCTAssertNil(try loaded(stored: seed, device: iPad).defaults.budget(for: .deepseekV41Flash))
+        XCTAssertEqual(
+            try loaded(stored: 7_000_000_000, device: iPad).defaults.budget(for: .deepseekV41Flash),
+            7_000_000_000)
+        XCTAssertEqual(
+            try loaded(stored: seed, device: mac).defaults.budget(for: .deepseekV41Flash), seed)
     }
 
     func testLegacyManualInstrumentDefaultMigratesOnceThenPreservesAnExplicitOff() throws {
@@ -1109,9 +1236,10 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         let model = AppModel.freshForTests(
             installedModels: [.kimiK3, .deepseekV4Flash])
         let id = try XCTUnwrap(model.newConversation())
-        // The K3 ceiling is a platform policy — 64 on the supported Mac, 2 on
-        // the bounded iPhone tier (ADR 0011) — so the value this test carries
-        // across the two switches is that policy rather than a literal.
+        // The K3 ceiling is a platform policy — the model's position limit on
+        // the Mac, 2 on the bounded iPhone tier (ADR 0011) — so the value this
+        // test carries across the two switches is that policy rather than a
+        // literal.
         let k3Ceiling = K3ProductMemoryBudget.currentPolicy.maximumNewTokens
         model.update(id) {
             $0.settings.maximumNewTokens = k3Ceiling
@@ -1238,15 +1366,20 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertFalse(failed.messages.last?.namedError?.isEmpty ?? true)
     }
 
-    func testANewChatsTokenCeilingIsTheRunnersOwn() {
+    func testANewChatStartsAtTheRunnersDefaultReplyBelowItsCeiling() {
         let model = AppModel.freshForTests()
         model.defaults.model = .kimiK3
         let id = model.newConversation()!
-        let ceiling = K3ProductMemoryBudget.currentPolicy.maximumNewTokens
-        XCTAssertEqual(model.conversation(id)?.settings.maximumNewTokens, ceiling)
+        let policy = K3ProductMemoryBudget.currentPolicy
+        XCTAssertEqual(model.conversation(id)?.settings.maximumNewTokens, policy.defaultNewTokens)
+        XCTAssertEqual(model.capabilities(for: .kimiK3)?.defaultNewTokens, policy.defaultNewTokens)
         XCTAssertEqual(
-            model.capabilities(for: .kimiK3)?.maximumNewTokens, ceiling,
-            "a normal chat runs until response framing or the runner's explicit safety ceiling")
+            model.capabilities(for: .kimiK3)?.maximumNewTokens, policy.maximumNewTokens,
+            "the operator can raise the reply up to what the budget holds")
+        XCTAssertEqual(policy.maximumNewTokens, 1_048_576)
+        XCTAssertEqual(
+            policy.defaultNewTokens,
+            StatedDeviceCeiling.runningProcessLimitBytes == nil ? 64 : 2)
     }
 
     func testAnUnavailablePersistedDefaultIsNotSilentlyReplacedOrOfferedForANewChat() throws {
@@ -1373,13 +1506,15 @@ final class ProductRuntimeTruthGateTests: XCTestCase {
 
     func testProductRuntimeCompositionContainsOnlyCompletedProviders() {
         #if arch(arm64)
-            // Three completed providers. A family enters this list only when
+            // Four completed providers. A family enters this list only when
             // its artifact-published tokenizer and its real runner are one
             // binding; V4.1 joined when `DeepSeekV41ProductRuntime` supplied
-            // both (`docs/experiments/2026-09-11-v41-phase3-runner.md`).
+            // both (`docs/experiments/2026-09-11-v41-phase3-runner.md`), and
+            // Qwen4 when its publication was promoted (design revision I.52).
             XCTAssertEqual(
                 ModelRuntimeRegistry.product.registeredModelIDs,
-                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash])
+                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .qwen4_35BA3B])
+            XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV4Flash))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV41Flash))
         #else
@@ -1909,4 +2044,283 @@ private final class FailingRunScopeStorage: StorageManaging, @unchecked Sendable
     func forget(_ key: StorageKey) {}
     func knownLocations() -> [StorageKey] { [Self.key] }
     func bookmarkData(for url: URL) throws -> Data { Data(url.path.utf8) }
+}
+
+// MARK: - New chat always lands on a page with something on it
+
+/// Reported from an iPhone 16 Pro on 0.7: **New chat** on a verified DeepSeek
+/// V4.1 page opened a screen with nothing on it but a back button, and the
+/// chat that did open later was titled "Chat settings".
+///
+/// This walks the model side of that route for every model in the catalogue,
+/// on every device the dial tests plan for: from the model page in Settings, a
+/// verified model's New chat creates a conversation, the route survives the
+/// Chats stack's first write, and the conversation it lands on has a plan that
+/// either runs or names its refusal (which the composer then shows with the
+/// budget control). A model the page offers no New chat for creates nothing
+/// and leaves the App where it was.
+@MainActor
+final class NewChatDestinationTests: XCTestCase {
+
+    private static func iOSDevice(processLimit: UInt64) -> DeviceProfile {
+        MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS, processMemoryBudgetBytes: processLimit,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: processLimit))
+    }
+
+    private static func mac(memory: UInt64) -> DeviceProfile {
+        DeviceProfile(
+            platform: .macOS, processMemoryBudgetBytes: memory, hasMLXGPU: true,
+            hasIncreasedMemoryLimitEntitlement: false)
+    }
+
+    static let devices: [(String, DeviceProfile)] = [
+        ("8 GB iPhone", iOSDevice(processLimit: StatedDeviceCeiling.evidencedProcessLimitBytes)),
+        ("iPad mini", iOSDevice(processLimit: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes)),
+        ("16 GiB device", iOSDevice(processLimit: 16 << 30)),
+        ("16 GB Mac", mac(memory: 17_179_869_184)),
+        ("32 GB Mac", mac(memory: 34_359_738_368)),
+        ("128 GB Mac", mac(memory: 137_438_953_472)),
+    ]
+
+    func testEveryVerifiedModelOpensANewChatWithSomethingOnItOnEveryDevice() throws {
+        var walked = 0
+        for (deviceName, device) in Self.devices {
+            for entry in CatalogFixtures.all {
+                let label = "\(entry.id.rawValue) on the \(deviceName)"
+                let app = AppModel.freshForTests(installedModels: [entry.id], device: device)
+                // Where the owner was: the model page, inside Settings.
+                app.openSettings(.models)
+                app.activatePendingSettingsNavigation()
+
+                // The tests' runtimes are preview stand-ins, so "offered" is
+                // the gate `newConversation` itself keeps: an available copy
+                // and a runtime that states its capabilities.
+                let offered = app.modelAvailability(for: entry.id).isAvailable
+                    && app.capabilities(for: entry.id) != nil
+                let created = app.newConversation(modelID: entry.id)
+                guard offered else {
+                    XCTAssertNil(created, "\(label): no New chat is offered, none is made")
+                    XCTAssertEqual(app.destination, .settings, label)
+                    continue
+                }
+                let id = try XCTUnwrap(created, "\(label): New chat created nothing")
+                XCTAssertEqual(app.destination, .conversation(id), label)
+
+                // The Chats stack introduces itself with an empty path, then
+                // acknowledges the route; the chat must still be the page.
+                app.setConversationNavigationPath([])
+                app.activatePendingConversationNavigation()
+                XCTAssertEqual(app.destination, .conversation(id), label)
+
+                let conversation = try XCTUnwrap(app.conversation(id), label)
+                XCTAssertEqual(conversation.settings.model, entry.id, label)
+                XCTAssertGreaterThan(conversation.settings.maximumNewTokens, 0, label)
+                let plan = try XCTUnwrap(
+                    app.budgetPlan(for: conversation),
+                    "\(label): no plan, so the composer could show neither a run nor a refusal")
+                XCTAssertTrue(
+                    plan.isRunnable || plan.refusal != nil || plan.readAheadRefusal != nil,
+                    "\(label): a plan that neither runs nor says why")
+                if plan.isRunnable {
+                    XCTAssertLessThanOrEqual(
+                        conversation.settings.memoryBudgetBytes, plan.deviceCeilingBytes,
+                        "\(label): a runnable new chat starts inside the device's ceiling")
+                } else {
+                    // The fixtures carry the Mac's K3 floor (8.00 GB), which an
+                    // 8 GB iPhone's 5.80 GB cannot give: the chat opens on the
+                    // refusal card and its budget control, not on nothing.
+                    print("[new-chat] \(label): opens on a refusal, \(plan.refusal.map { "\($0)" } ?? "read-ahead")")
+                }
+                walked += 1
+            }
+        }
+        XCTAssertGreaterThan(walked, 0)
+    }
+}
+
+/// The owner's phone after 0.7's verification: only DeepSeek V4.1 present and
+/// verified, the catalogue's default still Kimi K3. Every New chat, from every
+/// place that offers one and from either tab, lands on a V4.1 chat with a plan.
+@MainActor
+final class AbsentDefaultModelTests: XCTestCase {
+    func testEveryNewChatUsesAVerifiedModelWhenTheDefaultIsNotHere() throws {
+        let phone = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS,
+                processMemoryBudgetBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes))
+        let entries: [(String, (AppModel) -> UUID?)] = [
+            ("the Chats list, the iPad's ⌘N and the empty state", { $0.newReadyConversation() }),
+            ("the Mac's New chat and the defaults API", { $0.newConversation() }),
+            ("the model page", { $0.newConversation(modelID: .deepseekV41Flash) }),
+        ]
+        for (place, create) in entries {
+            for fromSettings in [false, true] {
+                let app = AppModel.freshForTests(installedModels: [.deepseekV41Flash], device: phone)
+                app.defaults.model = .kimiK3
+                XCTAssertEqual(app.newChatModel, .deepseekV41Flash, place)
+                XCTAssertTrue(app.canCreateConversation, place)
+                if fromSettings {
+                    app.openSettings(.models)
+                    app.activatePendingSettingsNavigation()
+                }
+                let id = try XCTUnwrap(create(app), "\(place): New chat created nothing")
+                app.setConversationNavigationPath([])
+                app.activatePendingConversationNavigation()
+                XCTAssertEqual(app.destination, .conversation(id), place)
+                let conversation = try XCTUnwrap(app.conversation(id))
+                XCTAssertEqual(conversation.settings.model, .deepseekV41Flash, place)
+                XCTAssertNotNil(app.budgetPlan(for: conversation), place)
+                XCTAssertEqual(app.defaults.model, .kimiK3, "\(place): the stated choice is kept")
+            }
+        }
+    }
+}
+
+final class RelativeDateTests: XCTestCase {
+    /// "1 days ago" sat under an iPad chat row.
+    func testRelativeDatesAgreeWithTheirNumber() {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        func ago(_ seconds: TimeInterval) -> String {
+            MRFormat.relative(now.addingTimeInterval(-seconds), now: now)
+        }
+        XCTAssertEqual(ago(0), "just now")
+        XCTAssertEqual(ago(-3_600), "just now", "a date ahead of the clock is not in the past")
+        XCTAssertEqual(ago(60), "1 min ago")
+        XCTAssertEqual(ago(3_600), "1 h ago")
+        XCTAssertEqual(ago(86_400), "1 day ago")
+        XCTAssertEqual(ago(86_400 * 2 - 1), "1 day ago")
+        XCTAssertEqual(ago(86_400 * 2), "2 days ago")
+        XCTAssertEqual(ago(86_400 * 30), "30 days ago")
+    }
+}
+
+#if os(iOS)
+    import SwiftUI
+    import UIKit
+
+    /// The iPhone's chat page, pushed the way the Chats tab pushes it, in a
+    /// real window at an iPhone 16 Pro's size. Its navigation bar has to carry
+    /// the chat's own title: on 0.7 a closed inspector attached to this page
+    /// put "Chat settings" there, and the same confusion could leave the page
+    /// with nothing but a back button.
+    @MainActor
+    final class CompactChatPageTests: XCTestCase {
+
+        private struct PushedChat: View {
+            let model: AppModel
+            let target: UUID
+            @State private var path: [UUID] = []
+
+            var body: some View {
+                NavigationStack(path: $path) {
+                    Text("Chats")
+                        .navigationDestination(for: UUID.self) { id in
+                            ConversationView(conversationID: id)
+                        }
+                }
+                .environment(model)
+                .task {
+                    await Task.yield()
+                    path = [target]
+                }
+            }
+        }
+
+        private func navigationController(in controller: UIViewController)
+            -> UINavigationController?
+        {
+            if let navigation = controller as? UINavigationController { return navigation }
+            for child in controller.children {
+                if let found = navigationController(in: child) { return found }
+            }
+            return nil
+        }
+
+        func testAPushedNewChatCarriesItsOwnTitleOnAnIPhone() async throws {
+            let device = DeviceProfile(
+                platform: .iOS, processMemoryBudgetBytes: 6 << 30, hasMLXGPU: true,
+                hasIncreasedMemoryLimitEntitlement: true, processLimitBytes: 6 << 30)
+            let app = AppModel.freshForTests(
+                installedModels: [.deepseekV41Flash],
+                device: MinirunDeviceProfile.resolve(base: device))
+            let id = try XCTUnwrap(app.newConversation(modelID: .deepseekV41Flash))
+            let scene = try XCTUnwrap(
+                UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(x: 0, y: 0, width: 402, height: 874)
+                window.overrideUserInterfaceStyle = style
+                let host = UIHostingController(rootView: PushedChat(model: app, target: id))
+                window.rootViewController = host
+                window.makeKeyAndVisible()
+
+                var navigation: UINavigationController?
+                for _ in 0..<100 {
+                    try await Task.sleep(for: .milliseconds(30))
+                    navigation = navigationController(in: host)
+                    if (navigation?.viewControllers.count ?? 0) >= 2 { break }
+                }
+                try await Task.sleep(for: .milliseconds(400))
+                let stack = try XCTUnwrap(navigation, "no navigation stack in the window")
+                XCTAssertEqual(stack.viewControllers.count, 2, "the chat was not pushed")
+                let title = stack.topViewController?.navigationItem.title
+                XCTAssertEqual(title, Conversation.untitled, "the chat page names the chat")
+                XCTAssertNotEqual(title, "Chat settings")
+
+                let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+                    .appendingPathComponent("minirun-new-chat", isDirectory: true)
+                try? FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true)
+                let name = "iphone-8gb-new-chat-\(style == .dark ? "dark" : "light")"
+                let png = try XCTUnwrap(image.pngData())
+                try png.write(to: directory.appendingPathComponent("\(name).png"))
+                print("[new-chat] wrote \(directory.appendingPathComponent("\(name).png").path)")
+                let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+                attachment.name = "\(name).png"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+        }
+    }
+#endif
+
+/// A model page that offers New chat cannot also say its chat is "not in this
+/// version": both read the same gate (`AppModel.hasVerifiedRuntime(for:)`).
+@MainActor
+final class ChatSupportAgreesWithNewChatTests: XCTestCase {
+    func testThePageNeverOffersAChatItSaysThisVersionCannotRun() throws {
+        #if DEBUG
+            let defaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!
+            let review = AppModel.visualReviewPreview(
+                arguments: ["Minirun", "-MinirunReviewModel", "deepseek-v41-flash"],
+                userDefaults: defaults)
+            let models: [(AppModel, String)] = [
+                (review, "review fixture"),
+                (AppModel.freshForTests(installedModels: [.deepseekV41Flash]), "test fixture"),
+            ]
+            for (app, label) in models {
+                for entry in app.entries {
+                    let offersChat = app.hasVerifiedRuntime(for: entry.id)
+                    let saysNotInThisVersion =
+                        app.effectiveProductFitness(for: entry).verdict == .noRunner
+                    XCTAssertNotEqual(
+                        offersChat, saysNotInThisVersion,
+                        "\(label), \(entry.id.rawValue): the chat offer and the support line disagree")
+                }
+            }
+            XCTAssertTrue(review.hasVerifiedRuntime(for: .deepseekV41Flash))
+        #endif
+    }
 }

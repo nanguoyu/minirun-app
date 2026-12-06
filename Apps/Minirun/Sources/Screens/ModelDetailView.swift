@@ -243,6 +243,7 @@ struct ModelDetailView: View {
                 forgetWarning: $forgetWarning)
         }
         .frame(maxWidth: .infinity)
+        .accessibilityIdentifier("model-page")
     }
 }
 
@@ -273,13 +274,6 @@ struct ModelDetailPage: View {
         VStack(alignment: .leading, spacing: 0) {
             if let entry {
                 productHeader(entry)
-                #if os(iOS)
-                    if entry.id == .kimiK3,
-                        K3ProductMemoryBudget.currentPolicy.isExperimental
-                    {
-                        k3ExperimentalTier
-                    }
-                #endif
                 if entry.descriptor.layout == .unrecognized {
                     unsupportedArtifact
                 } else {
@@ -419,6 +413,7 @@ struct ModelDetailPage: View {
             : "Download…"
         return Button(title) { showingDestination = true }
             .mrFilledAction()
+            .accessibilityIdentifier("model-page-download")
             .disabled(
                 model.downloadStartRefusal(for: modelID) != nil
                     || (state.hasStopped
@@ -429,6 +424,7 @@ struct ModelDetailPage: View {
         if model.hasVerifiedRuntime(for: entry.id) {
             Button("New chat") { _ = model.newConversation(modelID: entry.id) }
                 .mrFilledAction()
+                .accessibilityIdentifier("model-page-new-chat")
                 .disabled(!model.modelAvailability(for: entry.id).isAvailable)
         }
     }
@@ -437,21 +433,6 @@ struct ModelDetailPage: View {
         guard let artifact = preferredArtifact else { return }
         pendingFullVerification = artifact
     }
-
-    #if os(iOS)
-        private var k3ExperimentalTier: some View {
-            MRInlineNote(
-                message:
-                    "Uses the 5.80 GB device record and limits each response to two "
-                    + "tokens while this memory profile is validated. File "
-                    + "verification and the memory plan remain required.",
-                title: "Bounded experimental tier",
-                tone: .attention,
-                systemImage: "testtube.2"
-            )
-            .padding(.top, MRSpace.s4)
-        }
-    #endif
 
     private var unsupportedArtifact: some View {
         MRInlineNote(
@@ -1296,7 +1277,7 @@ enum ModelPurposePresentation {
 
     static func purpose(_ architecture: ModelArchitecture) -> String? {
         switch architecture {
-        case .kimiK3MoE, .deepseekV4FlashMoE, .deepseekV41FlashMoE, .qwen3MoE:
+        case .kimiK3MoE, .deepseekV4FlashMoE, .deepseekV41FlashMoE, .qwen4MoE, .qwen3MoE:
             return "Text chat"
         case .minimaxH3Video:
             return "Video generation"
@@ -1307,7 +1288,7 @@ enum ModelPurposePresentation {
 
     static func family(_ architecture: ModelArchitecture) -> String? {
         switch architecture {
-        case .kimiK3MoE, .deepseekV4FlashMoE, .deepseekV41FlashMoE, .qwen3MoE:
+        case .kimiK3MoE, .deepseekV4FlashMoE, .deepseekV41FlashMoE, .qwen4MoE, .qwen3MoE:
             return "mixture of experts"
         case .minimaxH3Video:
             return "diffusion transformer"
@@ -1344,6 +1325,8 @@ enum ArtifactPrecisionPresentation {
             return "FP4 experts, FP8 matrices"
         case .v41FlashUnitBundle:
             return "FP4 experts, FP8 matrices, FP8 memory tables"
+        case .qwen4Container:
+            return "4-bit experts, 8-bit dense layers, 6-bit output head"
         case .h3UnitBundle, .qwenContainerSet, .unrecognized:
             return nil
         }

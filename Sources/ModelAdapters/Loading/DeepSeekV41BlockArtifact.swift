@@ -248,6 +248,22 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
     private let experts: [DeepSeekV41ExpertProjection: ExpertRecord]
     private let plain: [DeepSeekV41BlockVector: PlainRecord]
     private let expertSlots: [Int: Int]
+    /// Dense matrices this reader has already scanned for non-finite E4M3
+    /// codes under trust. Consulted only by a load that skips the digest
+    /// through a rooted opener; see ``loadBlockFP8(_:verifyDigest:phaseAccounting:cancellationCheck:)``.
+    private let packedFiniteness = DeepSeekV41PackedFinitenessMemo()
+    /// Where this reader's dense `pread`s are charged when a run profiles its
+    /// passes. Nil in every unprofiled run, which then takes no timestamps.
+    var profile: DeepSeekV41DecodeProfile?
+    /// How many `pread`s one dense tensor's read keeps in flight
+    /// (``DeepSeekV41ConcurrentRead``). One reads serially, as every reader
+    /// did before 2026-12-05; a run states its own.
+    var readDepth = 1
+    /// What ``stageDenseTensors(cancellationCheck:)`` read and no load has
+    /// taken yet. Written by the read-ahead's thread, taken by the pass's.
+    private let stagingLock = NSLock()
+    private var stagedTiles: [DeepSeekV41BlockMatrix: UnsafeMutableRawPointer] = [:]
+    private var stagedPlain: [DeepSeekV41BlockVector: Data] = [:]
 
     /// Filesystem convenience for tests and command-line probes.
     public convenience init(
@@ -674,6 +690,19 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         return total.didOverflow ? 0 : total.value
     }
 
+    /// The widest scale grid any of this block's dense matrices expands into
+    /// when it is loaded: one exponent per row per 32 columns. The run's scale
+    /// scratch is as wide as the widest of these over every block, and its
+    /// memory plan prices exactly that. `Int.max` for a geometry that
+    /// overflows, which no plan admits.
+    public var widestExpandedScaleGridBytes: Int {
+        matrices.values.map { record in
+            BlockFP8Weights.expandedScaleByteCount(
+                outFeatures: record.layout.geometry.rows,
+                inFeatures: record.layout.geometry.cols) ?? .max
+        }.max() ?? 0
+    }
+
     /// Bytes one whole tile of a routed-expert container occupies — the read
     /// granularity of an expert pair.
     public func expertTileStride(_ projection: DeepSeekV41ExpertProjection) throws -> Int {
@@ -698,39 +727,50 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
     ///   same term at 45.1 s of a 58.2 s V4 decode pass. It is a parameter and
     ///   not a default because the premise — an authority held open for the
     ///   run — is a property of the caller and cannot be checked from here.
+    /// - Parameter phaseAccounting: where the adoption's seconds and memo hits
+    ///   are charged, as V4's loader charges them. Nil records nothing.
+    ///
+    /// The same premise decides whether adoption re-derives the packed
+    /// matrix's E4M3 finiteness, under V4's rule (ADR 0013, and
+    /// `DeepSeekV4LayerArtifact.loadBlockFP8`): a load that skips the digest
+    /// **through an opener that rechecks the recorded file identity on every
+    /// open** scans on this reader's first load of each matrix and takes the
+    /// answer as established afterwards. Every other load scans, always: one
+    /// that recomputes the digest has not been told its bytes are stable, and a
+    /// path reopen cannot tell whether the object it opened is still the one
+    /// it scanned. See ``DeepSeekV41PackedFinitenessMemo``.
     public func loadBlockFP8(
         _ matrix: DeepSeekV41BlockMatrix,
         verifyDigest: Bool = true,
+        phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         cancellationCheck: () throws -> Void = {}
     ) throws -> BlockFP8Weights {
         let record = try require(matrix)
         let layout = record.layout
-        return try fileAccess.withDescriptor(record.reference) { descriptor in
-            let actual = try Self.fileLength(descriptor, reference: record.reference)
-            guard actual == record.bytes, actual == layout.totalBytes else {
-                throw DeepSeekV41Error.artifact(
-                    "\(record.reference) changed length after manifest reconciliation")
-            }
-            let allocation = UnsafeMutableRawPointer.allocate(
-                byteCount: layout.tileStride, alignment: max(16, Int(getpagesize())))
-            var ownershipTransferred = false
-            defer { if !ownershipTransferred { allocation.deallocate() } }
-            try Self.readExactly(
-                descriptor: descriptor, reference: record.reference,
-                offset: layout.tileOffset(0), length: layout.tileStride,
-                destination: allocation, cancellationCheck: cancellationCheck)
-            let tile = UnsafeRawBufferPointer(
-                start: allocation, count: layout.tileStride)
-            guard layout.tileStride >= layout.scaleOffsetInTile + layout.geometry.scaleBytes
-            else {
-                throw DeepSeekV41Error.artifact(
-                    "\(record.reference) tile 0 is not one whole "
-                        + "\(layout.tileStride)-byte tile")
-            }
-            if verifyDigest {
-                try QuantizedTileContainer.verifyTileDigest(tile, layout: layout, tile: 0)
-            }
-            let weights = try BlockFP8Weights.adopting(
+        let trusted = !verifyDigest
+            && fileAccess.identityAssurance == .rootedDescriptorIdentity
+        // A tile the read-ahead already brought in, through the same opener
+        // and the same length check (``stageDenseTensors(cancellationCheck:)``),
+        // or one read here.
+        let allocation =
+            try takeStagedTile(matrix)
+            ?? readTile(record, profiled: true, cancellationCheck: cancellationCheck)
+        var ownershipTransferred = false
+        defer { if !ownershipTransferred { allocation.deallocate() } }
+        let tile = UnsafeRawBufferPointer(start: allocation, count: layout.tileStride)
+        guard layout.tileStride >= layout.scaleOffsetInTile + layout.geometry.scaleBytes
+        else {
+            throw DeepSeekV41Error.artifact(
+                "\(record.reference) tile 0 is not one whole "
+                    + "\(layout.tileStride)-byte tile")
+        }
+        if verifyDigest {
+            try TileDigestCheck.verify(tile, layout: layout, tile: 0)
+        }
+        let weights = try packedFiniteness.adopt(
+            tensor: record.tensor, trusted: trusted, phaseAccounting: phaseAccounting
+        ) { finiteness in
+            try BlockFP8Weights.adopting(
                 packedPointer: allocation,
                 packedByteCount: layout.geometry.packedBytes,
                 compactScaleBytes: UnsafeRawBufferPointer(
@@ -740,10 +780,109 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
                 inFeatures: layout.geometry.cols,
                 scaleBlockRows: layout.geometry.scaleBlockRows,
                 scaleBlockColumns: layout.geometry.groupSize,
+                packedFiniteness: finiteness,
                 finalizer: { allocation.deallocate() })
-            ownershipTransferred = true
-            return weights
         }
+        ownershipTransferred = true
+        return weights
+    }
+
+    /// One matrix's single tile, read into a page-aligned allocation the
+    /// caller owns. `profiled` charges the read to the pass's profile, which
+    /// only the pass's own thread may do.
+    private func readTile(
+        _ record: MatrixRecord, profiled: Bool, cancellationCheck: () throws -> Void
+    ) throws -> UnsafeMutableRawPointer {
+        let layout = record.layout
+        return try fileAccess.withDescriptor(record.reference) { descriptor in
+            let actual = try Self.fileLength(descriptor, reference: record.reference)
+            guard actual == record.bytes, actual == layout.totalBytes else {
+                throw DeepSeekV41Error.artifact(
+                    "\(record.reference) changed length after manifest reconciliation")
+            }
+            let allocation = UnsafeMutableRawPointer.allocate(
+                byteCount: layout.tileStride, alignment: max(16, Int(getpagesize())))
+            do {
+                let profile = profiled ? self.profile : nil
+                let readStart = profile == nil ? 0 : MonotonicClock.now()
+                try Self.readExactly(
+                    descriptor: descriptor, reference: record.reference,
+                    offset: layout.tileOffset(0), length: layout.tileStride,
+                    destination: allocation, depth: readDepth,
+                    cancellationCheck: cancellationCheck)
+                profile?.recordDensePread(
+                    bytes: layout.tileStride, nanoseconds: MonotonicClock.now() &- readStart)
+            } catch {
+                allocation.deallocate()
+                throw error
+            }
+            return allocation
+        }
+    }
+
+    // MARK: - Read-ahead
+
+    /// Read every dense tensor of this block into memory ahead of its load,
+    /// on whichever thread calls it, through the same opener, length checks
+    /// and reads a load makes. The next ``loadBlockFP8(_:verifyDigest:phaseAccounting:cancellationCheck:)``
+    /// and ``loadVector(_:cancellationCheck:)`` of each tensor take its bytes
+    /// instead of reading them; every later step, digest and finiteness
+    /// included, is the load's own, so a staged block computes exactly what a
+    /// read one does. What a load does not take is freed by
+    /// ``discardStagedTensors()``.
+    ///
+    /// Returns the bytes read. On any error the tensors staged so far are
+    /// freed and the error is thrown; the load then reads them itself and
+    /// meets the error there.
+    @discardableResult
+    public func stageDenseTensors(cancellationCheck: () throws -> Void) throws -> UInt64 {
+        var bytes: UInt64 = 0
+        do {
+            for (matrix, record) in matrices {
+                let allocation = try readTile(
+                    record, profiled: false, cancellationCheck: cancellationCheck)
+                stagingLock.lock()
+                stagedTiles[matrix]?.deallocate()
+                stagedTiles[matrix] = allocation
+                stagingLock.unlock()
+                bytes &+= UInt64(record.layout.tileStride)
+            }
+            for (vector, record) in plain {
+                let data = try read(record, profiled: false, cancellationCheck: cancellationCheck)
+                stagingLock.lock()
+                stagedPlain[vector] = data
+                stagingLock.unlock()
+                bytes &+= UInt64(data.count)
+            }
+        } catch {
+            discardStagedTensors()
+            throw error
+        }
+        return bytes
+    }
+
+    deinit { discardStagedTensors() }
+
+    /// Free whatever a read-ahead staged and no load took.
+    public func discardStagedTensors() {
+        stagingLock.lock()
+        let tiles = stagedTiles
+        stagedTiles.removeAll()
+        stagedPlain.removeAll()
+        stagingLock.unlock()
+        for allocation in tiles.values { allocation.deallocate() }
+    }
+
+    private func takeStagedTile(_ matrix: DeepSeekV41BlockMatrix) -> UnsafeMutableRawPointer? {
+        stagingLock.lock()
+        defer { stagingLock.unlock() }
+        return stagedTiles.removeValue(forKey: matrix)
+    }
+
+    private func takeStagedPlain(_ vector: DeepSeekV41BlockVector) -> Data? {
+        stagingLock.lock()
+        defer { stagingLock.unlock() }
+        return stagedPlain.removeValue(forKey: vector)
     }
 
     /// Load one plain BF16 or F32 tensor into an MLX-owned array.
@@ -752,7 +891,9 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         cancellationCheck: () throws -> Void = {}
     ) throws -> MLXArray {
         let record = try require(vector)
-        let data = try read(record, cancellationCheck: cancellationCheck)
+        let data =
+            try takeStagedPlain(vector)
+            ?? read(record, profiled: true, cancellationCheck: cancellationCheck)
         let pointer = UnsafeMutableRawPointer.allocate(
             byteCount: data.count, alignment: 16)
         data.copyBytes(to: pointer.assumingMemoryBound(to: UInt8.self), count: data.count)
@@ -1088,9 +1229,10 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
     }
 
     private func read(
-        _ record: PlainRecord, cancellationCheck: () throws -> Void
+        _ record: PlainRecord, profiled: Bool, cancellationCheck: () throws -> Void
     ) throws -> Data {
-        try fileAccess.withDescriptor(record.reference) { descriptor in
+        let profile = profiled ? self.profile : nil
+        return try fileAccess.withDescriptor(record.reference) { descriptor in
             let actual = try Self.fileLength(descriptor, reference: record.reference)
             guard actual == record.fileBytes else {
                 throw DeepSeekV41Error.artifact(
@@ -1106,10 +1248,13 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
                     throw DeepSeekV41Error.artifact(
                         "\(record.reference) could not allocate its read buffer")
                 }
+                let readStart = profile == nil ? 0 : MonotonicClock.now()
                 try Self.readExactly(
                     descriptor: descriptor, reference: record.reference,
                     offset: record.offset, length: length, destination: base,
-                    cancellationCheck: cancellationCheck)
+                    depth: readDepth, cancellationCheck: cancellationCheck)
+                profile?.recordDensePread(
+                    bytes: length, nanoseconds: MonotonicClock.now() &- readStart)
             }
             return data
         }
@@ -1307,33 +1452,12 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         offset: UInt64,
         length: Int,
         destination: UnsafeMutableRawPointer,
+        depth: Int,
         cancellationCheck: () throws -> Void
     ) throws {
-        guard length > 0, let start = off_t(exactly: offset) else {
-            throw DeepSeekV41Error.artifact("\(reference) has an unrepresentable read range")
-        }
-        var completed = 0
-        let chunk = 4 * 1_024 * 1_024
-        while completed < length {
-            try cancellationCheck()
-            let take = min(chunk, length - completed)
-            let position = start.addingReportingOverflow(off_t(completed))
-            guard !position.overflow else {
-                throw DeepSeekV41Error.artifact("\(reference) read offset overflows off_t")
-            }
-            let result = pread(descriptor, destination + completed, take, position.partialValue)
-            if result < 0 {
-                if errno == EINTR { continue }
-                throw StorageCoreError.posix(operation: "pread", path: reference, code: errno)
-            }
-            guard result > 0 else {
-                throw StorageCoreError.shortTransfer(
-                    operation: "pread", path: reference,
-                    offset: offset + UInt64(completed), expected: take, actual: 0)
-            }
-            completed += result
-        }
-        try cancellationCheck()
+        try DeepSeekV41ConcurrentRead.readExactly(
+            descriptor: descriptor, reference: reference, offset: offset, length: length,
+            destination: destination, depth: depth, cancellationCheck: cancellationCheck)
     }
 
     static func fileLength(_ descriptor: Int32, reference: String) throws -> UInt64 {

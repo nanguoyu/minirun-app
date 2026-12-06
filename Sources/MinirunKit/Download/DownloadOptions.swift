@@ -21,13 +21,35 @@ public struct DownloadOptions: Sendable, Equatable, Codable {
     public var verifyAfterEachFile: Bool = true
     public var allowMetered: Bool = false
     public var requireExternalPower: Bool = false
-    /// Free space to leave behind after the transfer. Not a safety margin for
-    /// the transfer — a margin for the machine, which needs room to keep
-    /// working while a terabyte lands on it.
-    public var freeSpaceHeadroomBytes: UInt64 = 8 << 30
+    /// A free-space headroom stated for this job, used as given. Nil, the
+    /// default and what the app always sends: the destination decides, by
+    /// ``FreeSpaceHeadroom``. Set by tests and benchmarks whose verdict must not
+    /// depend on how full the machine's disk is.
+    ///
+    /// Records written before 2026-12-05 carry a `freeSpaceHeadroomBytes` key
+    /// with 8 GiB in it. It is a different key, ignored when they decode, so a
+    /// job paused under it resumes with nothing stated, and its options decode
+    /// the same on every read.
+    public var freeSpaceHeadroomOverrideBytes: UInt64? = nil
     public var retry: RetryPolicy = RetryPolicy()
 
     public init() {}
+
+    /// Free space to leave behind on the volume of `space` after the
+    /// transfer: the stated figure, else ``FreeSpaceHeadroom``'s.
+    public func freeSpaceHeadroomBytes(
+        for space: FreeSpace, platform: Platform = FreeSpaceHeadroom.currentPlatform
+    ) -> UInt64 {
+        freeSpaceHeadroomBytes(onDeviceStorage: space.isOnDeviceStorage, platform: platform)
+    }
+
+    /// The same, before a destination is known.
+    public func freeSpaceHeadroomBytes(
+        onDeviceStorage: Bool, platform: Platform = FreeSpaceHeadroom.currentPlatform
+    ) -> UInt64 {
+        freeSpaceHeadroomOverrideBytes
+            ?? FreeSpaceHeadroom.bytes(onDeviceStorage: onDeviceStorage, platform: platform)
+    }
 
     public static let chunkRange: ClosedRange<UInt64> = (1 << 20)...(1 << 30)
     public static let concurrentFileRange: ClosedRange<Int> = 1...16

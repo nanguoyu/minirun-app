@@ -1,5 +1,6 @@
 import MinirunKit
 import MinirunRunners
+import ModelAdapters
 import SwiftUI
 
 /// Everything that decides how THIS conversation runs.
@@ -55,13 +56,10 @@ struct ConversationSettingsView: View {
         // never matched in either appearance. The platform's panel background
         // is the one that belongs to a panel.
         .scrollContentBackground(.hidden)
-        #if os(iOS)
-            // Inline, because this is a sheet over the conversation rather than
-            // a page in its own right, and a large title spent the first third
-            // of a 6.1-inch screen restating the button that opened it.
-            .navigationTitle("Chat settings")
-            .navigationBarTitleDisplayMode(.inline)
-        #endif
+        // No navigation title here. This view also fills the iPad's inspector
+        // column, and a title set inside that column became the title of the
+        // conversation beside it. The sheet that presents it on a phone names
+        // it (`ConversationView`).
     }
 
     private var lockedBanner: some View {
@@ -166,7 +164,7 @@ struct ConversationSettingsView: View {
                 readOnly: isRunning,
                 // The plan's question, not the model id's: a bounded streaming
                 // run has no deterministic read-ahead to state.
-                readAheadDepth: plan.strategy == .boundedLayerStreaming
+                readAheadDepth: plan.strategy != .residency
                     ? nil
                     : Binding(
                         get: { conversation.settings.deterministicReadAheadLayers },
@@ -186,44 +184,32 @@ struct ConversationSettingsView: View {
 
     private func generation(_ conversation: Conversation) -> some View {
         let capabilities = model.capabilities(for: conversation.settings.model)
-        let ceiling = capabilities?.maximumNewTokens ?? 1
+        let ceiling = model.responseTokenCeiling(for: conversation)
         return VStack(alignment: .leading, spacing: MRSpace.s3) {
-            Text("Generation").mrLabel(MRColor.secondary)
-            // A response limit is a number somebody types, not a number they
-            // click towards sixty-four times. The field takes digits only and
-            // commits inside 1...ceiling; the ceiling is the runner's own and
-            // is still applied when the model changes.
-            HStack(spacing: MRSpace.s2) {
-                Text("Response limit (tokens)")
-                    .font(MRType.body)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: MRSpace.s2)
-                IntegerField(
-                    value: Binding(
-                        get: { conversation.settings.maximumNewTokens },
-                        set: { newValue in
+            ResponseLimitControl(
+                value: Binding(
+                    get: { conversation.settings.maximumNewTokens },
+                    set: { newValue in
+                        model.update(conversationID) {
+                            $0.settings.maximumNewTokens = newValue
+                        }
+                    }),
+                ceiling: ceiling,
+                isDisabled: isRunning || ceiling <= 1)
+
+            if conversation.settings.model == .qwen4_35BA3B {
+                Divider().overlay(MRColor.hairline)
+                ThinkingControl(
+                    isOn: Binding(
+                        get: { conversation.settings.qwen4ReasoningEffort != .off },
+                        set: { thinks in
                             model.update(conversationID) {
-                                $0.settings.maximumNewTokens = newValue
+                                $0.settings.reasoningEffort =
+                                    (thinks ? Qwen4ThinkingDefault.thinkingEffort : .off).rawValue
                             }
                         }),
-                    range: 1...max(1, ceiling),
-                    accessibilityLabel: "response limit in tokens")
-                    .disabled(isRunning || ceiling <= 1)
+                    isDisabled: isRunning)
             }
-            Text("1 to \(ceiling) tokens")
-                .font(MRType.micro)
-                .foregroundStyle(MRColor.tertiary)
-
-            #if os(iOS)
-                if conversation.settings.model == .kimiK3,
-                    K3ProductMemoryBudget.currentPolicy.isExperimental
-                {
-                    Text("Experimental iPhone tier, up to \(ceiling) output tokens")
-                        .font(MRType.smallProse)
-                        .foregroundStyle(MRColor.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            #endif
 
             if hasAdditionalGenerationControls(capabilities) {
                 Divider().overlay(MRColor.hairline)
@@ -314,4 +300,54 @@ struct ConversationSettingsView: View {
         }
     }
 
+}
+
+/// The head of Chat settings' Generation card: the response limit a turn asks
+/// for, typed, and the range the chat's budget allows.
+///
+/// A response limit is a number somebody types, not a number they click
+/// towards sixty-four times. The field takes digits only and commits inside
+/// `1...ceiling`; the ceiling is what the chat's budget holds, up to the
+/// runner's own, and is still applied when the model changes. It can reach the
+/// model's position limit, seven digits, so the field is as wide as its range.
+struct ResponseLimitControl: View {
+    @Binding var value: Int
+    let ceiling: Int
+    var isDisabled = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MRSpace.s3) {
+            Text("Generation").mrLabel(MRColor.secondary)
+            HStack(spacing: MRSpace.s2) {
+                Text("Response limit (tokens)")
+                    .font(MRType.body)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: MRSpace.s2)
+                IntegerField(
+                    value: $value,
+                    range: 1...max(1, ceiling),
+                    accessibilityLabel: "response limit in tokens")
+                    .disabled(isDisabled)
+            }
+            Text(rangeText)
+                .font(MRType.micro)
+                .foregroundStyle(MRColor.tertiary)
+        }
+    }
+
+    var rangeText: String { "1 to \(MRFormat.grouped(ceiling)) tokens" }
+}
+
+/// Qwen4's chat template switch: whether the model thinks before it answers.
+struct ThinkingControl: View {
+    @Binding var isOn: Bool
+    var isDisabled = false
+
+    var body: some View {
+        Toggle(isOn: $isOn) {
+            Text("Thinking").font(MRType.body)
+        }
+        .toggleStyle(MRSwitchToggleStyle(name: "thinking"))
+        .disabled(isDisabled)
+    }
 }

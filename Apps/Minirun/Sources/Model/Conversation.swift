@@ -253,6 +253,15 @@ struct MessageTelemetry: Codable, Equatable, Sendable {
     /// might derive differently.
     var decodePhaseAggregate: RunPhaseSummary? = nil
 
+    /// A finished run's bytes per decode token: the runner's decode tokens
+    /// when it counts them, else every generated id but the prefill's.
+    static func decodeBytesPerToken(
+        _ telemetry: RunTelemetry, generatedTokens: Int
+    ) -> UInt64? {
+        telemetry.decodeBytesPerToken(
+            decodeTokens: telemetry.decodeTokensCompleted ?? max(0, generatedTokens - 1))
+    }
+
     /// The footer's figures, in the order a reader asks the questions: how
     /// long, how fast, how many bytes it cost, and whether the budget held.
     var figures: [String] {
@@ -296,6 +305,10 @@ struct ConversationSettings: Codable, Equatable, Sendable {
     var expertReadAhead: Int?
     var expertPoolSlots: Int?
     var telemetryDensity: TelemetryDensity
+    /// The chat template's reasoning effort for a model whose template has
+    /// one (Qwen4's `reasoning_effort`), by its raw value. Nil is the model's
+    /// default (``Qwen4ThinkingDefault``).
+    var reasoningEffort: String?
 
     init(
         model: ModelID, memoryBudgetBytes: UInt64, maximumNewTokens: Int = 1,
@@ -373,7 +386,15 @@ struct NewChatDefaults: Codable, Equatable, Sendable {
     /// iPhone tier existed. Without it an iPhone that had launched before the
     /// iOS V4.1 policy shipped kept seeding every new chat with the Mac's
     /// 3.4 GB, which is the budget Jetsam killed the app at.
-    static let currentBudgetSchemaVersion = 5
+    ///
+    /// 6 moves a stored DeepSeek V4.1 default that is exactly the former Mac
+    /// floor, 3.4 GB, onto this platform's floor: the Mac's became 3.41 GB on
+    /// 2026-12-04 and refuses 3.4 GB.
+    ///
+    /// 7, on an iPhone or iPad, drops a stored default for a streamed model
+    /// that is exactly its seeded floor, so the default is derived again from
+    /// the device's own ceiling (Balanced where it reaches a pinning rung).
+    static let currentBudgetSchemaVersion = 7
     static let currentInstrumentPanelSchemaVersion = 1
 
     var model: ModelID

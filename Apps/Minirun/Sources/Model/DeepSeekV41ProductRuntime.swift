@@ -35,10 +35,8 @@ final class DeepSeekV41ProductTokenizer: VerifiedPromptTokenizing, @unchecked Se
         }
         let evidence = authority.evidence
         guard evidence.model == .deepseekV41Flash,
-            evidence.repository.repoID.caseInsensitiveCompare(
-                DeepSeekV41ProductArtifact.publicationRepository) == .orderedSame,
-            DeepSeekV41ProductArtifact.isImmutableRevision(evidence.repository.revision),
-            DeepSeekV41ProductArtifact.accepts(evidence.index),
+            DeepSeekV41ProductArtifact.release(
+                publishedBy: evidence.repository, index: evidence.index) != nil,
             let source = evidence.index.repositories.first,
             let sourceRevision = source.revision,
             let tokenizerIdentity = evidence.index.tokenizer
@@ -110,27 +108,51 @@ final class DeepSeekV41ProductTokenizer: VerifiedPromptTokenizing, @unchecked Se
 }
 
 /// Cheap structural compatibility, checked before expensive preparation.
+///
+/// A container is accepted for what it states about itself: its `index.json`
+/// names one source repository and revision, and that pair must be a
+/// ``DeepSeekV41Release`` (the original or 1017, ADR 0024), with the
+/// configuration and tokenizer carried from the same source. A verified
+/// publication must also come from that release's own repository, so a 1017
+/// container republished under the original's name, or the original's under
+/// 1017's, is refused rather than run under the other's identity.
 enum DeepSeekV41ProductArtifact {
-    static let publicationRepository = "nanguoyu/DeepSeek-V4.1-Flash-minirun"
-    static let sourceRepository = "deepseek-ai/DeepSeek-V4.1-Flash"
-
     static func accepts(_ index: ArtifactIndexIdentity) -> Bool {
+        release(of: index) != nil
+    }
+
+    /// The release this index states, or nil when the index is not a complete
+    /// V4.1 unit bundle from one known release.
+    static func release(of index: ArtifactIndexIdentity) -> DeepSeekV41Release? {
         guard index.shape == .singleSourceUnits,
             index.relationship == "byte-preserving repack",
             (index.declaredFileCount ?? 0) > 0,
             (index.declaredBytes ?? 0) > 0,
-            index.repositories.count == 1,
+            let release = DeepSeekV41Release.identify(index),
             let source = index.repositories.first,
-            source.repoID.caseInsensitiveCompare(sourceRepository) == .orderedSame,
             let sourceRevision = source.revision,
             isImmutableRevision(sourceRevision),
             let configuration = index.configuration,
-            let tokenizer = index.tokenizer
-        else { return false }
-        return configuration.sourceRepo.caseInsensitiveCompare(source.repoID) == .orderedSame
-            && configuration.sourceRevision == sourceRevision
-            && tokenizer.sourceRepo.caseInsensitiveCompare(source.repoID) == .orderedSame
-            && tokenizer.sourceRevision == sourceRevision
+            let tokenizer = index.tokenizer,
+            configuration.sourceRepo.caseInsensitiveCompare(source.repoID) == .orderedSame,
+            configuration.sourceRevision == sourceRevision,
+            tokenizer.sourceRepo.caseInsensitiveCompare(source.repoID) == .orderedSame,
+            tokenizer.sourceRevision == sourceRevision
+        else { return nil }
+        return release
+    }
+
+    /// The release a verified publication carries: the index's release,
+    /// published at an immutable revision of that release's own repository.
+    static func release(
+        publishedBy repository: HuggingFaceRepoRef, index: ArtifactIndexIdentity
+    ) -> DeepSeekV41Release? {
+        guard isImmutableRevision(repository.revision),
+            let release = release(of: index),
+            repository.repoID.caseInsensitiveCompare(release.publicationRepository)
+                == .orderedSame
+        else { return nil }
+        return release
     }
 
     /// Both configuration documents, decoded together.
@@ -149,10 +171,7 @@ enum DeepSeekV41ProductArtifact {
         }
         let evidence = authority.evidence
         guard evidence.model == .deepseekV41Flash,
-            evidence.repository.repoID.caseInsensitiveCompare(publicationRepository)
-                == .orderedSame,
-            isImmutableRevision(evidence.repository.revision),
-            accepts(evidence.index),
+            release(publishedBy: evidence.repository, index: evidence.index) != nil,
             let identity = evidence.index.configuration
         else {
             throw RunError.artifactNotReady(
@@ -239,9 +258,11 @@ enum DeepSeekV41ProductRuntimeProvider {
     ///    a stated budget makes is "this run may add this much, plus the stated
     ///    overshoot". A device that cannot fund that cannot fund the promise.
     ///
-    /// A phone's entire process allowance — about 5.0 GB on the owner's
-    /// iPhone 16 Pro — is a gigabyte short of the first gate's 6.0 GB, so every
-    /// iPhone budget resolves to `.product` — the fully gated path, with
+    /// A phone's entire process allowance, about 5.0 GB on the owner's
+    /// iPhone 16 Pro, holds the first gate's 4.8 GB plus the stated overshoot
+    /// only just (it was a gigabyte short of 6.0 GB with the 5.2 GB envelope
+    /// before 2026-12-05), so almost every such budget resolves to `.product`:
+    /// the fully gated path, with
     /// the 1.9 GB floor, the MLX cache at zero and the plan enforced. On macOS
     /// `availableMemoryBytes` is nil, both gates are absent by construction, and
     /// nothing about the Mac's behaviour changes.
@@ -264,7 +285,8 @@ enum DeepSeekV41ProductRuntimeProvider {
         }
         return .stated(
             minimumBudgetBytes: statedBudgetBytes,
-            maximumNewTokens: policy.maximumNewTokens)
+            maximumNewTokens: DeepSeekV41ProductMemoryBudget.replyCeiling(
+                declaredBudgetBytes: statedBudgetBytes, policy: policy))
     }
 
     static let registration = ProductModelRuntimeProvider(model: .deepseekV41Flash) {
@@ -275,6 +297,7 @@ enum DeepSeekV41ProductRuntimeProvider {
             inspectArtifact: { artifact in
                 let configuration = try DeepSeekV41ProductArtifact.loadConfiguration(
                     from: artifact)
+                let ladder = try? DeepSeekV41MemoryDialInputs.inspect(artifact)
                 return PreparedArtifactRuntimeInspection(
                     // Nil for the reason V4's is nil: V4.1's residency is not
                     // derivable from one stored-byte column either — a pinned
@@ -290,11 +313,31 @@ enum DeepSeekV41ProductRuntimeProvider {
                     // out at the 3.4 GB floor. A failure here is still not a
                     // failure to run: V4.1 runs at that floor with nothing
                     // pinned, and a dial with no ladder offers no pinned tier.
-                    deepSeekLadder: try? DeepSeekV41MemoryDialInputs.inspect(artifact),
+                    deepSeekLadder: ladder,
                     progressLayerCount: configuration.numberOfLayers,
-                    // The whole conversation is the prompt, so this is the
-                    // longest conversation a turn can extend.
-                    promptTokenCeiling: DeepSeekV41ProductMemoryBudget.maximumPromptTokens)
+                    // The checkpoint's own positions. How much of that a
+                    // conversation can use is what the run's memory plan
+                    // admits at its budget, and the runner refuses past it
+                    // with the budget that would hold it.
+                    promptTokenCeiling: configuration.maximumPositionCount - 1,
+                    // The reply the conversation's budget holds, priced with
+                    // the same plan the run admits against.
+                    responseTokenCeiling: ladder.map {
+                        ladder -> @Sendable (UInt64, Int) throws -> Int in
+                        let policy = DeepSeekV41ProductMemoryBudget.currentPolicy
+                        let stride = ladder.expertPoolBytes / UInt64(max(1, policy.expertPoolSlots))
+                        return { budget, promptTokens in
+                            try DeepSeekV41DecodeRunner.replyCeiling(
+                                scale: runnerScale(statedBudgetBytes: budget),
+                                declaredBudgetBytes: budget, config: configuration,
+                                promptTokenCount: promptTokens,
+                                expertPoolBytes: ladder.expertPoolBytes,
+                                expertTileStrideBytes: stride,
+                                retainedHostBytes: DeepSeekV41MemoryDialInputs
+                                    .publishedRetainedHostBytes(policy: policy),
+                                policy: policy)
+                        }
+                    })
             },
             makeTokenizer: { try DeepSeekV41ProductTokenizer(artifact: $0) },
             makeConversationRunner: { conversation, context in
@@ -313,11 +356,15 @@ enum DeepSeekV41ProductRuntimeProvider {
     ///
     /// The first turn's length is the encoding of the first user message
     /// alone, with its generation prefix: the block every computation of this
-    /// conversation opens with. It is passed whether or not a file exists, so a
-    /// turn that has no saved state replays in the conversation's own shape
-    /// rather than prefilling the whole transcript at once. The file is read
-    /// and written at the same path, at the platform's cadence: every pass on
-    /// a phone, at the end of the turn on a Mac.
+    /// conversation opens with. Every later user message goes in as one block
+    /// at its offset (ADR 0023, amendment of 2026-12-05), and its block is
+    /// named here from the transcript
+    /// (``DeepSeekV41SessionOptions/laterTurnBlocks(isUser:encodedLength:)``),
+    /// so a turn with no saved state replays in the conversation's own shape
+    /// rather than prefilling the whole transcript at once. Both are passed
+    /// whether or not a file exists. The file is read and written at the same
+    /// path, at the platform's cadence: every pass on a phone, at the end of
+    /// the turn on a Mac.
     ///
     /// Nil for a conversation with no user message, which has no first turn.
     static func sessionOptions(
@@ -328,11 +375,55 @@ enum DeepSeekV41ProductRuntimeProvider {
             return nil
         }
         let firstTurn = try tokenizer.encode(turns: [PromptTurn(role: .user, text: first.text)])
+        let turns = conversation.messages.map { PromptTurn(role: $0.role, text: $0.text) }
+        let blocks = try DeepSeekV41SessionOptions.laterTurnBlocks(
+            isUser: turns.map { $0.role == .user }
+        ) { count in try tokenizer.encode(turns: Array(turns.prefix(count))).count }
         let file = sessionFile.flatMap {
             ConversationSessionStore.ensureDirectory(for: $0) ? $0 : nil
         }
         return DeepSeekV41SessionOptions(
             restoreFrom: file, writeTo: file, firstTurnTokenCount: firstTurn.count,
-            checkpoint: checkpoint)
+            checkpoint: checkpoint, laterTurns: .block, laterTurnBlocks: blocks)
+    }
+}
+
+extension DeepSeekV41ProductRuntimeProvider {
+    /// The budget a turn runs at when the device cannot give the one its chat
+    /// states.
+    ///
+    /// ``runnerScale(statedBudgetBytes:policy:availableMemoryBytes:smallestPinningBudgetBytes:)``
+    /// sends a stated budget the device cannot fund (the budget plus the stated
+    /// overshoot, above what the device reports still available) to the product
+    /// scale: the floor plan, nothing pinned. A smaller rung of the same ladder
+    /// usually still fits, and it holds most of what the chat asked for. So the
+    /// turn steps down the ladder one rung at a time and runs at the largest
+    /// rung under the stated budget that the device can fund.
+    ///
+    /// The stated budget comes back unchanged when it fits, when the platform
+    /// reports no per-process limit (a Mac: `availableMemoryBytes` is nil), and
+    /// when no pinning rung fits, where the product scale runs the turn as
+    /// before. The chat's own setting is never rewritten; only the turn's
+    /// request carries the rung.
+    static func admittedBudgetBytes(
+        statedBudgetBytes: UInt64, rungs: [UInt64],
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget
+            .currentPolicy,
+        availableMemoryBytes: UInt64? = ProcessFootprint.availableMemory(),
+        smallestPinningBudgetBytes: UInt64? = nil
+    ) -> UInt64 {
+        guard let available = availableMemoryBytes else { return statedBudgetBytes }
+        func fits(_ budget: UInt64) -> Bool {
+            let needed = budget.addingReportingOverflow(policy.budgetOvershootAllowanceBytes)
+            return !needed.overflow && needed.partialValue <= available
+        }
+        if fits(statedBudgetBytes) { return statedBudgetBytes }
+        let pinFloor = smallestPinningBudgetBytes
+            ?? DeepSeekV41MemoryDialInputs.smallestPinningBudgetBytes(policy: policy)
+        let stepped = rungs.filter {
+            $0 < statedBudgetBytes && $0 > policy.minimumBudgetBytes && $0 >= pinFloor
+                && fits($0)
+        }.max()
+        return stepped ?? statedBudgetBytes
     }
 }

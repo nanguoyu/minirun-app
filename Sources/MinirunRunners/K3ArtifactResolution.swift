@@ -56,16 +56,13 @@ struct K3ArtifactResolution {
         }
 
         let (config, origin) = try configuration(for: reference)
+        func global(_ name: String) -> String {
+            fileAccess == nil ? globals.appendingPathComponent(name).path : "global/" + name
+        }
         let globalFiles = ArtifactWeightSource.GlobalFiles(
-            embedTokens: fileAccess == nil
-                ? globals.appendingPathComponent("embed_tokens.bin").path
-                : "global/embed_tokens.bin",
-            lmHead: fileAccess == nil
-                ? globals.appendingPathComponent("lm_head.bin").path
-                : "global/lm_head.bin",
-            final: fileAccess == nil
-                ? globals.appendingPathComponent("final.bin").path
-                : "global/final.bin")
+            embedTokens: global("embed_tokens.bin"),
+            lmHead: global("lm_head.bin"),
+            final: global("final.bin"))
 
         var candidates: [URL] = []
         if let named = reference.auxiliaryRoots["translated"] { candidates.append(named) }

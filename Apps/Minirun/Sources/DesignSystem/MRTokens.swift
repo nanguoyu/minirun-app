@@ -334,6 +334,37 @@ extension View {
         #endif
     }
 
+    /// The iPad's two sidebars, Chats and Settings, built one way: a sidebar
+    /// `List` whose rows carry no background of their own, on the sidebar
+    /// surface from the top of the column to its bottom.
+    ///
+    /// The Settings rail used to be the phone's grouped list moved into a
+    /// column. Its rows kept `mrSettingsRow()`'s `raised` card, which drew a
+    /// white rectangle that stopped under the last section on a grey column,
+    /// and a row background of its own replaces the list's selection, so the
+    /// section on screen was not marked. Here the list draws the selection.
+    @ViewBuilder
+    public func mrSidebarList() -> some View {
+        self
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .mrSidebarSurface()
+    }
+
+    /// The surface behind a whole regular-width tab, the top tab bar's strip
+    /// included.
+    ///
+    /// The tab the window opens on extends under the top tab bar. A tab first
+    /// opened by switching to it is hosted in a container laid out below the
+    /// tab bar on the system background, so its columns' `abyss` stopped
+    /// there and the strip behind the Chats | Settings control was white
+    /// (black in dark appearance). Painted on the tab's root, outside that
+    /// container, the strip is the page's surface whichever tab came first.
+    @ViewBuilder
+    public func mrTabSurface() -> some View {
+        self.background(MRColor.abyss.ignoresSafeArea())
+    }
+
     /// The card a grouped Settings row sits on. macOS draws its own panels.
     @ViewBuilder
     public func mrSettingsRow() -> some View {

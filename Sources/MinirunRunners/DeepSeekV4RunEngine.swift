@@ -285,8 +285,7 @@ final class DeepSeekV4ArtifactWorkload: DeepSeekV4RunWorkload {
         promptTokenCount: Int,
         maximumNewTokens: Int,
         mlxCacheBytes: UInt64,
-        pinnedDeterministicBytes: UInt64,
-        enforcesProductLimits: Bool
+        pinnedDeterministicBytes: UInt64
     ) throws -> DeepSeekV4ProductMemoryPlan {
         try DeepSeekV4ProductMemoryBudget.plan(
             declaredBudgetBytes: declaredBudgetBytes,
@@ -295,8 +294,7 @@ final class DeepSeekV4ArtifactWorkload: DeepSeekV4RunWorkload {
             maximumNewTokens: maximumNewTokens,
             expertPoolBytes: expertPoolBudgetBytes,
             mlxCacheBytes: mlxCacheBytes,
-            pinnedDeterministicBytes: pinnedDeterministicBytes,
-            enforcesProductLimits: enforcesProductLimits)
+            pinnedDeterministicBytes: pinnedDeterministicBytes)
     }
 
     /// The dial's census, transcribed from the layer manifests this workload
@@ -487,6 +485,9 @@ final class DeepSeekV4RunEngine {
     private let capabilities: RunnerCapabilities
     private let knobs: DeepSeekV4EffectiveKnobs
     private let enforcesProductMemoryPolicy: Bool
+    /// Whether the run plans a pinned tier from its budget's headroom: the
+    /// `.stated` and `.dial` scales, never the product floor.
+    private let plansPinnedTier: Bool
     private let handle: RunHandleID
     private let cancellation: DeepSeekV4RunCancellation
     private let factory: any DeepSeekV4RunWorkloadFactory
@@ -509,8 +510,8 @@ final class DeepSeekV4RunEngine {
     private var sourceRepository = ""
     private var sourceRevision = ""
     private var productMemoryPlan: DeepSeekV4ProductMemoryPlan?
-    /// The residency plan the stated budget implied. Nil at the product scale,
-    /// which pins nothing.
+    /// The residency plan the stated or dial budget implied. Nil at the
+    /// product floor, which pins nothing.
     private var pinPlan: PinPlan?
     private var terminalPinnedTierMetrics: DeepSeekV4PinnedTierMetrics?
     private var completedTokenBytes: ByteAccounting?
@@ -536,6 +537,7 @@ final class DeepSeekV4RunEngine {
         request: RunRequest, capabilities: RunnerCapabilities,
         knobs: DeepSeekV4EffectiveKnobs,
         enforcesProductMemoryPolicy: Bool,
+        plansPinnedTier: Bool? = nil,
         handle: RunHandleID,
         cancellation: DeepSeekV4RunCancellation,
         factory: any DeepSeekV4RunWorkloadFactory,
@@ -545,6 +547,7 @@ final class DeepSeekV4RunEngine {
         self.capabilities = capabilities
         self.knobs = knobs
         self.enforcesProductMemoryPolicy = enforcesProductMemoryPolicy
+        self.plansPinnedTier = plansPinnedTier ?? !enforcesProductMemoryPolicy
         self.handle = handle
         self.cancellation = cancellation
         self.factory = factory
@@ -627,16 +630,22 @@ final class DeepSeekV4RunEngine {
         }
         let requiredBudget: UInt64
         if enforcesProductMemoryPolicy {
-            // The product scale pins nothing, so the eighth term is zero and
-            // this plan is byte-identical to the one the 2 GB floor was
-            // accepted against.
+            // The product floor pins nothing, so the pinned term is zero and a
+            // reference-length request's plan is byte-identical to the one the
+            // 2 GB floor was accepted against. Above the floor the dial pins
+            // from the headroom the request leaves, and the plan carries the
+            // pins as its own term: the whole request, pins included, must fit.
+            if plansPinnedTier {
+                pinPlan = try planPinnedTier(
+                    workload: prepared, promptTokenCount: promptTokenIDs.count,
+                    cacheBytes: cacheBytes)
+            }
             let plan = try prepared.productMemoryPlan(
                 declaredBudgetBytes: request.memoryBudgetBytes,
                 promptTokenCount: promptTokenIDs.count,
                 maximumNewTokens: request.maximumNewTokens,
                 mlxCacheBytes: cacheBytes,
-                pinnedDeterministicBytes: 0,
-                enforcesProductLimits: true)
+                pinnedDeterministicBytes: pinPlan?.pinnedBytes ?? 0)
             productMemoryPlan = plan
             requiredBudget = plan.requiredBudgetBytes
         } else {
@@ -710,6 +719,12 @@ final class DeepSeekV4RunEngine {
                 .log(
                     "V4 bounded memory plan: retained state "
                         + ByteSize.format(plan.retainedStateBytes)
+                        + ", length transient " + ByteSize.format(plan.lengthTransientBytes)
+                        + (plan.unmeasuredPrefillAttentionBoundBytes > 0
+                            ? ", unmeasured prefill attention bound "
+                                + ByteSize.format(plan.unmeasuredPrefillAttentionBoundBytes)
+                                + " (not admitted against)"
+                            : "")
                         + ", one-layer replacement "
                         + ByteSize.format(plan.replacementLayerStateBytes)
                         + ", headroom " + ByteSize.format(plan.headroomBytes)))
@@ -768,18 +783,20 @@ final class DeepSeekV4RunEngine {
 
     /// Turn a stated budget into a residency plan, or refuse it by name.
     ///
-    /// Only the `.stated` scale reaches this. The product scale is the 2 GB
-    /// floor, whose whole case is that it does not depend on anything the
+    /// The `.stated` and `.dial` scales reach this. The product scale is the
+    /// 2 GB floor, whose whole case is that it does not depend on anything the
     /// conversation chose, and it pins nothing.
     ///
     /// The dial's floor is priced from the product plan's own terms — the
-    /// transient execution envelope, the retained generation state, the
-    /// one-layer replacement, the routed-expert pool and the MLX cache — built
+    /// transient execution envelope, the request's length transient, the
+    /// retained generation state, the one-layer replacement, the routed-expert
+    /// pool and the MLX cache — built
     /// with an unbounded declared budget so it prices the run rather than
     /// admitting it. The 2 GB product *floor* is deliberately not part of it:
     /// that is the product scale's policy, and a stated harness declares its
-    /// own. What the stated run is then admitted against is its reservation
-    /// plus the pinned residency, in `execute()`.
+    /// own. What a stated run is then admitted against is its reservation plus
+    /// the pinned residency, and a dial run its whole plan with the pins, in
+    /// `execute()`.
     ///
     /// A budget that clears the product floor but not the dial's floor pins
     /// nothing and runs exactly as it did before the dial existed. A refusal to
@@ -794,8 +811,7 @@ final class DeepSeekV4RunEngine {
             promptTokenCount: promptTokenCount,
             maximumNewTokens: request.maximumNewTokens,
             mlxCacheBytes: cacheBytes,
-            pinnedDeterministicBytes: 0,
-            enforcesProductLimits: false)
+            pinnedDeterministicBytes: 0)
 
         // The floor comes from the same shared derivation the memory dial's
         // screen prices its ladder with, so a preset and the run it starts

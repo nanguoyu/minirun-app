@@ -5,15 +5,15 @@
 <h1 align="center">Minirun</h1>
 
 <p align="center"><strong>Run models larger than memory.</strong><br>
-Weights stream from your SSD through a memory budget you set. Free, local, on Mac and iPhone.</p>
+Weights stream from your SSD through a memory budget you set. Free, local, on Mac, iPhone and iPad.</p>
 
 <p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
-  <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone on TestFlight" src="https://img.shields.io/badge/iPhone-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
+  <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone and iPad on TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="Version 0.6" src="https://img.shields.io/badge/version-0.6-3b8cf5"></a>
+  <a href="CHANGELOG.md"><img alt="Version 0.7" src="https://img.shields.io/badge/version-0.7-3b8cf5"></a>
   <img alt="macOS 15+ and iOS 18+" src="https://img.shields.io/badge/platform-macOS%2015%2B%20and%20iOS%2018%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20and%20MLX-F05138?logo=swift&logoColor=white">
@@ -37,8 +37,8 @@ than exceeding it later.
   an iPhone 16 Pro. DeepSeek V4 Flash (167 GB) holds a conversation on a Mac and
   on that phone.
 - **A memory budget you set.** Floor, Balanced, Generous, or a number of your
-  own. Minirun keeps resident what the budget pays for and streams the rest;
-  the answer is byte-identical at every budget.
+  own. Minirun keeps resident what the budget pays for and streams the rest,
+  and the budget sets how long a reply and a conversation can run.
 - **Runs from your SSD.** Add a folder on an external drive; Minirun finds the
   Minirun containers in it and streams their weights straight off it. Nothing
   is copied to the internal disk.
@@ -62,7 +62,8 @@ as chat ready on a device only where a run on that device has been timed.
 | --- | ---: | --- | --- | --- |
 | [DeepSeek V4 Flash](https://minirun.dev/models/deepseek-v4-flash-0731) — 284 B MoE | 167 GB | ≈ 1.7 s / token, 10.7 GB budget; runs at 2 GB | ≈ 15 s / token, 3.8 GB budget; runs at 2 GB | Chat ready |
 | [Kimi K3](https://minirun.dev/models/kimi-k3) — 2.8 T MoE | 1.56 TB | ≈ 70 s / token, 8 GB budget | ≈ 220 s / token, 5.8 GB budget, 2-token replies | Chat ready |
-| [DeepSeek V4.1 Flash](https://minirun.dev/models/deepseek-v4.1-flash) — 552 B multimodal MoE | 517 GB | ≈ 5 s / token, 14.9 GB budget; runs at 3.4 GB | ≈ 21 s / token, 1.9 GB budget | Chat ready |
+| [DeepSeek V4.1 Flash](https://minirun.dev/models/deepseek-v4.1-flash) — 552 B multimodal MoE | 517 GB | ≈ 6.3 s / token, 3.41 GB budget | ≈ 22 s / token, 3.40 GB budget | Chat ready |
+| [Qwen4 35B-A3B](https://minirun.dev/models/qwen4-35b-a3b), 35 B MoE | 34.4 GB | ≈ 0.3 s / token, 4.40 GB budget | ≈ 0.55 s / token, 3.48 GB budget, on the phone's own storage | Chat ready |
 | [MiniMax H3](https://minirun.dev/models/minimax-h3) — audio & video generation | 64 GB | download, verify and store | download, verify and store | Container ready |
 | Qwen3.8-27B | — | — | — | Coming soon |
 
@@ -80,6 +81,7 @@ as chat ready on a device only where a run on that device has been timed.
 
 - **Mac:** Apple silicon, macOS 15 or later.
 - **iPhone:** iPhone 15 Pro or later (a USB 3 port), iOS 18 or later.
+- **iPad:** an iPad with a USB-C port, iPadOS 18 or later.
 - **An external NVMe SSD** with room for the model — 2 TB for Kimi K3, 256 GB
   for DeepSeek V4 Flash. The enclosure and cable decide your speed more than
   the SSD does: use a USB4/Thunderbolt-rated cable, plug straight into the Mac,
@@ -97,11 +99,11 @@ as chat ready on a device only where a run on that device has been timed.
 drag Minirun to Applications, open it. The app is signed and notarized, and
 checks for updates itself (Sparkle).
 
-**iPhone.** Install [TestFlight](https://apps.apple.com/app/testflight/id899247664)
-from the App Store, then open the public link on the phone:
+**iPhone and iPad.** Install [TestFlight](https://apps.apple.com/app/testflight/id899247664)
+from the App Store, then open the public link on the device:
 [testflight.apple.com/join/QuYTybjV](https://testflight.apple.com/join/QuYTybjV).
-iPhone 15 Pro or later, iOS 18 or later. Builds expire after 90 days;
-TestFlight updates them.
+iPhone 15 Pro or later with iOS 18 or later, or an iPad with a USB-C port and
+iPadOS 18 or later. Builds expire after 90 days; TestFlight updates them.
 
 <details>
 <summary>Or build the iPhone app yourself with Xcode</summary>
@@ -170,7 +172,7 @@ it, run `xcodegen generate` in `Apps/Minirun`
 | --- | --- |
 | `Apps/Minirun/` | The SwiftUI app — one source tree for macOS and iOS |
 | `Sources/MinirunKit/` | Catalog, download, verification, storage lifecycle, memory planning, the runner protocol (no MLX) |
-| `Sources/MinirunRunners/` | Binds verified containers to the K3 and V4 runtimes |
+| `Sources/MinirunRunners/` | Binds verified containers to the K3, V4, V4.1 and Qwen4 runtimes |
 | `Sources/ModelAdapters/` | Model layouts, streaming caches and operators on MLX |
 | `Sources/MLXBridge/` | The thin boundary between storage and MLX |
 | `Sources/StorageCore/` | Bounded reads, containers, scheduling — Foundation and Darwin only |

@@ -478,7 +478,7 @@ final class CatalogNamingTests: XCTestCase {
 
             XCTAssertEqual(
                 model.entries.map(\.id),
-                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .minimaxH3])
+                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .minimaxH3, .qwen4_35BA3B])
             XCTAssertNotNil(model.entry(.minimaxH3))
             XCTAssertNil(model.capabilities(for: .minimaxH3))
         }

@@ -228,7 +228,8 @@ final class VolumeAssessmentTests: XCTestCase {
     func testAnArtifactAlreadyHereIsMeasuredNotEstimated() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "K3", catalogBytes: 1_559_976_181_760,
-            bytesOnDisk: 1_559_000_000_000, availableBytes: 10_000_000_000)
+            bytesOnDisk: 1_559_000_000_000, availableBytes: 10_000_000_000,
+            marginBytes: FreeSpaceHeadroom.standardBytes)
         XCTAssertEqual(fit.verdict, .alreadyHere(bytesOnDisk: 1_559_000_000_000))
         XCTAssertEqual(fit.requiredBytes, 1_559_000_000_000)
         XCTAssertTrue(fit.requiredIsMeasured)
@@ -238,13 +239,26 @@ final class VolumeAssessmentTests: XCTestCase {
     func testAnUnprobeableVolumeIsUnknownAndNotFine() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "K3", catalogBytes: 100, bytesOnDisk: nil,
-            availableBytes: nil)
+            availableBytes: nil, marginBytes: FreeSpaceHeadroom.standardBytes)
         XCTAssertFalse(fit.fits)
         guard case .unknown = fit.verdict else { return XCTFail("expected .unknown") }
     }
 
-    func testTheMarginIsTheDownloadersOwnHeadroom() {
-        XCTAssertEqual(FitCheck.defaultMarginBytes, DownloadOptions().freeSpaceHeadroomBytes)
+    /// Each location keeps what a download into it keeps, decided from its
+    /// own volume, so an assessment cannot promise what a download refuses.
+    func testTheMarginIsTheDownloadersOwnHeadroomForThatVolume() {
+        let assessor = VolumeAssessor(
+            spotTest: ReadSpotTest(configuration: reducedConfiguration()),
+            hardwareProbe: UndeterminedHardwareProbe())
+        XCTAssertNil(assessor.marginBytes)
+        let report = assessor.assess(
+            location: root, scan: nil, catalog: ModelCatalog.bundled, workloads: [:])
+        let downloader = DownloadOptions().freeSpaceHeadroomBytes(for: report.space)
+        XCTAssertEqual(downloader, FreeSpaceHeadroom.bytes(for: report.space))
+        XCTAssertFalse(report.verdicts.isEmpty)
+        for verdict in report.verdicts {
+            XCTAssertEqual(verdict.fit.marginBytes, downloader, verdict.fit.displayName)
+        }
     }
 
     // MARK: - Projection
@@ -340,7 +354,8 @@ final class VolumeAssessmentTests: XCTestCase {
     func testTheVerdictLineSaysBothHalvesOfTheAnswer() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "K3-flagship", catalogBytes: 1_559_976_181_760,
-            bytesOnDisk: nil, availableBytes: 2_000_000_000_000)
+            bytesOnDisk: nil, availableBytes: 2_000_000_000_000,
+            marginBytes: FreeSpaceHeadroom.standardBytes)
         let projection = TokenTimeProjector.project(
             workload: TokenWorkload(
                 deterministicBytesPerToken: 111_200_000_000,
@@ -356,7 +371,7 @@ final class VolumeAssessmentTests: XCTestCase {
     func testAVerdictWithoutAMeasurementShowsNoTokenTime() {
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "K3-flagship", catalogBytes: 100, bytesOnDisk: nil,
-            availableBytes: 10_000_000_000_000)
+            availableBytes: 10_000_000_000_000, marginBytes: FreeSpaceHeadroom.standardBytes)
         let line = ModelVerdict(fit: fit, projection: nil).line
         XCTAssertTrue(line.contains("No rate was measured"))
         XCTAssertFalse(line.contains("≈"))
@@ -554,7 +569,8 @@ final class VolumeAssessmentTests: XCTestCase {
             shortReadCount: 0, cacheBypassed: true, startedAt: date, durationSeconds: 4)
         let fit = FitCheck.check(
             model: .kimiK3, displayName: "K3-flagship", catalogBytes: 1_559_976_181_760,
-            bytesOnDisk: nil, availableBytes: 2_000_000_000_000)
+            bytesOnDisk: nil, availableBytes: 2_000_000_000_000,
+            marginBytes: FreeSpaceHeadroom.standardBytes)
         return VolumeAssessmentReport(
             locationPath: "/Volumes/K3NVME", volumeName: "K3NVME",
             volumeMountPath: "/Volumes/K3NVME",

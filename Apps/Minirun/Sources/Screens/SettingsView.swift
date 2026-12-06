@@ -1,3 +1,4 @@
+import MinirunKit
 import SwiftUI
 
 /// Settings: a surface, not a page.
@@ -436,10 +437,14 @@ struct GeneralSettingsView: View {
             .navigationTitle("General")
         }
 
+        /// The model New chat uses (`AppModel.newChatModel`): the stated
+        /// default, or a verified one when that default is not on this device.
+        private var newChatModel: ModelID { model.newChatModel ?? model.defaults.model }
+
         private var newChatsSection: some View {
-            let choices = model.modelPickerChoices(current: model.defaults.model)
-            let currentIsAvailable = choices.contains { $0.modelID == model.defaults.model }
-            let availability = model.modelAvailability(for: model.defaults.model)
+            let choices = model.modelPickerChoices(current: newChatModel)
+            let currentIsAvailable = choices.contains { $0.modelID == newChatModel }
+            let availability = model.modelAvailability(for: newChatModel)
             return Section {
                 phoneModelRow(choices: choices, currentIsAvailable: currentIsAvailable)
                 phoneBudgetRow(availability: availability)
@@ -477,7 +482,7 @@ struct GeneralSettingsView: View {
                 Picker(
                     "Model",
                     selection: Binding(
-                        get: { model.defaults.model },
+                        get: { newChatModel },
                         set: { newValue in
                             guard model.modelAvailability(for: newValue).isAvailable else {
                                 return
@@ -514,8 +519,8 @@ struct GeneralSettingsView: View {
             availability: ModelRunAvailability
         ) -> some View {
             if availability.isAvailable,
-                let plan = model.defaultBudgetPlan(for: model.defaults.model),
-                let entry = model.entry(model.defaults.model)
+                let plan = model.defaultBudgetPlan(for: newChatModel),
+                let entry = model.entry(newChatModel)
             {
                 NavigationLink {
                     DefaultBudgetPage(plan: plan, entry: entry)
@@ -669,9 +674,9 @@ struct GeneralSettingsPage: View {
 
     /// macOS only, and only when this launch owns an updater.
     ///
-    /// The Mac app is distributed outside the App Store; the phone is not, and
-    /// iOS has no equivalent control to offer. So this section is a real
-    /// platform difference rather than a layout one, and the phone form
+    /// The Mac app updates itself; the phone and the iPad update through
+    /// TestFlight, and iOS has no equivalent control to offer. So this section
+    /// is a real platform difference rather than a layout one, and the phone form
     /// deliberately has no counterpart to it.
     @ViewBuilder private var softwareUpdate: some View {
         #if os(macOS)
@@ -718,10 +723,15 @@ struct GeneralSettingsPage: View {
 
     // MARK: New chats
 
+    /// The model New chat uses: the stated default, or a verified one when
+    /// the stated default is not on this device (`AppModel.newChatModel`).
+    private var shownNewChatModel: ModelID { model.newChatModel ?? model.defaults.model }
+
     private var newChatDefaults: some View {
-        let choices = model.modelPickerChoices(current: model.defaults.model)
-        let currentIsAvailable = choices.contains { $0.modelID == model.defaults.model }
-        let availability = model.modelAvailability(for: model.defaults.model)
+        let shown = shownNewChatModel
+        let choices = model.modelPickerChoices(current: shown)
+        let currentIsAvailable = choices.contains { $0.modelID == shown }
+        let availability = model.modelAvailability(for: shown)
         return MRPageSection(title: "New chats") {
             Text("These are copied onto a chat when it is created.")
                 .font(MRType.prose)
@@ -761,7 +771,7 @@ struct GeneralSettingsPage: View {
             Picker(
                 "Model",
                 selection: Binding(
-                    get: { model.defaults.model },
+                    get: { shownNewChatModel },
                     set: { newValue in
                         guard model.modelAvailability(for: newValue).isAvailable else {
                             return
@@ -793,8 +803,8 @@ struct GeneralSettingsPage: View {
 
     @ViewBuilder private func budgetRow(availability: ModelRunAvailability) -> some View {
         if availability.isAvailable,
-            let plan = model.defaultBudgetPlan(for: model.defaults.model),
-            let entry = model.entry(model.defaults.model)
+            let plan = model.defaultBudgetPlan(for: shownNewChatModel),
+            let entry = model.entry(shownNewChatModel)
         {
             SettingRow(
                 title: "Memory budget",
@@ -885,7 +895,7 @@ struct DefaultBudgetPage: View {
                 // Asked of the plan and not of the model id: a bounded streaming
                 // run has no deterministic read-ahead to state, and which models
                 // those are is the plan's answer rather than this screen's.
-                readAheadDepth: plan.strategy == .boundedLayerStreaming
+                readAheadDepth: plan.strategy != .residency
                     ? nil
                     : Binding(
                         get: { model.defaults.deterministicReadAheadLayers },

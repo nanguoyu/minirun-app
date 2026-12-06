@@ -48,8 +48,8 @@ final class DeepSeekV41RunPositionsTests: XCTestCase {
             (DeepSeekV41ProductMemoryBudget.iOSProductPolicy, 575),
         ] {
             let widest = DeepSeekV41RunPositions.count(
-                promptTokenCount: policy.maximumPromptTokens,
-                maximumNewTokens: policy.maximumNewTokens,
+                promptTokenCount: policy.floorPromptTokens,
+                maximumNewTokens: policy.floorNewTokens,
                 configuredMaximum: publishedCeiling)
             XCTAssertEqual(widest, expected, policy.name)
             XCTAssertLessThan(widest * 1_000, publishedCeiling, policy.name)

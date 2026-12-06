@@ -199,6 +199,7 @@ final class DownloadController {
             }
         }
         let destination = layout.directory
+        Self.excludeFromBackup(destination)
         destinationPath = destination.path
         volumeName = StorageManager().describe(destination).volumeName
         operationError = nil
@@ -231,6 +232,22 @@ final class DownloadController {
             state = .failed(.environmentUnavailable("\(error)"))
             return false
         }
+    }
+
+    /// A copy of a publication is fetched again from the Hub, never restored
+    /// from a backup. On an iPhone or iPad a folder in the App's own
+    /// container ("On My iPhone, Minirun") is part of the device's iCloud
+    /// and computer backups unless it says otherwise, and Qwen4's 34.4 GB
+    /// would go into every one of them. The flag on the folder covers what
+    /// it holds. A volume that keeps no such flag (an external drive) is
+    /// left as it is.
+    static func excludeFromBackup(_ folder: URL) {
+        #if os(iOS)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var folder = folder
+            try? folder.setResourceValues(values)
+        #endif
     }
 
     func pause() async {

@@ -1,0 +1,251 @@
+import Foundation
+import MLX
+import ModelAdapters
+
+/// How a turn of a Qwen4 conversation ends.
+public enum Qwen4StopRule: String, Codable, Sendable {
+    /// At the first end-of-turn id the model generates, or at the token
+    /// limit: what a chat does, and the default of ``Qwen4Conversation``.
+    case endOfTurn = "end-of-turn"
+    /// After exactly the token limit, whatever the model generates: the
+    /// gate's fixed-length mode, chosen explicitly.
+    case fixedLength = "fixed-length"
+    /// Every step feeds a stated id, to the end of the stated ids.
+    case forced
+}
+
+/// One Qwen4 conversation over one model: the state every turn continues,
+/// and the generation entry a chat calls.
+///
+/// A conversation is one generation (ADR 0023: continued is canonical). The
+/// first turn's ids are prefilled from position 0; every later turn
+/// continues the state the turn before left: the Gated DeltaNet recurrent
+/// and convolution states, the QSA caches, the PLE n-gram context and
+/// convolution state, and the position. Nothing is prefilled twice.
+///
+/// ## What a later turn feeds
+///
+/// A turn's last generated id has not been fed when the turn ends (the model
+/// fed every id before it). The next turn feeds it first, then
+/// `<|im_end|>` if the answer did not end with one, then its own ids, which
+/// are ``Qwen4ChatEncoding/continuation(user:reasoningEffort:using:)``'s: the
+/// newline after `<|im_end|>`, the user turn and the generation prompt. That
+/// is the publisher's rendering of the same history when the answer closed
+/// itself, and what the reference's continued chat feeds
+/// (`Tools/qwen4/reference/reference_run.py`, `_conversation_turns`).
+///
+/// ## Pass shape
+///
+/// A turn's fed ids go through
+/// ``Qwen4Model/prefill(_:state:passTokens:lastTokenAlone:)`` in passes of
+/// ``passTokens`` (the memory plan's pass), or of a length the turn states.
+/// The first turn is one block, in those passes. A later turn feeds every id
+/// but the last in those passes and the last in a pass of its own, as
+/// mlx-lm's and mlx-vlm's `generate_step` do with a step longer than the
+/// turn (16 then 1 for a 17-id turn), so a block-fed reference record
+/// compares like with like. A pass of one token is ADR 0023's canonical
+/// shape for a later turn and the reference's default (`prefill_step_size`
+/// 1); a longer pass at an offset reads each routed expert of a layer once
+/// for the block and agrees with it within float32 reassociation. The turn
+/// records which ran (``Turn/passes``).
+///
+/// ## Stopping
+///
+/// A free turn stops at the first of ``stopTokenIDs`` it generates: by
+/// default `<|im_end|>` and `<|endoftext|>`, `generation_config.json`'s
+/// `eos_token_id` (``Qwen4Tokenizer/stopTokenIDs``). ``Qwen4StopRule/fixedLength``
+/// runs to the limit instead, and is only ever asked for.
+public final class Qwen4Conversation {
+    /// `<|im_end|>` and `<|endoftext|>`, in the references' order: the
+    /// tokenizer's ``Qwen4Tokenizer/stopTokenIDs``, `<|im_end|>` first.
+    public static let endOfTurnTokenIDs = [Qwen4Tokenizer.imEnd, Qwen4Tokenizer.endOfText]
+
+    public let model: Qwen4Model
+    /// The ids a free turn stops at; the first also closes an answer the
+    /// model did not close itself (`<|im_end|>` by default).
+    public let stopTokenIDs: [Int]
+    public var closingTokenID: Int { stopTokenIDs[0] }
+    /// The longest prefill pass, nil for one pass: the plan's choice.
+    public let passTokens: Int?
+    public private(set) var state: Qwen4ModelState
+    /// Every id the state has consumed, in order.
+    public private(set) var consumedTokenIDs: [Int] = []
+    /// The previous answer's last id, which the state has not consumed.
+    public private(set) var pendingTokenID: Int?
+    /// Turns taken.
+    public private(set) var turnCount = 0
+
+    public init(
+        model: Qwen4Model, passTokens: Int? = nil,
+        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs
+    ) throws {
+        if let passTokens, passTokens < 1 {
+            throw Qwen4Error.configuration("a prefill pass of \(passTokens) tokens")
+        }
+        guard !stopTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a conversation needs an end-of-turn id")
+        }
+        self.model = model
+        self.passTokens = passTokens
+        self.stopTokenIDs = stopTokenIDs
+        state = try model.makeState()
+    }
+
+    /// One turn: what it fed, generated and cost.
+    public struct Turn: Codable, Sendable {
+        public let index: Int
+        /// The state's position when the turn began.
+        public let startPosition: Int
+        /// The ids the caller gave.
+        public let inputTokenIDs: [Int]
+        /// The previous answer's last id, fed first; empty for the first turn.
+        public let carriedTokenIDs: [Int]
+        /// `<|im_end|>` when the previous answer did not end with it.
+        public let closingTokenIDs: [Int]
+        /// `model` or `appended`; nil for the first turn.
+        public let previousAnswerClosedBy: String?
+        /// The pass length asked for; nil is one pass.
+        public let passTokens: Int?
+        /// The passes the turn's prefill took, in tokens.
+        public let passes: [Int]
+        public let stopRule: Qwen4StopRule
+        /// `eos`, `length` or `forced`.
+        public let finishReason: String
+        /// A free turn's ids; a forced turn's greedy id at each step.
+        public let generatedTokenIDs: [Int]
+        /// The ids a forced turn fed, nil for a free turn.
+        public let forcedTokenIDs: [Int]?
+        public internal(set) var expectedTokenIDs: [Int]?
+        /// Whether the generated ids equal the expected ones; nil when unstated.
+        public internal(set) var matchesExpected: Bool?
+        /// One per generated token: the prefill's last position, then each decode.
+        public let steps: [Qwen4StepScore]
+        /// Steps whose top1 is the forced id; nil for a free turn.
+        public let top1EqualsForcedSteps: Int?
+        public let prefillSeconds: Double
+        public let decodeSeconds: [Double]
+        public let prefillReads: Qwen4StatedRun.Reads
+        /// Mean bytes a decode token read, by kind.
+        public let decodeReadsPerToken: Qwen4StatedRun.Reads
+        /// The state's position when the turn ended.
+        public let endPosition: Int
+
+        /// State the ids the turn is held to; nil leaves it unstated.
+        public mutating func hold(to expected: [Int]?) {
+            expectedTokenIDs = expected
+            matchesExpected = expected.map { $0 == generatedTokenIDs }
+        }
+
+        /// Every id the turn fed: carried, closing and input.
+        public var fedTokenIDs: [Int] { carriedTokenIDs + closingTokenIDs + inputTokenIDs }
+        /// The answer's ids as they enter the history: forced or generated.
+        public var answerTokenIDs: [Int] { forcedTokenIDs ?? generatedTokenIDs }
+    }
+
+    /// Take one turn.
+    ///
+    /// - Parameters:
+    ///   - inputTokenIDs: the turn's ids: the whole prompt for the first
+    ///     turn, the continuation after `<|im_end|>` for a later one.
+    ///   - maxNewTokens: the most ids to generate.
+    ///   - stop: how a free turn ends; end of turn unless asked otherwise.
+    ///     Forced ids make the turn ``Qwen4StopRule/forced``.
+    ///   - forcedTokenIDs: ids fed after each step whatever the arg max; the
+    ///     turn then has `min(maxNewTokens, forcedTokenIDs.count)` steps.
+    ///   - passTokens: this turn's pass, in place of the conversation's.
+    public func respond(
+        to inputTokenIDs: [Int], maxNewTokens: Int, stop: Qwen4StopRule = .endOfTurn,
+        forcedTokenIDs forced: [Int]? = nil, passTokens turnPass: Int? = nil
+    ) throws -> Turn {
+        guard !inputTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a turn needs at least one input id")
+        }
+        guard maxNewTokens >= 1 else {
+            throw Qwen4Error.configuration("a turn generates at least one id, not \(maxNewTokens)")
+        }
+        if let forced, forced.isEmpty {
+            throw Qwen4Error.configuration("a forced turn needs at least one forced id")
+        }
+        if forced == nil, stop == .forced {
+            throw Qwen4Error.configuration("a forced turn needs its forced ids")
+        }
+        if let turnPass, turnPass < 1 {
+            throw Qwen4Error.configuration("a prefill pass of \(turnPass) tokens")
+        }
+        let rule: Qwen4StopRule = forced == nil ? stop : .forced
+        let pass = turnPass ?? passTokens
+
+        var carried = [Int]()
+        var closing = [Int]()
+        var closedBy: String?
+        if let pending = pendingTokenID {
+            carried = [pending]
+            if pending == closingTokenID {
+                closedBy = "model"
+            } else {
+                closing = [closingTokenID]
+                closedBy = "appended"
+            }
+        }
+        let fed = carried + closing + inputTokenIDs
+        let turnIndex = turnCount
+        let startPosition = state.position
+        let reads = model.container.reads
+        let beforePrefill = reads.snapshot
+        let expertsBeforePrefill = model.experts.readAccounting.snapshot.expertBytesRead
+        let first = try model.prefill(
+            fed, state: &state, passTokens: pass, lastTokenAlone: turnIndex > 0)
+        // The state now holds the fed ids: the previous answer is closed.
+        pendingTokenID = nil
+        consumedTokenIDs += fed
+        let afterPrefill = reads.snapshot
+        let expertsAfterPrefill = model.experts.readAccounting.snapshot.expertBytesRead
+
+        let stepCount = Swift.min(maxNewTokens, forced?.count ?? Int.max)
+        let dtype = model.options.activationDType
+        var generated = [Int]()
+        var steps = [Qwen4StepScore]()
+        var decodeSeconds = [Double]()
+        var finishReason = forced == nil ? "length" : "forced"
+        var step = first
+        while true {
+            let index = steps.count
+            let token = forced?[index] ?? step.greedyTokenID
+            steps.append(
+                try Qwen4StepScore.score(
+                    index: index, logits: step.logits, dtype: dtype, greedy: step.greedyTokenID,
+                    fed: token, forced: forced?[index]))
+            generated.append(step.greedyTokenID)
+            // The reference's order: a stop id ends the turn as `eos` even
+            // when it is also the last id the limit allows.
+            if rule == .endOfTurn, stopTokenIDs.contains(token) {
+                finishReason = "eos"
+                break
+            }
+            if steps.count >= stepCount { break }
+            step = try model.decode(token, state: &state)
+            consumedTokenIDs.append(token)
+            decodeSeconds.append(step.seconds)
+        }
+        pendingTokenID = steps.last?.token
+        let afterDecode = reads.snapshot
+        let expertsAfterDecode = model.experts.readAccounting.snapshot.expertBytesRead
+        turnCount += 1
+        return Turn(
+            index: turnIndex, startPosition: startPosition, inputTokenIDs: inputTokenIDs,
+            carriedTokenIDs: carried, closingTokenIDs: closing, previousAnswerClosedBy: closedBy,
+            passTokens: pass, passes: first.passes, stopRule: rule, finishReason: finishReason,
+            generatedTokenIDs: generated, forcedTokenIDs: forced.map { Array($0.prefix(steps.count)) },
+            expectedTokenIDs: nil, matchesExpected: nil, steps: steps,
+            top1EqualsForcedSteps: forced == nil
+                ? nil : steps.filter { $0.top1IsForced == true }.count,
+            prefillSeconds: first.seconds, decodeSeconds: decodeSeconds,
+            prefillReads: Qwen4StatedRun.Reads(
+                afterPrefill.since(beforePrefill),
+                experts: expertsAfterPrefill - expertsBeforePrefill),
+            decodeReadsPerToken: Qwen4StatedRun.Reads(
+                afterDecode.since(afterPrefill), experts: expertsAfterDecode - expertsAfterPrefill
+            ).divided(by: decodeSeconds.count),
+            endPosition: state.position)
+    }
+}

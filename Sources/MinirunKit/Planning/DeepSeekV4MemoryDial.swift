@@ -143,6 +143,35 @@ public enum DeepSeekV4MemoryDial {
         }
     }
 
+    /// Every routed expert of one projection of one layer, as one rung.
+    ///
+    /// The unit a whole-projection expert tier holds: what keeping every
+    /// expert of the projection resident costs (the runner's own reservation
+    /// for it, allocator rounding included), and what one decode pass reads
+    /// of it when it is not held (`expertsPerToken` experts). A part that is
+    /// held is read once, the first time a pass routes to each of its experts,
+    /// and never again, so its saving needs no measured hit rate.
+    public struct RoutedExpertPart: Sendable, Equatable {
+        public let layer: Int
+        /// The model's projection index: V4.1's `w1`, `w2`, `w3` are 0, 1, 2.
+        public let projection: Int
+        public let residentBytes: UInt64
+        public let readBytesPerToken: UInt64
+
+        public init(layer: Int, projection: Int, residentBytes: UInt64, readBytesPerToken: UInt64)
+        {
+            self.layer = layer
+            self.projection = projection
+            self.residentBytes = residentBytes
+            self.readBytesPerToken = readBytesPerToken
+        }
+
+        public var savedPerResidentByte: Double {
+            guard residentBytes > 0 else { return 0 }
+            return Double(readBytesPerToken) / Double(residentBytes)
+        }
+    }
+
     /// What one V4 artifact costs, in the two forms the dial reasons about.
     ///
     /// Both columns come from the layer manifests — file lengths and container
@@ -179,10 +208,15 @@ public enum DeepSeekV4MemoryDial {
         public var globalsBytesReadPerToken: UInt64 { globals.bytesReadPerToken }
 
         /// Routed-expert bytes one pass reads. Carried so the plan can state
-        /// what fraction of the pass's reads the dial actually addresses, and
-        /// never a pin candidate: no V4 budget in the product range comes near
-        /// an expert hot set, and M8 refused LRU outright.
+        /// what fraction of the pass's reads the dial actually addresses. No
+        /// hot set is ever a candidate (M8 refused LRU outright); the parts in
+        /// ``routedExpertParts`` are, and their reads are a share of this.
         public let expertBytesPerToken: UInt64
+
+        /// The whole-projection expert rungs this census offers, after every
+        /// layer and the head. Empty for a model whose runner cannot hold them
+        /// (V4 and K3 today), which leaves the ladder exactly as it was.
+        public let routedExpertParts: [RoutedExpertPart]
 
         /// A census whose globals are read and never held — the shape every
         /// caller wrote before the head became a rung, and still the honest one
@@ -204,7 +238,8 @@ public enum DeepSeekV4MemoryDial {
             layerReadBytes: [UInt64],
             layerResidentBytes: [UInt64],
             globals: Globals,
-            expertBytesPerToken: UInt64
+            expertBytesPerToken: UInt64,
+            routedExpertParts: [RoutedExpertPart] = []
         ) throws {
             guard !layerReadBytes.isEmpty else { throw MemoryDialError.layerTableEmpty }
             guard layerReadBytes.count == layerResidentBytes.count else {
@@ -246,11 +281,58 @@ public enum DeepSeekV4MemoryDial {
                 throw MemoryDialError.byteCountUnrepresentable(
                     context: "V4 census bytes per token")
             }
+            // A part is a candidate only if it names a layer of this census
+            // once, holds at least what a pass reads of it, and the parts
+            // together read no more than the census says the experts do: a
+            // part that saved bytes nobody reads would be a saving that does
+            // not exist.
+            var seenParts = Set<[Int]>()
+            var partReads: UInt64 = 0
+            for part in routedExpertParts {
+                guard part.layer >= 0, part.layer < layerReadBytes.count, part.projection >= 0
+                else {
+                    throw MemoryDialError.routedExpertPartRefused(
+                        "layer \(part.layer) projection \(part.projection) is not in a "
+                            + "\(layerReadBytes.count)-layer census")
+                }
+                guard seenParts.insert([part.layer, part.projection]).inserted else {
+                    throw MemoryDialError.routedExpertPartRefused(
+                        "layer \(part.layer) projection \(part.projection) is named twice")
+                }
+                guard part.readBytesPerToken > 0, part.residentBytes >= part.readBytesPerToken
+                else {
+                    throw MemoryDialError.routedExpertPartRefused(
+                        "layer \(part.layer) projection \(part.projection) holds "
+                            + "\(part.residentBytes) B to save \(part.readBytesPerToken) B a pass")
+                }
+                let next = partReads.addingReportingOverflow(part.readBytesPerToken)
+                guard !next.overflow else {
+                    throw MemoryDialError.byteCountUnrepresentable(
+                        context: "routed-expert part reads per token")
+                }
+                partReads = next.partialValue
+            }
+            guard partReads <= expertBytesPerToken else {
+                throw MemoryDialError.routedExpertPartRefused(
+                    "the parts read \(partReads) B a pass, more than the census's "
+                        + "\(expertBytesPerToken) B of routed experts")
+            }
+            guard !PlanningUInt64Arithmetic.sum(routedExpertParts.map(\.residentBytes)).overflow
+            else {
+                throw MemoryDialError.byteCountUnrepresentable(
+                    context: "routed-expert residency")
+            }
 
             self.layerReadBytes = layerReadBytes
             self.layerResidentBytes = layerResidentBytes
             self.globals = globals
             self.expertBytesPerToken = expertBytesPerToken
+            self.routedExpertParts = routedExpertParts
+        }
+
+        /// What holding every part costs: the expert tier's whole extent.
+        public var routedExpertResidentBytes: UInt64 {
+            PlanningUInt64Arithmetic.sum(routedExpertParts.map(\.residentBytes)).value
         }
 
         /// Deterministic layer bytes one pass reads: 5,869,305,856 B of
@@ -287,6 +369,8 @@ public enum DeepSeekV4MemoryDial {
         enum Rung: Int, Comparable {
             case deterministicLayer = 0
             case outputHead = 1
+            /// Whole projections of layers' routed experts, after the head.
+            case routedExperts = 2
 
             static func < (lhs: Rung, rhs: Rung) -> Bool { lhs.rawValue < rhs.rawValue }
         }
@@ -298,6 +382,10 @@ public enum DeepSeekV4MemoryDial {
         let orderKey: Int
         let residentBytes: UInt64
         let readBytesPerToken: UInt64
+        /// What the budget pays to hold it: its residency, and for a
+        /// deterministic layer the floor's per-pinned-layer transient
+        /// (``WorkingSetFloor/transientBytesPerPinnedLayer``).
+        let costBytes: UInt64
 
         var savedPerResidentByte: Double {
             guard residentBytes > 0 else { return 0 }
@@ -314,6 +402,21 @@ public enum DeepSeekV4MemoryDial {
     /// declared budget after all of it, computed by the caller from those same
     /// terms so the two cannot drift.
     ///
+    /// Where the floor states a transient per pinned layer
+    /// (``WorkingSetFloor/transientBytesPerPinnedLayer``, V4.1 on iOS), each
+    /// layer costs its residency plus that term, and the plan's own `floor`
+    /// is the one it runs on: the envelope grown by the layers it pins
+    /// (``WorkingSetFloor/pricedForPinnedLayers(_:)``). The residency
+    /// identity holds against that floor.
+    ///
+    /// - Parameter residencyCeilingBytes: the most of the plan the device lets
+    ///   the GPU keep resident: the smaller of Metal's
+    ///   `recommendedMaxWorkingSetSize` and MLX's memory limit, read on the
+    ///   device by the caller. The routed-expert rungs are admitted only while
+    ///   the floor, every unit held before them and they themselves stay at or
+    ///   under it, so a budget above it buys no expert residency. Nil means no
+    ///   ceiling beyond the budget (a pure test, or a caller with no GPU).
+    ///   The deterministic rungs do not consult it; they are what they were.
     /// - Throws: ``MemoryDialError/budgetBelowWorkingFloor(budgetBytes:workingFloorBytes:shortfallBytes:widestResidentLayerBytes:expertPoolBytes:workingReserveBytes:)``
     ///   when the declared budget cannot pay for the run before a single byte
     ///   is pinned. Refused by name; never clamped to fit.
@@ -321,7 +424,8 @@ public enum DeepSeekV4MemoryDial {
         budgetBytes: UInt64,
         census: Census,
         floor: WorkingSetFloor,
-        maximumNewTokens: Int
+        maximumNewTokens: Int,
+        residencyCeilingBytes: UInt64? = nil
     ) throws -> PinPlan {
         guard maximumNewTokens >= 1 else {
             throw MemoryDialError.invalidMaximumNewTokens(maximumNewTokens)
@@ -340,8 +444,12 @@ public enum DeepSeekV4MemoryDial {
                 workingReserveBytes: floor.workingReserveBytes)
         }
 
-        let ranked = rank(census)
-        let fill = self.fill(ranked: ranked, headroomBytes: budgetBytes - floorBytes)
+        let ranked = rank(census, transientPerLayer: floor.perPinnedLayerTransientBytes)
+        let fill = self.fill(
+            ranked: ranked, headroomBytes: budgetBytes - floorBytes,
+            residencyHeadroomBytes: residencyCeilingBytes.map {
+                $0 > floorBytes ? $0 - floorBytes : 0
+            })
 
         // The head is not a layer, and the shared ``PinPlan`` already has the
         // slot for it: K3 puts its globals bundle in `pinnedGlobals`, counts it
@@ -349,24 +457,43 @@ public enum DeepSeekV4MemoryDial {
         // fields layer-scoped. V4's head follows that split exactly, which is
         // why the accounting identity needs **no new term**: the pinned bucket
         // is defined over every decision's saved bytes, and the head's whole
-        // walk simply moves from inline to pinned.
+        // walk simply moves from inline to pinned. The routed-expert parts go
+        // to the expert tier's slot (`expertHotSetBytes`), which the residency
+        // identity already carries, and their reads move from inline to
+        // pinned the same way.
         var layerDecisions: [PinDecision] = []
         var headDecision: PinDecision?
+        var expertDecisions: [PinDecision] = []
         for decision in fill.decisions {
             switch decision.unit {
             case .deterministicLayer: layerDecisions.append(decision)
             case .outputHead: headDecision = decision
+            case .routedExperts: expertDecisions.append(decision)
             case .globalsBundle, .expertHotSet: continue
             }
         }
 
         let layerResidency = PlanningUInt64Arithmetic.sum(
             layerDecisions.lazy.map(\.residentBytes))
+        // The floor this plan runs on: each pinned layer's transient added to
+        // the envelope, which is what the fill charged for it. Zero on every
+        // ladder whose floor states no such term.
+        guard let pricedFloor = floor.pricedForPinnedLayers(layerDecisions.count) else {
+            throw MemoryDialError.byteCountUnrepresentable(context: "V4 pinned-layer transient")
+        }
+        let pricedFloorBytes = pricedFloor.totalBytes
         let pinnedResidency = PlanningUInt64Arithmetic.add(
             layerResidency.value, headDecision?.residentBytes ?? 0)
+        let expertResidency = PlanningUInt64Arithmetic.sum(
+            expertDecisions.lazy.map(\.residentBytes))
+        let expertSaved = PlanningUInt64Arithmetic.sum(
+            expertDecisions.lazy.map(\.bytesSavedPerToken))
         let saved = PlanningUInt64Arithmetic.sum(
             fill.decisions.lazy.map(\.bytesSavedPerToken))
-        guard !layerResidency.overflow, !pinnedResidency.overflow, !saved.overflow else {
+        guard !layerResidency.overflow, !pinnedResidency.overflow, !saved.overflow,
+            !expertResidency.overflow, !expertSaved.overflow,
+            expertSaved.value <= census.expertBytesPerToken
+        else {
             throw MemoryDialError.byteCountUnrepresentable(context: "V4 pinned residency")
         }
         guard let laterPasses = UInt64(exactly: maximumNewTokens - 1) else {
@@ -382,9 +509,12 @@ public enum DeepSeekV4MemoryDial {
                 context: "V4 pinned bytes served at the response limit")
         }
         let reserve = PlanningUInt64Arithmetic.sum([
-            floor.expertPoolBytes, floor.workingReserveBytes, pinnedResidency.value,
+            pricedFloor.expertPoolBytes, pricedFloor.workingReserveBytes, pinnedResidency.value,
+            expertResidency.value,
         ])
-        let peak = PlanningUInt64Arithmetic.add(floorBytes, pinnedResidency.value)
+        let peak = PlanningUInt64Arithmetic.sum([
+            pricedFloorBytes, pinnedResidency.value, expertResidency.value,
+        ])
         guard !reserve.overflow, !peak.overflow else {
             throw MemoryDialError.byteCountUnrepresentable(context: "V4 projected peak")
         }
@@ -407,7 +537,8 @@ public enum DeepSeekV4MemoryDial {
             ? census.globalsBytesReadPerToken
             : census.globals.embeddingReadBytesPerToken
         let inlineBytes = PlanningUInt64Arithmetic.sum([
-            inlineLayerBytes.value, inlineGlobals, census.expertBytesPerToken,
+            inlineLayerBytes.value, inlineGlobals,
+            census.expertBytesPerToken - expertSaved.value,
         ])
         guard !inlineLayerBytes.overflow, !inlineBytes.overflow else {
             throw MemoryDialError.byteCountUnrepresentable(
@@ -416,7 +547,7 @@ public enum DeepSeekV4MemoryDial {
 
         return PinPlan(
             budgetBytes: budgetBytes,
-            floor: floor,
+            floor: pricedFloor,
             layerTableSHA256: census.layerTableSHA256,
             layerCount: census.layerReadBytes.count,
             // Commit 1 is serial. The V4 deterministic read-ahead raises this
@@ -434,8 +565,9 @@ public enum DeepSeekV4MemoryDial {
             pinnedLayers: layerDecisions,
             pinnedGlobals: headDecision,
             expertHotSet: nil,
+            residentExperts: expertDecisions.isEmpty ? nil : expertDecisions,
             pinnedBytes: pinnedResidency.value,
-            expertHotSetBytes: 0,
+            expertHotSetBytes: expertResidency.value,
             unusedBudgetBytes: fill.remainingBytes,
             // The smallest budget that pins strictly *more* than this one, not
             // the size of the next unit: the fill has already spent everything
@@ -470,16 +602,65 @@ public enum DeepSeekV4MemoryDial {
 
     /// Budgets at which the plan changes. The floor first — below it the dial
     /// refuses — then each successive prefix of the ranked ladder.
-    public static func snapPoints(census: Census, floor: WorkingSetFloor) -> [UInt64] {
+    ///
+    /// A routed-expert point past `residencyCeilingBytes` is not reported:
+    /// no budget reaches it, because the plan admits experts only under that
+    /// ceiling (see ``plan(budgetBytes:census:floor:maximumNewTokens:residencyCeilingBytes:)``).
+    ///
+    /// `includingExpertRungs: false` stops at the last deterministic rung,
+    /// every layer and the head. The dial's Balanced preset chooses from
+    /// these and from one more, every expert held
+    /// (``fullExpertResidency(census:floor:residencyCeilingBytes:)``).
+    public static func snapPoints(
+        census: Census, floor: WorkingSetFloor, residencyCeilingBytes: UInt64? = nil,
+        includingExpertRungs: Bool = true
+    ) -> [UInt64] {
         var points = [floor.totalBytes]
         var running = floor.totalBytes
-        for candidate in rank(census) {
-            let next = running.addingReportingOverflow(candidate.residentBytes)
+        for candidate in rank(census, transientPerLayer: floor.perPinnedLayerTransientBytes) {
+            if !includingExpertRungs, candidate.unit.isExpertRung { break }
+            let next = running.addingReportingOverflow(candidate.costBytes)
             guard !next.overflow else { break }
+            if candidate.rung == .routedExperts, let ceiling = residencyCeilingBytes,
+                next.partialValue > ceiling
+            {
+                break
+            }
             running = next.partialValue
             points.append(running)
         }
         return points
+    }
+
+    /// Whether this ladder holds every routed expert of the artifact, and at
+    /// what budget: the floor, every layer, the head and every part.
+    ///
+    /// "Every" is the census's own expert reads, not the parts it happens to
+    /// offer: a census leaves out a part whose array exceeds the device's
+    /// largest GPU buffer but still counts what a pass reads of it, so the
+    /// parts cover every expert only when their reads equal
+    /// ``Census/expertBytesPerToken``. The whole set must also stay under
+    /// `residencyCeilingBytes`, as each part must in
+    /// ``plan(budgetBytes:census:floor:maximumNewTokens:residencyCeilingBytes:)``;
+    /// at the budget returned, that plan holds every part and a pass reads
+    /// only what is never a rung (the embedding row).
+    public static func fullExpertResidency(
+        census: Census, floor: WorkingSetFloor, residencyCeilingBytes: UInt64? = nil
+    ) -> FullExpertResidency {
+        guard !census.routedExpertParts.isEmpty else { return .noExpertRungs }
+        let offered = PlanningUInt64Arithmetic.sum(
+            census.routedExpertParts.map(\.readBytesPerToken))
+        guard !offered.overflow, offered.value == census.expertBytesPerToken else {
+            return .notEveryExpertOffered
+        }
+        let held = PlanningUInt64Arithmetic.sum(
+            rank(census, transientPerLayer: floor.perPinnedLayerTransientBytes).map(\.costBytes))
+        let total = PlanningUInt64Arithmetic.add(floor.totalBytes, held.value)
+        guard !held.overflow, !total.overflow else { return .unrepresentable }
+        if let ceiling = residencyCeilingBytes, total.value > ceiling {
+            return .aboveResidencyCeiling(requiredBytes: total.value, ceilingBytes: ceiling)
+        }
+        return .reachable(budgetBytes: total.value)
     }
 
     // MARK: Ranking and fill
@@ -516,16 +697,22 @@ public enum DeepSeekV4MemoryDial {
     /// So the rule is one sentence: **layers, in schedule order, then the
     /// head** — and the ratio each decision carries records the honest number
     /// either way.
-    private static func rank(_ census: Census) -> [Candidate] {
+    ///
+    /// `transientPerLayer` is added to each deterministic layer's cost, never
+    /// to its residency or its ratio: the order is the census's, and the
+    /// budget pays for what holding the layer does to the run.
+    private static func rank(_ census: Census, transientPerLayer: UInt64 = 0) -> [Candidate] {
         var candidates = census.layerReadBytes.enumerated().compactMap {
             layer, read -> Candidate? in
             guard read > 0, census.layerResidentBytes[layer] > 0 else { return nil }
+            let cost = census.layerResidentBytes[layer].addingReportingOverflow(transientPerLayer)
             return Candidate(
                 unit: .deterministicLayer(layer),
                 rung: .deterministicLayer,
                 orderKey: layer,
                 residentBytes: census.layerResidentBytes[layer],
-                readBytesPerToken: read)
+                readBytesPerToken: read,
+                costBytes: cost.overflow ? .max : cost.partialValue)
         }
         candidates.sort {
             $0.savedPerResidentByte == $1.savedPerResidentByte
@@ -539,13 +726,34 @@ public enum DeepSeekV4MemoryDial {
                     rung: .outputHead,
                     orderKey: 0,
                     residentBytes: census.globals.headResidentBytes,
-                    readBytesPerToken: census.globals.headReadBytesPerToken))
+                    readBytesPerToken: census.globals.headReadBytesPerToken,
+                    costBytes: census.globals.headResidentBytes))
         }
         // The embedding table is deliberately absent: 1.06 GB resident against
         // one 8 KB row a token is ~0.0000077 bytes saved per resident byte,
         // five orders of magnitude below the worst expert hot set ever
         // measured. `Globals` states the arithmetic.
-        return candidates
+        //
+        // Then the routed experts, one projection of one layer at a time, by
+        // the same column and the same tie-break (layer, then projection).
+        // A part saves `expertsPerToken / experts` of what it holds, 0.0156
+        // for V4.1 (6 of 384), so it ranks below every layer and the head on
+        // the column as well as by rung.
+        var experts = census.routedExpertParts.map { part in
+            Candidate(
+                unit: .routedExperts(layer: part.layer, projection: part.projection),
+                rung: .routedExperts,
+                orderKey: part.layer * 16 + min(part.projection, 15),
+                residentBytes: part.residentBytes,
+                readBytesPerToken: part.readBytesPerToken,
+                costBytes: part.residentBytes)
+        }
+        experts.sort {
+            $0.savedPerResidentByte == $1.savedPerResidentByte
+                ? $0.orderKey < $1.orderKey
+                : $0.savedPerResidentByte > $1.savedPerResidentByte
+        }
+        return candidates + experts
     }
 
     private struct Fill {
@@ -564,17 +772,35 @@ public enum DeepSeekV4MemoryDial {
     /// Skipping is the same rule K3's fill uses and it changes the answer: a
     /// budget that cannot take the next candidate can still take a smaller one
     /// further down, and the dial maximises bytes saved rather than units held.
-    private static func fill(ranked: [Candidate], headroomBytes: UInt64) -> Fill {
+    ///
+    /// `residencyHeadroomBytes` is the GPU residency ceiling less the floor.
+    /// A routed-expert part is held only while everything held so far plus
+    /// the part stays within it; a deterministic unit does not consult it.
+    private static func fill(
+        ranked: [Candidate], headroomBytes: UInt64, residencyHeadroomBytes: UInt64? = nil
+    ) -> Fill {
         var remaining = headroomBytes
+        var held: UInt64 = 0
         var pinned: [(candidate: Candidate, decision: PinDecision)] = []
         var skipped: [Candidate] = []
 
+        func underCeiling(_ candidate: Candidate) -> Bool {
+            guard candidate.rung == .routedExperts, let ceiling = residencyHeadroomBytes else {
+                return true
+            }
+            let after = held.addingReportingOverflow(candidate.costBytes)
+            return !after.overflow && after.partialValue <= ceiling
+        }
+
+        // Every comparison is on the cost: a layer's residency and its share
+        // of the transient, which is what the budget spends on it.
         for (rank, candidate) in ranked.enumerated() {
-            guard candidate.residentBytes <= remaining else {
+            guard candidate.costBytes <= remaining, underCeiling(candidate) else {
                 skipped.append(candidate)
                 continue
             }
-            remaining -= candidate.residentBytes
+            remaining -= candidate.costBytes
+            held += candidate.costBytes
             pinned.append((
                 candidate,
                 PinDecision(
@@ -599,8 +825,18 @@ public enum DeepSeekV4MemoryDial {
         // skipped candidate's deficit is a lower bound; the smallest of them is
         // the answer, because admitting it cannot displace an already-pinned
         // unit — the fill is a single pass over a fixed ladder.
-        let nextPin = skipped.map { candidate -> (UInt64, PinDecision.Unit) in
-            (candidate.residentBytes - remaining, candidate.unit)
+        //
+        // A part the ceiling turned away is not a next pin at any budget: more
+        // budget does not move the ceiling. Only one the budget turned away,
+        // and that would still fit under the ceiling beside everything held,
+        // is offered.
+        let nextPin = skipped.compactMap { candidate -> (UInt64, PinDecision.Unit)? in
+            guard candidate.costBytes > remaining else { return nil }
+            if candidate.rung == .routedExperts, let ceiling = residencyHeadroomBytes {
+                let after = held.addingReportingOverflow(candidate.costBytes)
+                guard !after.overflow, after.partialValue <= ceiling else { return nil }
+            }
+            return (candidate.costBytes - remaining, candidate.unit)
         }.min { $0.0 < $1.0 }
 
         return Fill(

@@ -131,6 +131,24 @@ public enum DeepSeekV41Indexer {
         weightsProjection: MLXArray,
         headDimension: Int
     ) throws -> MLXArray {
+        try scoreParts(
+            hidden: hidden, queries: queries, indexKeys: indexKeys,
+            weightsProjection: weightsProjection, headDimension: headDimension
+        ).scores
+    }
+
+    /// ``scores(hidden:queries:indexKeys:weightsProjection:headDimension:)``
+    /// with its two intermediates: the scaled head weights `[tokens, heads]`
+    /// and the per-head scores before the rectifier `[tokens, heads, keys]`,
+    /// both bfloat16 as the reference holds them. For a diagnostic that
+    /// compares them with the reference's; the model calls `scores`.
+    public static func scoreParts(
+        hidden: MLXArray,
+        queries: MLXArray,
+        indexKeys: MLXArray,
+        weightsProjection: MLXArray,
+        headDimension: Int
+    ) throws -> (headWeights: MLXArray, perHead: MLXArray, scores: MLXArray) {
         guard queries.ndim == 3, indexKeys.ndim == 2,
             indexKeys.shape[1] == queries.shape[2],
             hidden.ndim == 2, hidden.shape[0] == queries.shape[0],
@@ -166,14 +184,16 @@ public enum DeepSeekV41Indexer {
         let weighted =
             (rectified * expandedDimensions(scaled.asType(.float32), axis: -1))
             .asType(.bfloat16)
-        return sum(weighted.asType(.float32), axis: 1).asType(.bfloat16)
+        return (scaled, raw, sum(weighted.asType(.float32), axis: 1).asType(.bfloat16))
     }
 
     /// How many compressed positions each query can see.
     ///
     /// A compressed block becomes visible once the query has passed its last
     /// token, which is `(position + 1) / ratio` counted from the start of the
-    /// sequence. One query per decode step, so there it is a single number.
+    /// sequence. One query per decode step, so there it is a single number;
+    /// a block at a later position has one per row, as its rows' decode steps
+    /// would.
     public static func reachableCounts(
         ratio: Int, tokens: Int, startPosition: Int
     ) throws -> [Int] {
@@ -182,14 +202,7 @@ public enum DeepSeekV41Indexer {
                 "reachable counts need a positive ratio and token count; got \(ratio), "
                     + "\(tokens), \(startPosition)")
         }
-        if startPosition == 0 {
-            return (1...tokens).map { $0 / ratio }
-        }
-        guard tokens == 1 else {
-            throw DeepSeekV41Error.configuration(
-                "a decode step indexes exactly one token, got \(tokens)")
-        }
-        return [(startPosition + tokens) / ratio]
+        return (0..<tokens).map { (startPosition + $0 + 1) / ratio }
     }
 
     /// The score matrix pulled to the host with the reachability mask applied.

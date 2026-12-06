@@ -227,6 +227,11 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
     let requiresRuntimeAuthority = true
     /// Nil for every run that does not carry a conversation across turns.
     var session: DeepSeekV41SessionOptions?
+    /// `.off` for every product run; see ``DeepSeekV41Instruments``.
+    var instruments: DeepSeekV41Instruments = .off
+    var firstTurnTokenCount: Int? { session?.firstTurnTokenCount }
+    var laterTurns: DeepSeekV41LaterTurnShape { session?.laterTurns ?? .oneIDPerPass }
+    var laterTurnBlocks: [Range<Int>] { session?.laterTurnBlocks ?? [] }
 
     func prepare(
         request: RunRequest, knobs: DeepSeekV41EffectiveKnobs,
@@ -296,6 +301,16 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             repositoryPath in
             try authority.openFileDescriptor(repositoryPath)
         }
+        // `MINIRUN_V41_PROFILE`, off unless stated and the run allows the
+        // instruments: see ``DeepSeekV41DecodeProfile``. A profiled run also
+        // counts its forcing points (the eval census), which costs nothing
+        // measurable.
+        let profileMode = try instruments.profileMode()
+        let profile = profileMode == .off ? nil : DeepSeekV41DecodeProfile(mode: profileMode)
+        let phaseAccounting =
+            profile == nil
+            ? DeepSeekV4PhaseAccounting()
+            : DeepSeekV4PhaseAccounting(evalCensus: DeepSeekV4EvalCensusCounter(enabled: true))
         let readAccounting = DeepSeekV4ReadAccounting(
             successfulDeterministicReadObserver: {
                 [payloadFlow = cancellation.payloadFlow] bytes in
@@ -306,6 +321,27 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
                 payloadFlow.recordExpert(bytes)
             })
 
+        // A slab width the run did not state follows its budget, priced from
+        // these manifests' slab geometry with the plan's own terms.
+        guard let cacheBytes = UInt64(exactly: knobs.mlxCacheLimitBytes) else {
+            throw RunError.knobOutOfRange(
+                name: "mlxCacheLimitBytes", value: "\(knobs.mlxCacheLimitBytes)",
+                allowed: "a non-negative UInt64 byte count")
+        }
+        let declaredBudgetBytes = request.memoryBudgetBytes
+        var slabWidth: ((_ reservedBytes: (Int) -> UInt64?, _ retained: UInt64) throws -> Int)?
+        if knobs.expertSlabPool, knobs.expertSlabSlotsSource == .budget {
+            slabWidth = { slabBytes, retainedHostBytes in
+                try DeepSeekV41ProductMemoryBudget.budgetExpertSlabSlotsPerProjection(
+                    declaredBudgetBytes: declaredBudgetBytes, config: config,
+                    mlxCacheBytes: cacheBytes, slabBytes: slabBytes,
+                    retainedHostBytes: retainedHostBytes)
+            }
+        }
+        // The copying pool keeps the policy's spare entries at every budget;
+        // the plan prices them through the artifact's retained host term.
+        let spareEntryBuffers = DeepSeekV41ProductMemoryBudget.currentPolicy
+            .expertSpareEntryBuffers
         let artifact = try DeepSeekV41ModelArtifact(
             config: config,
             indexData: indexData,
@@ -320,17 +356,27 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             // 0013 measured the same term at 45.1 s of a 58.2 s V4 decode pass;
             // V4.1 re-reads 72 GB of expert tiles for one prefill, and pure-
             // Swift SHA-256 over that is the pass rather than a check on it.
+            // With `access`'s rooted identity check, the same premise lets
+            // each dense matrix's E4M3 finiteness scan run once per run rather
+            // than once per pass (`DeepSeekV41PackedFinitenessMemo`).
             verifiesTileDigests: false,
             adoptsExpertOperands: knobs.expertTileAdoption,
+            expertSlabSlotsPerProjection: knobs.expertSlabPool
+                ? knobs.expertSlabSlotsPerProjection : nil,
+            expertSlabWidth: slabWidth,
+            expertSpareEntryBuffers: spareEntryBuffers,
             headWindowRows: knobs.logitChunkRows,
             boundsLiveOperands: knobs.boundsLiveOperands,
             readAccounting: readAccounting,
+            phaseAccounting: phaseAccounting,
             diagnostics: .off,
             // The sentry's check and not the bare cancellation check: every
             // seam that asks "should I stop?" now also asks "am I over?", and
             // the seams are where the bytes are — before a block tensor is
             // read and before a gather operand is stacked.
-            cancellationCheck: sentry.check,
+            cancellationCheck: profiledBudgetCheck(sentry.check, profile: profile),
+            profile: profile,
+            denseReadDepth: knobs.denseReadDepth,
             loadManifest: { unitID in
                 try cancellation.check()
                 return try authority.openFile("\(unitID)/manifest.json").readAll(
@@ -366,7 +412,8 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             session: session,
             sessionBinding: session.map { _ in
                 DeepSeekV41SessionBinding(authority: authority, indexData: indexData)
-            })
+            },
+            instruments: instruments)
         // The step that killed three chats, and the reason it is named: this is
         // where forty blocks of rotary tables are built. See
         // ``DeepSeekV41RunPositions``.
@@ -409,6 +456,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     private let sessionBinding: DeepSeekV41SessionBinding?
     private var sessionAccount: DeepSeekV41SessionRecord?
     private let checkpointer: DeepSeekV41SessionCheckpointer?
+    private var profile: DeepSeekV41DecodeProfile?
+    var profileRecord: DeepSeekV41DecodeProfile.Record? { profile?.record }
     var sessionRecord: DeepSeekV41SessionRecord? {
         guard var record = sessionAccount else { return nil }
         checkpointer?.fill(&record)
@@ -425,6 +474,9 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     /// One expert's half of a pair tile, in bytes: the unit the pool reserves
     /// in and the unit the routed gather's operands are counted in.
     let expertTileStrideBytes: UInt64
+    /// Whether the routed experts are a slab the gather reads in place, which
+    /// leaves no gather operands for the plan to price.
+    let usesExpertSlab: Bool
     private let config: DeepSeekV41Config
     private let readAccounting: DeepSeekV4ReadAccounting
     private let phaseAccounting: DeepSeekV4PhaseAccounting
@@ -433,6 +485,16 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     private var releasedPinsHead = false
     private var releasedTileReads = 0
     private var releasedTileHits = 0
+    private var releasedResidentExpertBytes: UInt64 = 0
+    private var releasedResidentExpertCounts = DeepSeekV41ExpertTileCounts()
+    private var releasedHostBufferLine: String?
+    /// The artifact's priced caps, kept past release for the record.
+    private let plannedHostRetained: DeepSeekV41HostRetainedMemory
+    private var releasedHostRetained: DeepSeekV41HostRetainedMemoryRecord?
+    private var releasedTileCounts = [DeepSeekV41ExpertTileCounts](
+        repeating: DeepSeekV41ExpertTileCounts(),
+        count: DeepSeekV41ExpertCountingPhase.allCases.count)
+    private var releasedSlabSlots: Int?
 
     init(
         artifact: DeepSeekV41ModelArtifact,
@@ -444,7 +506,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         endOfSentenceIDs: Set<Int>,
         positionCount: Int,
         session: DeepSeekV41SessionOptions? = nil,
-        sessionBinding: DeepSeekV41SessionBinding? = nil
+        sessionBinding: DeepSeekV41SessionBinding? = nil,
+        instruments: DeepSeekV41Instruments = .off
     ) throws {
         let config = artifact.config
         self.session = session
@@ -467,6 +530,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         self.sourceRepository = artifact.sourceRepository
         self.sourceRevision = artifact.sourceRevision
         self.expertPoolBudgetBytes = artifact.expertPoolBudgetBytes
+        self.plannedHostRetained = artifact.hostRetainedMemory
+        self.usesExpertSlab = artifact.usesExpertSlab
         // `try?`, so that an artifact with no representable stride is refused
         // by the pool-budget guard below with the sentence it already had,
         // rather than by a different error from one line earlier.
@@ -495,19 +560,57 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             // a different function.
             expertActivation: .referenceFP8,
             boundsLiveOperands: knobs.boundsLiveOperands,
+            expertSchedule: knobs.expertSchedule,
             phaseAccounting: artifact.phaseAccounting,
             // The guard-only finiteness sweeps are diagnostics and this run
             // still fails closed: the head refuses a non-finite window and the
             // greedy pick refuses a non-finite vector.
             diagnostics: .off)
-        // Off unless `MINIRUN_V41_DUMP_TRACE` names a directory; see
-        // ``DeepSeekV41TraceDump``.
-        self.model?.trace = DeepSeekV41TraceDump.claim(metadata: [
+        self.model?.profile = artifact.profile
+        self.profile = artifact.profile
+        // Off in every product run; in an arm that allows the instruments, off
+        // unless `MINIRUN_V41_DUMP_TRACE` names a directory or
+        // `MINIRUN_V41_INDEX_PROBE` / `MINIRUN_V41_FORCE_SELECTIONS` is set.
+        // See ``DeepSeekV41Instruments``.
+        let trace = instruments.trace(metadata: [
             "source_repository": artifact.sourceRepository,
             "source_revision": artifact.sourceRevision,
             "inference_revision": DeepSeekV41UpstreamInference.revision,
             "position_count": String(positionCount),
         ])
+        let probe = try instruments.indexProbe()
+        self.model?.trace = trace
+        self.model?.indexObserver = probe
+        self.trace = trace
+        self.indexProbe = probe
+        self.profileMode = artifact.profile.map { $0.mode.rawValue }
+    }
+
+    private var trace: DeepSeekV41TraceWriter?
+    private var indexProbe: DeepSeekV41IndexProbe?
+    private var profileMode: String?
+
+    /// What this run claimed, for its record; nil when it claimed nothing.
+    var instrumentRecord: DeepSeekV41InstrumentRecord? {
+        var record = DeepSeekV41InstrumentRecord()
+        if let trace {
+            record.trace = trace.directory.path
+            record.tracePasses = trace.tensorPasses
+        }
+        if let probe = indexProbe {
+            if let directory = probe.directory {
+                record.indexProbe = directory.path
+                record.indexProbeRows = probe.rows.sorted()
+                record.indexProbeBlocks = probe.blocks?.sorted()
+            }
+            if let reference = probe.reference {
+                record.forcedSelections = reference.path
+                record.forcedRows = probe.forcedRows
+                record.forcedRowsDiffering = probe.forcedRowsDiffering
+            }
+        }
+        record.profile = profileMode
+        return record.isEmpty ? nil : record
     }
 
     var readAccountingSnapshot: DeepSeekV4ReadAccountingSnapshot? {
@@ -524,7 +627,9 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         maximumNewTokens: Int,
         mlxCacheBytes: UInt64,
         pinnedDeterministicBytes: UInt64,
-        enforcesProductLimits: Bool
+        firstBlockTokenCount: Int,
+        prefillPassTokens: Int?,
+        laterBlockTokenCount: Int
     ) throws -> DeepSeekV41ProductMemoryPlan {
         try DeepSeekV41ProductMemoryBudget.plan(
             declaredBudgetBytes: declaredBudgetBytes,
@@ -535,21 +640,80 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             mlxCacheBytes: mlxCacheBytes,
             pinnedDeterministicBytes: pinnedDeterministicBytes,
             expertTileStrideBytes: expertTileStrideBytes,
-            enforcesProductLimits: enforcesProductLimits)
+            retainedHostBytes: plannedHostRetained.totalBytes,
+            // A slab run's gather reads the pool in place, and the pool is
+            // already priced above as the slab's own bytes.
+            gatherStacksOperands: !usesExpertSlab,
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillPassTokens,
+            laterBlockTokenCount: laterBlockTokenCount,
+            denseReadAheadBytes: artifact?.widestStreamedDenseReadBytes ?? 0)
     }
 
-    func installPinnedTier(blocks: Set<Int>, outputHead: Bool) throws {
-        try artifact?.installPinnedTier(blocks: blocks, outputHead: outputHead)
+    func setDenseReadAhead(allowed: Bool, pinning: Bool) -> (depth: Int, bytes: UInt64) {
+        let held =
+            allowed
+            ? DeepSeekV41ProductMemoryBudget.heldDenseReadAheadBytes(
+                artifact?.widestStreamedDenseReadBytes ?? 0, pinning: pinning)
+            : 0
+        let depth = held > 0 ? 1 : 0
+        artifact?.denseReadAheadDepth = depth
+        return (depth, held)
+    }
+
+    /// What the run keeps in host buffers between reads: the planned caps
+    /// from the artifact, and while it is open what the pools hold. After
+    /// ``shutdown()`` the measurement is the one taken just before release.
+    var hostRetainedMemoryRecord: DeepSeekV41HostRetainedMemoryRecord? {
+        guard let artifact else {
+            return releasedHostRetained
+                ?? DeepSeekV41HostRetainedMemoryRecord(
+                    planned: plannedHostRetained, peak: .none, atRelease: nil)
+        }
+        return DeepSeekV41HostRetainedMemoryRecord(
+            planned: plannedHostRetained, peak: artifact.hostRetainedPeak, atRelease: nil)
+    }
+
+    func installPinnedTier(
+        blocks: Set<Int>, outputHead: Bool,
+        residentExperts: [Int: Set<DeepSeekV41ExpertProjection>]
+    ) throws {
+        try artifact?.installPinnedTier(
+            blocks: blocks, outputHead: outputHead, residentExperts: residentExperts)
     }
 
     var pinnedResidentBytes: UInt64 { artifact?.pinnedResidentBytes ?? releasedPinnedBytes }
+    var residentExpertBytes: UInt64 {
+        artifact?.residentExpertBytes ?? releasedResidentExpertBytes
+    }
+    var residentExpertTileCounts: DeepSeekV41ExpertTileCounts {
+        artifact?.residentExpertTileCounts ?? releasedResidentExpertCounts
+    }
     var pinnedBlockCount: Int { artifact?.pinnedBlockCount ?? releasedPinnedBlocks }
     var pinsOutputHead: Bool { artifact?.pinsOutputHead ?? releasedPinsHead }
     var expertTileReads: Int { artifact?.expertTileReads ?? releasedTileReads }
     var expertTileHits: Int { artifact?.expertTileHits ?? releasedTileHits }
+    var expertPoolHostBufferLine: String? {
+        artifact?.expertPoolHostBufferLine ?? releasedHostBufferLine
+    }
+
+    func countExpertTiles(as phase: DeepSeekV41ExpertCountingPhase) {
+        artifact?.expertTileCountingPhase = phase
+    }
+
+    func expertTileCounts(
+        _ phase: DeepSeekV41ExpertCountingPhase
+    ) -> DeepSeekV41ExpertTileCounts {
+        artifact?.expertTileCounts(phase) ?? releasedTileCounts[phase.rawValue]
+    }
+
+    var expertSlabSlotsPerProjection: Int? {
+        guard let artifact else { return releasedSlabSlots }
+        return artifact.expertSlabSlotsPerProjection
+    }
 
     func prefill(
-        tokenIDs: [Int], decodePositionLimit: Int,
+        tokenIDs: [Int], decodePositionLimit: Int, passTokens: Int,
         cancellationCheck: () throws -> Void,
         onBlockCompleted: (Int, Int) -> Void
     ) throws -> DeepSeekV41WorkloadStep {
@@ -562,6 +726,7 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         let result = try model.prefill(
             tokenIDs: tokenIDs,
             decodePositionLimit: decodePositionLimit,
+            passTokens: passTokens,
             cancellationCheck: cancellationCheck,
             onBlockCompleted: onBlockCompleted)
         state = result.state
@@ -572,7 +737,7 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     }
 
     func schedulePrompt(
-        tokenIDs: [Int], decodePositionLimit: Int
+        tokenIDs: [Int], decodePositionLimit: Int, passTokens: Int
     ) throws -> DeepSeekV41PromptSchedule {
         guard let session else {
             return try DeepSeekV41PromptSchedule.make(
@@ -606,7 +771,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
                 prompt: tokenIDs,
                 firstBlockTokens: session.firstTurnTokenCount ?? tokenIDs.count,
                 restored: restored.map { ($0.tokenIDs, $0.firstBlockTokens) },
-                unusableReason: unusable)
+                unusableReason: unusable,
+                laterTurns: session.laterTurns, laterTurnBlocks: session.laterTurnBlocks)
         } catch {
             restored?.release()
             throw RunError.promptNotSupported(reason: "\(error)")
@@ -616,8 +782,38 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         } else {
             restored?.release()
         }
-        sessionAccount?.record(schedule, statedFirstTurn: session.firstTurnTokenCount != nil)
+        sessionAccount?.record(
+            schedule, statedFirstTurn: session.firstTurnTokenCount != nil,
+            passTokens: passTokens)
         return schedule
+    }
+
+    func extend(
+        tokenIDs: [Int], passTokens: Int, cancellationCheck: () throws -> Void,
+        onBlockCompleted: (Int, Int) -> Void
+    ) throws -> DeepSeekV41WorkloadStep {
+        try beginIfNeeded(cancellationCheck: cancellationCheck)
+        guard let model, state != nil else {
+            throw RunError.artifactNotReady(
+                "a V4.1 later block has no admitted artifact and prefill state")
+        }
+        // Consuming, as decode is: a pass that throws drops the state rather
+        // than leaving a half-advanced one to be written or continued.
+        var advancing = state!
+        state = nil
+        do {
+            let step = try model.extend(
+                tokenIDs: tokenIDs, state: &advancing, passTokens: passTokens,
+                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+            state = advancing
+            checkpointIfAsked()
+            return DeepSeekV41WorkloadStep(
+                tokenID: step.greedyTokenID, logits: step.logits,
+                completedBlocks: step.completedBlocks)
+        } catch {
+            advancing.release()
+            throw error
+        }
     }
 
     func decode(
@@ -663,6 +859,19 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         releasedPinsHead = artifact?.pinsOutputHead ?? releasedPinsHead
         releasedTileReads = artifact?.expertTileReads ?? releasedTileReads
         releasedTileHits = artifact?.expertTileHits ?? releasedTileHits
+        releasedResidentExpertBytes = artifact?.residentExpertBytes ?? releasedResidentExpertBytes
+        releasedResidentExpertCounts =
+            artifact?.residentExpertTileCounts ?? releasedResidentExpertCounts
+        releasedHostBufferLine = artifact?.expertPoolHostBufferLine ?? releasedHostBufferLine
+        if let artifact {
+            releasedHostRetained = DeepSeekV41HostRetainedMemoryRecord(
+                planned: plannedHostRetained, peak: artifact.hostRetainedPeak,
+                atRelease: artifact.hostRetainedNow)
+            releasedTileCounts = DeepSeekV41ExpertCountingPhase.allCases.map {
+                artifact.expertTileCounts($0)
+            }
+            releasedSlabSlots = artifact.expertSlabSlotsPerProjection
+        }
         writeSessionSnapshotIfAsked()
         state?.release()
         state = nil
@@ -738,11 +947,29 @@ final class DeepSeekV41RunEngine {
 
     private let request: RunRequest
     private let capabilities: RunnerCapabilities
-    private let knobs: DeepSeekV41EffectiveKnobs
+    /// What the run was asked for, and after preparation what it got: a slab
+    /// width the run did not state is chosen once the artifact is open.
+    private var knobs: DeepSeekV41EffectiveKnobs
     private let enforcesProductMemoryPolicy: Bool
-    /// Whether the product plan holds the prompt and reply to the policy's
-    /// ceilings. Always true outside a measurement arm that tests them.
-    private let enforcesProductTokenCeilings: Bool
+    /// Whether the first block goes in one pass whatever the plan would take
+    /// (``DeepSeekV41DecodeRunner/prefillsFirstBlockInOnePass``). False
+    /// outside an arm held to a reference run's shape.
+    private let prefillsFirstBlockInOnePass: Bool
+    /// The pass the plan took for the first block and every later block, and
+    /// the first block.
+    private var prefillPassTokens = 0
+    private var firstBlockTokenCount = 0
+    /// The longest later turn the plan priced as one block at its offset; 0
+    /// when the conversation's later ids go one pass each.
+    private var laterBlockTokenCount = 0
+    /// The prompt's passes up to the first generated token, and how many of
+    /// them have completed, for the phase's ``RunPromptPassProgress``.
+    private var promptPassTotal = 0
+    private var promptPassesCompleted = 0
+    private var prefillPasses: Int {
+        let pass = max(1, prefillPassTokens)
+        return (firstBlockTokenCount + pass - 1) / pass
+    }
     private let handle: RunHandleID
     private let cancellation: DeepSeekV4RunCancellation
     private let factory: any DeepSeekV41RunWorkloadFactory
@@ -770,6 +997,8 @@ final class DeepSeekV41RunEngine {
     private var prefillBytes: ByteAccounting?
     private var phaseBoundary: DeepSeekV4PhaseMetrics?
     private var prefillPhaseMetrics: DeepSeekV4PhaseMetrics?
+    private var denseReadAheadDepth = 0
+    private var denseReadAheadBytes: UInt64 = 0
     private var decodePhaseMetrics: [DeepSeekV4PhaseMetrics] = []
     private var terminalReadAccounting: DeepSeekV4ReadAccountingSnapshot?
     private var teardownRecord: TeardownRecord?
@@ -784,18 +1013,18 @@ final class DeepSeekV41RunEngine {
         request: RunRequest, capabilities: RunnerCapabilities,
         knobs: DeepSeekV41EffectiveKnobs,
         enforcesProductMemoryPolicy: Bool,
-        enforcesProductTokenCeilings: Bool = true,
+        prefillsFirstBlockInOnePass: Bool = false,
         handle: RunHandleID,
         cancellation: DeepSeekV4RunCancellation,
         factory: any DeepSeekV41RunWorkloadFactory,
-        logitsDump: DeepSeekV4LogitsDump? = DeepSeekV41LogitsDump.shared,
+        logitsDump: DeepSeekV4LogitsDump? = nil,
         continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
     ) {
         self.request = request
         self.capabilities = capabilities
         self.knobs = knobs
         self.enforcesProductMemoryPolicy = enforcesProductMemoryPolicy
-        self.enforcesProductTokenCeilings = enforcesProductTokenCeilings
+        self.prefillsFirstBlockInOnePass = prefillsFirstBlockInOnePass
         self.logitsDump = logitsDump
         self.handle = handle
         self.cancellation = cancellation
@@ -843,6 +1072,9 @@ final class DeepSeekV41RunEngine {
         workload = prepared
         sourceRepository = prepared.sourceRepository
         sourceRevision = prepared.sourceRevision
+        if knobs.expertSlabPool, let slots = prepared.expertSlabSlotsPerProjection {
+            knobs.expertSlabSlotsPerProjection = slots
+        }
 
         guard prepared.blockCount > 0, prepared.vocabularySize > 0 else {
             throw RunError.artifactNotReady(
@@ -871,35 +1103,74 @@ final class DeepSeekV41RunEngine {
                     + "position limit")
         }
 
-        let explicitlyReserved = prepared.expertPoolBudgetBytes.addingReportingOverflow(
-            cacheBytes)
-        guard !explicitlyReserved.overflow else {
+        // The pool, the cache and the host buffers the run keeps between
+        // reads: what a stated run reserves before it pins anything.
+        let explicitlyReserved = UInt64Accounting.saturatingSum([
+            prepared.expertPoolBudgetBytes, cacheBytes,
+            prepared.hostRetainedMemoryRecord?.planned.totalBytes ?? 0,
+        ])
+        guard !explicitlyReserved.didOverflow else {
             throw RunError.artifactNotReady(
-                "the V4.1 expert pool and MLX cache reservation exceed UInt64.max")
+                "the V4.1 expert pool, MLX cache and retained host reservation exceed "
+                    + "UInt64.max")
         }
+        // The block a position-0 prefill takes: a conversation that keeps its
+        // state prefills its first turn and runs every later id one pass each
+        // (ADR 0023); one that does not prefills its whole prompt. A restored
+        // state prefills nothing, and a refused restore replays from the same
+        // block, so the first turn is what the plan prices.
+        firstBlockTokenCount = min(
+            promptTokenIDs.count, factory.firstTurnTokenCount ?? promptTokenIDs.count)
+        // A later turn's block, in the conversation's block shape, is priced
+        // before the state is opened: the longest a replay could take, which
+        // bounds what a continued turn takes.
+        laterBlockTokenCount = DeepSeekV41PromptSchedule.longestLaterBlock(
+            promptTokens: promptTokenIDs.count, firstBlockTokens: firstBlockTokenCount,
+            laterTurns: factory.laterTurns, laterTurnBlocks: factory.laterTurnBlocks)
+        let statedPass = prefillsFirstBlockInOnePass ? firstBlockTokenCount : nil
         let requiredBudget: UInt64
         if enforcesProductMemoryPolicy {
+            // The plan takes the longest pass of the block the budget holds.
             let plan = try prepared.productMemoryPlan(
                 declaredBudgetBytes: request.memoryBudgetBytes,
                 promptTokenCount: promptTokenIDs.count,
                 maximumNewTokens: request.maximumNewTokens,
                 mlxCacheBytes: cacheBytes,
                 pinnedDeterministicBytes: 0,
-                enforcesProductLimits: enforcesProductTokenCeilings)
+                firstBlockTokenCount: firstBlockTokenCount,
+                prefillPassTokens: statedPass,
+                laterBlockTokenCount: laterBlockTokenCount)
             productMemoryPlan = plan
+            prefillPassTokens = plan.prefillPassTokens
             requiredBudget = plan.requiredBudgetBytes
         } else {
-            let planned = try planPinnedTier(
+            // A workload that cannot price its conversation (no census)
+            // prefills its block in one pass, as every stated run did before
+            // passes existed; one that can takes its pass in `planPinnedTier`.
+            prefillPassTokens = firstBlockTokenCount
+            let (planned, conversation) = try planPinnedTier(
                 workload: prepared, promptTokenCount: promptTokenIDs.count,
                 cacheBytes: cacheBytes)
             pinPlan = planned
-            let withPins = explicitlyReserved.partialValue.addingReportingOverflow(
-                planned?.pinnedBytes ?? 0)
-            guard !withPins.overflow else {
+            // The resident expert parts are priced beside the pinned tier: the
+            // plan's `expertHotSetBytes` is their reservation, to the byte.
+            let held = (planned?.pinnedBytes ?? 0).addingReportingOverflow(
+                planned?.expertHotSetBytes ?? 0)
+            let withPins = explicitlyReserved.value.addingReportingOverflow(
+                held.overflow ? .max : held.partialValue)
+            guard !withPins.overflow, !held.overflow else {
                 throw RunError.artifactNotReady(
                     "the V4.1 reservation and pinned tier exceed UInt64.max")
             }
-            requiredBudget = withPins.partialValue
+            // A stated run that pins nothing still holds its conversation: the
+            // envelope, the state, its replacement and the context transient
+            // beside the pool, the cache and the host buffers. Without this a
+            // long conversation at a stated budget was held only by the
+            // runtime sentry. A run that pins is priced by its pin floor,
+            // which carries the same terms.
+            requiredBudget =
+                planned == nil
+                ? max(withPins.partialValue, conversation ?? 0) : withPins.partialValue
         }
         guard requiredBudget <= request.memoryBudgetBytes else {
             throw RunError.budgetBelowMinimum(
@@ -922,7 +1193,7 @@ final class DeepSeekV41RunEngine {
             .log(
                 "V4.1 entry footprint " + ByteSize.format(entryFootprintBytes)
                     + " before pinning"))
-        if let pinPlan, pinPlan.pinnedBytes > 0 {
+        if let pinPlan, pinPlan.pinnedBytes > 0 || pinPlan.expertHotSetBytes > 0 {
             try prepared.installPinnedTier(
                 blocks: Set(
                     pinPlan.pinnedLayers.compactMap { decision in
@@ -931,8 +1202,41 @@ final class DeepSeekV41RunEngine {
                         }
                         return block
                     }),
-                outputHead: pinPlan.pinnedGlobals?.unit == .outputHead)
+                outputHead: pinPlan.pinnedGlobals?.unit == .outputHead,
+                residentExperts: try Self.residentExperts(of: pinPlan))
+            if prepared.residentExpertBytes != pinPlan.expertHotSetBytes {
+                throw RunError.pinPlanInvalid(
+                    "the plan holds \(pinPlan.expertHotSetBytes) B of routed experts and the "
+                        + "artifact reserved \(prepared.residentExpertBytes) B for them")
+            }
         }
+        // The dense read-ahead, after the pins: a product run holds it when
+        // its plan does; a stated run when the envelope it is priced with
+        // (the pinned one when it pins a block) can lend it past what a run
+        // of that kind has been measured to use. Either way a run that cannot
+        // hold it reads each block when it reaches it, and is never refused.
+        let pinsABlock = pinPlan?.pinnedLayers.contains { decision in
+            if case .deterministicLayer = decision.unit { return true }
+            return false
+        } ?? false
+        let readAhead = prepared.setDenseReadAhead(
+            allowed: productMemoryPlan.map { $0.denseReadAheadDepth > 0 } ?? true,
+            pinning: pinsABlock)
+        denseReadAheadDepth = readAhead.depth
+        denseReadAheadBytes = readAhead.bytes
+        continuation.yield(
+            .log(
+                "V4.1 dense read-ahead: \(readAhead.depth) block"
+                    + (readAhead.depth > 0
+                        ? ", " + ByteSize.format(readAhead.bytes) + " held" : "")))
+
+        // The knobs the run took, with the read-ahead it holds stated in
+        // RunKnobs' own two fields: the blocks read ahead and the bytes the
+        // term holds, so an App record says whether it ran.
+        var effectiveKnobs = knobs.asRunKnobs
+        effectiveKnobs.deterministicReadAheadLayers = readAhead.depth
+        effectiveKnobs.readAheadReserveBytes = readAhead.bytes
+
         // The floor is set, so this one folds: it is the first reading the
         // budget is actually measured from, and on a pinning run it is taken
         // after the tier is resident.
@@ -943,16 +1247,22 @@ final class DeepSeekV41RunEngine {
                 RunAcceptance(
                     handle: handle, model: capabilities.model,
                     declaredBudgetBytes: request.memoryBudgetBytes,
-                    pinPlan: pinPlan, effectiveKnobs: knobs.asRunKnobs,
+                    pinPlan: pinPlan, effectiveKnobs: effectiveKnobs,
                     artifactRoot: request.artifact.root.path,
                     startedAt: started)))
         if let pinPlan {
             let head = pinPlan.pinnedGlobals?.unit == .outputHead ? " + output head" : ""
+            let parts = pinPlan.residentExperts?.count ?? 0
+            let experts = parts > 0
+                ? ", routed experts held whole for \(parts) of "
+                    + "\(3 * (pinPlan.layerCount ?? 0)) block projections ("
+                    + ByteSize.format(pinPlan.expertHotSetBytes) + ")"
+                : ""
             continuation.yield(
                 .log(
                     "V4.1 memory dial: \(pinPlan.pinnedLayers.count) of "
                         + "\(pinPlan.layerCount ?? 0) blocks\(head) pinned, "
-                        + ByteSize.format(pinPlan.pinnedBytes) + " resident, "
+                        + ByteSize.format(pinPlan.pinnedBytes) + " resident\(experts), "
                         + ByteSize.format(pinPlan.projectedBytesPerTokenSaved)
                         + " saved per later pass"))
         }
@@ -968,33 +1278,60 @@ final class DeepSeekV41RunEngine {
                         + ByteSize.format(plan.retainedStateBytes)
                         + ", one-block replacement "
                         + ByteSize.format(plan.replacementBlockStateBytes)
+                        + ", retained host buffers "
+                        + ByteSize.format(plan.retainedHostBytes)
+                        + ", prefill pass beyond the envelope's "
+                        + ByteSize.format(plan.prefillPassTransientBytes)
                         + ", headroom " + ByteSize.format(plan.headroomBytes)))
+        }
+        continuation.yield(
+            .log(
+                "V4.1 prefill: a \(firstBlockTokenCount)-id first block in "
+                    + "\(prefillPasses) pass\(prefillPasses == 1 ? "" : "es") of at most "
+                    + "\(prefillPassTokens) ids"
+                    + (laterBlockTokenCount > 1
+                        ? "; a later turn of up to \(laterBlockTokenCount) ids as one block in "
+                            + "passes of at most \(prefillPassTokens)" : "")))
+        if let retained = prepared.hostRetainedMemoryRecord {
+            continuation.yield(.log("V4.1 " + retained.summaryLine))
         }
 
         phaseName = "prefill"
         generationStage = .prefill
+        let pass = max(1, prefillPassTokens)
         let schedule = try prepared.schedulePrompt(
-            tokenIDs: promptTokenIDs, decodePositionLimit: positionLimit.partialValue)
+            tokenIDs: promptTokenIDs, decodePositionLimit: positionLimit.partialValue,
+            passTokens: pass)
+        let singles = schedule.groups.filter { $0.count == 1 }.count
+        let blocks = schedule.groups.filter { $0.count > 1 }.map(\.count)
+        let rest =
+            "\(singles) one-id pass\(singles == 1 ? "" : "es")"
+            + (blocks.isEmpty
+                ? "" : " and later-turn blocks of \(blocks.map(String.init).joined(separator: ", ")) ids")
+            + " (\(schedule.laterTurns.rawValue))"
         if schedule.path == .replayed {
             continuation.yield(
                 .log(
-                    "V4.1 replay: \(schedule.block.count)-id first block, then "
-                        + "\(schedule.passes.count) one-id passes; "
+                    "V4.1 replay: \(schedule.block.count)-id first block, then \(rest); "
                         + (schedule.fallbackReason ?? "no session state")))
         } else if case .continued(let reused) = schedule.path {
             continuation.yield(
-                .log(
-                    "V4.1 continued: \(reused) positions restored, "
-                        + "\(schedule.passes.count) one-id passes"))
+                .log("V4.1 continued: \(reused) positions restored, then \(rest)"))
         }
+        promptPassTotal = schedule.passCount(passTokens: pass)
+        promptPassesCompleted = 0
         replay = schedule.path == .replayed
             ? RunReplayProgress(token: schedule.block.count, of: schedule.promptTokens) : nil
         continuation.yield(
             .phase(
                 RunPhase(
                     name: phaseName, generationStage: generationStage,
-                    fraction: 0, detail: "reading prompt", replay: replay)))
+                    fraction: 0, detail: "reading prompt", replay: replay,
+                    promptPass: promptPassProgress)))
         phaseBoundary = prepared.phaseMetricsSnapshot
+        // Every pass up to the first token is prefill, replayed ids included,
+        // as it is for `prefillBytes` and `prefillPhaseMetrics`.
+        prepared.countExpertTiles(as: .prefill)
         let prefillStarted = MonotonicClock.now()
         // The prompt's passes: the block, if there is one, and then one pass
         // per remaining id. Only the last pass's step is the run's first token;
@@ -1007,42 +1344,54 @@ final class DeepSeekV41RunEngine {
                 try prepared.prefill(
                     tokenIDs: schedule.block,
                     decodePositionLimit: positionLimit.partialValue,
+                    passTokens: max(1, prefillPassTokens),
                     // The sentry's check, so the model's own per-block seam is
                     // a budget check too and not only a cancellation one.
                     cancellationCheck: sentry.check,
                     onBlockCompleted: observeBlock)
             }
         }
-        let consumedBeforePasses = schedule.promptTokens - schedule.passes.count
-        for (index, token) in schedule.passes.enumerated() {
+        var consumed = schedule.startPosition
+        var earlierWasBlock = !schedule.block.isEmpty
+        for group in schedule.groups {
             if let earlier = first {
                 try promptPassCompleted(
-                    earlier, promptPosition: firstPromptPosition,
-                    isBlock: index == 0 && !schedule.block.isEmpty)
+                    earlier, promptPosition: firstPromptPosition, isBlock: earlierWasBlock)
             }
             if replay != nil {
                 replay = RunReplayProgress(
-                    token: consumedBeforePasses + index + 1, of: schedule.promptTokens)
+                    token: consumed + group.count, of: schedule.promptTokens)
             }
             continuation.yield(
                 .phase(
                     RunPhase(
                         name: phaseName, generationStage: generationStage,
-                        fraction: 0, detail: "reading prompt", replay: replay)))
-            first = try autoreleasepool {
-                try prepared.decode(
-                    tokenID: token,
+                        fraction: 0, detail: "reading prompt", replay: replay,
+                        promptPass: promptPassProgress)))
+            first = try autoreleasepool { () throws -> DeepSeekV41WorkloadStep in
+                if group.count == 1 {
+                    return try prepared.decode(
+                        tokenID: group[0],
+                        cancellationCheck: sentry.check,
+                        onBlockCompleted: observeBlock)
+                }
+                return try prepared.extend(
+                    tokenIDs: group, passTokens: pass,
                     cancellationCheck: sentry.check,
                     onBlockCompleted: observeBlock)
             }
-            firstPromptPosition = consumedBeforePasses + index
+            consumed += group.count
+            firstPromptPosition = consumed - 1
+            earlierWasBlock = group.count > 1
         }
         replay = nil
+        promptPassTotal = 0
         guard let first else {
             throw RunError.artifactNotReady("the V4.1 prompt schedule ran no pass")
         }
         try record(
             first, seconds: MonotonicClock.seconds(since: prefillStarted), prefill: true)
+        prepared.countExpertTiles(as: .decode)
 
         if !prepared.eosTokenIDs.contains(first.tokenID), request.maximumNewTokens > 1 {
             for index in 1..<request.maximumNewTokens {
@@ -1120,26 +1469,77 @@ final class DeepSeekV41RunEngine {
     /// an unbounded declared budget so it prices the run rather than admitting
     /// it. The 2.9 GB product floor is deliberately not part of it: that is the
     /// product scale's policy, and a stated harness declares its own.
+    /// The pin plan, and the exact requirement of the run's conversation with
+    /// nothing pinned (the product plan's terms without its floor's padding).
     private func planPinnedTier(
         workload: any DeepSeekV41RunWorkload, promptTokenCount: Int, cacheBytes: UInt64
-    ) throws -> PinPlan? {
-        guard let census = workload.deterministicCensus else { return nil }
+    ) throws -> (PinPlan?, UInt64?) {
+        guard let census = workload.deterministicCensus else { return (nil, nil) }
+        // The pass first, with nothing pinned, so the block's passes are a
+        // function of the budget and the block and not of what the dial then
+        // pins; the pins take what is left after it.
+        prefillPassTokens = try workload.productMemoryPlan(
+            declaredBudgetBytes: request.memoryBudgetBytes,
+            promptTokenCount: promptTokenCount,
+            maximumNewTokens: request.maximumNewTokens,
+            mlxCacheBytes: cacheBytes,
+            pinnedDeterministicBytes: 0,
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillsFirstBlockInOnePass ? firstBlockTokenCount : nil,
+            laterBlockTokenCount: laterBlockTokenCount
+        ).prefillPassTokens
         let priced = try workload.productMemoryPlan(
             declaredBudgetBytes: .max,
             promptTokenCount: promptTokenCount,
             maximumNewTokens: request.maximumNewTokens,
             mlxCacheBytes: cacheBytes,
             pinnedDeterministicBytes: 0,
-            enforcesProductLimits: false)
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillPassTokens,
+            laterBlockTokenCount: laterBlockTokenCount)
+        let conversation = priced.requiredBudgetBytes - priced.productFloorPaddingBytes
         guard let floor = DeepSeekV41MemoryDialInputs.floor(pricing: priced) else {
-            return nil
+            return (nil, conversation)
         }
-        guard request.memoryBudgetBytes >= floor.totalBytes else { return nil }
-        return try DeepSeekV4MemoryDial.plan(
-            budgetBytes: request.memoryBudgetBytes,
-            census: census,
-            floor: floor,
-            maximumNewTokens: request.maximumNewTokens)
+        guard request.memoryBudgetBytes >= floor.totalBytes else { return (nil, conversation) }
+        let limits = GPUResidencyLimits.current()
+        continuation.yield(
+            .log(
+                "V4.1 GPU residency: recommended working set "
+                    + (limits.recommendedWorkingSetBytes.map { ByteSize.format($0) } ?? "unknown")
+                    + ", MLX memory limit "
+                    + (limits.mlxMemoryLimitBytes.map { ByteSize.format($0) } ?? "unknown")
+                    + ", largest buffer "
+                    + (limits.maximumBufferBytes.map { ByteSize.format($0) } ?? "unknown")))
+        return (
+            try DeepSeekV4MemoryDial.plan(
+                budgetBytes: request.memoryBudgetBytes,
+                census: census,
+                floor: floor,
+                maximumNewTokens: request.maximumNewTokens,
+                residencyCeilingBytes: limits.residencyCeilingBytes),
+            conversation
+        )
+    }
+
+    /// The plan's resident expert parts as the artifact takes them: per
+    /// block, the projections held whole. Refused by name when a part names a
+    /// projection this model has not.
+    static func residentExperts(
+        of plan: PinPlan
+    ) throws -> [Int: Set<DeepSeekV41ExpertProjection>] {
+        var result = [Int: Set<DeepSeekV41ExpertProjection>]()
+        let projections = DeepSeekV41ExpertProjection.allCases
+        for decision in plan.residentExperts ?? [] {
+            guard case .routedExperts(let layer, let projection) = decision.unit,
+                projections.indices.contains(projection)
+            else {
+                throw RunError.pinPlanInvalid(
+                    "the plan holds a routed-expert unit V4.1 has no projection for")
+            }
+            result[layer, default: []].insert(projections[projection])
+        }
+        return result
     }
 
     /// A prompt pass that is not the last: held to the same completeness check
@@ -1234,6 +1634,32 @@ final class DeepSeekV41RunEngine {
         // Its own line beside the phase's: a V4 pass measures none of it, and a
         // V4 record has to read exactly as it did before the split existed.
         if let gather = split.expertGatherLine { continuation.yield(.log(gather)) }
+        if let pass = workload?.profileRecord?.passes.last {
+            continuation.yield(.log(Self.profileLine(pass)))
+        }
+    }
+
+    /// One profiled pass in a line: its seconds, then every phase of at
+    /// least 5 ms, largest first.
+    static func profileLine(_ pass: DeepSeekV41DecodeProfile.Pass) -> String {
+        let phases = pass.phaseSeconds.filter { $0.value >= 0.005 }
+            .sorted { $0.value > $1.value }
+            .map { String(format: "%@ %.3f", $0.key, $0.value) }
+            .joined(separator: ", ")
+        var line = String(format: "[v41 profile] %.3f s pass: ", pass.seconds) + phases
+        line += String(
+            format: "; dense %d preads %.0f MB in %.3f s; %d forced syncs; "
+                + "%d budget checks %.3f s",
+            pass.densePreads, Double(pass.densePreadBytes) / 1e6, pass.densePreadSeconds,
+            pass.forcedSyncs, pass.budgetChecks, pass.budgetCheckSeconds)
+        if let reads = pass.reads {
+            line += String(
+                format: "; readers %.0f reads %.0f MB, pread %.3f s, open %.3f s, "
+                    + "queue %.3f s, max in flight %d",
+                reads.reads, reads.bytes / 1e6, reads.preadSeconds, reads.headerSeconds,
+                reads.queueSeconds, reads.maxInFlight)
+        }
+        return line
     }
 
     private func observeBlock(completed: Int, total: Int) {
@@ -1250,9 +1676,23 @@ final class DeepSeekV41RunEngine {
                 RunPhase(
                     name: phaseName, generationStage: generationStage,
                     fraction: Double(completed) / Double(total),
-                    detail: "block \(completed)/\(total)", replay: replay)))
+                    detail: "block \(completed)/\(total)", replay: replay,
+                    promptPass: promptPassProgress)))
+        // The pass in flight ends with its last block, so the next phase
+        // names the next pass.
+        if completed == total, promptPassTotal > 0 {
+            promptPassesCompleted = min(promptPassTotal, promptPassesCompleted + 1)
+        }
         continuation.yield(.telemetry(telemetry))
         enforceBudget(telemetry)
+    }
+
+    /// Which of the prompt's passes is in flight, while the prompt is read
+    /// in; nil once the reply has begun.
+    private var promptPassProgress: RunPromptPassProgress? {
+        guard promptPassTotal > 0 else { return nil }
+        return RunPromptPassProgress(
+            pass: min(promptPassTotal, promptPassesCompleted + 1), of: promptPassTotal)
     }
 
     /// One named preparation step, as a telemetry sample.
@@ -1395,6 +1835,18 @@ final class DeepSeekV41RunEngine {
         let publication = request.artifact.runtimeAuthority?.evidence.repository
         let tileReads = workload?.expertTileReads ?? 0
         let tileHits = workload?.expertTileHits ?? 0
+        let prefillTiles = workload?.expertTileCounts(.prefill) ?? DeepSeekV41ExpertTileCounts()
+        let decodeTiles = workload?.expertTileCounts(.decode) ?? DeepSeekV41ExpertTileCounts()
+        let residentBytes = workload?.residentExpertBytes ?? 0
+        let residentTiles = workload?.residentExpertTileCounts ?? DeepSeekV41ExpertTileCounts()
+        // What the run claimed from the environment, for an arm that allowed
+        // it; nil in every product run.
+        var instrumentRecord = workload?.instrumentRecord
+        if let directory = logitsDump?.directory {
+            var record = instrumentRecord ?? DeepSeekV41InstrumentRecord()
+            record.logitsDump = directory.path
+            instrumentRecord = record
+        }
         let payload = Payload(
             runner: "deepseek-v41-decode",
             handle: handle.rawValue.uuidString,
@@ -1433,6 +1885,10 @@ final class DeepSeekV41RunEngine {
             configuration: knobs.asStrings,
             productMemoryPlan: productMemoryPlan,
             pinPlan: pinPlan,
+            firstBlockTokens: firstBlockTokenCount > 0 ? firstBlockTokenCount : nil,
+            prefillPassTokens: prefillPassTokens > 0 ? prefillPassTokens : nil,
+            prefillPasses: prefillPassTokens > 0 ? prefillPasses : nil,
+            laterBlockTokens: laterBlockTokenCount > 1 ? laterBlockTokenCount : nil,
             entryFootprintBytes: entryFootprintBytes,
             absolutePeakFootprintBytes: sentry.absolute,
             pinnedResidentBytes: terminalPinnedBytes,
@@ -1440,8 +1896,26 @@ final class DeepSeekV41RunEngine {
             pinnedOutputHead: terminalPinsHead,
             expertTileReads: tileReads,
             expertTileHits: tileHits,
+            prefillExpertTileReads: prefillTiles.reads,
+            prefillExpertTileHits: prefillTiles.hits,
+            decodeExpertTileReads: decodeTiles.reads,
+            decodeExpertTileHits: decodeTiles.hits,
+            residentExpertBytes: residentBytes > 0 ? residentBytes : nil,
+            residentExpertTileReads: residentBytes > 0 ? residentTiles.reads : nil,
+            residentExpertTileHits: residentBytes > 0 ? residentTiles.hits : nil,
             teardown: teardown,
-            session: workload?.sessionRecord)
+            session: workload?.sessionRecord,
+            hostRetainedMemory: workload?.hostRetainedMemoryRecord,
+            profile: workload?.profileRecord,
+            instruments: instrumentRecord,
+            denseReadAheadDepth: denseReadAheadDepth,
+            denseReadAheadBytes: denseReadAheadBytes,
+            referenceComparison: DeepSeekV41ReferenceCoverage(
+                promptTokenCount: {
+                    if case .tokenIDs(let ids) = request.prompt { return ids.count }
+                    return 0
+                }(),
+                generatedTokenCount: tokenIDs.count))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
 
@@ -1474,7 +1948,17 @@ final class DeepSeekV41RunEngine {
                 at: 1)
         }
         lines.insert(
-            "expert tiles: \(tileReads) read, \(tileHits) served resident", at: 1)
+            "expert tiles: \(tileReads) read, \(tileHits) served resident; prefill "
+                + "\(prefillTiles.reads) read, \(prefillTiles.hits) resident; decode "
+                + "\(decodeTiles.reads) read, \(decodeTiles.hits) resident"
+                + (residentBytes > 0
+                    ? "; held whole (\(ByteSize.format(residentBytes))) "
+                        + "\(residentTiles.reads) read, \(residentTiles.hits) resident" : ""),
+            at: 1)
+        if let retained = workload?.hostRetainedMemoryRecord {
+            lines.insert(retained.summaryLine, at: 1)
+        }
+        if let line = workload?.expertPoolHostBufferLine { lines.insert(line, at: 1) }
         lines.insert(
             "entry footprint " + ByteSize.format(entryFootprintBytes)
                 + "; this run added " + ByteSize.format(telemetry.peakFootprintBytes)
@@ -1504,6 +1988,7 @@ final class DeepSeekV41RunEngine {
             if let gather = last.expertGatherLine { lines.insert(gather, at: 1) }
         }
         if let digest { lines.insert("logits sha256 \(digest)", at: 1) }
+        if let instrumentRecord { lines.insert(instrumentRecord.summaryLine, at: 1) }
 
         return RunSummary(
             handle: handle, model: capabilities.model,
@@ -1596,6 +2081,18 @@ final class DeepSeekV41RunEngine {
         let configuration: [String: String]
         let productMemoryPlan: DeepSeekV41ProductMemoryPlan?
         let pinPlan: PinPlan?
+        /// The block a position-0 prefill was planned for (the first turn, or
+        /// the whole prompt), the longest pass the plan took for it, and how
+        /// many passes that is. A run that continued a restored state
+        /// prefilled none of them. Absent in a record from before 2026-12-05.
+        let firstBlockTokens: Int?
+        let prefillPassTokens: Int?
+        let prefillPasses: Int?
+        /// The longest later turn the plan priced as one block at its offset
+        /// (``DeepSeekV41LaterTurnShape/block``), in passes of
+        /// `prefillPassTokens`; absent when later ids go one pass each. The
+        /// session record says which shape ran and which blocks it took.
+        let laterBlockTokens: Int?
         /// The process footprint when this run began, after its own reclaim.
         /// A peak is only interpretable against it.
         let entryFootprintBytes: UInt64
@@ -1609,10 +2106,63 @@ final class DeepSeekV41RunEngine {
         /// read is a tile that crossed the link and a hit is one that did not.
         let expertTileReads: Int
         let expertTileHits: Int
+        /// The two above split at the first token: every pass before it,
+        /// replayed ids included, is prefill. Each pair sums to its total.
+        let prefillExpertTileReads: Int
+        let prefillExpertTileHits: Int
+        let decodeExpertTileReads: Int
+        let decodeExpertTileHits: Int
+        /// What the whole-projection expert pools reserved, and their own
+        /// share of the reads and hits above. Absent when the plan held no
+        /// routed expert whole.
+        let residentExpertBytes: UInt64?
+        let residentExpertTileReads: Int?
+        let residentExpertTileHits: Int?
         let teardown: TeardownRecord
         /// Present only for a run given ``DeepSeekV41SessionOptions``: which
         /// path the prompt took, why a full prefill was chosen, and what was
         /// written at release.
         let session: DeepSeekV41SessionRecord?
+        /// The host buffers the run kept between reads: the caps its plan
+        /// priced, the most each pool held, and what they held at release.
+        /// Absent for a workload without an artifact.
+        let hostRetainedMemory: DeepSeekV41HostRetainedMemoryRecord?
+        /// Where each pass's wall time went, when `MINIRUN_V41_PROFILE` asked
+        /// (``DeepSeekV41DecodeProfile``): the prefill passes first, then one
+        /// a decode pass. Absent in an unprofiled run.
+        let profile: DeepSeekV41DecodeProfile.Record?
+        /// The instruments the run claimed from the environment
+        /// (``DeepSeekV41Instruments``): absent in every product run, and in
+        /// any run that claimed none.
+        let instruments: DeepSeekV41InstrumentRecord?
+        /// Streamed blocks whose dense tensors were read while the block before
+        /// computed (1) or none (0), and the bytes the term held
+        /// (``DeepSeekV41ProductMemoryPlan/denseReadAheadBytes``). Absent in a
+        /// record written before 2026-12-05.
+        let denseReadAheadDepth: Int
+        let denseReadAheadBytes: UInt64
+        /// How far this run went against how far this build has been compared
+        /// with DeepSeek's reference.
+        let referenceComparison: DeepSeekV41ReferenceCoverage
+    }
+}
+
+/// The range of positions this build's runner has been held to DeepSeek's
+/// own code in, and whether a run went past it. A fact for the record; no run
+/// is refused or shortened for it.
+struct DeepSeekV41ReferenceCoverage: Codable, Sendable, Equatable {
+    /// ``DeepSeekV41UpstreamInference/referenceComparedThroughPosition``.
+    let comparedThroughPosition: Int
+    /// The position of the last pass that ran: a prompt of `p` ids and `n`
+    /// generated ids reach `p + n - 2`, because the last id is never fed back.
+    /// `-1` for a run that completed no pass.
+    let highestPositionReached: Int
+    let beyondComparedRange: Bool
+
+    init(promptTokenCount: Int, generatedTokenCount: Int) {
+        comparedThroughPosition = DeepSeekV41UpstreamInference.referenceComparedThroughPosition
+        highestPositionReached =
+            generatedTokenCount > 0 ? promptTokenCount + generatedTokenCount - 2 : -1
+        beyondComparedRange = highestPositionReached > comparedThroughPosition
     }
 }

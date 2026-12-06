@@ -12,25 +12,28 @@ public struct StorageKey: RawRepresentable, Hashable, Codable, Sendable {
     public static let artifactRoot = StorageKey("artifact-root")
 }
 
-/// Free space on a volume, with the optimistic number and the dependable one
-/// kept apart.
+/// Free space on a volume, with both of the system's numbers kept, and the one
+/// a download decides on named by ``downloadBytes``.
 public struct FreeSpace: Sendable, Codable, Equatable {
-    /// `volumeAvailableCapacityForImportantUsage`. Includes space the system
-    /// would purge if pressed. Reported to the operator, and never consulted by
-    /// ``StorageManaging/canHold(bytes:at:headroomBytes:)`` — a terabyte that
-    /// only fits because the system might evict somebody else's cache is not a
-    /// terabyte that fits.
+    /// `volumeAvailableCapacityForImportantUsage`: the room the system can make
+    /// for something the person asked for, including space it frees on demand
+    /// (caches, purgeable files). The number iOS Settings is close to.
     public let optimisticBytes: Int64?
-    /// `volumeAvailableCapacity`. The only number a decision uses.
+    /// `volumeAvailableCapacity`: free space without anything the system would
+    /// have to free first. On an iPhone it can be tens of GB below what
+    /// Settings shows.
     public let dependableBytes: Int64?
     public let totalBytes: Int64?
     public let volumeName: String?
     public let isReadOnly: Bool
     public let isRemovable: Bool
+    /// `volumeIsInternal`, nil where the volume does not say. Records written
+    /// before this field existed decode it as nil.
+    public let isInternal: Bool?
 
     public init(
         optimisticBytes: Int64?, dependableBytes: Int64?, totalBytes: Int64?,
-        volumeName: String?, isReadOnly: Bool, isRemovable: Bool
+        volumeName: String?, isReadOnly: Bool, isRemovable: Bool, isInternal: Bool? = nil
     ) {
         self.optimisticBytes = optimisticBytes
         self.dependableBytes = dependableBytes
@@ -38,6 +41,7 @@ public struct FreeSpace: Sendable, Codable, Equatable {
         self.volumeName = volumeName
         self.isReadOnly = isReadOnly
         self.isRemovable = isRemovable
+        self.isInternal = isInternal
     }
 
     public init(_ info: StorageInfo) {
@@ -47,7 +51,45 @@ public struct FreeSpace: Sendable, Codable, Equatable {
             totalBytes: info.volumeTotalBytes,
             volumeName: info.volumeName,
             isReadOnly: info.volumeIsReadOnly ?? false,
-            isRemovable: info.volumeIsRemovable ?? false)
+            isRemovable: info.volumeIsRemovable ?? false,
+            isInternal: info.volumeIsInternal)
+    }
+
+    /// Whether this is the device's own storage rather than a drive: not
+    /// reported as external and not removable.
+    ///
+    /// On an iPhone the data volume (`User`, at `/private/var/mobile`) reports
+    /// internal and not removable; a USB drive reached through Files
+    /// (`com.apple.filesystems.userfsd`) reports removable with no internal
+    /// flag at all; an external drive on a Mac reports not internal.
+    public var isOnDeviceStorage: Bool {
+        isInternal != false && !isRemovable
+    }
+
+    /// The free space a download the person started may plan against. Every
+    /// capacity decision and every "free" figure next to one reads this.
+    public var downloadBytes: Int64? {
+        Self.downloadCapacity(importantUsage: optimisticBytes, available: dependableBytes)
+    }
+
+    /// The rule, on iOS and macOS alike.
+    ///
+    /// Apple's guidance ("Checking Volume Storage Capacity") is to query
+    /// `volumeAvailableCapacityForImportantUsageKey` when storing data based on
+    /// a user request; a model download is always one. That key leaves the
+    /// system to free caches and purgeable files as the bytes arrive, which
+    /// `volumeAvailableCapacity` does not count: on an iPhone 16 Pro with about
+    /// 50 GB free in Settings, the latter said 32.7 GB and refused a 43 GB
+    /// download that fits.
+    ///
+    /// Some volumes report nothing or zero for the key (external drives,
+    /// file providers that do not implement it); there the plain available
+    /// capacity is the only answer. The two are never combined with `max`:
+    /// the documentation gives no ground for preferring a larger plain figure
+    /// over the system's own answer for this use.
+    public static func downloadCapacity(importantUsage: Int64?, available: Int64?) -> Int64? {
+        if let importantUsage, importantUsage > 0 { return importantUsage }
+        return available
     }
 }
 
@@ -333,15 +375,48 @@ public struct StorageManager: StorageManaging {
 
     private let box: Box
     private let ledger: any BookmarkLedger
+    /// The folder this process reads and writes with no grant: its own
+    /// container. Nil where there is none to name (a Mac app outside the
+    /// sandbox, which needs no grant anywhere).
+    private let ownContainer: URL?
 
     public init(
         store: SecurityScopedLocationStore = SecurityScopedLocationStore(
             persistence: UserDefaultsBookmarkPersistence(prefix: "minirun.kit.location.")),
         bookmarkLedger: any BookmarkLedger = UserDefaultsBookmarkLedger(),
-        coding: any SecurityScopedURLCoding = SystemSecurityScopedURLCoding()
+        coding: any SecurityScopedURLCoding = SystemSecurityScopedURLCoding(),
+        ownContainer: URL? = StorageManager.processContainer
     ) {
         self.box = Box(store: store, coding: coding)
         self.ledger = bookmarkLedger
+        self.ownContainer = ownContainer
+    }
+
+    /// This process's own container: the app's home on an iPhone or iPad,
+    /// and in a sandboxed Mac app. Files shows the iPhone's
+    /// `Documents` folder as "On My iPhone, Minirun".
+    public static var processContainer: URL? {
+        #if os(macOS)
+            guard ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil else {
+                return nil
+            }
+        #endif
+        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    }
+
+    /// Whether `url` lies inside ``processContainer``, compared as whole path
+    /// components after symbolic links (`/var` and `/private/var`).
+    ///
+    /// A bookmark of such a folder, picked in Files as "On My iPhone,
+    /// Minirun", resolves to a URL with no security scope, and
+    /// `startAccessingSecurityScopedResource()` answers false for it: the
+    /// process needs no grant there. That answer is not a refusal; anywhere
+    /// else it still is one.
+    func needsNoGrant(_ url: URL) -> Bool {
+        guard let ownContainer else { return false }
+        let root = ownContainer.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        return path.count >= root.count && Array(path.prefix(root.count)) == root
     }
 
     // MARK: - Volumes
@@ -387,29 +462,40 @@ public struct StorageManager: StorageManaging {
         if info.volumeIsReadOnly == true {
             return .refused(.destinationIsReadOnlyVolume(path: info.resolvedPath))
         }
-        guard let dependable = info.volumeAvailableBytes else {
+        return Self.verdict(
+            bytes: bytes, headroomBytes: headroomBytes, space: FreeSpace(info),
+            path: info.resolvedPath)
+    }
+
+    /// The capacity decision itself, over a ``FreeSpace`` from any source, so
+    /// the rule in ``FreeSpace/downloadBytes`` is the only one there is and a
+    /// test can hand it any pair of numbers a volume might report.
+    public static func verdict(
+        bytes: UInt64, headroomBytes: UInt64, space: FreeSpace, path: String
+    ) -> SpaceVerdict {
+        guard let usable = space.downloadBytes else {
             return .unknown(
                 reason:
-                    "the volume behind '\(info.resolvedPath)' reported no available capacity, so its free space is not known")
+                    "the volume behind '\(path)' reported no available capacity, so its free space is not known")
         }
         // Keep untrusted public inputs unsigned until they have been proved to
         // fit the signed capacity returned by the filesystem. `Int64(bitPattern:)`
         // would turn UInt64.max into -1, making an impossible request look as if
         // it fit with room to spare; unchecked addition can likewise wrap before
         // the comparison. A negative filesystem capacity is not usable evidence.
-        guard dependable >= 0 else {
+        guard usable >= 0 else {
             return .unknown(
                 reason:
-                    "the volume behind '\(info.resolvedPath)' reported a negative available capacity, so its free space is not usable")
+                    "the volume behind '\(path)' reported a negative available capacity, so its free space is not usable")
         }
         let (need, overflowed) = bytes.addingReportingOverflow(headroomBytes)
-        guard !overflowed, need <= UInt64(dependable) else {
+        guard !overflowed, need <= UInt64(usable) else {
             return .refused(
                 .insufficientFreeSpace(
                     needBytes: bytes, headroomBytes: headroomBytes,
-                    availableBytes: dependable, volume: info.volumeName))
+                    availableBytes: usable, volume: space.volumeName))
         }
-        return .fits(spareBytes: dependable - Int64(need))
+        return .fits(spareBytes: usable - Int64(need))
     }
 
     // MARK: - Remembered locations
@@ -446,7 +532,9 @@ public struct StorageManager: StorageManaging {
         // remembered, and it is no longer reachable. This is the same rule
         // `SecurityScopedLocationStore.withAccess(toKey:_:)` applies, kept
         // identical so the two do not disagree about what a refusal means.
-        guard scope.isScoped else {
+        // Inside this process's own container no grant exists to refuse
+        // (``needsNoGrant(_:)``).
+        guard scope.isScoped || needsNoGrant(resolved.url) else {
             scope.release()
             throw StorageError.accessRefused(path: resolved.url.path)
         }
@@ -490,7 +578,7 @@ public struct StorageManager: StorageManaging {
 
         let scope = StorageScope(
             url: resolved.url, coding: box.coding, isStaleBookmark: resolved.isStale)
-        guard scope.isScoped else {
+        guard scope.isScoped || needsNoGrant(resolved.url) else {
             scope.release()
             throw StorageError.accessRefused(path: resolved.url.path)
         }

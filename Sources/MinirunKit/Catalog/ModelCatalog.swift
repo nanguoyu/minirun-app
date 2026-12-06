@@ -200,7 +200,7 @@ enum BundledCatalog {
         }
     }
 
-    private static func resourceURL() -> URL? {
+    static func resourceURL() -> URL? {
         // `.copy` of a single file lands it at the bundle root; the
         // subdirectory form is checked too so the declaration can change to
         // `.copy("Resources")` without this becoming a mystery.

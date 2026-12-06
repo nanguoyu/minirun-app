@@ -1,0 +1,174 @@
+import Foundation
+
+/// A publication this build no longer offers but still verifies and runs.
+///
+/// When a catalogue entry moves to a new container of the same model (DeepSeek
+/// V4.1 Flash moved from the original release to 1017), a person may already
+/// hold the earlier container, verified. The catalogue holds one descriptor per
+/// model id, and every check of a container on disk used to be made against
+/// that one descriptor: the earlier container would be asked about the new
+/// publication's tree, its record would be withheld as answering another
+/// question, and a fresh pass would fail on every payload digest. Nothing on
+/// the disk would be wrong; the question would be.
+///
+/// A retained publication keeps the earlier question askable. It is recognised
+/// by what the container states about itself, the upstream repository and
+/// revision in its own `index.json`, never by a folder name, and only for the
+/// model it belongs to. It is not listed, not offered for download and not
+/// resolved from the Hub: the commit it is checked against is the one the
+/// holder's own verification record names when that is an immutable commit of
+/// the same repository, and ``pinnedRevision`` otherwise.
+public struct RetainedPublication: Sendable, Equatable {
+    /// The publication as this build last listed it, at its pinned commit.
+    public let descriptor: ModelDescriptor
+    /// The upstream the container's `index.json` names, and at which commit.
+    public let sourceRepository: String
+    public let sourceRevision: String
+
+    public init(descriptor: ModelDescriptor, sourceRepository: String, sourceRevision: String) {
+        precondition(
+            descriptor.source.repo?.isPinnedCommit == true,
+            "a retained publication is pinned to an immutable commit")
+        self.descriptor = descriptor
+        self.sourceRepository = sourceRepository
+        self.sourceRevision = sourceRevision
+    }
+
+    public var model: ModelID { descriptor.id }
+    public var repositoryID: String { descriptor.source.repo?.repoID ?? "" }
+    public var pinnedRevision: String { descriptor.source.repo?.revision ?? "" }
+
+    /// Whether `index` is a container of this publication's release: exactly
+    /// one source, this upstream at this full commit.
+    public func holds(_ index: ArtifactIndexIdentity) -> Bool {
+        guard index.repositories.count == 1, let source = index.repositories.first else {
+            return false
+        }
+        return source.repoID.caseInsensitiveCompare(sourceRepository) == .orderedSame
+            && source.revision == sourceRevision
+    }
+
+    /// Whether `repoID` names this publication's repository.
+    public func isRepository(_ repoID: String) -> Bool {
+        repositoryID.caseInsensitiveCompare(repoID) == .orderedSame
+    }
+
+    /// The publication a container of this release answers to.
+    ///
+    /// The holder's own record chooses the commit when it names an immutable
+    /// commit of this repository: the original V4.1 repository moved on two
+    /// card-only commits after the pinned one, and a copy downloaded at the
+    /// later head carries the later card. The record only chooses which
+    /// question is asked; the ledger still answers it against the files on
+    /// disk, and a pass still reads them against that commit's tree.
+    ///
+    /// The counts are the pinned commit's. A later commit's card has another
+    /// size, so a verifier derives that commit's descriptor from its own tree
+    /// (``descriptor(from:at:)``) rather than reconcile it against these.
+    public func descriptor(recordedBy record: ArtifactVerificationRecord?) -> ModelDescriptor {
+        guard let recorded = record?.evidence?.repository,
+            isRepository(recorded.repoID), recorded.isPinnedCommit,
+            recorded.revision != pinnedRevision
+        else { return descriptor }
+        return replacingSource(with: recorded)
+    }
+
+    /// This publication's descriptor at `repository`, with the counts of the
+    /// complete tree `files` that commit publishes, or nil when that tree is not
+    /// this release: another repository, a branch, or a payload that is not
+    /// file for file and byte for byte the pinned commit's.
+    public func descriptor(from files: [RepoFile], at repository: HuggingFaceRepoRef)
+        -> ModelDescriptor?
+    {
+        guard isRepository(repository.repoID), repository.isPinnedCommit else { return nil }
+        let derived = HuggingFaceCatalogSource.descriptor(
+            id: descriptor.id, layout: descriptor.layout, architecture: descriptor.architecture,
+            repo: repository, files: files, carryingOver: descriptor)
+        guard derived.payloadFileCount == descriptor.payloadFileCount,
+            derived.payloadBytes == descriptor.payloadBytes
+        else { return nil }
+        return derived
+    }
+
+    private func replacingSource(with repository: HuggingFaceRepoRef) -> ModelDescriptor {
+        ModelDescriptor(
+            id: descriptor.id, displayName: descriptor.displayName,
+            architecture: descriptor.architecture, layout: descriptor.layout,
+            source: .huggingFaceRepo(repository),
+            payloadBytes: descriptor.payloadBytes, metadataBytes: descriptor.metadataBytes,
+            payloadFileCount: descriptor.payloadFileCount,
+            metadataFileCount: descriptor.metadataFileCount,
+            largestFileBytes: descriptor.largestFileBytes,
+            minimumBudgetBytes: descriptor.minimumBudgetBytes, runner: descriptor.runner,
+            licenseName: descriptor.licenseName,
+            licenseAcknowledgementRequired: descriptor.licenseAcknowledgementRequired,
+            notes: descriptor.notes)
+    }
+}
+
+/// The publications this build retains, in the order they were retired.
+public enum RetainedPublications {
+    /// DeepSeek V4.1 Flash, original release: `deepseek-ai/DeepSeek-V4.1-Flash`
+    /// at `df42c109`, published as `nanguoyu/DeepSeek-V4.1-Flash-minirun`.
+    ///
+    /// The values are the bundled catalogue's entry as it shipped in 0.5 and
+    /// 0.6, at the commit that catalogue pinned, and agree with the tree
+    /// recorded on the day it was published (`RecordedFixtures.deepseekV41Flash`).
+    /// The 1017 container replaced it in the catalogue (ADR 0024, steps note);
+    /// a copy someone already holds is still verified and still chats.
+    public static let deepseekV41FlashOriginal = RetainedPublication(
+        descriptor: ModelDescriptor(
+            id: .deepseekV41Flash,
+            displayName: "DeepSeek V4.1 Flash (original release)",
+            architecture: .deepseekV41FlashMoE,
+            layout: .v41FlashUnitBundle,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: "nanguoyu/DeepSeek-V4.1-Flash-minirun",
+                    revision: "fbf8d74eae864a622d2773d62085b4a0bc99344e")),
+            payloadBytes: 517_260_264_264,
+            metadataBytes: 8_854_542,
+            payloadFileCount: 557,
+            metadataFileCount: 67,
+            largestFileBytes: 8_192_016_384,
+            minimumBudgetBytes: 3_410_000_000,
+            runner: .decodeRunner,
+            licenseName: "MIT (repository tag license:mit)",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "DeepSeek's original release of V4.1 Flash, the container this build listed "
+                    + "before the 1017 release replaced it. A copy already on a drive is "
+                    + "verified against its own publication and chats as before."
+            ]),
+        sourceRepository: "deepseek-ai/DeepSeek-V4.1-Flash",
+        sourceRevision: "df42c109f1defefcbfcedbe7d905718a12266e40")
+
+    public static let all: [RetainedPublication] = [deepseekV41FlashOriginal]
+
+    /// Whether `repoID` names a retained publication's repository.
+    public static func isRetained(repositoryID repoID: String) -> Bool {
+        all.contains { $0.isRepository(repoID) }
+    }
+
+    /// The retained publication of `model` whose release `index` states.
+    public static func publication(
+        of model: ModelID, holding index: ArtifactIndexIdentity,
+        in retained: [RetainedPublication] = all
+    ) -> RetainedPublication? {
+        retained.first { $0.model == model && $0.holds(index) }
+    }
+
+    /// Whether a directory whose `index.json` is `index` contradicts a plan to
+    /// fill it from `plannedRepository`, although both name the same model: the
+    /// index is a retained release and the plan is another publication, or the
+    /// plan is a retained publication and the index another release. A 1017
+    /// transfer must not take an original container's folder as its own.
+    public static func contradicts(
+        _ index: ArtifactIndexIdentity, plannedRepository: String,
+        in retained: [RetainedPublication] = all
+    ) -> Bool {
+        retained.contains { publication in
+            publication.holds(index) != publication.isRepository(plannedRepository)
+        }
+    }
+}

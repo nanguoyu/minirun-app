@@ -77,8 +77,9 @@ public enum DeepSeekV41Compressor {
     ///
     /// - Parameters:
     ///   - hidden: `[tokens, hidden]`, the block's `attn_norm`ed input.
-    ///   - startPosition: 0 for a prefill chunk, the absolute position for a
-    ///     one-token decode step.
+    ///   - startPosition: 0 for a prefill chunk, the absolute position of the
+    ///     first token otherwise: a one-token decode step, or a block at a
+    ///     later position.
     ///   - state: required for `ratio > 1`, ignored otherwise.
     public static func forward(
         hidden: MLXArray,
@@ -143,11 +144,38 @@ public enum DeepSeekV41Compressor {
             let groupedScores = scores[0..<cutoff, 0...].reshaped([groups, ratio, width])
             pooled = sum(
                 groupedValues * softmax(groupedScores, axis: 1, precise: true), axis: 1)
-        } else {
-            guard tokens == 1 else {
-                throw DeepSeekV41Error.configuration(
-                    "a decode step compresses exactly one token, got \(tokens)")
+        } else if tokens > 1 {
+            // A block at a later position: the partial group the pass found
+            // (slots `0..<pending`, positions `startPosition - pending ..<
+            // startPosition`) and the pass's own rows, pooled group by group
+            // exactly as decode steps pool them; what is left of the last
+            // group waits in the state's leading slots.
+            let pending = startPosition % ratio
+            let carried = pending + tokens
+            let groups = carried / ratio
+            let remainder = carried % ratio
+            let allValues =
+                pending > 0
+                ? concatenated([state.values[0..<pending, 0...], values], axis: 0) : values
+            let allScores =
+                pending > 0
+                ? concatenated([state.scores[0..<pending, 0...], scores], axis: 0) : scores
+            if remainder > 0 {
+                let cutoff = groups * ratio
+                state.values = replacingLeadingRows(
+                    state.values, with: allValues[cutoff..., 0...], count: remainder)
+                state.scores = replacingLeadingRows(
+                    state.scores, with: allScores[cutoff..., 0...], count: remainder)
             }
+            if groups > 0 {
+                let width = values.shape[1]
+                let cutoff = groups * ratio
+                let groupedValues = allValues[0..<cutoff, 0...].reshaped([groups, ratio, width])
+                let groupedScores = allScores[0..<cutoff, 0...].reshaped([groups, ratio, width])
+                pooled = sum(
+                    groupedValues * softmax(groupedScores, axis: 1, precise: true), axis: 1)
+            }
+        } else {
             let slot = startPosition % ratio
             state.values = replacingRow(state.values, at: slot, with: values[0])
             state.scores = replacingRow(state.scores, at: slot, with: scores[0])

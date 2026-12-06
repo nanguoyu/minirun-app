@@ -64,8 +64,24 @@ public enum MRFormat {
             magnitude /= base
             index += 1
         }
-        let digits = precision ?? (magnitude >= 100 ? 0 : (magnitude >= 10 ? 1 : 2))
-        return String(format: "%.\(digits)f %@", magnitude, units[index])
+        func digits(for value: Double) -> Int {
+            precision ?? (value >= 100 ? 0 : (value >= 10 ? 1 : 2))
+        }
+        // Rounded as it will be printed, so the unit and the width are chosen
+        // for the number the reader sees.
+        func shown(_ value: Double) -> Double {
+            Double(String(format: "%.\(digits(for: value))f", value)) ?? value
+        }
+        // A value that rounds up to the next unit is written in that unit:
+        // 999.6 GB is "1.00 TB", not "1000 GB".
+        if shown(magnitude) >= base, index < units.count - 1 {
+            magnitude /= base
+            index += 1
+        }
+        // One that rounds up to the next width takes that width's digits:
+        // 99.97 GB is "100 GB", not "100.0 GB".
+        let width = min(digits(for: magnitude), digits(for: shown(magnitude)))
+        return String(format: "%.\(width)f %@", magnitude, units[index])
     }
 
     /// The exact count for machine-facing diagnostics and fixture assertions.
@@ -199,6 +215,7 @@ public enum MRFormat {
         if seconds < 60 { return "just now" }
         if seconds < 3600 { return "\(Int(seconds / 60)) min ago" }
         if seconds < 86400 { return "\(Int(seconds / 3600)) h ago" }
-        return "\(Int(seconds / 86400)) days ago"
+        let days = Int(seconds / 86400)
+        return days == 1 ? "1 day ago" : "\(days) days ago"
     }
 }

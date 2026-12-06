@@ -55,7 +55,7 @@ func testOptions(
     options.chunkBytes = chunkBytes
     options.maximumConcurrentFiles = concurrentFiles
     options.verifyAfterEachFile = verifyEachFile
-    options.freeSpaceHeadroomBytes = 1 << 20
+    options.freeSpaceHeadroomOverrideBytes = 1 << 20
     options.retry.maximumAttempts = attempts
     options.retry.initialBackoff = 0.01
     options.retry.maximumBackoff = 0.05

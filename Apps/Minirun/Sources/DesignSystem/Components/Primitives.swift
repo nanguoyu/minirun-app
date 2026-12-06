@@ -114,6 +114,11 @@ struct MetricReadout: View {
                 Text(value)
                     .font(MRType.readout)
                     .foregroundStyle(valueColor)
+                    // One line, always. In the iPad's inspector column
+                    // `0:23 / token` broke after the slash and read as two
+                    // readouts; where a pair does not fit side by side its
+                    // container stacks it (`InstrumentPanelView.rateAndBytes`).
+                    .lineLimit(1)
                     // Telemetry numerals never animate their value: an animated
                     // number misrepresents when it was measured.
                     .animation(nil, value: value)
@@ -198,10 +203,23 @@ struct IntegerField: View {
     @Binding var value: Int
     let range: ClosedRange<Int>
     var accessibilityLabel: String
-    var width: CGFloat = 72
+    /// Nil sizes the field to hold the range's widest value whole.
+    var width: CGFloat? = nil
 
-    @State private var text: String = ""
+    @State private var text: String
     @FocusState private var focused: Bool
+
+    /// The text starts as the value, so the first frame already shows it.
+    init(
+        value: Binding<Int>, range: ClosedRange<Int>, accessibilityLabel: String,
+        width: CGFloat? = nil
+    ) {
+        _value = value
+        self.range = range
+        self.accessibilityLabel = accessibilityLabel
+        self.width = width
+        _text = State(initialValue: String(value.wrappedValue))
+    }
 
     var body: some View {
         TextField("", text: $text)
@@ -210,7 +228,7 @@ struct IntegerField: View {
             .multilineTextAlignment(.trailing)
             .padding(.horizontal, MRSpace.s2)
             .padding(.vertical, MRSpace.s1)
-            .frame(width: width)
+            .frame(width: width ?? Self.fittingWidth(for: range))
             .frame(minHeight: MRAccessibility.interactiveDimension(24, onIOS: isIOS))
             .mrCard(MRColor.raised, radius: MRRadius.control)
             .focused($focused)
@@ -242,6 +260,30 @@ struct IntegerField: View {
             return true
         #else
             return false
+        #endif
+    }
+
+    /// The narrowest field that shows every value of `range` whole: one
+    /// monospaced digit advance per digit of its widest value, the horizontal
+    /// padding, and a cursor's width; never narrower than the 72 pt the
+    /// short ranges have always had.
+    static func fittingWidth(for range: ClosedRange<Int>) -> CGFloat {
+        let digits = max(
+            String(range.upperBound).count, String(range.lowerBound).count)
+        let content = CGFloat(digits) * digitAdvance + 2 * MRSpace.s2 + 4
+        return max(72, content.rounded(.up))
+    }
+
+    /// The advance of one digit in ``MRType/metric`` at the current text size.
+    static var digitAdvance: CGFloat {
+        #if os(macOS)
+            let size = NSFont.preferredFont(forTextStyle: .subheadline).pointSize
+            let font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            return ("0" as NSString).size(withAttributes: [.font: font]).width
+        #else
+            let size = UIFont.preferredFont(forTextStyle: .subheadline).pointSize
+            let font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
+            return ("0" as NSString).size(withAttributes: [.font: font]).width
         #endif
     }
 
@@ -297,8 +339,12 @@ struct StatusChip: View {
             if let systemImage {
                 Image(systemName: systemImage).imageScale(.small)
             }
+            // A chip is one line. `Byte counts balanced` wrapped inside its
+            // capsule at the iPad inspector's width.
             Text(text)
                 .font(MRType.micro)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
         .padding(.horizontal, MRSpace.s2)
         .padding(.vertical, MRSpace.s1)
@@ -1021,5 +1067,41 @@ struct AnswerText: View {
             inlineText(block.text, trailing: trailing)
         }
         .padding(.leading, CGFloat(block.indent) * MRSpace.s4)
+    }
+}
+
+/// A switch drawn the same on both platforms: the App's accent track when on,
+/// the empty-track colour when off, so the two states read apart in either
+/// appearance and in any window state.
+struct MRSwitchToggleStyle: ToggleStyle {
+    /// What a screen reader calls the switch.
+    let name: String
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: MRSpace.s2) {
+                configuration.label
+                Spacer(minLength: MRSpace.s2)
+                Capsule()
+                    .fill(configuration.isOn ? MRColor.accent : MRColor.hairline)
+                    .frame(width: 40, height: 24)
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle()
+                            .fill(Color.white)
+                            .shadow(color: .black.opacity(0.18), radius: 1, y: 1)
+                            .padding(2)
+                    }
+                    .animation(.easeOut(duration: 0.15), value: configuration.isOn)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(isEnabled ? 1 : 0.5)
+        .accessibilityLabel(name)
+        .accessibilityValue(configuration.isOn ? "on" : "off")
+        .accessibilityAddTraits(.isToggle)
     }
 }

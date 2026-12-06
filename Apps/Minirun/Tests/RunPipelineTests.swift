@@ -81,8 +81,9 @@ final class RunPipelineTests: XCTestCase {
     /// refused rather than quietly truncated.
     func testTooManyTokensIsRefused() {
         let runner = MockDecodeRunner(entry: CatalogFixtures.kimiK3)
-        // The ceiling is the platform's product policy, not a literal: 64 on
-        // the supported Mac and 2 on the bounded iPhone tier (ADR 0011).
+        // The ceiling is the platform's product policy, not a literal: the
+        // model's position limit on the Mac and 2 on the bounded iPhone tier
+        // (ADR 0011).
         let ceiling = K3ProductMemoryBudget.currentPolicy.maximumNewTokens
         XCTAssertThrowsError(try runner.validate(request(tokens: ceiling + 1))) { error in
             guard case RunError.tooManyTokens(let requested, let maximum, _)? =
@@ -553,8 +554,8 @@ final class RunPipelineTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(model.capabilities(for: .deepseekV4Flash)).supportsPinPlan)
     }
 
-    /// A new V4 chat starts at the preset its platform's evidence supports, and
-    /// the budget it inherits is exactly that preset.
+    /// A new V4 chat starts at Balanced on every device, and the budget it
+    /// inherits is exactly that preset where the device ceiling reaches it.
     func testANewV4ChatStartsAtItsPlatformsDefaultPreset() throws {
         let model = AppModel.freshForTests(installedModel: .deepseekV4Flash)
         model.setDefaultModel(.deepseekV4Flash)
@@ -566,12 +567,8 @@ final class RunPipelineTests: XCTestCase {
         XCTAssertEqual(conversation.settings.memoryBudgetBytes, plan.budget(for: preset))
         XCTAssertEqual(
             model.defaultBudgetPlan(for: .deepseekV4Flash)?.budgetBytes, plan.budget(for: preset))
-        #if os(macOS)
-            XCTAssertEqual(preset, .balanced)
-            XCTAssertGreaterThan(plan.pinnedLayerCount, 0, "the Mac default holds layers")
-        #else
-            XCTAssertEqual(preset, .floor)
-        #endif
+        XCTAssertEqual(preset, .balanced)
+        XCTAssertGreaterThan(plan.pinnedLayerCount, 0, "the default holds layers where it fits")
     }
 
     /// K3 is untouched by the V4 default: it still starts at its own floor.

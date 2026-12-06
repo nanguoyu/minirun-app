@@ -17,19 +17,98 @@ public struct ModelCatalogSnapshot: Codable, Sendable, Equatable {
     public let generatedAt: Date
     public let origin: Origin
     public let models: [ModelDescriptor]
+    /// Publications this build no longer lists but still verifies and runs
+    /// (``RetainedPublications``). A property of the build, not of the fetched
+    /// document: it is never encoded, and a decoded snapshot, bundled, live or
+    /// cached, carries this build's table.
+    public let retained: [RetainedPublication]
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, generatedAt, origin, models
+    }
 
     public init(
         schemaVersion: Int = ModelCatalogSnapshot.currentSchemaVersion,
-        generatedAt: Date, origin: Origin, models: [ModelDescriptor]
+        generatedAt: Date, origin: Origin, models: [ModelDescriptor],
+        retained: [RetainedPublication] = RetainedPublications.all
     ) {
         self.schemaVersion = schemaVersion
         self.generatedAt = generatedAt
         self.origin = origin
         self.models = models
+        self.retained = retained
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            schemaVersion: try container.decode(Int.self, forKey: .schemaVersion),
+            generatedAt: try container.decode(Date.self, forKey: .generatedAt),
+            origin: try container.decode(Origin.self, forKey: .origin),
+            models: try container.decode([ModelDescriptor].self, forKey: .models))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(generatedAt, forKey: .generatedAt)
+        try container.encode(origin, forKey: .origin)
+        try container.encode(models, forKey: .models)
+    }
+
+    /// The model's listed publication: what is offered, downloaded and sized.
     public func descriptor(_ id: ModelID) -> ModelDescriptor? {
         models.first { $0.id == id }
+    }
+
+    /// The publication a container on disk answers to.
+    ///
+    /// The listed one, unless the container's own `index.json` states the
+    /// release of a retained publication of this model that the listing has
+    /// moved past; then that publication, at the commit `record` names when it
+    /// is an immutable commit of the same repository (see
+    /// ``RetainedPublication/descriptor(recordedBy:)``). Nil when the model is
+    /// not listed at all, as before: a retained publication keeps a listed
+    /// model's earlier container working, it does not list a model.
+    ///
+    /// Every question about a container on disk — the scan's expected counts
+    /// and remembered record, a verification pass, a transfer's hand-off, the
+    /// evidence a run is built from — asks it through here, so they cannot
+    /// disagree about which publication the container is.
+    public func publication(
+        for id: ModelID, index: ArtifactIndexIdentity,
+        recorded record: ArtifactVerificationRecord? = nil
+    ) -> ModelDescriptor? {
+        retainedPublication(for: id, index: index)?.descriptor(recordedBy: record)
+            ?? descriptor(id)
+    }
+
+    /// ``publication(for:index:recorded:)`` for the container at `rootPath`,
+    /// reading that root's stored record from `ledger` only when a retained
+    /// publication applies, so a scan of listed containers reads nothing more
+    /// than it did.
+    public func publication(
+        for id: ModelID, index: ArtifactIndexIdentity,
+        ledger: any ArtifactVerificationLedger, rootPath: String
+    ) -> ModelDescriptor? {
+        guard let retained = retainedPublication(for: id, index: index) else {
+            return descriptor(id)
+        }
+        return retained.descriptor(recordedBy: ledger.carryForwardCandidate(rootPath: rootPath))
+    }
+
+    /// The retained publication a container of `id` answers to, or nil when it
+    /// answers to the listed one. A listing that still names the retained
+    /// repository (a catalogue cached by an earlier build) is the listed one.
+    public func retainedPublication(
+        for id: ModelID, index: ArtifactIndexIdentity
+    ) -> RetainedPublication? {
+        guard let listed = descriptor(id),
+            let retained = RetainedPublications.publication(
+                of: id, holding: index, in: self.retained),
+            !(listed.source.repo.map { retained.isRepository($0.repoID) } ?? false)
+        else { return nil }
+        return retained
     }
 
     /// The same snapshot, relabelled. Used when a cached document is read back:
@@ -37,7 +116,8 @@ public struct ModelCatalogSnapshot: Codable, Sendable, Equatable {
     /// caller needs to be told it is looking at a cache.
     public func labelled(_ origin: Origin) -> ModelCatalogSnapshot {
         ModelCatalogSnapshot(
-            schemaVersion: schemaVersion, generatedAt: generatedAt, origin: origin, models: models)
+            schemaVersion: schemaVersion, generatedAt: generatedAt, origin: origin, models: models,
+            retained: retained)
     }
 
     /// Field-by-field disagreement with `other`.

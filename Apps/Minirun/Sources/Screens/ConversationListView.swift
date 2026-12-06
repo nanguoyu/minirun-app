@@ -10,21 +10,26 @@ struct ConversationRow: View {
     let conversation: Conversation
     let modelName: String
     var isRunning = false
+    /// True in the iPad's sidebar, where the list marks the open chat with
+    /// the accent and turns the selected row's text white. The text then uses
+    /// the list's hierarchical styles, which follow that; the fixed tokens
+    /// left the model name and the time dark grey on the blue.
+    var followsSelection = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(conversation.title)
                 .font(MRType.body)
-                .foregroundStyle(MRColor.primary)
+                .foregroundStyle(textStyle(MRColor.primary, .primary))
                 .lineLimit(1)
             HStack(spacing: MRSpace.s2) {
                 Text(modelName)
                     .font(Self.subtitleFont)
-                    .foregroundStyle(MRColor.secondary)
+                    .foregroundStyle(textStyle(MRColor.secondary, .secondary))
                     .lineLimit(1)
                 Text(MRFormat.relative(conversation.updatedAt))
                     .font(Self.subtitleFont)
-                    .foregroundStyle(MRColor.tertiary)
+                    .foregroundStyle(textStyle(MRColor.tertiary, .tertiary))
                 if isRunning {
                     Circle()
                         .fill(MRColor.streamDet)
@@ -40,6 +45,10 @@ struct ConversationRow: View {
         .accessibilityValue(
             "\(modelName), updated \(MRFormat.relative(conversation.updatedAt))"
                 + (isRunning ? ", a turn is running" : ""))
+    }
+
+    private func textStyle(_ token: Color, _ level: HierarchicalShapeStyle) -> AnyShapeStyle {
+        followsSelection ? AnyShapeStyle(level) : AnyShapeStyle(token)
     }
 
     /// A model name and "just now" are prose, not telemetry. The Mac sidebar
@@ -153,7 +162,7 @@ struct EmptyChatsPresentation: Equatable, Sendable {
             title = "Start a conversation"
             detail = "\(modelName(model)) is verified and ready."
             showsProgress = false
-            primary = EmptyChatsButton(title: "New Chat", action: .newChat)
+            primary = EmptyChatsButton(title: "New chat", action: .newChat)
             secondary = nil
 
         case .loadingCatalog:
@@ -169,7 +178,7 @@ struct EmptyChatsPresentation: Equatable, Sendable {
             title = "Models could not be loaded"
             detail = "Check the connection and try again. Your local files are unchanged."
             showsProgress = false
-            primary = EmptyChatsButton(title: "Try Again", action: .retryCatalog)
+            primary = EmptyChatsButton(title: "Try again", action: .retryCatalog)
             secondary = EmptyChatsButton(title: "Open Storage", action: .storage)
 
         case .needsStorage:
@@ -212,6 +221,15 @@ struct EmptyChatsPresentation: Equatable, Sendable {
     /// platform expects — swipe to delete, tap to open.
     struct ConversationListView: View {
         let openSettings: (AppModel.SettingsSection) -> Void
+        /// True in the iPad's sidebar. The rows are then a sidebar `List` that
+        /// marks the open chat, built as the Settings rail beside it is
+        /// (`mrSidebarList()`), rather than the phone's pushing rows.
+        ///
+        /// The sidebar also leaves the empty state to the detail column
+        /// beside it: two "Start a conversation" blocks side by side said the
+        /// same thing twice in two wordings. It says only that there are no
+        /// chats, as the Mac's does.
+        var isSidebar = false
         @Environment(AppModel.self) private var model
         @State private var renaming: UUID?
         @State private var pendingDeletion: ConversationDeletionRequest?
@@ -219,7 +237,17 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         var body: some View {
             Group {
                 if model.conversations.isEmpty {
-                    emptyState
+                    if !isSidebar {
+                        ChatsEmptyState(openSettings: openSettings)
+                    } else {
+                        Text("No conversations yet.")
+                            .font(MRType.caption)
+                            .foregroundStyle(MRColor.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            .padding(MRSpace.s4)
+                    }
+                } else if isSidebar {
+                    sidebarList
                 } else {
                     conversationList
                 }
@@ -279,36 +307,106 @@ struct EmptyChatsPresentation: Equatable, Sendable {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-row")
                     // The list and the page are one surface. The default row
                     // background is pure black in dark mode and read as a band
                     // laid over the app's navy.
                     .listRowBackground(MRColor.abyss)
                     .listRowSeparatorTint(MRColor.hairline)
-                    .swipeActions(edge: .trailing) {
-                        // Both tints are explicit. The app tints its whole
-                        // scene, and the destructive role alone was not enough
-                        // to keep Delete from drawing in that same blue beside
-                        // Rename — two actions, one colour, no hierarchy.
-                        Button("Delete", role: .destructive) {
-                            requestDeletion(conversation)
-                        }
-                        .tint(MRColor.refuse)
-                        Button("Rename") { renaming = conversation.id }
-                            .tint(MRColor.tierPinned)
-                    }
-                    .contextMenu {
-                        Button("Rename") { renaming = conversation.id }
-                        Button("Delete\u{2026}", role: .destructive) {
-                            requestDeletion(conversation)
-                        }
-                    }
+                    .modifier(rowActions(conversation))
                 }
             }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
         }
 
-        private var emptyState: some View {
+        /// The iPad's sidebar: a row selects its chat and the list marks it,
+        /// as the Settings rail marks its section. No row background and no
+        /// disclosure chevron; the chat opens beside the list, not over it.
+        private var sidebarList: some View {
+            List(selection: sidebarSelection) {
+                ForEach(model.conversations) { conversation in
+                    ConversationRow(
+                        conversation: conversation,
+                        modelName: modelName(conversation),
+                        isRunning: model.isRunning(conversation.id),
+                        followsSelection: true
+                    )
+                    .tag(conversation.id)
+                    .accessibilityIdentifier("conversation-row")
+                    .modifier(rowActions(conversation))
+                }
+            }
+            .mrSidebarList()
+        }
+
+        private var sidebarSelection: Binding<UUID?> {
+            Binding(
+                get: {
+                    if case .conversation(let id) = model.destination { return id }
+                    return nil
+                },
+                set: { id in
+                    if let id { model.openConversation(id) }
+                })
+        }
+
+        private func rowActions(_ conversation: Conversation) -> ConversationRowActions {
+            ConversationRowActions(
+                rename: { renaming = conversation.id },
+                delete: { requestDeletion(conversation) })
+        }
+
+        private var deletionConfirmationPresented: Binding<Bool> {
+            Binding(
+                get: { pendingDeletion != nil },
+                set: { if !$0 { pendingDeletion = nil } })
+        }
+
+        private func requestDeletion(_ conversation: Conversation) {
+            pendingDeletion = ConversationDeletionRequest(
+                conversation, isRunning: model.isRunning(conversation.id))
+        }
+
+        private func modelName(_ conversation: Conversation) -> String {
+            model.entry(conversation.settings.model)?.descriptor.displayName
+                ?? conversation.settings.model.rawValue
+        }
+    }
+
+    /// Rename and delete on a chat's row, by swipe and by context menu, in
+    /// the phone's list and the iPad's sidebar alike.
+    private struct ConversationRowActions: ViewModifier {
+        let rename: () -> Void
+        let delete: () -> Void
+
+        func body(content: Content) -> some View {
+            content
+                .swipeActions(edge: .trailing) {
+                    // Both tints are explicit. The app tints its whole
+                    // scene, and the destructive role alone was not enough
+                    // to keep Delete from drawing in that same blue beside
+                    // Rename — two actions, one colour, no hierarchy.
+                    Button("Delete", role: .destructive, action: delete)
+                        .tint(MRColor.refuse)
+                    Button("Rename", action: rename)
+                        .tint(MRColor.tierPinned)
+                }
+                .contextMenu {
+                    Button("Rename", action: rename)
+                    Button("Delete\u{2026}", role: .destructive, action: delete)
+                }
+        }
+    }
+
+    /// The Chats empty state, in one place and one wording: the phone's Chats
+    /// tab and the iPad's detail column both draw this, from the same
+    /// readiness authority that gates creation.
+    struct ChatsEmptyState: View {
+        let openSettings: (AppModel.SettingsSection) -> Void
+        @Environment(AppModel.self) private var model
+
+        var body: some View {
             let presentation = EmptyChatsPresentation(
                 readiness: model.chatReadiness,
                 modelName: { id in
@@ -389,21 +487,6 @@ struct EmptyChatsPresentation: Equatable, Sendable {
             }
         }
 
-        private var deletionConfirmationPresented: Binding<Bool> {
-            Binding(
-                get: { pendingDeletion != nil },
-                set: { if !$0 { pendingDeletion = nil } })
-        }
-
-        private func requestDeletion(_ conversation: Conversation) {
-            pendingDeletion = ConversationDeletionRequest(
-                conversation, isRunning: model.isRunning(conversation.id))
-        }
-
-        private func modelName(_ conversation: Conversation) -> String {
-            model.entry(conversation.settings.model)?.descriptor.displayName
-                ?? conversation.settings.model.rawValue
-        }
     }
 #endif
 

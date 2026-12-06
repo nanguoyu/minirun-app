@@ -127,7 +127,9 @@ public struct ArtifactLocator: Sendable {
         under directory: URL, depth: Int, into roots: inout [URL],
         unreadable: inout [String: String]
     ) {
-        if fileManager.fileExists(atPath: directory.appendingPathComponent(Self.indexFilename).path) {
+        if fileManager.fileExists(atPath: directory.appendingPathComponent(Self.indexFilename).path)
+            || containerManifest(in: directory) != nil
+        {
             // An artifact root is a leaf for this walk: a nested `index.json`
             // inside an artifact belongs to the artifact, not to a second one.
             roots.append(directory)
@@ -162,13 +164,22 @@ public struct ArtifactLocator: Sendable {
         let identity: ArtifactIndexIdentity
         if let data = try? Data(contentsOf: indexURL) {
             identity = ArtifactIndexIdentity.parse(data)
+        } else if let manifest = containerManifest(in: root) {
+            identity = manifest
         } else {
             unreadable[indexURL.path] = "index.json could not be read"
             identity = .unreadable
         }
 
         let model = matcher.match(identity)
-        let descriptor = model.flatMap { catalog.descriptor($0) }
+        // The publication this container answers to, which is not always the
+        // listed one: a container of a retained release (an original V4.1 copy
+        // after the catalogue moved to 1017) keeps its own publication, at the
+        // commit its own record names. The stored record only chooses the
+        // question; the lookup below still answers it against the files.
+        let descriptor = model.flatMap {
+            catalog.publication(for: $0, index: identity, ledger: ledger, rootPath: root.path)
+        }
         let tally = tally(under: root, unreadable: &unreadable)
         let record = ledger.record(
             matching: ArtifactVerificationLookup(
@@ -190,6 +201,27 @@ public struct ArtifactLocator: Sendable {
             scannedAt: now,
             metadataOverflowed: tally.overflowed)
     }
+
+    /// The identity a container with no `index.json` states in its own
+    /// `manifest.json` (``ArtifactIndexIdentity/containerManifest(_:)``): a
+    /// Qwen4 container is published that way. Nil for any other directory,
+    /// including a unit of another artifact, whose `manifest.json` is not a
+    /// container's; read only where no `index.json` is.
+    private func containerManifest(in directory: URL) -> ArtifactIndexIdentity? {
+        let url = directory.appendingPathComponent(
+            ArtifactIndexIdentity.containerManifestFilename)
+        guard
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]))
+                .flatMap({ $0.isRegularFile == true ? $0.fileSize : nil }),
+            size > 0, size <= Self.maximumContainerManifestBytes,
+            let data = try? Data(contentsOf: url)
+        else { return nil }
+        return ArtifactIndexIdentity.containerManifest(data)
+    }
+
+    /// A container manifest larger than this is not read by a scan. Qwen4's
+    /// is 2.2 MB.
+    static let maximumContainerManifestBytes = 64 << 20
 
     /// A name for an artifact the catalog does not know.
     ///

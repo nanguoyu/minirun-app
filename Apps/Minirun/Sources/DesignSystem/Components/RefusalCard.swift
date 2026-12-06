@@ -140,7 +140,9 @@ struct HotSetNote: View {
 struct NamedErrorCard: View {
     let headline: String
     let message: String
-    let namedError: String
+    /// Nil where the sentence and its figures are the whole story, as for a
+    /// folder without enough free space.
+    let namedError: String?
     var tone: StatusChip.Tone = .refuse
     var numbers: [(String, String)] = []
     var actions: AnyView?
@@ -167,17 +169,19 @@ struct NamedErrorCard: View {
                 }
             }
 
-            DisclosureGroup(isExpanded: $showingRaw) {
-                Text(namedError)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, MRSpace.s1)
-            } label: {
-                Text("Named error").mrLabel()
+            if let namedError {
+                DisclosureGroup(isExpanded: $showingRaw) {
+                    Text(namedError)
+                        .font(MRType.micro)
+                        .foregroundStyle(MRColor.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, MRSpace.s1)
+                } label: {
+                    Text("Named error").mrLabel()
+                }
+                .mrMinimumTouchTarget()
             }
-            .mrMinimumTouchTarget()
 
             if let actions { actions }
         }

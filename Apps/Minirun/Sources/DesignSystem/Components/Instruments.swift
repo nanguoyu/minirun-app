@@ -696,10 +696,13 @@ struct PhaseSplitBar: View {
                         .fill(PhaseTermPalette.color(for: term.name))
                         .frame(width: 8, height: 8)
                         .accessibilityHidden(true)
+                    // Two lines before an ellipsis: at the iPad inspector's
+                    // width "Waiting for expert weights" lost its subject.
                     Text(RunPhaseTermName.displayName(for: term.name))
                         .font(MRType.micro)
                         .foregroundStyle(MRColor.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: MRSpace.s2)
                     Text(MRFormat.phaseSeconds(term.seconds / passDivisor))
                         .font(MRType.micro)

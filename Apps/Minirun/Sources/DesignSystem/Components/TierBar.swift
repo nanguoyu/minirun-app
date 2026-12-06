@@ -120,7 +120,7 @@ struct TierBar: View {
             return "refused: \(MRFormat.bytesDecimal(plan.budgetBytes)) stated, below the "
                 + "\(MRFormat.bytesDecimal(plan.profile.refusalThresholdBytes)) this model needs"
         }
-        if plan.strategy == .boundedLayerStreaming {
+        if plan.strategy != .residency {
             var parts = [
                 "bounded execution floor " + MRFormat.bytesDecimal(plan.floorBytes)
             ]
@@ -128,6 +128,11 @@ struct TierBar: View {
                 parts.append(
                     "pinned \(plan.pinnedLayerCount) layers, "
                         + MRFormat.bytesDecimal(plan.pinnedBytes))
+            }
+            if plan.residentExpertPartCount > 0 {
+                parts.append(
+                    "experts \(plan.residentExpertPartCount) of \(plan.expertPartCount) "
+                        + "projections, " + MRFormat.bytesDecimal(plan.hotSetBytes))
             }
             parts.append("budget headroom " + MRFormat.bytesDecimal(plan.freeBytes))
             return parts.joined(separator: ", ")
@@ -170,6 +175,31 @@ struct TierItem: Identifiable {
     var id: String { name }
 
     static func all(_ plan: BudgetPlan) -> [TierItem] {
+        if plan.strategy == .rungLadder {
+            // Qwen4 holds whole classes by rung: every layer's dense weights,
+            // then the head, then every routed expert. What is left is not
+            // slack: it holds a longer conversation.
+            return [
+                TierItem(
+                    name: "Working set", color: MRColor.tierFloor, bytes: plan.floorBytes,
+                    note: "state and streamed reads"),
+                TierItem(
+                    name: "Pinned", color: MRColor.tierPinned, bytes: plan.pinnedBytes,
+                    note: plan.pinnedLayerCount > 0
+                        ? (plan.pinsOutputHead
+                            ? "\(plan.pinnedLayerCount) layers + output head"
+                            : "\(plan.pinnedLayerCount) layers")
+                        : "nothing fits yet"),
+                TierItem(
+                    name: "Experts", color: MRColor.tierHot, bytes: plan.hotSetBytes,
+                    note: plan.hotSetBytes > 0 ? "every routed expert" : "after the head"),
+                TierItem(
+                    name: "Headroom", color: MRColor.tierFree, bytes: plan.freeBytes,
+                    note: plan.conversationTokenCeiling.map {
+                        "chats up to \(MRFormat.grouped($0)) tokens"
+                    }),
+            ]
+        }
         if plan.strategy == .boundedLayerStreaming {
             // The pinned tier is here for the same reason it is in K3's list,
             // and it was missing for the same reason: V4's dial did not exist
@@ -190,6 +220,14 @@ struct TierItem: Identifiable {
                     note: plan.pinnedLayerCount > 0
                         ? "\(plan.pinnedLayerCount) of \(plan.profile.layerCount) layers"
                         : "nothing fits yet"),
+                // Whole projections of layers' routed experts: what headroom
+                // buys once every layer and the head are held.
+                TierItem(
+                    name: "Experts", color: MRColor.tierHot,
+                    bytes: plan.hotSetBytes,
+                    note: plan.residentExpertPartCount > 0
+                        ? "\(plan.residentExpertPartCount) of \(plan.expertPartCount) projections"
+                        : "after every layer"),
                 TierItem(
                     name: "Headroom", color: MRColor.tierFree,
                     bytes: plan.freeBytes,
@@ -385,6 +423,14 @@ struct BudgetCompositionBar: View {
     /// *more*, not this budget plus the next unit's size. The two readings
     /// disagree and only the first is true.
     private var sentence: String {
+        if plan.strategy == .rungLadder {
+            let tokens = plan.conversationTokenCeiling.map { MRFormat.grouped($0) } ?? "0"
+            let held = plan.pinnedLayerCount == 0
+                ? "\(plan.modelName) streams every layer, every token."
+                : "\(plan.modelName) holds \(plan.residentUnitsLabel) in memory and streams the "
+                    + "rest."
+            return held + " This budget holds a conversation of up to \(tokens) tokens."
+        }
         if plan.strategy == .boundedLayerStreaming {
             // The model's own name, not "V4": two models draw this sentence now,
             // and the one it used to name is not always the one running.
@@ -527,7 +573,7 @@ struct MemoryDial: View {
             return "\(MRFormat.bytesDecimal(plan.budgetBytes)), refused, short by "
                 + "\(MRFormat.bytesDecimal(refusal.deficitBytes))"
         }
-        if plan.strategy == .boundedLayerStreaming {
+        if plan.strategy != .residency {
             return "\(MRFormat.bytesDecimal(plan.budgetBytes)), bounded execution floor "
                 + "\(MRFormat.bytesDecimal(plan.floorBytes)), headroom "
                 + MRFormat.bytesDecimal(plan.freeBytes)
