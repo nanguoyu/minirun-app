@@ -95,8 +95,17 @@ public enum Qwen4StatedRun {
         /// default); false is the gate's fixed-length mode.
         public var stopsAtEndOfSequence: Bool
         public var stopTokenIDs: [Int]
+        /// Optional memory budget for a run; nil plans against the policy's
+        /// context without a caller budget.
+        public var budgetBytes: UInt64?
+        /// When true and `budgetBytes` is set at ``Qwen4MemoryRung/layerDenseAndHead``,
+        /// size held experts elastically per turn from what the turn leaves.
+        public var sizesHeldExpertsByBudget: Bool
         /// Turns after the first, in order.
         public var followingTurns: [FollowingTurn]
+        /// Drop the container's pages from the file cache before the run
+        /// (``FileCacheEviction``).
+        public var evictsFileCache = false
 
         public init(
             containerDirectory: URL, promptTokenIDs: [Int], newTokens: Int,
@@ -104,7 +113,9 @@ public enum Qwen4StatedRun {
             options: Qwen4ModelOptions = Qwen4ModelOptions(), expectedTokenIDs: [Int]? = nil,
             outputDirectory: URL? = nil, device: Qwen4RunDevice = .gpu,
             forcedTokenIDs: [Int]? = nil, stopsAtEndOfSequence: Bool = true,
-            stopTokenIDs: [Int] = Qwen4StatedRun.stopTokenIDs, followingTurns: [FollowingTurn] = []
+            stopTokenIDs: [Int] = Qwen4StatedRun.stopTokenIDs,
+            budgetBytes: UInt64? = nil, sizesHeldExpertsByBudget: Bool = false,
+            followingTurns: [FollowingTurn] = []
         ) {
             self.containerDirectory = containerDirectory
             self.promptTokenIDs = promptTokenIDs
@@ -118,6 +129,8 @@ public enum Qwen4StatedRun {
             self.forcedTokenIDs = forcedTokenIDs
             self.stopsAtEndOfSequence = stopsAtEndOfSequence
             self.stopTokenIDs = stopTokenIDs
+            self.budgetBytes = budgetBytes
+            self.sizesHeldExpertsByBudget = sizesHeldExpertsByBudget
             self.followingTurns = followingTurns
         }
 
@@ -154,13 +167,19 @@ public enum Qwen4StatedRun {
         /// | `MINIRUN_QWEN4_POLICY` | `mac` (default, this Mac's memory), `iphone` or `ipad` (the evidenced iPhone's and the owner's iPad mini's limits): the limits the plan is priced at |
         /// | `MINIRUN_QWEN4_CONTEXT` | positions the plan is priced for; default the run's own length |
         /// | `MINIRUN_QWEN4_READ_AHEAD` | the deepest read-ahead of streamed weights allowed, in steps of the largest streamed item; default the deepest the plan's budget holds; `0` reads each on the pass's thread |
+        /// | `MINIRUN_QWEN4_READS_IN_FLIGHT` | reads the stream reader keeps in flight; default the plan's (at most its depth) |
+        /// | `MINIRUN_QWEN4_STREAM_NOCACHE` | `1` reads streamed items with the file cache off (`F_NOCACHE`), `0` with it; default the plan's |
+        /// | `MINIRUN_QWEN4_EVICT_FILE_CACHE` | `1` drops the container's pages from the file cache before the run (`msync(MS_INVALIDATE)` over a read-only mapping of each file) and records how many were resident before and after |
         /// | `MINIRUN_QWEN4_HEAD_WINDOW` | the widest head window allowed, in tiles; default the widest the plan holds; `1` is one tile an evaluation |
         /// | `MINIRUN_QWEN4_EXPECTED_IDS` | ids the run is held to, comma-separated |
         /// | `MINIRUN_QWEN4_OUT` | directory for the record |
         /// | `MINIRUN_QWEN4_TILE_DIGESTS` | `1` (default) checks every expert tile's SHA-256; `0` reads the two runs only |
         /// | `MINIRUN_QWEN4_EXPERT_SLOTS` | pool slots in tiles, default `3 x num_experts_per_tok` |
         /// | `MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH` | the pool's reader threads, default 4 |
+        /// | `MINIRUN_QWEN4_HELD_EXPERTS` | routed experts each layer holds across tokens (``Qwen4ExpertSlabPool``), at `layer-dense-and-head` only: `0` (default) streams them; `num_experts_per_tok` to every routed expert holds that many |
+        /// | `MINIRUN_QWEN4_BUDGET_BYTES` | optional byte budget; at `layer-dense-and-head` with `MINIRUN_QWEN4_HELD_EXPERTS` unset, sizes held experts elastically per turn |
         /// | `MINIRUN_QWEN4_PROFILE` | `off` (default), `timed` or `forced`: profile each decode token (``Qwen4DecodeProfile``) |
+        /// | `MINIRUN_QWEN4_ROUTING` | `1` keeps every pass's routed experts in the record (`routing`); `0` or unset does not |
         /// | `MINIRUN_QWEN4_ACTIVATION` | `bf16` (default, the references') or `f32` |
         /// | `MINIRUN_QWEN4_MTP` | must be `0` or unset: this runner has no drafter (ADR 0026 decision 6) |
         /// | `MINIRUN_QWEN4_DEVICE` | `gpu` (default) or `cpu`: the MLX device the whole run computes on |
@@ -269,6 +288,18 @@ public enum Qwen4StatedRun {
                 }
                 policy.statedReadAheadDepth = depth
             }
+            if let text = environment["MINIRUN_QWEN4_READS_IN_FLIGHT"] {
+                guard let reads = Int(text), reads >= 1 else {
+                    throw Qwen4Error.configuration("MINIRUN_QWEN4_READS_IN_FLIGHT '\(text)'")
+                }
+                policy.statedReadsInFlight = reads
+            }
+            switch environment["MINIRUN_QWEN4_STREAM_NOCACHE"] {
+            case nil, "": break
+            case "1": policy.streamsBypassFileCache = true
+            case "0": policy.streamsBypassFileCache = false
+            case let other?: throw Qwen4Error.configuration("MINIRUN_QWEN4_STREAM_NOCACHE '\(other)'")
+            }
             if let text = environment["MINIRUN_QWEN4_HEAD_WINDOW"] {
                 guard let tiles = Int(text), tiles >= 1 else {
                     throw Qwen4Error.configuration("MINIRUN_QWEN4_HEAD_WINDOW '\(text)'")
@@ -287,6 +318,27 @@ public enum Qwen4StatedRun {
                 }
                 options.expertPoolSlots = value
             }
+            if let held = environment["MINIRUN_QWEN4_HELD_EXPERTS"] {
+                guard let value = Int(held), value >= 0 else {
+                    throw Qwen4Error.configuration("MINIRUN_QWEN4_HELD_EXPERTS '\(held)'")
+                }
+                guard value == 0 || rung == .layerDenseAndHead else {
+                    throw Qwen4Error.configuration(
+                        "MINIRUN_QWEN4_HELD_EXPERTS holds experts at layer-dense-and-head only, "
+                            + "not at \(rung.rawValue)")
+                }
+                options.heldExpertsPerLayer = value
+            }
+            var budgetBytes: UInt64?
+            if let budget = environment["MINIRUN_QWEN4_BUDGET_BYTES"] {
+                guard let value = UInt64(budget), value >= 1 else {
+                    throw Qwen4Error.configuration("MINIRUN_QWEN4_BUDGET_BYTES '\(budget)'")
+                }
+                budgetBytes = value
+            }
+            let sizesHeldByBudget =
+                budgetBytes != nil && environment["MINIRUN_QWEN4_HELD_EXPERTS"] == nil
+                && rung == .layerDenseAndHead
             if let depth = environment["MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH"] {
                 guard let value = Int(depth), value >= 1 else {
                     throw Qwen4Error.configuration("MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH '\(depth)'")
@@ -298,6 +350,11 @@ public enum Qwen4StatedRun {
                 throw Qwen4Error.configuration("MINIRUN_QWEN4_PROFILE '\(profileName)'")
             }
             options.profile = profile
+            switch environment["MINIRUN_QWEN4_ROUTING"] ?? "0" {
+            case "0": options.recordsRouting = false
+            case "1": options.recordsRouting = true
+            case let other: throw Qwen4Error.configuration("MINIRUN_QWEN4_ROUTING '\(other)'")
+            }
             switch environment["MINIRUN_QWEN4_ACTIVATION"] ?? "bf16" {
             case "bf16": options.activationDType = .bfloat16
             case "f32":
@@ -305,14 +362,24 @@ public enum Qwen4StatedRun {
                 options.rowDequantization = .float32
             case let other: throw Qwen4Error.configuration("MINIRUN_QWEN4_ACTIVATION '\(other)'")
             }
-            return Configuration(
+            var evicts = false
+            switch environment["MINIRUN_QWEN4_EVICT_FILE_CACHE"] {
+            case nil, "", "0": break
+            case "1": evicts = true
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_EVICT_FILE_CACHE '\(other)'")
+            }
+            var configuration = Configuration(
                 containerDirectory: URL(fileURLWithPath: root, isDirectory: true),
                 promptTokenIDs: prompt, newTokens: newTokens, rung: rung, policy: policy,
                 options: options, expectedTokenIDs: try ids("MINIRUN_QWEN4_EXPECTED_IDS"),
                 outputDirectory: environment["MINIRUN_QWEN4_OUT"].map {
                     URL(fileURLWithPath: $0, isDirectory: true)
                 }, device: device, forcedTokenIDs: forced, stopsAtEndOfSequence: stops,
+                budgetBytes: budgetBytes, sizesHeldExpertsByBudget: sizesHeldByBudget,
                 followingTurns: following)
+            configuration.evictsFileCache = evicts
+            return configuration
         }
     }
 
@@ -370,6 +437,10 @@ public enum Qwen4StatedRun {
         public let activationDType: String
         public let verifiesTileDigests: Bool
         public let expertPoolSlots: Int
+        /// Routed experts each layer held across tokens; 0 streamed them.
+        public let heldExpertsPerLayer: Int
+        /// What the held pool's slabs reserved by the end of the run.
+        public let heldExpertBytes: UInt64
         /// `gpu` or `cpu`: the MLX device the run computed on.
         public let device: String
         public let promptTokenIDs: [Int]
@@ -436,6 +507,12 @@ public enum Qwen4StatedRun {
         /// What the read-ahead thread held and did, over the whole run; nil
         /// when the plan holds no read-ahead.
         public let streamReadAhead: Qwen4StreamReadAhead?
+        /// Every pass's routed experts, in order, when the run kept them
+        /// (`MINIRUN_QWEN4_ROUTING`); nil otherwise.
+        public let routing: [Qwen4PassRouting]?
+        /// What `MINIRUN_QWEN4_EVICT_FILE_CACHE=1` dropped from the file
+        /// cache before the run, and what was resident before and after.
+        public var fileCacheEviction: FileCacheEviction? = nil
     }
 
     /// Run on the configuration's device: every MLX operation of the run is
@@ -466,7 +543,9 @@ public enum Qwen4StatedRun {
     }
 
     static func plan(
-        for configuration: Configuration, container: Qwen4Container
+        for configuration: Configuration, container: Qwen4Container,
+        positions overridePositions: Int? = nil, blockTokens overrideBlockTokens: Int? = nil,
+        previousHeldExpertsPerLayer: Int = 0
     ) throws -> Qwen4MemoryPlan {
         let census = try Qwen4ByteCensus(manifest: container.manifest, config: container.config)
         var policy = configuration.policy
@@ -475,12 +554,31 @@ public enum Qwen4StatedRun {
         // context is stated, so that the record's peak is held to what this
         // run needed, and a pass as long as the rest of the budget holds, up
         // to the longest block a turn prefills.
-        let positions = configuration.conversationPositions
+        let positions = overridePositions ?? configuration.conversationPositions
         if policy.maximumPositions == nil { policy = policy.withContext(positions) }
+        let sizesHeld =
+            configuration.sizesHeldExpertsByBudget && configuration.budgetBytes != nil
+            && configuration.rung == .layerDenseAndHead
+        let held: Int? =
+            sizesHeld
+            ? nil
+            : (configuration.rung == .layerDenseAndHead
+                ? configuration.options.heldExpertsPerLayer : 0)
+        let block = overrideBlockTokens ?? configuration.longestBlockTokens
         let plan = try Qwen4MemoryPlan.admitted(
             rung: configuration.rung, census: census, config: container.config, policy: policy,
+            budgetBytes: configuration.budgetBytes,
             expertPoolSlots: configuration.options.expertPoolSlots,
-            blockTokens: configuration.longestBlockTokens)
+            blockTokens: block, heldExpertsPerLayer: held,
+            sizesHeldExpertsByBudget: sizesHeld,
+            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+        if !sizesHeld, let held {
+            guard plan.heldExpertsPerLayer == held else {
+                throw Qwen4Error.configuration(
+                    "MINIRUN_QWEN4_HELD_EXPERTS=\(held): a layer holds \(container.config.expertsPerToken) "
+                        + "to \(container.config.routedExpertCount) experts, or 0")
+            }
+        }
         guard positions <= plan.contextPositions else {
             throw Qwen4Error.configuration(
                 "the run reaches \(positions) positions; its plan at \(configuration.rung.rawValue) "
@@ -506,14 +604,33 @@ public enum Qwen4StatedRun {
                         + "a positive pass")
             }
         }
+        // Before the container is opened: what a cold run reads comes from
+        // storage, and the record says how much was resident.
+        let eviction = configuration.evictsFileCache
+            ? try FileCacheEviction.evict(directory: configuration.containerDirectory) : nil
         let opened = MonotonicClock.now()
         let container = try Qwen4Container(directory: configuration.containerDirectory)
         guard let residency = configuration.rung.residency else {
             throw Qwen4Error.configuration("rung \(configuration.rung.rawValue) is not one this runner takes")
         }
-        let plan = try Self.plan(for: configuration, container: container)
+        let elasticPerTurn =
+            configuration.sizesHeldExpertsByBudget && configuration.budgetBytes != nil
+            && configuration.rung == .layerDenseAndHead
+        let firstSteps = Swift.min(
+            configuration.newTokens, configuration.forcedTokenIDs?.count ?? Int.max)
+        let firstPositions =
+            elasticPerTurn
+            ? (configuration.promptTokenIDs.count + firstSteps - 1)
+            : nil
+        let firstBlock = elasticPerTurn ? configuration.promptTokenIDs.count : nil
+        // The plan first: it refuses a held width the model would not take.
+        let plan = try Self.plan(
+            for: configuration, container: container, positions: firstPositions,
+            blockTokens: firstBlock)
+        var maxPlanRequiredBytes = plan.requiredBytes
         var options = configuration.options
         options.residency = residency
+        options.heldExpertsPerLayer = plan.heldExpertsPerLayer
         options.streamSchedule = plan.streamSchedule
         let model = try Qwen4Model(container: container, options: options)
         let openSeconds = MonotonicClock.seconds(since: opened)
@@ -528,11 +645,29 @@ public enum Qwen4StatedRun {
         first.hold(to: configuration.expectedTokenIDs)
         var turns = [first]
         for following in configuration.followingTurns {
+            let turnPass: Int?
+            let turnHeld: Int?
+            if elasticPerTurn {
+                let positions = conversation.positions(
+                    afterTurnOf: following.inputTokenIDs, maxNewTokens: following.steps)
+                let fedCount = conversation.fedTokenIDs(for: following.inputTokenIDs).count
+                let turnBlock = Swift.max(1, fedCount - 1)
+                let turnPlan = try Self.plan(
+                    for: configuration, container: container, positions: positions,
+                    blockTokens: turnBlock,
+                    previousHeldExpertsPerLayer: model.experts.held?.width ?? 0)
+                maxPlanRequiredBytes = Swift.max(maxPlanRequiredBytes, turnPlan.requiredBytes)
+                turnPass = following.passTokens ?? turnPlan.passTokens
+                turnHeld = turnPlan.heldExpertsPerLayer
+            } else {
+                turnPass = following.passTokens
+                turnHeld = nil
+            }
             turnStarted = MonotonicClock.now()
             var turn = try conversation.respond(
                 to: following.inputTokenIDs, maxNewTokens: following.newTokens,
                 stop: configuration.freeStopRule, forcedTokenIDs: following.forcedTokenIDs,
-                passTokens: following.passTokens)
+                passTokens: turnPass, heldExpertsPerLayer: turnHeld)
             turnWallSeconds.append(MonotonicClock.seconds(since: turnStarted))
             turn.hold(to: following.expectedTokenIDs)
             turns.append(turn)
@@ -544,12 +679,10 @@ public enum Qwen4StatedRun {
         let footprint = ProcessFootprint.current()
         var reads = [String: Int]()
         var hits = [String: Int]()
-        if let pool = model.experts.pool {
-            for phase in DeepSeekV41ExpertCountingPhase.allCases {
-                let counts = pool.tileCounts(phase)
-                reads["\(phase)"] = counts.reads
-                hits["\(phase)"] = counts.hits
-            }
+        for phase in DeepSeekV41ExpertCountingPhase.allCases {
+            guard let counts = model.experts.tileCounts(phase) else { continue }
+            reads["\(phase)"] = counts.reads
+            hits["\(phase)"] = counts.hits
         }
         let behaviour = container.behaviour
         let record = Record(
@@ -565,7 +698,9 @@ public enum Qwen4StatedRun {
             prefillPasses: first.passes,
             activationDType: "\(options.activationDType)",
             verifiesTileDigests: options.verifiesTileDigests,
-            expertPoolSlots: plan.expertPoolSlots, device: configuration.device.rawValue,
+            expertPoolSlots: plan.expertPoolSlots,
+            heldExpertsPerLayer: model.experts.heldExpertsPerLayer,
+            heldExpertBytes: model.experts.heldBytes, device: configuration.device.rawValue,
             promptTokenIDs: configuration.promptTokenIDs, generatedTokenIDs: first.generatedTokenIDs,
             forcedTokenIDs: first.forcedTokenIDs, expectedTokenIDs: first.expectedTokenIDs,
             matchesExpected: first.matchesExpected,
@@ -584,11 +719,13 @@ public enum Qwen4StatedRun {
             residentFinalMixerBytes: resident.finalMixer, residentHeadBytes: resident.head,
             residentExpertBytes: resident.experts, stateBytes: conversation.state.residentBytes,
             peakFootprintBytes: footprint?.peakFootprintBytes, mlxPeakBytes: MLX.GPU.peakMemory,
-            planRequiredBytes: plan.requiredBytes,
-            peakWithinPlan: footprint.map { $0.peakFootprintBytes <= plan.requiredBytes },
-            expertQueueDepth: model.experts.pool == nil ? nil : options.expertQueueDepth,
+            planRequiredBytes: maxPlanRequiredBytes,
+            peakWithinPlan: footprint.map { $0.peakFootprintBytes <= maxPlanRequiredBytes },
+            expertQueueDepth: model.experts.isResident ? nil : options.expertQueueDepth,
             turnWallSeconds: turnWallSeconds,
-            decodeProfile: model.profileSummary, streamReadAhead: model.streamReadAhead)
+            decodeProfile: model.profileSummary, streamReadAhead: model.streamReadAhead,
+            routing: options.recordsRouting ? model.routingLog : nil,
+            fileCacheEviction: eviction)
         if let directory = configuration.outputDirectory {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
@@ -612,6 +749,7 @@ public enum Qwen4StatedRun {
             name += "-chat"
             if record.turns.dropFirst().contains(where: { $0.passTokens == 1 }) { name += "-stepwise" }
         }
+        if record.heldExpertsPerLayer > 0 { name += "-held\(record.heldExpertsPerLayer)" }
         if let profile = record.decodeProfile { name += "-profile-\(profile.mode.rawValue)" }
         let counts = record.turns.isEmpty
             ? [record.generatedTokenIDs.count] : record.turns.map(\.generatedTokenIDs.count)

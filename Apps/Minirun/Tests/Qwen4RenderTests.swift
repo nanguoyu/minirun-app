@@ -51,12 +51,15 @@
 
         static func plan(
             ladder: Qwen4DialLadder, ceiling: UInt64, budget: UInt64 = 0,
-            maximumNewTokens: Int = Qwen4DecodeRunner.defaultNewTokens, promptTokens: Int = 0
+            maximumNewTokens: Int = Qwen4DecodeRunner.defaultNewTokens, promptTokens: Int = 0,
+            holdsExperts: Bool = Qwen4ExpertPoolSetting.defaultValue
         ) -> BudgetPlan {
             BudgetPlan(
                 model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
                 profile: .forQwen4(
-                    Qwen4DialProfile(ladder: ladder, positions: promptTokens + maximumNewTokens)),
+                    Qwen4DialProfile(
+                        ladder: ladder, positions: promptTokens + maximumNewTokens,
+                        holdsExperts: holdsExperts)),
                 budgetBytes: budget, maximumNewTokens: maximumNewTokens,
                 deviceCeilingBytes: ceiling, residencyCeilingBytes: ladder.residencyCeilingBytes,
                 readAheadDepth: 0)
@@ -196,7 +199,8 @@
             var rows = ["device | ceiling | Balanced | rung | longest chat | Generous"]
             for (name, policy, ceiling, expected) in devices {
                 let base = Qwen4DialFixture.plan(
-                    ladder: try Qwen4DialFixture.ladder(policy, residency: nil), ceiling: ceiling)
+                    ladder: try Qwen4DialFixture.ladder(policy, residency: nil), ceiling: ceiling,
+                    holdsExperts: !name.hasPrefix("Mac"))
                 let budget = base.budget(for: .balanced)
                 let balanced = base.with(budgetBytes: budget)
                 let rung = try XCTUnwrap(balanced.qwen4Plan?.rung, name)
@@ -229,6 +233,55 @@
                         + MRFormat.bytesDecimal(base.budget(for: .generous)))
             }
             print(rows.joined(separator: "\n"))
+        }
+
+        /// Sparse headroom above layerDenseAndHead puts experts into the
+        /// elastic pool at Generous (5.80 GB on iPhone, 11.60 GB on iPad mini)
+        /// without moving Balanced (3.48 GB on iPhone, ~4.40 GB on 32 GB Mac) or
+        /// shrinking longestChat; flipping `holdsExperts: false` drops the pool
+        /// to 0 at the exact same budgets.
+        func testElasticPoolAtGenerousPreservesBalancedAndZeroPoolLongestChat() throws {
+            let gib: UInt64 = 1 << 30
+            let cases: [(String, Qwen4MemoryPolicy, UInt64)] = [
+                ("iPhone 16 Pro", .iPhone8GB, StatedDeviceCeiling.iPhone8GBBytes),
+                ("iPad mini", .iPadMini, StatedDeviceCeiling.iPadMiniBytes),
+                ("Mac 32 GB", .forMac(memoryBytes: 32 * gib), 32 * gib),
+            ]
+            for (name, policy, ceiling) in cases {
+                let ladder = try Qwen4DialFixture.ladder(policy, residency: ceiling)
+                let onBase = Qwen4DialFixture.plan(
+                    ladder: ladder, ceiling: ceiling, holdsExperts: true)
+                let offBase = Qwen4DialFixture.plan(
+                    ladder: ladder, ceiling: ceiling, holdsExperts: false)
+                // Balanced budget bytes never jump for the elastic pool.
+                XCTAssertEqual(onBase.budget(for: .balanced), offBase.budget(for: .balanced), name)
+                XCTAssertEqual(
+                    onBase.with(budgetBytes: onBase.budget(for: .balanced)).qwen4Plan?.rung,
+                    .layerDenseAndHead, name)
+
+                if name != "Mac 32 GB" {
+                    let genOn = onBase.with(budgetBytes: onBase.budget(for: .generous))
+                    let genOff = offBase.with(budgetBytes: offBase.budget(for: .generous))
+                    XCTAssertEqual(genOn.qwen4Plan?.rung, .layerDenseAndHead, name)
+                    XCTAssertGreaterThan(genOn.qwen4HeldExpertsPerLayer, 0, name)
+                    XCTAssertEqual(genOn.hotSetBytes, genOn.qwen4HeldExpertBytes, name)
+                    XCTAssertTrue(genOn.tiersAccountForBudget, name)
+                    XCTAssertTrue(genOn.residentUnitsLabel.contains("experts/layer"), name)
+                    XCTAssertEqual(genOff.qwen4HeldExpertsPerLayer, 0, name)
+                    XCTAssertEqual(genOff.hotSetBytes, 0, name)
+                    XCTAssertTrue(genOff.tiersAccountForBudget, name)
+                    XCTAssertEqual(
+                        genOn.conversationTokenCeiling, genOff.conversationTokenCeiling,
+                        "\(name): elastic pool never lowers zero-pool longestChat")
+                    XCTAssertFalse(genOn.residentUnitsLabel.contains("\u{00B7}"), name)
+                    print(
+                        "App Generous \(name): budget=\(MRFormat.bytesDecimal(genOn.budgetBytes)), "
+                            + "held=\(genOn.qwen4HeldExpertsPerLayer)/\(genOn.qwen4RoutedExperts) "
+                            + "(\(MRFormat.bytesDecimal(genOn.qwen4HeldExpertBytes))), "
+                            + "longestChat=\(genOn.conversationTokenCeiling ?? 0) tok, "
+                            + "balanced=\(MRFormat.bytesDecimal(onBase.budget(for: .balanced)))")
+                }
+            }
         }
     }
 
@@ -286,9 +339,15 @@
 
         func testTheDialDrawsOnThreeDevices() throws {
             for device in try Qwen4DialFixture.devices() {
-                let base = Qwen4DialFixture.plan(ladder: device.ladder, ceiling: device.ceiling)
+                let base = Qwen4DialFixture.plan(
+                    ladder: device.ladder, ceiling: device.ceiling,
+                    holdsExperts: device.name != "mac-32gb")
                 let balanced = base.with(budgetBytes: base.budget(for: .balanced))
                 XCTAssertTrue(balanced.isRunnable, device.name)
+                if device.name == "mac-32gb" {
+                    XCTAssertEqual(balanced.qwen4HeldExpertsPerLayer, 0)
+                    XCTAssertEqual(balanced.residentUnitsLabel, "40 of 40 + output head")
+                }
                 for (platform, width) in widths {
                     for (appearance, scheme) in schemes {
                         let image = try renderImage(
@@ -302,6 +361,54 @@
                             scheme: scheme)
                         XCTAssertGreaterThan(image.size.height, 100)
                         try write(image, named: "dial-\(device.name)-\(platform)-\(appearance)")
+                    }
+                }
+            }
+        }
+
+        /// Generous (5.80 GB on iPhone, 11.60 GB on iPad mini) holds routed
+        /// experts above the head in both compact and detailed dial presentations.
+        func testTheDialDrawsHeldExpertsAtGenerous() throws {
+            for device in try Qwen4DialFixture.devices() where device.name != "mac-32gb" {
+                let base = Qwen4DialFixture.plan(
+                    ladder: device.ladder, ceiling: device.ceiling, holdsExperts: true)
+                let generous = base.with(budgetBytes: base.budget(for: .generous))
+                XCTAssertTrue(generous.isRunnable, device.name)
+                XCTAssertGreaterThan(generous.qwen4HeldExpertsPerLayer, 0, device.name)
+                for (platform, width) in widths {
+                    for (appearance, scheme) in schemes {
+                        for (mode, presentation) in [
+                            ("compact", MemoryDialView.Presentation.compact),
+                            ("detailed", MemoryDialView.Presentation.detailed),
+                        ] {
+                            let image = try renderImage(
+                                MemoryDialView(
+                                    plan: generous, entry: CatalogFixtures.qwen4,
+                                    role: .conversation, presentation: presentation,
+                                    readAheadDepth: nil, onChange: { _ in }
+                                )
+                                .padding(MRSpace.s4)
+                                .frame(width: width)
+                                .background(MRColor.abyss),
+                                scheme: scheme)
+                            XCTAssertGreaterThan(image.size.height, 100)
+                            try write(
+                                image,
+                                named: "dial-generous-\(mode)-\(device.name)-\(platform)-\(appearance)")
+                        }
+                        let tiersImage = try renderImage(
+                            VStack(alignment: .leading, spacing: MRSpace.s3) {
+                                BudgetCompositionBar(plan: generous)
+                                TierLegend(plan: generous)
+                            }
+                            .padding(MRSpace.s4)
+                            .frame(width: width)
+                            .background(MRColor.abyss),
+                            scheme: scheme)
+                        XCTAssertGreaterThan(tiersImage.size.height, 100)
+                        try write(
+                            tiersImage,
+                            named: "dial-generous-tiers-\(device.name)-\(platform)-\(appearance)")
                     }
                 }
             }

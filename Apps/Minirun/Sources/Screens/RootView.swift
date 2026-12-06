@@ -3,6 +3,8 @@ import SwiftUI
 
 #if os(macOS)
     import AppKit
+#elseif os(iOS)
+    import UIKit
 #endif
 
 /// The platform fork, and the only one in the product.
@@ -39,9 +41,22 @@ struct RootView: View {
             .onChange(of: scenePhase, initial: true) { _, phase in
                 model.transitionScene(to: phase.appSceneState)
             }
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: UIApplication.didBecomeActiveNotification)
+            ) { _ in
+                model.refreshDevelopmentSettings()
+            }
             #if DEBUG
                 .background(ReviewLandscapeWindowProbe(enabled: shouldForceReviewLandscape))
             #endif
+        #else
+            .onReceive(
+                NotificationCenter.default.publisher(
+                    for: NSApplication.didBecomeActiveNotification)
+            ) { _ in
+                model.refreshDevelopmentSettings()
+            }
         #endif
     }
 

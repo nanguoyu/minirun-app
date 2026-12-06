@@ -126,6 +126,29 @@ struct DownloadRecoveryIssue: Equatable, Identifiable {
     let reason: String
 }
 
+/// Removes a `NotificationCenter` observer token automatically when its owner
+/// is released, keeping `@MainActor` deinit requirements clean.
+private final class NotificationObserverToken: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let token: any NSObjectProtocol
+
+    init(
+        center: NotificationCenter = .default,
+        name: Notification.Name,
+        object: Any?,
+        handler: @escaping @Sendable () -> Void
+    ) {
+        self.center = center
+        self.token = center.addObserver(forName: name, object: object, queue: .main) { _ in
+            handler()
+        }
+    }
+
+    deinit {
+        center.removeObserver(token)
+    }
+}
+
 /// One obsolete product-wide destination bookmark shipped before downloads
 /// became job-local. It has no remaining reader and, unlike a per-job bookmark,
 /// no UI through which the operator could revoke it. A formal launch removes it
@@ -748,6 +771,7 @@ final class AppModel {
         sceneState = state
 
         if state == .active {
+            refreshDevelopmentSettings()
             refreshVolumes()
             installed.refresh()
             installed.resumePausedVerification()
@@ -879,9 +903,23 @@ final class AppModel {
     private let defaultsKey = "minirun.newChatDefaults"
     private static let appearanceKey = "minirun.appearance"
     private let userDefaults: UserDefaults
+    /// Observed mirror of ``Qwen4ExpertPoolSetting`` so toggling the setting in
+    /// iOS Settings while away refreshes the live memory dial when Minirun returns.
+    private(set) var holdsQwen4RoutedExperts: Bool
+    @ObservationIgnored
+    private var userDefaultsObserver: NotificationObserverToken?
     /// False only for explicit preview/test instances. It is part of the truth
     /// boundary: changing review controls must never rewrite product defaults.
     let persistsDefaults: Bool
+
+    /// Re-reads development switches backed by `UserDefaults` so live
+    /// `@Observable` screens recompute their dial and plans immediately.
+    func refreshDevelopmentSettings() {
+        let holds = Qwen4ExpertPoolSetting.isEnabled(in: userDefaults)
+        if holdsQwen4RoutedExperts != holds {
+            holdsQwen4RoutedExperts = holds
+        }
+    }
 
     // MARK: Catalog
 
@@ -1119,6 +1157,7 @@ final class AppModel {
         self.conversationSessions = ConversationSessionStore(besideConversationsIn: store)
         self.conversationStorageError = conversationStorageError
         self.userDefaults = userDefaults
+        self.holdsQwen4RoutedExperts = Qwen4ExpertPoolSetting.isEnabled(in: userDefaults)
         self.persistsDefaults = persistsDefaults
         self.appearance = persistsDefaults
             ? AppAppearance(
@@ -1301,6 +1340,14 @@ final class AppModel {
         loadConversations(recoveredAt: now)
         run.onTurnEnded = { [weak self] snapshot in
             self?.recordTurn(from: snapshot)
+        }
+        self.userDefaultsObserver = NotificationObserverToken(
+            name: UserDefaults.didChangeNotification,
+            object: userDefaults
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.refreshDevelopmentSettings()
+            }
         }
     }
 
@@ -4410,12 +4457,14 @@ final class AppModel {
             return nil
         }
         let profile = MemoryProfile.forQwen4(
-            Qwen4DialProfile(ladder: ladder, positions: promptTokens + maximumNewTokens))
+            Qwen4DialProfile(
+                ladder: ladder, positions: promptTokens + maximumNewTokens,
+                holdsExperts: holdsQwen4RoutedExperts))
         return BudgetPlan(
             model: .qwen4_35BA3B, modelName: entry.descriptor.displayName, profile: profile,
             budgetBytes: budgetBytes, maximumNewTokens: maximumNewTokens,
             deviceCeilingBytes: device.processMemoryBudgetBytes,
-            residencyCeilingBytes: Self.residencyCeilingBytes, readAheadDepth: 0)
+            residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes, readAheadDepth: 0)
     }
 
     /// Qwen4's ladder read off the verified copy, priced on this device; nil
@@ -4425,7 +4474,15 @@ final class AppModel {
         return Qwen4DialLadder(
             census: read.census, config: read.config,
             policy: Self.qwen4Policy(for: device),
-            residencyCeilingBytes: Self.residencyCeilingBytes)
+            residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes)
+    }
+
+    private static var qwen4ResidencyCeilingBytes: UInt64? {
+        #if targetEnvironment(simulator)
+            return residencyCeilingBytes == 0 ? nil : residencyCeilingBytes
+        #else
+            return residencyCeilingBytes
+        #endif
     }
 
     /// Qwen4's memory policy on `device`.
@@ -4434,11 +4491,12 @@ final class AppModel {
     /// states a largest buffer of zero there), so every rung would fail the
     /// buffer check and the dial would show nothing held and nothing read at
     /// every budget. The Simulator runs no model; it plans as the device it
-    /// stands for, with no buffer limit of its own.
+    /// stands for, with no Metal limit of its own.
     static func qwen4Policy(for device: DeviceProfile) -> Qwen4MemoryPolicy {
         var policy = Qwen4MemoryPolicy.forDevice(device)
         #if targetEnvironment(simulator)
             policy.maximumBufferBytes = .max
+            policy.residencyCeilingBytes = .max
         #endif
         return policy
     }

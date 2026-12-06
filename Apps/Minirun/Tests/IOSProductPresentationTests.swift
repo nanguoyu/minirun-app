@@ -74,10 +74,10 @@ final class IOSProductPresentationTests: XCTestCase {
             XCTAssertTrue(plist.contains("$(CURRENT_PROJECT_VERSION)"))
         }
         // The numbers themselves move every release; the shape does not: a
-        // marketing version like 0.2 and a ten-digit YYYYMMDDNN build, stamped
-        // identically on both platform targets.
+        // marketing version like 0.2 or 0.7.1 and a ten-digit YYYYMMDDNN
+        // build, stamped identically on both platform targets.
         let marketing = try XCTUnwrap(
-            project.firstMatch(of: #"MARKETING_VERSION: "(\d+\.\d+)""#))
+            project.firstMatch(of: #"MARKETING_VERSION: "(\d+\.\d+(?:\.\d+)?)""#))
         let build = try XCTUnwrap(
             project.firstMatch(of: #"CURRENT_PROJECT_VERSION: "(\d{10})""#))
         XCTAssertEqual(

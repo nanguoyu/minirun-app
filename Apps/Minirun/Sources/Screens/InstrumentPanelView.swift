@@ -356,6 +356,7 @@ struct InstrumentPanelView: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel("current stage")
+            .accessibilityIdentifier("instruments-current-stage")
             .accessibilityValue(
                 [stageTitle, stageDetail, layerProgress].compactMap { $0 }.joined(separator: ", "))
         }
@@ -439,7 +440,10 @@ struct InstrumentPanelView: View {
             // During prefill the read-rate provenance already prints this same
             // total beside the elapsed clock it was divided by; printing it
             // twice is one fact wearing two labels.
-            if let current = currentTokenBytes, generationStage != .prefill {
+            // Only once the pass has read something: a runner that samples
+            // at token boundaries alone (Qwen4) would print "0 MB read so far"
+            // for every pass in flight.
+            if let current = currentTokenBytes, current > 0, generationStage != .prefill {
                 Text("\(MRFormat.bytesDecimal(current)) read so far for \(currentPassLabel)")
                     .font(MRType.micro)
                     .foregroundStyle(MRColor.tertiary)
@@ -600,7 +604,7 @@ struct InstrumentPanelView: View {
     /// from a pass in flight would be a picture of an unfinished measurement.
     @ViewBuilder private var phaseSplit: some View {
         let bars = snapshot.phaseBars
-        if !bars.isEmpty {
+        if Self.showsPhaseSplit(snapshot) {
             VStack(alignment: .leading, spacing: MRSpace.s3) {
                 HStack(spacing: MRSpace.s1) {
                     Text("Where the time went").mrLabel(MRColor.secondary)
@@ -623,6 +627,20 @@ struct InstrumentPanelView: View {
         }
     }
 
+    /// Whether the panel draws "Where the time went": only for a run that
+    /// published a split. A card with no bar is a box with nothing in it.
+    static func showsPhaseSplit(_ snapshot: RunSnapshot) -> Bool {
+        !snapshot.phaseBars.isEmpty
+    }
+
+    /// Whether the panel draws the Storage card: once a data-flow window or
+    /// an overlap measurement exists, or while the run may still publish one.
+    /// A run that ended without either has nothing for the card to hold.
+    static func showsStorage(_ snapshot: RunSnapshot) -> Bool {
+        !snapshot.flow.isEmpty || snapshot.stalls?.overlapFraction != nil
+            || snapshot.state.isRunning
+    }
+
     // MARK: E and F, storage — one section, two measurements
 
     /// Data flow and overlap are two views of one subject: what the run is
@@ -631,7 +649,11 @@ struct InstrumentPanelView: View {
     /// is exactly how the review received them. They are one section now — the
     /// ribbon over the overlap bar, one ⓘ, and one legend naming the two
     /// streams — and both measurements are unchanged.
-    private var storage: some View {
+    @ViewBuilder private var storage: some View {
+        if Self.showsStorage(snapshot) { storageCard }
+    }
+
+    private var storageCard: some View {
         VStack(alignment: .leading, spacing: MRSpace.s3) {
             HStack(spacing: MRSpace.s1) {
                 Text("Storage").mrLabel(MRColor.secondary)

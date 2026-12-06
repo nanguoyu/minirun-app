@@ -66,11 +66,17 @@ struct ConversationView: View {
             // covering the transcript permanently; an iPad wide enough for
             // the inspector opens it on Instruments, as the Mac does.
             .onChange(of: isRunning) { _, running in
+                // A turn takes the composer's focus for its whole length: the
+                // field is disabled while it runs, and focus it kept was given
+                // back when the field came back at the turn's end, which put
+                // the keyboard over a sheet opened in the meantime (0.7,
+                // 2026120507). The person taps the field for the next message.
+                composerFocused = false
                 if running, conversation?.settings.telemetryDensity == .cockpit {
                     if isSideBySide {
                         model.conversationPanel = .instruments
                     } else {
-                        showingCockpitSheet = true
+                        showInstruments()
                     }
                 }
             }
@@ -88,7 +94,24 @@ struct ConversationView: View {
                 model.conversationPanel = nil
                 switch panel {
                 case .chatSettings: showChatSettings()
-                case .instruments: showingCockpitSheet = true
+                case .instruments: showInstruments()
+                }
+            }
+            // Whatever opens a sheet or the inspector column, the keyboard
+            // goes first: left up, it stood over the lower half of the sheet,
+            // and the field it belonged to was behind the sheet. Closing it
+            // does not bring the keyboard back; tapping the field does.
+            .onChange(of: showingCockpitSheet || showingSettingsSheet) { _, presented in
+                if presented { composerFocused = false }
+            }
+            .onChange(of: model.conversationPanel) { _, panel in
+                if panel != nil { composerFocused = false }
+            }
+            // Nothing focuses the field behind a sheet, which the person
+            // cannot see or reach until the sheet closes.
+            .onChange(of: composerFocused) { _, focused in
+                if focused, showingCockpitSheet || showingSettingsSheet {
+                    composerFocused = false
                 }
             }
             // A sheet opened in portrait moves into the column once the window
@@ -576,6 +599,9 @@ struct ConversationView: View {
         #if os(macOS)
             model.conversationPanel = .chatSettings
         #else
+            // Before the sheet, so the responder the sheet would hand back on
+            // closing is already gone.
+            composerFocused = false
             if isSideBySide {
                 model.conversationPanel = .chatSettings
             } else {
@@ -583,6 +609,12 @@ struct ConversationView: View {
                 showingSettingsSheet = true
             }
         #endif
+    }
+
+    /// The Instruments sheet, with the keyboard dismissed first.
+    private func showInstruments() {
+        composerFocused = false
+        showingCockpitSheet = true
     }
 
     #if os(iOS)
@@ -627,7 +659,7 @@ struct ConversationView: View {
             }
             .accessibilityIdentifier("panel-chat-settings")
             Button {
-                showingCockpitSheet = true
+                showInstruments()
             } label: {
                 Label(
                     "Instruments",

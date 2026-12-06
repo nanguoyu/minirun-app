@@ -69,6 +69,10 @@ extension ModelRuntimeRegistry {
                 inspectArtifact: { _ in
                     PreparedArtifactRuntimeInspection(
                         census: artifactCensus,
+                        // Qwen4's product runtime states its layers from the
+                        // container's configuration; the fixture states the
+                        // index's, so its grid has the model's 40 cells.
+                        progressLayerCount: entry.id == .qwen4_35BA3B ? entry.index.layers : nil,
                         workingSetReserveBytes: workingSetReserveBytes,
                         promptTokenCeiling: promptTokenCeiling)
                 }

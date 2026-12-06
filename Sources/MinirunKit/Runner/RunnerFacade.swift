@@ -358,12 +358,16 @@ public struct RunExpertTelemetry: Sendable, Codable, Equatable {
     public let cacheEvictions: Int
     public let cacheRejectedAdmissions: Int
     public let pinnedExpertCount: Int
+    /// Decode-only cache hits and misses (prefill excluded), when reported.
+    public let decodeCacheHits: Int?
+    public let decodeCacheMisses: Int?
 
     public init(
         phaseSeconds: Double, ioWaitSeconds: Double, bytesRead: UInt64,
         cachePolicy: String, cacheHits: Int, cacheMisses: Int,
         cacheEvictions: Int, cacheRejectedAdmissions: Int,
-        pinnedExpertCount: Int
+        pinnedExpertCount: Int,
+        decodeCacheHits: Int? = nil, decodeCacheMisses: Int? = nil
     ) {
         self.phaseSeconds = phaseSeconds
         self.ioWaitSeconds = ioWaitSeconds
@@ -374,6 +378,8 @@ public struct RunExpertTelemetry: Sendable, Codable, Equatable {
         self.cacheEvictions = cacheEvictions
         self.cacheRejectedAdmissions = cacheRejectedAdmissions
         self.pinnedExpertCount = pinnedExpertCount
+        self.decodeCacheHits = decodeCacheHits
+        self.decodeCacheMisses = decodeCacheMisses
     }
 }
 
@@ -755,10 +761,14 @@ public struct TokenEvent: Sendable, Equatable, Identifiable {
     public let isPrefillToken: Bool
     /// Nil unless `captureRoutingMargins` was on.
     public let top1Top2Gap: Double?
+    /// What the runner's stream reader did since the previous token, where it
+    /// has one: for the prefill token the whole prefill, then one decode pass.
+    public var streamReader: RunStreamReaderPass?
 
     public init(
         index: Int, tokenID: Int, text: String?, secondsSincePreviousToken: Double,
-        isPrefillToken: Bool, top1Top2Gap: Double? = nil
+        isPrefillToken: Bool, top1Top2Gap: Double? = nil,
+        streamReader: RunStreamReaderPass? = nil
     ) {
         self.index = index
         self.tokenID = tokenID
@@ -766,6 +776,31 @@ public struct TokenEvent: Sendable, Equatable, Identifiable {
         self.secondsSincePreviousToken = secondsSincePreviousToken
         self.isPrefillToken = isPrefillToken
         self.top1Top2Gap = top1Top2Gap
+        self.streamReader = streamReader
+    }
+}
+
+/// A stream reader's share of one pass: the threads that read a model's
+/// streamed weights ahead of the pass (Qwen4's). Whether the pass waited on
+/// storage, and at what rate the reader read, without guessing from the
+/// token's seconds.
+public struct RunStreamReaderPass: Sendable, Codable, Equatable {
+    /// Wall seconds with at least one read in flight.
+    public var busySeconds: Double
+    /// Bytes its reads finished with.
+    public var bytes: UInt64
+    /// Seconds the pass waited for an item.
+    public var waitSeconds: Double
+    /// Reads finished, and the reads it keeps in flight.
+    public var reads: Int
+    public var readsInFlight: Int
+
+    public init(busySeconds: Double, bytes: UInt64, waitSeconds: Double, reads: Int, readsInFlight: Int) {
+        self.busySeconds = busySeconds
+        self.bytes = bytes
+        self.waitSeconds = waitSeconds
+        self.reads = reads
+        self.readsInFlight = readsInFlight
     }
 }
 
@@ -780,11 +815,15 @@ public struct RunAcceptance: Sendable, Equatable {
     public let effectiveKnobs: RunKnobs
     public let artifactRoot: String
     public let startedAt: Date
+    /// What the budget bought, for a runner whose plan is not a ``PinPlan``
+    /// (Qwen4's rungs): stated once the weights are open, from the arrays.
+    public let residency: RunResidency?
 
     public init(
         handle: RunHandleID, model: ModelID, declaredBudgetBytes: UInt64,
         pinPlan: PinPlan? = nil,
-        effectiveKnobs: RunKnobs, artifactRoot: String, startedAt: Date
+        effectiveKnobs: RunKnobs, artifactRoot: String, startedAt: Date,
+        residency: RunResidency? = nil
     ) {
         self.handle = handle
         self.model = model
@@ -793,7 +832,43 @@ public struct RunAcceptance: Sendable, Equatable {
         self.effectiveKnobs = effectiveKnobs
         self.artifactRoot = artifactRoot
         self.startedAt = startedAt
+        self.residency = residency
     }
+}
+
+/// What a run holds in memory for its whole length and what it reads from
+/// storage every pass, as the runner states it at acceptance.
+public struct RunResidency: Sendable, Codable, Equatable {
+    /// The runner's name for the plan (a Qwen4 rung: `floor`, `layer-dense`,
+    /// `layer-dense-and-head`, `everything`).
+    public let plan: String
+    /// Bytes held for the run, by kind, measured from what was loaded.
+    /// Kinds with nothing held are absent.
+    public let residentBytes: [String: UInt64]
+    /// The kinds read from storage every pass, in the order a pass reads them.
+    public let streams: [String]
+    /// What the plan was priced at, when the runner prices one.
+    public let requiredBytes: UInt64?
+    /// Routed experts each layer holds across tokens in an elastic pool
+    /// (0 when streaming; nil when the runner uses no elastic pool).
+    public let heldExpertsPerLayer: Int?
+    /// Bytes reserved by those slabs once every layer has run.
+    public let heldExpertBytes: UInt64?
+
+    public init(
+        plan: String, residentBytes: [String: UInt64], streams: [String],
+        requiredBytes: UInt64? = nil,
+        heldExpertsPerLayer: Int? = nil, heldExpertBytes: UInt64? = nil
+    ) {
+        self.plan = plan
+        self.residentBytes = residentBytes
+        self.streams = streams
+        self.requiredBytes = requiredBytes
+        self.heldExpertsPerLayer = heldExpertsPerLayer
+        self.heldExpertBytes = heldExpertBytes
+    }
+
+    public var totalResidentBytes: UInt64 { residentBytes.values.reduce(0, +) }
 }
 
 public struct ThermalTransition: Sendable, Codable, Equatable {
@@ -855,6 +930,10 @@ public struct RunSummary: Sendable, Codable, Equatable {
     public let headline: String
     public let lines: [String]
     public let gitRevision: String
+    /// Why the generated ids end: `eos` when the last of ``tokenIDs`` is the
+    /// model's end-of-turn id (it is counted among them), `length` at the
+    /// limit; nil when the runner does not say, and for a stopped run.
+    public let finishReason: String?
 
     public init(
         handle: RunHandleID, model: ModelID, tokenIDs: [Int], text: String?,
@@ -862,8 +941,10 @@ public struct RunSummary: Sendable, Codable, Equatable {
         peakFootprintBytes: UInt64, budgetRespected: Bool,
         thermalTrail: [ThermalTransition], logitsDigest: RunLogitsDigest? = nil,
         resultJSON: Data?, resultJSONFilename: String?,
-        headline: String, lines: [String], gitRevision: String
+        headline: String, lines: [String], gitRevision: String,
+        finishReason: String? = nil
     ) {
+        self.finishReason = finishReason
         self.handle = handle
         self.model = model
         self.tokenIDs = tokenIDs

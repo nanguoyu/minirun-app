@@ -127,8 +127,15 @@ public final class Qwen4Conversation {
         public let prefillReads: Qwen4StatedRun.Reads
         /// Mean bytes a decode token read, by kind.
         public let decodeReadsPerToken: Qwen4StatedRun.Reads
+        /// Held experts each layer held during the turn (0 when streaming or
+        /// when every routed expert is resident).
+        public let heldExpertsPerLayer: Int
         /// The state's position when the turn ended.
         public let endPosition: Int
+        /// What the read-ahead threads did during the prefill, then during
+        /// each decode pass: wall seconds busy, bytes, the pass's wait. Nil
+        /// without read-ahead.
+        public var streamReaderPasses: [Qwen4StreamReaderPass]? = nil
 
         /// State the ids the turn is held to; nil leaves it unstated.
         public mutating func hold(to expected: [Int]?) {
@@ -142,6 +149,22 @@ public final class Qwen4Conversation {
         public var answerTokenIDs: [Int] { forcedTokenIDs ?? generatedTokenIDs }
     }
 
+    /// The ids a turn of `inputTokenIDs` feeds: the previous answer's last
+    /// id, `<|im_end|>` when that id is not it, then the input.
+    public func fedTokenIDs(for inputTokenIDs: [Int]) -> [Int] {
+        guard let pending = pendingTokenID else { return inputTokenIDs }
+        return pending == closingTokenID
+            ? [pending] + inputTokenIDs : [pending, closingTokenID] + inputTokenIDs
+    }
+
+    /// The most positions the state reaches after a turn of `inputTokenIDs`
+    /// that generates at most `maxNewTokens` ids: what it holds, what the turn
+    /// feeds, and every generated id but the last, which is never fed in the
+    /// turn.
+    public func positions(afterTurnOf inputTokenIDs: [Int], maxNewTokens: Int) -> Int {
+        consumedTokenIDs.count + fedTokenIDs(for: inputTokenIDs).count + max(1, maxNewTokens) - 1
+    }
+
     /// Take one turn.
     ///
     /// - Parameters:
@@ -153,9 +176,12 @@ public final class Qwen4Conversation {
     ///   - forcedTokenIDs: ids fed after each step whatever the arg max; the
     ///     turn then has `min(maxNewTokens, forcedTokenIDs.count)` steps.
     ///   - passTokens: this turn's pass, in place of the conversation's.
+    ///   - heldExpertsPerLayer: held-expert pool width for this turn, resized
+    ///     before prefill when provided and routed experts are not resident.
     public func respond(
         to inputTokenIDs: [Int], maxNewTokens: Int, stop: Qwen4StopRule = .endOfTurn,
-        forcedTokenIDs forced: [Int]? = nil, passTokens turnPass: Int? = nil
+        forcedTokenIDs forced: [Int]? = nil, passTokens turnPass: Int? = nil,
+        heldExpertsPerLayer: Int? = nil
     ) throws -> Turn {
         guard !inputTokenIDs.isEmpty else {
             throw Qwen4Error.configuration("a turn needs at least one input id")
@@ -171,6 +197,9 @@ public final class Qwen4Conversation {
         }
         if let turnPass, turnPass < 1 {
             throw Qwen4Error.configuration("a prefill pass of \(turnPass) tokens")
+        }
+        if let heldExpertsPerLayer, !model.experts.isResident {
+            try model.setHeldExpertsPerLayer(heldExpertsPerLayer)
         }
         let rule: Qwen4StopRule = forced == nil ? stop : .forced
         let pass = turnPass ?? passTokens
@@ -206,6 +235,7 @@ public final class Qwen4Conversation {
         var generated = [Int]()
         var steps = [Qwen4StepScore]()
         var decodeSeconds = [Double]()
+        var readerPasses = first.streamReader.map { [$0] }
         var finishReason = forced == nil ? "length" : "forced"
         var step = first
         while true {
@@ -226,6 +256,7 @@ public final class Qwen4Conversation {
             step = try model.decode(token, state: &state)
             consumedTokenIDs.append(token)
             decodeSeconds.append(step.seconds)
+            if let reader = step.streamReader { readerPasses?.append(reader) }
         }
         pendingTokenID = steps.last?.token
         let afterDecode = reads.snapshot
@@ -246,6 +277,7 @@ public final class Qwen4Conversation {
             decodeReadsPerToken: Qwen4StatedRun.Reads(
                 afterDecode.since(afterPrefill), experts: expertsAfterDecode - expertsAfterPrefill
             ).divided(by: decodeSeconds.count),
-            endPosition: state.position)
+            heldExpertsPerLayer: model.experts.held?.width ?? 0,
+            endPosition: state.position, streamReaderPasses: readerPasses)
     }
 }

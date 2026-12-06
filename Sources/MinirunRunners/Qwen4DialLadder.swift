@@ -78,14 +78,25 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// longest pass `budgetBytes` holds (the shortest when nil or too small).
     /// `blockTokens` is the turn's block, which its passes cover; nil is the
     /// whole context.
+    /// When `sizesHeldExpertsByBudget` is true and `budgetBytes` is stated at
+    /// ``Qwen4MemoryRung/layerDenseAndHead``, the spare budget above the
+    /// context and shortest pass buys held experts across tokens, reusing or
+    /// resizing `previousHeldExpertsPerLayer`.
     public func plan(
         _ rung: Qwen4MemoryRung, positions: Int, budgetBytes: UInt64? = nil,
-        blockTokens: Int? = nil
+        blockTokens: Int? = nil, sizesHeldExpertsByBudget: Bool = false,
+        previousHeldExpertsPerLayer: Int = 0
     ) -> Qwen4MemoryPlan {
-        Qwen4MemoryPlan.plan(
+        var stated = policy.withContext(clamped(positions))
+        if let residencyCeilingBytes {
+            stated.residencyCeilingBytes = residencyCeilingBytes
+        }
+        return Qwen4MemoryPlan.plan(
             rung: rung, census: census, config: config,
-            policy: policy.withContext(clamped(positions)), budgetBytes: budgetBytes ?? 0,
-            blockTokens: blockTokens)
+            policy: stated, budgetBytes: budgetBytes ?? 0,
+            blockTokens: blockTokens,
+            sizesHeldExpertsByBudget: sizesHeldExpertsByBudget && budgetBytes != nil,
+            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
     }
 
     /// Whether the device offers `rung` at all.
@@ -103,12 +114,16 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// `blockTokens` is the turn's block (what it feeds), which the plan's
     /// passes cover; nil is the whole context.
     public func choice(
-        budgetBytes: UInt64, positions: Int, blockTokens: Int? = nil
+        budgetBytes: UInt64, positions: Int, blockTokens: Int? = nil,
+        holdsExperts: Bool = true, previousHeldExpertsPerLayer: Int = 0
     ) -> Qwen4MemoryPlan? {
         guard positions <= config.maximumPositionCount else { return nil }
         for rung in offeredRungs.reversed() {
+            let sizesHeld = holdsExperts && rung == .layerDenseAndHead
             let candidate = plan(
-                rung, positions: positions, budgetBytes: budgetBytes, blockTokens: blockTokens)
+                rung, positions: positions, budgetBytes: budgetBytes, blockTokens: blockTokens,
+                sizesHeldExpertsByBudget: sizesHeld,
+                previousHeldExpertsPerLayer: sizesHeld ? previousHeldExpertsPerLayer : 0)
             if candidate.requiredBytes <= budgetBytes,
                 candidate.passTransient.largestArrayBytes <= candidate.maximumBufferBytes
             {

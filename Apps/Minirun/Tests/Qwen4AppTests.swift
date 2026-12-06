@@ -2,6 +2,7 @@ import Foundation
 import MinirunKit
 import MinirunRunners
 import ModelAdapters
+import Observation
 import XCTest
 
 @testable import MinirunApp
@@ -30,10 +31,10 @@ final class Qwen4AppTests: XCTestCase {
     }
 
     #if os(macOS)
-        /// The Settings app's Development group keeps only the run-record
-        /// switch: Qwen4 has none. Read from the private tree, where the iOS
-        /// Settings bundle lives.
-        func testTheIOSSettingsBundleHasNoQwen4Switch() throws {
+        /// The Settings app's Development group exposes both switches: the
+        /// opt-in token-id recording switch (default off) and Qwen4's elastic
+        /// expert pool switch (default on for TestFlight A/B).
+        func testTheIOSSettingsBundleExposesBothDevelopmentSwitches() throws {
             let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
                 .appendingPathComponent("../Resources-iOS/Settings.bundle/Root.plist")
                 .standardizedFileURL
@@ -46,11 +47,110 @@ final class Qwen4AppTests: XCTestCase {
             let items = try XCTUnwrap(root["PreferenceSpecifiers"] as? [[String: Any]])
             XCTAssertEqual(
                 items.compactMap { $0["Key"] as? String },
-                ["minirun.development.recordTokenIDsInRunRecords"])
-            XCTAssertFalse(
-                items.contains { ($0["Title"] as? String)?.contains("Qwen4") == true })
+                [
+                    "minirun.development.recordTokenIDsInRunRecords",
+                    "minirun.development.holdQwen4Experts",
+                ])
+            let defaultsByKey = Dictionary(
+                uniqueKeysWithValues: items.compactMap { item -> (String, Bool)? in
+                    guard let key = item["Key"] as? String,
+                        let defaultValue = item["DefaultValue"] as? Bool
+                    else { return nil }
+                    return (key, defaultValue)
+                })
+            XCTAssertEqual(defaultsByKey["minirun.development.recordTokenIDsInRunRecords"], false)
+            XCTAssertEqual(defaultsByKey["minirun.development.holdQwen4Experts"], true)
         }
     #endif
+
+    func testQwen4ExpertPoolSettingDefaultsPerPlatformWhenUnset() throws {
+        let suite = "minirun-qwen4-expert-pool-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(
+            Qwen4ExpertPoolSetting.defaultsKey,
+            "minirun.development.holdQwen4Experts")
+        #if os(macOS)
+            XCTAssertFalse(Qwen4ExpertPoolSetting.defaultValue)
+        #else
+            XCTAssertTrue(Qwen4ExpertPoolSetting.defaultValue)
+        #endif
+        XCTAssertEqual(
+            Qwen4ExpertPoolSetting.isEnabled(in: defaults),
+            Qwen4ExpertPoolSetting.defaultValue)
+        defaults.set(false, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        XCTAssertFalse(Qwen4ExpertPoolSetting.isEnabled(in: defaults))
+        defaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        XCTAssertTrue(Qwen4ExpertPoolSetting.isEnabled(in: defaults))
+    }
+
+    /// Flipping `minirun.development.holdQwen4Experts` outside the app (such as
+    /// in iOS Settings) updates `AppModel`'s observable state and recomputes an
+    /// open chat's memory dial when Minirun becomes active again.
+    func testFlippingHoldQwen4ExpertsRefreshesOpenChatsDialOnForeground() throws {
+        let suite = "minirun-qwen4-foreground-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS,
+                processMemoryBudgetBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes))
+        let model = AppModel.preview(
+            userDefaults: defaults, model: .qwen4_35BA3B, device: phone, opensAChat: true)
+        let id = try XCTUnwrap(model.conversations.first?.id)
+        let initialPlan = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        let generous = initialPlan.budget(for: .generous)
+        model.setBudget(generous, in: id)
+        model.transitionScene(to: .active)
+
+        #if os(macOS)
+            XCTAssertFalse(model.holdsQwen4RoutedExperts)
+            let unsetPlan = try XCTUnwrap(
+                model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+            XCTAssertEqual(unsetPlan.qwen4HeldExpertsPerLayer, 0)
+        #else
+            XCTAssertTrue(model.holdsQwen4RoutedExperts)
+        #endif
+
+        // Flip ON in external defaults and foreground Minirun.
+        defaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        var didObserve = false
+        withObservationTracking {
+            _ = model.budgetPlan(for: model.conversation(id)!)
+        } onChange: {
+            didObserve = true
+        }
+        model.transitionScene(to: .background)
+        model.transitionScene(to: .active)
+        XCTAssertTrue(model.holdsQwen4RoutedExperts)
+        #if os(macOS)
+            XCTAssertTrue(didObserve)
+        #endif
+        let onPlan = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        XCTAssertEqual(onPlan.qwen4HeldExpertsPerLayer, 34)
+        XCTAssertGreaterThan(onPlan.qwen4HeldExpertBytes, 0)
+
+        // Flip OFF in external defaults and foreground Minirun again: the dial
+        // updates without relaunching and keeps longestChat intact.
+        defaults.set(false, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        var didObserveOff = false
+        withObservationTracking {
+            _ = model.budgetPlan(for: model.conversation(id)!)
+        } onChange: {
+            didObserveOff = true
+        }
+        model.transitionScene(to: .background)
+        model.transitionScene(to: .active)
+        XCTAssertFalse(model.holdsQwen4RoutedExperts)
+        XCTAssertTrue(didObserveOff)
+        let offPlan = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        XCTAssertEqual(offPlan.budgetBytes, onPlan.budgetBytes)
+        XCTAssertEqual(offPlan.qwen4HeldExpertsPerLayer, 0)
+        XCTAssertEqual(offPlan.hotSetBytes, 0)
+        XCTAssertEqual(offPlan.conversationTokenCeiling, onPlan.conversationTokenCeiling)
+    }
 
     // MARK: The download on an iPhone
 

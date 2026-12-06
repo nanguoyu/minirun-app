@@ -986,6 +986,8 @@ final class DeepSeekV41RunEngine {
     private var replay: RunReplayProgress?
     private var passSeconds: [Double] = []
     private var lastLogits: [Float] = []
+    /// `eos` or `length` once the turn's last pass is in; nil before.
+    private var finishReason: String?
     private let logitsDump: DeepSeekV4LogitsDump?
     private var workload: (any DeepSeekV41RunWorkload)?
     private var environment: EnvironmentReport?
@@ -1417,6 +1419,8 @@ final class DeepSeekV41RunEngine {
                 if prepared.eosTokenIDs.contains(next.tokenID) { break }
             }
         }
+        finishReason = tokenIDs.last.map { prepared.eosTokenIDs.contains($0) } == true
+            ? "eos" : "length"
 
         try cancellation.check()
         try prepared.validateTerminalBinding()
@@ -2004,7 +2008,8 @@ final class DeepSeekV41RunEngine {
             resultJSON: try? encoder.encode(payload),
             resultJSONFilename: "deepseek-v41-decode-run.json",
             headline: headline, lines: lines,
-            gitRevision: BuildInfo.gitRevision)
+            gitRevision: BuildInfo.gitRevision,
+            finishReason: outcome == .finished ? finishReason : nil)
     }
 
     private func byteAccounting() -> ByteAccounting? {

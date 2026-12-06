@@ -496,7 +496,11 @@ struct BudgetPlan: Equatable, Sendable {
         let refusal = Self.refusal(
             budgetBytes: budgetBytes, deviceCeilingBytes: deviceCeilingBytes, profile: profile)
         self.qwen4Plan = refusal == nil
-            ? profile.qwen4.flatMap { $0.ladder.choice(budgetBytes: budgetBytes, positions: $0.positions) }
+            ? profile.qwen4.flatMap {
+                $0.ladder.choice(
+                    budgetBytes: budgetBytes, positions: $0.positions,
+                    holdsExperts: $0.holdsExperts)
+            }
             : nil
         if refusal != nil || readAheadRefusal != nil || profile.qwen4 != nil {
             self.pinPlan = nil
@@ -536,7 +540,7 @@ struct BudgetPlan: Equatable, Sendable {
     var floorBytes: UInt64 {
         if strategy == .rungLadder {
             guard let plan = qwen4Plan else { return 0 }
-            return plan.requiredBytes - plan.pinnedBytes
+            return plan.requiredBytes - plan.pinnedBytes - plan.heldExpertBytes
         }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
@@ -609,9 +613,24 @@ struct BudgetPlan: Equatable, Sendable {
         }
         let layers = "\(pinnedLayerCount) of \(profile.layerCount)"
         let held = pinsOutputHead ? "\(layers) + output head" : layers
-        guard residentExpertPartCount > 0 else { return held }
-        return "\(held) + experts \(residentExpertPartCount)/\(expertPartCount)"
+        if residentExpertPartCount > 0 {
+            return "\(held) + experts \(residentExpertPartCount)/\(expertPartCount)"
+        }
+        if qwen4HeldExpertsPerLayer > 0 {
+            return "\(held) + \(qwen4HeldExpertsPerLayer) of \(qwen4RoutedExperts) experts/layer"
+        }
+        return held
     }
+
+    /// Routed experts each Qwen4 layer holds across tokens in the elastic
+    /// LRU pool; 0 for every other model or when streaming experts.
+    var qwen4HeldExpertsPerLayer: Int { qwen4Plan?.heldExpertsPerLayer ?? 0 }
+
+    /// GPU bytes reserved by Qwen4's per-layer held expert slabs.
+    var qwen4HeldExpertBytes: UInt64 { qwen4Plan?.heldExpertBytes ?? 0 }
+
+    /// Total routed experts per layer on Qwen4 (e.g. 256).
+    var qwen4RoutedExperts: Int { profile.qwen4?.ladder.census.routedExperts ?? 0 }
 
     /// Whole projections of layers' routed experts the plan holds: the rung
     /// after every layer and the head. Each is every expert of one of a
@@ -667,10 +686,10 @@ struct BudgetPlan: Equatable, Sendable {
     var pinnedLayerRanges: [ClosedRange<Int>] { pinPlan?.pinnedLayerRanges ?? [] }
 
     /// The expert tier: K3's measured hot set, which no plan reaches without a
-    /// trace, or the streamed models' whole expert projections, which come
-    /// after every layer and the head.
+    /// trace, the streamed models' whole expert projections, or Qwen4's held
+    /// expert slabs above the output head.
     var hotSetBytes: UInt64 {
-        if let plan = qwen4Plan { return plan.pinnedExpertBytes }
+        if let plan = qwen4Plan { return plan.pinnedExpertBytes + plan.heldExpertBytes }
         return pinPlan?.expertHotSetBytes ?? 0
     }
 
@@ -1212,12 +1231,20 @@ struct Qwen4DialProfile: Equatable, Sendable {
 
     let ladder: Qwen4DialLadder
     let positions: Int
+    /// Whether spare budget at ``Qwen4MemoryRung/layerDenseAndHead`` sizes an
+    /// elastic held-expert pool across tokens.
+    let holdsExperts: Bool
     /// The smallest budget of each rung the device offers, in order.
     let snapPoints: [SnapPoint]
 
-    init(ladder: Qwen4DialLadder, positions: Int) {
+    init(
+        ladder: Qwen4DialLadder,
+        positions: Int,
+        holdsExperts: Bool = Qwen4ExpertPoolSetting.defaultValue
+    ) {
         self.ladder = ladder
         self.positions = max(1, positions)
+        self.holdsExperts = holdsExperts
         self.snapPoints = ladder.snapPoints(positions: max(1, positions)).map {
             SnapPoint(rung: $0.rung, bytes: $0.bytes)
         }

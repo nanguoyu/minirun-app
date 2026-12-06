@@ -43,13 +43,19 @@ final class RunPayloadFlowMeter: @unchecked Sendable {
     private var deterministicTotal = UInt64Accounting.SaturatingSum()
     private var expertTotal = UInt64Accounting.SaturatingSum()
     private var finished = false
+    /// For a runner whose readers keep their own cumulative counts: read at
+    /// every window, and the growth since the last window is the window's.
+    private let cumulative: (@Sendable () -> (deterministic: UInt64, expert: UInt64))?
+    private var lastCumulative: (deterministic: UInt64, expert: UInt64) = (0, 0)
 
     init(
         intervalSeconds: TimeInterval = 0.5,
         startsAutomatically: Bool = true,
         clock: @escaping @Sendable () -> UInt64 = { MonotonicClock.now() },
-        wallClock: @escaping @Sendable () -> Date = { Date() }
+        wallClock: @escaping @Sendable () -> Date = { Date() },
+        cumulative: (@Sendable () -> (deterministic: UInt64, expert: UInt64))? = nil
     ) {
+        self.cumulative = cumulative
         precondition(intervalSeconds.isFinite && intervalSeconds > 0)
         let pair = AsyncStream<RunPayloadFlowSample>.makeStream(
             bufferingPolicy: .bufferingNewest(120))
@@ -125,6 +131,7 @@ final class RunPayloadFlowMeter: @unchecked Sendable {
     /// Internal deterministic seam for tests; production calls it from the
     /// timer and from terminal teardown only.
     func emitWindow(final: Bool) {
+        let reading = cumulative?()
         let tick = clock()
         let date = wallClock()
 
@@ -132,6 +139,21 @@ final class RunPayloadFlowMeter: @unchecked Sendable {
         guard !finished else {
             lock.unlock()
             return
+        }
+        if let reading {
+            // Counters only grow; a reading below the last is not a window.
+            let deterministic = reading.deterministic >= lastCumulative.deterministic
+                ? reading.deterministic - lastCumulative.deterministic : 0
+            let expert = reading.expert >= lastCumulative.expert
+                ? reading.expert - lastCumulative.expert : 0
+            deterministicWindow.add(deterministic)
+            deterministicTotal.add(deterministic)
+            expertWindow.add(expert)
+            expertTotal.add(expert)
+            lastCumulative = (
+                max(lastCumulative.deterministic, reading.deterministic),
+                max(lastCumulative.expert, reading.expert)
+            )
         }
         let elapsed = MonotonicClock.seconds(from: lastTick, to: tick)
         let hasBytes = deterministicWindow.value > 0 || expertWindow.value > 0

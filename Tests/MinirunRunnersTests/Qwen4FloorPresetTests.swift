@@ -153,7 +153,8 @@ final class Qwen4FloorPresetTests: XCTestCase {
                     first.streamSchedule,
                     Qwen4StreamSchedule(
                         readAheadBytes: UInt64(depth) * census.largestLayerDenseBytes,
-                        headWindowTiles: census.widestHeadWindowTiles), label)
+                        headWindowTiles: census.widestHeadWindowTiles,
+                        readsInFlight: first.readsInFlight), label)
                 let held = Self.firstPrompt + Self.firstReply - 1
                 let fed = 1 + Self.followUp
                 let second = try XCTUnwrap(

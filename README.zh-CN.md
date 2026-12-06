@@ -13,7 +13,7 @@
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="下载 Mac 版" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
   <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone 和 iPad 版 TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="版本 0.7" src="https://img.shields.io/badge/version-0.7-3b8cf5"></a>
+  <a href="CHANGELOG.md"><img alt="版本 0.7.1" src="https://img.shields.io/badge/version-0.7.1-3b8cf5"></a>
   <img alt="macOS 15+ 和 iOS 18+" src="https://img.shields.io/badge/platform-macOS%2015%2B%20%E5%92%8C%20iOS%2018%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20%E5%92%8C%20MLX-F05138?logo=swift&logoColor=white">

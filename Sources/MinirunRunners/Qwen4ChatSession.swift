@@ -79,15 +79,39 @@ public final class Qwen4ChatSession {
         public var prefillPass: (_ done: Int, _ total: Int) -> Void
         /// One generated id, the first from the prefill's last position.
         public var token: (_ index: Int, _ tokenID: Int, _ seconds: Double) -> Void
+        /// A layer of the pass in flight ended: layers done in this pass, and
+        /// the pass's layer count. Called on the pass's thread after the
+        /// layer's own `eval`, so it adds no forcing point; it should return
+        /// at once.
+        public var layer: (_ completed: Int, _ total: Int) -> Void
+        /// A decode step is about to run; it generates the id of this index.
+        public var decodeStep: (_ index: Int) -> Void
+        /// The prefill (all of its passes, `passes` of them) or one decode
+        /// step ended, before its id is reported: its seconds, where its
+        /// thread spent them (``Qwen4PassTimings``) and the logits its id is
+        /// chosen from (the step's own array, already on the host).
+        public var passCompleted:
+            (
+                _ prefill: Bool, _ passes: Int, _ seconds: Double, _ timings: Qwen4PassTimings,
+                _ logits: [Float]
+            ) -> Void
 
         public init(
             checkpoint: @escaping () throws -> Void = {},
             prefillPass: @escaping (Int, Int) -> Void = { _, _ in },
-            token: @escaping (Int, Int, Double) -> Void = { _, _, _ in }
+            token: @escaping (Int, Int, Double) -> Void = { _, _, _ in },
+            layer: @escaping (Int, Int) -> Void = { _, _ in },
+            decodeStep: @escaping (Int) -> Void = { _ in },
+            passCompleted: @escaping (Bool, Int, Double, Qwen4PassTimings, [Float]) -> Void = {
+                _, _, _, _, _ in
+            }
         ) {
             self.checkpoint = checkpoint
             self.prefillPass = prefillPass
             self.token = token
+            self.layer = layer
+            self.decodeStep = decodeStep
+            self.passCompleted = passCompleted
         }
     }
 
@@ -102,6 +126,7 @@ public final class Qwen4ChatSession {
         public let generatedTokenIDs: [Int]
         public let prefillSeconds: Double
         public let decodeSeconds: [Double]
+        public let heldExpertsPerLayer: Int
         public let endPosition: Int
     }
 
@@ -130,9 +155,11 @@ public final class Qwen4ChatSession {
     ///
     /// - Parameters:
     ///   - passTokens: the longest prefill pass, the plan's; nil is one pass.
+    ///   - heldExpertsPerLayer: held-expert pool width for this turn, resized
+    ///     before prefill when provided and routed experts are not resident.
     public func respond(
         model: Qwen4Model, to inputTokenIDs: [Int], maxNewTokens: Int, passTokens: Int?,
-        observer: Observer = Observer()
+        heldExpertsPerLayer: Int? = nil, observer: Observer = Observer()
     ) throws -> Turn {
         guard isUsable else {
             throw Qwen4Error.configuration("this conversation's state was left part way through a prefill")
@@ -145,6 +172,9 @@ public final class Qwen4ChatSession {
         }
         if let passTokens, passTokens < 1 {
             throw Qwen4Error.configuration("a prefill pass of \(passTokens) tokens")
+        }
+        if let heldExpertsPerLayer, !model.experts.isResident {
+            try model.setHeldExpertsPerLayer(heldExpertsPerLayer)
         }
         let fed = fedTokenIDs(for: inputTokenIDs)
         let startPosition = state.position
@@ -159,18 +189,21 @@ public final class Qwen4ChatSession {
         var step: Qwen4Step?
         var passes = [Int]()
         var prefillSeconds = 0.0
+        var prefillTimings = Qwen4PassTimings()
         var done = 0
         do {
             for range in chunks {
                 try observer.checkpoint()
                 let pass = Array(fed[range])
                 isUsable = false
-                let next = try model.prefill(pass, state: &state, passTokens: nil)
+                let next = try model.prefill(
+                    pass, state: &state, passTokens: nil, onLayerCompleted: observer.layer)
                 consumedTokenIDs += pass
                 done += 1
                 isUsable = done == total
                 passes.append(pass.count)
                 prefillSeconds += next.seconds
+                prefillTimings = prefillTimings.adding(next.timings)
                 step = next
                 observer.prefillPass(done, total)
             }
@@ -182,6 +215,7 @@ public final class Qwen4ChatSession {
         }
         // The fed ids closed the previous answer.
         pendingTokenID = nil
+        observer.passCompleted(true, passes.count, prefillSeconds, prefillTimings, current.logits)
 
         var generated = [Int]()
         var decodeSeconds = [Double]()
@@ -205,8 +239,9 @@ public final class Qwen4ChatSession {
                 turnCount += 1
                 throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
             }
+            observer.decodeStep(generated.count)
             do {
-                current = try model.decode(token, state: &state)
+                current = try model.decode(token, state: &state, onLayerCompleted: observer.layer)
             } catch {
                 // A step that failed part way leaves no state to continue.
                 isUsable = false
@@ -215,6 +250,7 @@ public final class Qwen4ChatSession {
             consumedTokenIDs.append(token)
             decodeSeconds.append(current.seconds)
             seconds = current.seconds
+            observer.passCompleted(false, 1, current.seconds, current.timings, current.logits)
         }
         pendingTokenID = generated.last
         let index = turnCount
@@ -223,6 +259,7 @@ public final class Qwen4ChatSession {
             index: index, startPosition: startPosition, fedTokenIDs: fed, passes: passes,
             finishReason: finishReason, generatedTokenIDs: generated,
             prefillSeconds: prefillSeconds, decodeSeconds: decodeSeconds,
+            heldExpertsPerLayer: model.experts.held?.width ?? 0,
             endPosition: state.position)
     }
 }

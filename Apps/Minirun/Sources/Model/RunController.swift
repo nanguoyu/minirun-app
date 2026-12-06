@@ -252,7 +252,8 @@ final class RunController {
                 RunTraceRecorder.Accepted(
                     elapsed: snapshot.elapsed,
                     declaredBudgetBytes: acceptance.declaredBudgetBytes,
-                    knobs: acceptance.effectiveKnobs))
+                    knobs: acceptance.effectiveKnobs,
+                    residency: acceptance.residency))
             snapshot.log.append(
                 "accepted, budget \(MRFormat.bytesDecimal(acceptance.declaredBudgetBytes))")
 
@@ -272,7 +273,7 @@ final class RunController {
                         index: token.index,
                         id: trace.recordsTokenIDs ? token.tokenID : nil,
                         seconds: token.secondsSincePreviousToken,
-                        prefill: token.isPrefillToken))
+                        prefill: token.isPrefillToken, reader: token.streamReader))
             }
             if let decodeTokens {
                 snapshot.generatedText = decodeTokens(snapshot.tokens.map(\.tokenID))
@@ -298,6 +299,9 @@ final class RunController {
         case .finished(let summary):
             snapshot.summary = summary
             snapshot.apply(summary.finalTelemetry)
+            // A finished run computed every layer of its last pass, whatever
+            // its runner published along the way.
+            snapshot.completeLadder()
             snapshot.thermalTrail = summary.thermalTrail
             snapshot.elapsed = summary.wallSeconds
             snapshot.generatedText = summary.text
@@ -470,6 +474,23 @@ final class RunController {
         end.lowPowerMode = telemetry?.lowPowerMode
         end.logitsDigest = snapshot.summary?.logitsDigest.flatMap {
             $0.isValid ? $0.hex : nil
+        }
+        end.finishReason = snapshot.summary?.finishReason
+        let residency = snapshot.acceptance?.residency
+        let expert = telemetry?.instrumentation?.expert
+        end.heldExpertsPerLayer = residency?.heldExpertsPerLayer
+        end.heldExpertBytes = residency?.heldExpertBytes
+        end.expertCachePolicy = expert?.cachePolicy
+        end.expertCacheHits = expert?.cacheHits
+        end.expertCacheMisses = expert?.cacheMisses
+        end.decodeExpertCacheHits = expert?.decodeCacheHits
+        end.decodeExpertCacheMisses = expert?.decodeCacheMisses
+        if reportsBytes,
+            let decodeTokens = telemetry?.decodeTokensCompleted, decodeTokens > 0,
+            let prefill = telemetry?.prefillBytes,
+            let decodeExpertBytes = telemetry?.bytes.subtracting(prefill)?.expertBytesRead
+        {
+            end.expertBytesPerToken = decodeExpertBytes / UInt64(decodeTokens)
         }
         return end
     }

@@ -391,6 +391,14 @@ struct RunSnapshot: Equatable, Sendable {
         if flow.count > 120 { flow.removeFirst(flow.count - 120) }
     }
 
+    /// Every layer done: the grid of a run that finished, whose last pass
+    /// computed all of them. DESIGN.md 5.2 A: the grid owns the layer
+    /// fraction, and a finished run's fraction is whole, so it never reads
+    /// as the first layer of a pass that never started.
+    mutating func completeLadder() {
+        for index in ladder.indices { ladder[index].status = .done }
+    }
+
     /// Canonical phase events are enough to drive honest layer progress even
     /// when a runner has not adopted the App's optional instrumentation
     /// stream. A phase with fraction zero means layer 1 is in flight; each

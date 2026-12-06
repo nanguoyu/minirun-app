@@ -52,4 +52,39 @@ enum TileDigestCheck {
                 actual: actual.map { String(format: "%02x", $0) }.joined())
         }
     }
+
+    /// The same check over a tile whose bytes were read into several
+    /// buffers: `regions`, in the tile's order, are hashed as one image of
+    /// its first `tileStride` bytes. The same refusals, in the same order.
+    static func verify(
+        regions: [UnsafeRawBufferPointer], layout: QuantizedTileContainer.Layout, tile: Int
+    ) throws {
+        guard let digests = layout.tileDigests else {
+            throw TileContainerError.contentKindMismatch(
+                "this container carries no per-tile digests")
+        }
+        guard tile >= 0, tile < digests.count else {
+            throw TileContainerError.tileOutOfRange(index: tile, tileCount: layout.tileCount)
+        }
+        let total = regions.reduce(0) { $0 + $1.count }
+        guard total >= layout.tileStride else {
+            throw TileContainerError.truncated(
+                path: "<memory>", expectedBytes: UInt64(layout.tileStride),
+                actualBytes: UInt64(total))
+        }
+        var hasher = CryptoKit.SHA256()
+        var remaining = layout.tileStride
+        for region in regions where remaining > 0 {
+            let count = Swift.min(region.count, remaining)
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: region[0..<count]))
+            remaining -= count
+        }
+        let actual = Data(hasher.finalize())
+        guard actual == digests[tile] else {
+            throw TileContainerError.digestMismatch(
+                tile: tile,
+                expected: digests[tile].map { String(format: "%02x", $0) }.joined(),
+                actual: actual.map { String(format: "%02x", $0) }.joined())
+        }
+    }
 }

@@ -451,6 +451,69 @@ final class RunPipelineTests: XCTestCase {
         controller.clear()
     }
 
+    // MARK: A Qwen4 run's strip
+
+    /// The 0.7 (2026120507) Qwen4 runner's events: the prompt pass at
+    /// fraction zero, then tokens and telemetry with no layer boundary, then
+    /// the summary. Its finished panel read "Complete" beside "layer 1 of 40,
+    /// 0 done". A finished run computed every layer of its last pass, so its
+    /// strip reads them all done, whatever its runner published on the way.
+    func testAFinishedRunReadsEveryLayerDoneEvenWhenItsRunnerNamedNone() async throws {
+        let controller = RunController()
+        let ended = expectation(description: "turn ended")
+        controller.onTurnEnded = { _ in ended.fulfill() }
+        controller.start(
+            runner: ScriptedQwen4Runner(), request: qwen4Request(tokens: 4), linkCeiling: nil,
+            layerCount: 40, storedBytesPerLayer: 1, widenedBytesPerLayer: 2)
+        await fulfillment(of: [ended], timeout: 10)
+        let snapshot = controller.snapshot
+        XCTAssertEqual(snapshot.state, .finished)
+        XCTAssertTrue(snapshot.ladder.allSatisfy { $0.status == .done })
+        let panel = InstrumentPanelView(snapshot: snapshot)
+        XCTAssertEqual(panel.stageTitle, "Complete")
+        XCTAssertEqual(panel.layerProgress, "40 of 40 layers done")
+        controller.clear()
+    }
+
+    /// A Qwen4-shaped run through the controller: one split a pass, payload
+    /// flow, the grid whole at the end, and the trace's end line saying why
+    /// the ids end.
+    func testAQwen4ShapedRunFeedsEveryCardItShows() async throws {
+        let controller = RunController()
+        let ended = expectation(description: "turn ended")
+        controller.onTurnEnded = { _ in ended.fulfill() }
+        let runner = MockDecodeRunner(entry: CatalogFixtures.qwen4)
+        runner.qwen4Shape.decodeTokens = 3
+        runner.qwen4Shape.wallScale = 0.05
+        controller.start(
+            runner: runner, request: qwen4Request(tokens: 4), linkCeiling: nil,
+            layerCount: 40, storedBytesPerLayer: 1, widenedBytesPerLayer: 2)
+        await fulfillment(of: [ended], timeout: 30)
+        let snapshot = controller.snapshot
+        XCTAssertEqual(snapshot.phaseSummaries.map(\.passKind), [.prefill, .decode, .decode, .decode])
+        XCTAssertTrue(snapshot.phaseSummaries.allSatisfy(\.isBalanced))
+        XCTAssertFalse(snapshot.flow.isEmpty)
+        XCTAssertTrue(InstrumentPanelView.showsPhaseSplit(snapshot))
+        XCTAssertTrue(InstrumentPanelView.showsStorage(snapshot))
+        XCTAssertEqual(LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "40 of 40 layers done")
+        XCTAssertEqual(snapshot.acceptance?.residency?.plan, "layer-dense-and-head")
+        let end = RunController.traceEnd(
+            from: snapshot, outcome: "finished", budgetRespected: true, namedError: nil,
+            recordsTokenIDs: false)
+        XCTAssertEqual(end.finishReason, "length")
+        XCTAssertEqual(end.tokens, 4)
+        XCTAssertEqual(end.decodeTokens, 3)
+        controller.clear()
+    }
+
+    private func qwen4Request(tokens: Int) -> RunRequest {
+        RunRequest(
+            model: .qwen4_35BA3B, artifact: ArtifactReference(root: URL(fileURLWithPath: "/tmp/qwen4")),
+            prompt: .tokenIDs(Array(1...30)), memoryBudgetBytes: 3_480_000_000,
+            maximumNewTokens: tokens,
+            workingDirectory: URL(fileURLWithPath: NSTemporaryDirectory()))
+    }
+
     /// The iOS grant is one bracket around the session. Every terminal path
     /// crosses it, and an extra defensive release remains a no-op rather than a
     /// second `stopAccessingSecurityScopedResource()`.
@@ -671,6 +734,134 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertEqual(
             snapshot.ladder.map(\.status), [.done, .computing, .pending],
             "structured stage identity must not depend on a model-specific phase name")
+    }
+
+    /// A Qwen4 pass, as its runner tells the grid: a phase at fraction zero,
+    /// then one at every layer's boundary. The strip names the layer in
+    /// flight and how many are done, as V4.1's does.
+    func testQwen4LayerBoundariesAdvanceTheStripLayerByLayer() {
+        var snapshot = RunSnapshot()
+        snapshot.state = .running
+        snapshot.ladder = (0..<40).map {
+            LayerCell(
+                index: $0, status: .pending, storedBytes: 1, widenedBytes: 2,
+                wallSeconds: nil, wasStaged: false)
+        }
+        snapshot.apply(
+            RunPhase(name: "decode token 7", generationStage: .decode, fraction: 0, detail: "reading layers"))
+        XCTAssertEqual(LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "layer 1 of 40, 0 done")
+        for layer in 1...12 {
+            snapshot.apply(
+                RunPhase(
+                    name: "decode token 7", generationStage: .decode,
+                    fraction: Double(layer) / 40, detail: "block \(layer)/40"))
+        }
+        XCTAssertEqual(
+            LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "layer 13 of 40, 12 done")
+        XCTAssertEqual(snapshot.passLayerProgress?.completed, 12)
+        XCTAssertEqual(InstrumentPanelView(snapshot: snapshot).stageDetail, "Token 7")
+        snapshot.completeLadder()
+        XCTAssertEqual(LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "40 of 40 layers done")
+    }
+
+    /// Every slice "Where the time went" draws has its legend row, and the
+    /// rows sum to the pass. The bar drew every term while the legend listed
+    /// three named ones and the residual: a Qwen4 bar had a slice (routing)
+    /// no row named, its rows summing to 89 %, and a V4.1 bar a dozen.
+    func testEverySliceTheBarDrawsHasALegendRow() {
+        for summary in [Self.qwen4DecodeSplit, Self.v41DecodeSplit] {
+            let bar = PhaseSplitBar(summary: summary)
+            XCTAssertEqual(bar.slices.map(\.name), bar.rows.map(\.name))
+            XCTAssertLessThanOrEqual(bar.rows.count, 6)
+            XCTAssertEqual(
+                bar.rows.reduce(0) { $0 + $1.seconds }, summary.passSeconds, accuracy: 1e-9)
+            let shares = bar.rows.map { ($0.seconds / summary.passSeconds * 100).rounded() }
+            XCTAssertEqual(shares.reduce(0, +), 100, accuracy: Double(bar.rows.count) / 2)
+            // Each measured term is a row of its own or part of "Other".
+            let listed = Set(bar.rows.map(\.name))
+            let folded = Set(PhaseSplitBar.otherTermNames(of: summary))
+            for term in summary.insideTerms where term.seconds > 0 {
+                XCTAssertTrue(
+                    listed.contains(term.name)
+                        || folded.contains(RunPhaseTermName.displayName(for: term.name)),
+                    "\(term.name) is drawn and not listed")
+            }
+        }
+        let qwen4 = PhaseSplitBar(summary: Self.qwen4DecodeSplit)
+        XCTAssertEqual(
+            qwen4.rows.map(\.name),
+            [
+                RunPhaseTermName.routingWithScoreWait, RunPhaseTermName.expertIOWait,
+                RunPhaseTermName.gpuWait, RunPhaseTermName.expertStackCopy,
+                RunPhaseTermName.ngramRowRead, RunPhaseTermName.unattributed,
+            ])
+        let v41 = PhaseSplitBar(summary: Self.v41DecodeSplit)
+        XCTAssertEqual(v41.rows.count, 6)
+        XCTAssertEqual(v41.rows[4].name, PhaseSplitBar.otherTerms)
+        XCTAssertEqual(PhaseSplitBar.label(for: PhaseSplitBar.otherTerms), "Other")
+    }
+
+    /// A Qwen4 decode pass as the engine splits it (the shares of the M1 Max
+    /// product run, 0.287 s a pass).
+    static let qwen4DecodeSplit = RunPhaseSummary(
+        passKind: .decode, passIndex: 1, passSeconds: 0.287,
+        terms: [
+            RunPhaseTerm(name: RunPhaseTermName.routingWithScoreWait, seconds: 0.081, count: 40),
+            RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.070),
+            RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.054, count: 40),
+            RunPhaseTerm(name: RunPhaseTermName.expertStackCopy, seconds: 0.050),
+            RunPhaseTerm(name: RunPhaseTermName.ngramRowRead, seconds: 0.002),
+        ])
+
+    /// A V4.1 decode pass's sixteen terms, 10.74 s of a 12 s pass.
+    static let v41DecodeSplit = RunPhaseSummary(
+        passKind: .decode, passIndex: 1, passSeconds: 12,
+        terms: [
+            (RunPhaseTermName.expertIOWait, 3.1), (RunPhaseTermName.gpuWait, 1.9),
+            (RunPhaseTermName.deterministicRead, 1.1), (RunPhaseTermName.gpuSubmit, 0.9),
+            (RunPhaseTermName.tileAdoption, 0.7), (RunPhaseTermName.activationScaleSync, 0.6),
+            (RunPhaseTermName.outputHeadRead, 0.6), (RunPhaseTermName.sparseAttention, 0.5),
+            (RunPhaseTermName.engramPageRead, 0.3), (RunPhaseTermName.outputHeadCompute, 0.3),
+            (RunPhaseTermName.expertGatherCompute, 0.4), (RunPhaseTermName.reclaim, 0.2),
+            (RunPhaseTermName.layerArtifactSetup, 0.1), (RunPhaseTermName.routingSelect, 0.02),
+            (RunPhaseTermName.lightningIndexer, 0.01), (RunPhaseTermName.finitenessSweep, 0.01),
+        ].map { RunPhaseTerm(name: $0.0, seconds: $0.1) })
+
+    /// The phone's wrapped grid: rows as even as the count allows, at most 32
+    /// a row, every cell one column wide. 40 layers were a row of 32 and a
+    /// row of 8 cells four times as wide.
+    func testTheWrappedGridIsEvenRowsOfEqualCells() {
+        XCTAssertEqual(LayerLadder.wrappedColumns(for: 40), 20)
+        XCTAssertEqual(LayerLadder.wrappedColumns(for: 43), 22)
+        XCTAssertEqual(LayerLadder.wrappedColumns(for: 32), 32)
+        XCTAssertEqual(LayerLadder.wrappedColumns(for: 61), 31)
+        XCTAssertEqual(LayerLadder.wrappedColumns(for: 93), 31)
+        XCTAssertEqual(LayerLadder.wrappedColumns(for: 3), 3)
+    }
+
+    /// No empty cards: a run that published no split has no "Where the time
+    /// went", and a run that ended with no data-flow window and no overlap has
+    /// no Storage card. While a run is in flight the Storage card waits for
+    /// its first window.
+    func testARunWithNothingForACardDrawsNoCard() {
+        var snapshot = RunSnapshot()
+        snapshot.state = .finished
+        XCTAssertFalse(InstrumentPanelView.showsPhaseSplit(snapshot))
+        XCTAssertFalse(InstrumentPanelView.showsStorage(snapshot))
+        snapshot.state = .running
+        XCTAssertTrue(InstrumentPanelView.showsStorage(snapshot))
+        snapshot.state = .finished
+        snapshot.flow = [
+            FlowSample(
+                sequence: 0, at: Date(), deterministicBytesPerSecond: 1, expertBytesPerSecond: 1)
+        ]
+        XCTAssertTrue(InstrumentPanelView.showsStorage(snapshot))
+        snapshot.phaseSummaries = [
+            RunPhaseSummary(
+                passKind: .decode, passIndex: 1, passSeconds: 0.5,
+                terms: [RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.2)])
+        ]
+        XCTAssertTrue(InstrumentPanelView.showsPhaseSplit(snapshot))
     }
 
     // MARK: Where the time went
@@ -1872,5 +2063,69 @@ final class FormattingTests: XCTestCase {
         XCTAssertTrue(short.contains("…"))
         XCTAssertTrue(digest.hasPrefix(String(short.prefix(8))))
         XCTAssertTrue(digest.hasSuffix(String(short.suffix(5))))
+    }
+}
+
+/// The events of a Qwen4 turn as the 0.7 (2026120507) runner published them:
+/// no layer boundary after the prompt pass's fraction zero, and a decode phase
+/// with no fraction.
+private final class ScriptedQwen4Runner: RunnerFacade, @unchecked Sendable {
+    let capabilities = MockDecodeRunner(entry: CatalogFixtures.qwen4).capabilities
+
+    func validate(_ request: RunRequest) throws { try validateCommon(request) }
+
+    func start(_ request: RunRequest) throws -> RunSession {
+        try validate(request)
+        let handle = RunHandleID()
+        let (events, continuation) = AsyncThrowingStream<RunEvent, Error>.makeStream()
+        func telemetry(_ phase: String, tokens: Int) -> RunTelemetry {
+            RunTelemetry(
+                at: Date(), elapsed: Double(tokens), phase: phase,
+                tokensPerSecond: tokens > 1 ? 1.8 : nil,
+                generationStage: phase == "prefill" ? .prefill : phase == "decode" ? .decode : .terminal,
+                bytes: ByteAccounting(
+                    totalBytesRead: 10, deterministicBytesRead: 4, expertBytesRead: 6),
+                bytesPerSecond: nil, bytesPerToken: nil,
+                declaredBudgetBytes: request.memoryBudgetBytes, footprintBytes: 2_000_000_000,
+                peakFootprintBytes: 1_900_000_000, entryFootprintBytes: 87_000_000,
+                residentBytes: 1, availableBytes: nil, mlxActiveBytes: 0, mlxCacheBytes: 0, mlxPeakBytes: 0,
+                thermalState: .nominal, lowPowerMode: false, batteryLevel: nil)
+        }
+        continuation.yield(
+            .phase(RunPhase(name: "preparing", generationStage: .preparing, detail: "opening the container")))
+        continuation.yield(
+            .accepted(
+                RunAcceptance(
+                    handle: handle, model: request.model,
+                    declaredBudgetBytes: request.memoryBudgetBytes, effectiveKnobs: request.knobs,
+                    artifactRoot: request.artifact.root.path, startedAt: Date())))
+        continuation.yield(
+            .phase(
+                RunPhase(
+                    name: "prefill", generationStage: .prefill, fraction: 0, detail: "pass 1 of 1",
+                    promptPass: RunPromptPassProgress(pass: 1, of: 1))))
+        for index in 0..<request.maximumNewTokens {
+            continuation.yield(
+                .token(
+                    TokenEvent(
+                        index: index, tokenID: 100 + index, text: nil,
+                        secondsSincePreviousToken: 0.5, isPrefillToken: index == 0)))
+            continuation.yield(.telemetry(telemetry(index == 0 ? "prefill" : "decode", tokens: index + 1)))
+            if index == 0 {
+                continuation.yield(.phase(RunPhase(name: "decode", generationStage: .decode, detail: "token 1")))
+            }
+        }
+        let final = telemetry("finished", tokens: request.maximumNewTokens)
+        continuation.yield(
+            .finished(
+                RunSummary(
+                    handle: handle, model: request.model,
+                    tokenIDs: (0..<request.maximumNewTokens).map { 100 + $0 }, text: nil,
+                    wallSeconds: 3, tokensPerSecond: 1.8, finalTelemetry: final,
+                    peakFootprintBytes: final.peakFootprintBytes, budgetRespected: true,
+                    thermalTrail: [], resultJSON: nil, resultJSONFilename: nil,
+                    headline: "", lines: [], gitRevision: "test")))
+        continuation.finish()
+        return RunSession(handle: handle, events: events, cancel: {})
     }
 }

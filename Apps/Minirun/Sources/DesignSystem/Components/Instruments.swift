@@ -354,6 +354,15 @@ struct LayerLadder: View {
         }
     }
 
+    /// The wrapped grid's columns: at most 32 cells a row, and the rows as
+    /// even as the count allows (40 layers are two rows of 20, 43 are 22 and
+    /// 21, 93 are three of 31).
+    static func wrappedColumns(for count: Int) -> Int {
+        guard count > 0 else { return 1 }
+        let rows = (count + 31) / 32
+        return (count + rows - 1) / rows
+    }
+
     private func rung(_ cell: LayerCell, width: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: 1, style: .continuous)
             .fill(color(for: cell.status))
@@ -379,16 +388,21 @@ struct LayerLadder: View {
         let cellHeight: CGFloat
 
         var body: some View {
-            let perRow = 32
+            let perRow = LayerLadder.wrappedColumns(for: cells.count)
             let rows = stride(from: 0, to: cells.count, by: perRow).map {
                 Array(cells[$0..<min($0 + perRow, cells.count)])
             }
-            return VStack(alignment: .leading, spacing: 2) {
+            // One grid, so every cell is one column's width in every row. In
+            // a row of its own HStack, the 8 layers after the first 32 of a
+            // 40-layer model each took a quarter of the row and read as a
+            // second instrument.
+            return Grid(alignment: .leading, horizontalSpacing: 2, verticalSpacing: 2) {
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    HStack(spacing: 2) {
+                    GridRow {
                         ForEach(row) { cell in
                             RoundedRectangle(cornerRadius: 1, style: .continuous)
                                 .fill(fill(cell.status))
+                                .frame(maxWidth: .infinity)
                                 .frame(height: cellHeight * 0.45)
                         }
                     }
@@ -672,10 +686,49 @@ struct OverlapMeter: View {
 /// time makes the parts exceed it.
 struct PhaseSplitBar: View {
     let summary: RunPhaseSummary
-    /// Named rows under the bar. The rest of the bar keeps its colour without
-    /// keeping a row, so a fifteen-term V4 pass does not become a fifteen-row
-    /// table in a narrow inspector.
-    var namedTermLimit = 3
+    /// Named rows under the bar, the last of them standing for every smaller
+    /// term when there are more, so a sixteen-term V4 pass does not become a
+    /// sixteen-row table in a narrow inspector.
+    var namedTermLimit = 5
+
+    /// The slice that stands for the terms past the limit, drawn and listed
+    /// like any other.
+    static let otherTerms = "otherTerms"
+
+    /// What the bar draws and the legend lists, the same slices in the same
+    /// order: the largest named terms, then one slice for the rest when there
+    /// are more than `namedLimit`, then the residual. Terms with no time are
+    /// left out. Every slice drawn has its row, and the rows sum to the pass.
+    ///
+    /// The bar drew every term while the legend listed three: a Qwen4 bar had
+    /// a slice no row named, and its rows summed to 89 %.
+    static func segments(of summary: RunPhaseSummary, namedLimit: Int = 5) -> [RunPhaseTerm] {
+        let ordered = summary.orderedTermsWithResidual.filter { $0.seconds > 0 }
+        let named = ordered.filter { $0.name != RunPhaseTermName.unattributed }
+        let residual = ordered.filter { $0.name == RunPhaseTermName.unattributed }
+        let limit = max(1, namedLimit)
+        guard named.count > limit else { return named + residual }
+        let shown = named.prefix(limit - 1)
+        let rest = named.dropFirst(limit - 1)
+        let other = RunPhaseTerm(
+            name: otherTerms, seconds: rest.reduce(0) { $0 + $1.seconds }, count: nil)
+        return Array(shown) + [other] + residual
+    }
+
+    /// The names the "Other" slice stands for, for its tooltip.
+    static func otherTermNames(of summary: RunPhaseSummary, namedLimit: Int = 5) -> [String] {
+        let named = summary.orderedTermsWithResidual.filter {
+            $0.seconds > 0 && $0.name != RunPhaseTermName.unattributed
+        }
+        guard named.count > max(1, namedLimit) else { return [] }
+        return named.dropFirst(max(1, namedLimit) - 1).map {
+            RunPhaseTermName.displayName(for: $0.name)
+        }
+    }
+
+    static func label(for name: String) -> String {
+        name == otherTerms ? "Other" : RunPhaseTermName.displayName(for: name)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: MRSpace.s1) {
@@ -698,7 +751,7 @@ struct PhaseSplitBar: View {
                         .accessibilityHidden(true)
                     // Two lines before an ellipsis: at the iPad inspector's
                     // width "Waiting for expert weights" lost its subject.
-                    Text(RunPhaseTermName.displayName(for: term.name))
+                    Text(Self.label(for: term.name))
                         .font(MRType.micro)
                         .foregroundStyle(MRColor.secondary)
                         .lineLimit(2)
@@ -719,7 +772,7 @@ struct PhaseSplitBar: View {
                 // was split out: "Routing" named a layer's arithmetic draining
                 // behind the routing pull. The sentence is what stops a reader
                 // re-making that inference from the word alone.
-                .help(RunPhaseTermName.description(for: term.name) ?? "")
+                .help(tooltip(for: term.name))
             }
         }
         .accessibilityElement(children: .ignore)
@@ -727,13 +780,18 @@ struct PhaseSplitBar: View {
         .accessibilityValue(accessibilityValue)
     }
 
-    private var slices: [RunPhaseTerm] { summary.orderedTermsWithResidual }
+    /// The bar's slices.
+    var slices: [RunPhaseTerm] { Self.segments(of: summary, namedLimit: namedTermLimit) }
 
-    private var rows: [RunPhaseTerm] {
-        let named = slices.filter { $0.name != RunPhaseTermName.unattributed }
-            .prefix(namedTermLimit)
-        let residual = slices.filter { $0.name == RunPhaseTermName.unattributed }
-        return Array(named) + residual
+    /// The legend's rows: the bar's slices, one row each.
+    var rows: [RunPhaseTerm] { slices }
+
+    private func tooltip(for name: String) -> String {
+        if name == Self.otherTerms {
+            return Self.otherTermNames(of: summary, namedLimit: namedTermLimit)
+                .joined(separator: ", ")
+        }
+        return RunPhaseTermName.description(for: name) ?? ""
     }
 
     /// An aggregate states its own pass count, so its bar is read per pass —
@@ -780,7 +838,7 @@ struct PhaseSplitBar: View {
     private var accessibilityValue: String {
         guard summary.passSeconds > 0 else { return "not reported" }
         let parts = rows.map { term in
-            "\(RunPhaseTermName.displayName(for: term.name)) "
+            "\(Self.label(for: term.name)) "
                 + MRFormat.phaseSecondsSpoken(term.seconds / passDivisor)
         }
         return "\(MRFormat.phaseSecondsSpoken(perPassSeconds)) per pass: "
@@ -808,6 +866,8 @@ enum PhaseTermPalette {
         // Reads.
         RunPhaseTermName.deterministicRead: (MRColor.streamDet, 1),
         RunPhaseTermName.outputHeadRead: (MRColor.streamDet, 0.6),
+        RunPhaseTermName.engramPageRead: (MRColor.streamDet, 0.35),
+        RunPhaseTermName.ngramRowRead: (MRColor.streamDet, 0.35),
 
         // Waiting for storage.
         RunPhaseTermName.expertIOWait: (MRColor.caution, 1),
@@ -818,6 +878,7 @@ enum PhaseTermPalette {
         RunPhaseTermName.expertGatherCompute: (MRColor.streamExp, 1),
         RunPhaseTermName.lightningIndexer: (MRColor.streamExp, 0.72),
         RunPhaseTermName.expertOther: (MRColor.streamExp, 0.5),
+        RunPhaseTermName.expertStackCopy: (MRColor.streamExp, 0.72),
 
         // Attention and the output head.
         RunPhaseTermName.attentionBarrier: (MRColor.tierPinned, 1),
@@ -827,6 +888,7 @@ enum PhaseTermPalette {
         // Host round trips that decide rather than compute.
         RunPhaseTermName.activationScaleSync: (MRColor.tierStaged, 1),
         RunPhaseTermName.routingSelect: (MRColor.tierStaged, 0.62),
+        RunPhaseTermName.routingWithScoreWait: (MRColor.tierStaged, 0.62),
 
         // The GPU boundary. `tierHot` is the only token not already spoken
         // for, and it is the right one: waiting for the GPU is the term this
@@ -843,6 +905,9 @@ enum PhaseTermPalette {
         RunPhaseTermName.reclaim: (MRColor.tierFloor, 1),
         RunPhaseTermName.layerArtifactSetup: (MRColor.tierFloor, 0.7),
         RunPhaseTermName.expertBackendLifecycle: (MRColor.tierFloor, 0.45),
+
+        // The smaller terms past the legend's limit, together.
+        PhaseSplitBar.otherTerms: (MRColor.tertiary, 0.6),
     ]
 
     /// A term this build has never heard of still gets a colour, chosen from

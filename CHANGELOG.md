@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.1 (2026120603), 2026-12-06
+
+- Qwen4 Floor now issues up to four concurrent stream reads inside the stated
+  read-ahead bound (`0.45 s` a token vs `0.63 s` on M1 Max with the file cache
+  dropped).
+- Qwen4 adds an elastic held-expert pool sized from remaining budget after
+  fixed context and pass terms without reducing maximum conversation length. It
+  is off by default on Mac and on by default on iOS and iPadOS with a switch in
+  Settings -> Minirun -> Development; on a 12 GB iPad mini at `11.60 GB` it cuts
+  expert reads from `566 MB` to `69 MB` a token and brings steady-state decode
+  from `0.18 s` to `0.125 s` a token.
+- Instruments fixes: every slice of *Where the time went* is named on Qwen4 and
+  DeepSeek V4.1 Flash, Qwen4 live layer progress and data flow update during
+  runs, and the keyboard dismisses when a sheet opens.
+
 ## 0.7 (2026120508), 2026-12-06
 
 - DeepSeek V4.1 Flash is now DeepSeek's 1017 release, a minor update with new

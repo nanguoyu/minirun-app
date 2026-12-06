@@ -251,6 +251,18 @@ struct MemoryDialView: View {
                 if let tokens = plan.conversationTokenCeiling {
                     compactMetric("Longest chat", "\(MRFormat.grouped(tokens)) tokens")
                 }
+                if plan.qwen4HeldExpertsPerLayer > 0 {
+                    Text(
+                        "Holds up to \(plan.qwen4HeldExpertsPerLayer) of "
+                            + "\(plan.qwen4RoutedExperts) routed experts per layer "
+                            + "(\(MRFormat.bytesDecimal(plan.qwen4HeldExpertBytes))) "
+                            + "across tokens instead of leaving spare memory idle."
+                    )
+                        .font(MRType.micro)
+                        .foregroundStyle(MRColor.tertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if let next = plan.nextPinSentence {
                     Text(next)
                         .font(MRType.micro)

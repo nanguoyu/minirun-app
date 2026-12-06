@@ -155,7 +155,8 @@ enum Qwen4ProductRuntimeProvider {
             makeConversationRunner: { conversation, context in
                 Qwen4DecodeRunner(
                     chat: try chatContext(for: conversation, tokenizer: context.tokenizer),
-                    residencyCeilingBytes: AppModel.residencyCeilingBytes)
+                    residencyCeilingBytes: AppModel.residencyCeilingBytes,
+                    holdsRoutedExperts: Qwen4ExpertPoolSetting.isEnabled())
             })
     }
 

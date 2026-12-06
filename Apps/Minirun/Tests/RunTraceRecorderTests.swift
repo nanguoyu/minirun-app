@@ -908,4 +908,111 @@ final class RunTraceRecorderTests: XCTestCase {
         XCTAssertNil(RunTraceRecorder.blockProgress(in: "block twelve/40"))
         XCTAssertNil(RunTraceRecorder.blockProgress(in: ""))
     }
+
+    /// Run records capture held-expert pool residency, expert reuse stats, and
+    /// decode expert bytes per token when reported by the runner.
+    @MainActor
+    func testEndLineRecordsHeldExpertsAndExpertCacheStats() throws {
+        var snapshot = RunSnapshot()
+        snapshot.elapsed = 12.5
+        snapshot.tokens = [
+            TokenEvent(
+                index: 0, tokenID: 10, text: nil, secondsSincePreviousToken: 2.0,
+                isPrefillToken: true),
+            TokenEvent(
+                index: 1, tokenID: 11, text: nil, secondsSincePreviousToken: 0.5,
+                isPrefillToken: false),
+            TokenEvent(
+                index: 2, tokenID: 12, text: nil, secondsSincePreviousToken: 0.5,
+                isPrefillToken: false),
+        ]
+        var knobs = RunKnobs()
+        knobs.readAheadReserveBytes = 0
+        snapshot.acceptance = RunAcceptance(
+            handle: RunHandleID(),
+            model: .qwen4_35BA3B,
+            declaredBudgetBytes: 5_800_000_000,
+            effectiveKnobs: knobs,
+            artifactRoot: "/tmp/qwen4",
+            startedAt: Date(timeIntervalSince1970: 100),
+            residency: RunResidency(
+                plan: "layer-dense-and-head",
+                residentBytes: ["layerDense": 1_600_000_000, "head": 508_000_000],
+                streams: ["experts"],
+                requiredBytes: 5_700_000_000,
+                heldExpertsPerLayer: 34,
+                heldExpertBytes: 2_310_000_000))
+        snapshot.telemetry = RunTelemetry(
+            at: Date(timeIntervalSince1970: 112),
+            elapsed: 12.5,
+            phase: "finished",
+            tokensPerSecond: 2.0,
+            generationStage: .terminal,
+            bytes: ByteAccounting(
+                totalBytesRead: 2_000_000_000, deterministicBytesRead: 500_000_000,
+                expertBytesRead: 1_500_000_000),
+            bytesPerSecond: 160_000_000,
+            completedTokenBytes: ByteAccounting(
+                totalBytesRead: 2_000_000_000, deterministicBytesRead: 500_000_000,
+                expertBytesRead: 1_500_000_000),
+            prefillBytes: ByteAccounting(
+                totalBytesRead: 1_200_000_000, deterministicBytesRead: 490_000_000,
+                expertBytesRead: 710_000_000),
+            bytesPerToken: 400_000_000,
+            prefillSeconds: 2.0,
+            decodeSeconds: 1.0,
+            decodeTokensCompleted: 2,
+            byteAccountingReported: true,
+            declaredBudgetBytes: 5_800_000_000,
+            footprintBytes: 4_800_000_000,
+            peakFootprintBytes: 4_900_000_000,
+            residentBytes: 4_700_000_000,
+            availableBytes: 1_000_000_000,
+            mlxActiveBytes: 3_000_000_000,
+            mlxCacheBytes: 100_000_000,
+            mlxPeakBytes: 4_000_000_000,
+            thermalState: .nominal,
+            lowPowerMode: false,
+            batteryLevel: nil,
+            instrumentation: RunInstrumentationTelemetry(
+                expert: RunExpertTelemetry(
+                    phaseSeconds: 0,
+                    ioWaitSeconds: 0,
+                    bytesRead: 1_500_000_000,
+                    cachePolicy: "per-layer-lru",
+                    cacheHits: 600,
+                    cacheMisses: 400,
+                    cacheEvictions: 50,
+                    cacheRejectedAdmissions: 0,
+                    pinnedExpertCount: 1_360,
+                    decodeCacheHits: 550,
+                    decodeCacheMisses: 250)))
+
+        let end = RunController.traceEnd(
+            from: snapshot, outcome: "finished", budgetRespected: true, namedError: nil,
+            recordsTokenIDs: false, at: Date(timeIntervalSince1970: 113))
+        XCTAssertEqual(end.heldExpertsPerLayer, 34)
+        XCTAssertEqual(end.heldExpertBytes, 2_310_000_000)
+        XCTAssertEqual(end.expertCachePolicy, "per-layer-lru")
+        XCTAssertEqual(end.expertCacheHits, 600)
+        XCTAssertEqual(end.expertCacheMisses, 400)
+        XCTAssertEqual(end.decodeExpertCacheHits, 550)
+        XCTAssertEqual(end.decodeExpertCacheMisses, 250)
+        XCTAssertEqual(end.expertBytesPerToken, 395_000_000)
+
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        recorder.record(
+            RunTraceRecorder.Accepted(
+                elapsed: 0.1, declaredBudgetBytes: 5_800_000_000, knobs: knobs,
+                residency: snapshot.acceptance?.residency))
+        recorder.record(end)
+        let objects = try lines(in: recorder.url)
+        let recordedAcceptedResidency = try XCTUnwrap(objects[1]["residency"] as? [String: Any])
+        XCTAssertEqual(recordedAcceptedResidency["heldExpertsPerLayer"] as? Int, 34)
+        XCTAssertEqual(objects[2]["heldExpertsPerLayer"] as? Int, 34)
+        XCTAssertEqual(objects[2]["expertCachePolicy"] as? String, "per-layer-lru")
+        XCTAssertEqual(objects[2]["expertBytesPerToken"] as? UInt64, 395_000_000)
+    }
 }

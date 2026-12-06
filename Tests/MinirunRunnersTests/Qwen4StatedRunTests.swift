@@ -161,6 +161,16 @@ final class Qwen4StatedRunTests: XCTestCase {
                 ]) { $1 }))
         XCTAssertEqual(streams.policy.statedReadAheadDepth, 0)
         XCTAssertEqual(streams.policy.statedHeadWindowTiles, 16)
+        let reads = try XCTUnwrap(
+            try Qwen4StatedRun.Configuration.load(
+                environment: base.merging([
+                    "MINIRUN_QWEN4_READS_IN_FLIGHT": "2", "MINIRUN_QWEN4_STREAM_NOCACHE": "1",
+                    "MINIRUN_QWEN4_EVICT_FILE_CACHE": "1",
+                ]) { $1 }))
+        XCTAssertEqual(reads.policy.statedReadsInFlight, 2)
+        XCTAssertEqual(reads.policy.streamsBypassFileCache, true)
+        XCTAssertTrue(reads.evictsFileCache)
+        XCTAssertFalse(plain.evictsFileCache)
         XCTAssertEqual(plain.device, .gpu)
         XCTAssertNil(plain.forcedTokenIDs)
         // Stopping at the end of a turn is the default; fixed length is asked for.
@@ -263,6 +273,8 @@ final class Qwen4StatedRunTests: XCTestCase {
             ("MINIRUN_QWEN4_ACTIVATION", "f16"), ("MINIRUN_QWEN4_DEVICE", "metal"),
             ("MINIRUN_QWEN4_FORCED_IDS", "1,y"), ("MINIRUN_QWEN4_STOP_AT_EOS", "yes"),
             ("MINIRUN_QWEN4_READ_AHEAD", "-1"), ("MINIRUN_QWEN4_HEAD_WINDOW", "0"),
+            ("MINIRUN_QWEN4_READS_IN_FLIGHT", "0"), ("MINIRUN_QWEN4_STREAM_NOCACHE", "yes"),
+            ("MINIRUN_QWEN4_EVICT_FILE_CACHE", "2"),
         ] {
             XCTAssertThrowsError(
                 try Qwen4StatedRun.Configuration.load(environment: base.merging([key: value]) { $1 }),

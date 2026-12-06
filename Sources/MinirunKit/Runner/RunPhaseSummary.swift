@@ -340,6 +340,19 @@ public enum RunPhaseTermName {
     /// Both engines: returning pages at a boundary.
     public static let reclaim = "reclaim"
 
+    // Qwen4: the brackets its pass has without profiling (`Qwen4PassTimings`).
+
+    /// The per-layer n-gram embedding rows a token addresses: read,
+    /// dequantised and evaluated.
+    public static let ngramRowRead = "ngramRowRead"
+    /// The router as one bracket: the wait for the scores it reads back (the
+    /// GPU finishing the layer's attention half) and the host's top-k. Its
+    /// own name because V4's ``routingSelect`` excludes that wait.
+    public static let routingWithScoreWait = "routingWithScoreWait"
+    /// Routed experts' tiles copied out of the pool into the arrays the
+    /// gather multiplies.
+    public static let expertStackCopy = "expertStackCopy"
+
     private static let names: [String: String] = [
         unattributed: "Unattributed",
         deterministicRead: "Model weight reads",
@@ -365,6 +378,9 @@ public enum RunPhaseTermName {
         gpuWait: "Waiting for the GPU",
         gpuSubmit: "Submitting work to the GPU",
         reclaim: "Memory reclaim",
+        ngramRowRead: "N-gram row reads",
+        routingWithScoreWait: "Routing and waiting for the GPU",
+        expertStackCopy: "Copying expert weights",
     ]
 
     /// One honest sentence about what a term measures, for a legend or a
@@ -379,8 +395,8 @@ public enum RunPhaseTermName {
     /// what stop the reader re-making the same inference from a bare word.
     private static let descriptions: [String: String] = [
         unattributed:
-            "The part of the pass no bracket names yet — mostly CPU expressing "
-            + "MLX graphs between submissions.",
+            "The part of the pass no bracket names yet: building MLX graphs "
+            + "between submissions, and the work this runner does not time.",
         deterministicRead:
             "Blocked reading dense weights from storage.",
         stagerWait:
@@ -433,6 +449,15 @@ public enum RunPhaseTermName {
             "Handing work to the GPU without waiting for it: walking the graph, "
             + "encoding kernels, committing the command buffer.",
         reclaim: "Returning pages at a boundary.",
+        ngramRowRead:
+            "Reading the n-gram embedding rows this token addresses and turning "
+            + "them into the layer's input.",
+        routingWithScoreWait:
+            "Choosing each layer's experts: the wait for the GPU to finish the "
+            + "attention half and the router scores, then the host's top-k.",
+        expertStackCopy:
+            "Copying the routed experts' weights out of the pool into the arrays "
+            + "the GPU multiplies.",
     ]
 
     /// A sentence for a term, or nil when this build does not know the term.

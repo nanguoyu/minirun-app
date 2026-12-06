@@ -212,6 +212,25 @@ final class Qwen4BudgetSentry: @unchecked Sendable {
     }
 }
 
+/// TestFlight and development toggle for holding routed experts in Qwen4's
+/// per-layer LRU pool when spare memory sits above ``Qwen4MemoryRung/layerDenseAndHead``.
+/// Defaults to off on macOS (where M1 Max warm-cache timing showed holding 8-16
+/// experts/layer slows decode) and on on iOS (where iPhone 16 Pro and iPad mini
+/// put idle headroom to work).
+public enum Qwen4ExpertPoolSetting {
+    public static let defaultsKey = "minirun.development.holdQwen4Experts"
+    #if os(macOS)
+        public static let defaultValue = false
+    #else
+        public static let defaultValue = true
+    #endif
+
+    public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: defaultsKey) != nil else { return defaultValue }
+        return defaults.bool(forKey: defaultsKey)
+    }
+}
+
 /// Qwen4-35B-A3B (artifact A) decoded from one completely verified Minirun
 /// container, for a chat.
 ///
@@ -253,13 +272,17 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     /// The ids a turn ends at, `<|im_end|>` first: the tokenizer's in the
     /// product; a fixture of a smaller vocabulary states its own.
     let stopTokenIDs: [Int]
+    /// Whether spare budget at ``Qwen4MemoryRung/layerDenseAndHead`` buys an
+    /// elastic held-expert pool across tokens.
+    public let holdsRoutedExperts: Bool
 
     public init(
         chat: Qwen4ChatContext? = nil,
         residencyCeilingBytes: UInt64? = GPUResidencyLimits.current().residencyCeilingBytes,
         policy: Qwen4MemoryPolicy = .current, source: Qwen4ContainerSource = .artifactA,
         publication: HuggingFaceRepoRef = Qwen4ProductArtifact.pinnedPublication,
-        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs
+        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs,
+        holdsRoutedExperts: Bool = Qwen4ExpertPoolSetting.isEnabled()
     ) {
         self.chat = chat
         self.residencyCeilingBytes = residencyCeilingBytes
@@ -267,6 +290,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         self.source = source
         self.publication = publication
         self.stopTokenIDs = stopTokenIDs
+        self.holdsRoutedExperts = holdsRoutedExperts
     }
 
     public var capabilities: RunnerCapabilities {
@@ -314,17 +338,46 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         let handle = RunHandleID()
         let latch = RunCancellationLatch()
         let (events, continuation) = AsyncThrowingStream<RunEvent, Error>.makeStream()
+        let reads = Qwen4RunReads()
+        // Model data flow in fixed half-second windows, from the counters
+        // the readers keep anyway: the meter reads them on its own queue.
+        let payloadFlow = RunPayloadFlowMeter(cumulative: { reads.cumulative })
         let engine = Qwen4RunEngine(
             request: request, handle: handle, chat: chat, policy: policy, source: source,
-            publication: publication, stopTokenIDs: stopTokenIDs, residencyCeilingBytes: residencyCeilingBytes, latch: latch,
-            continuation: continuation)
+            publication: publication, stopTokenIDs: stopTokenIDs,
+            residencyCeilingBytes: residencyCeilingBytes,
+            holdsRoutedExperts: holdsRoutedExperts, latch: latch, reads: reads,
+            payloadFlow: payloadFlow, continuation: continuation)
         continuation.onTermination = { _ in latch.cancel() }
         let thread = Thread { engine.run() }
         thread.name = "minirun.qwen4-decode"
         thread.qualityOfService = .userInitiated
         thread.stackSize = 8 << 20
         thread.start()
-        return RunSession(handle: handle, events: events, cancel: { latch.cancel() })
+        return RunSession(
+            handle: handle, events: events, payloadFlow: payloadFlow.stream,
+            cancel: { latch.cancel() })
+    }
+}
+
+/// The run's byte counters, readable from the payload-flow meter's queue
+/// while the run's thread sets them up.
+final class Qwen4RunReads: @unchecked Sendable {
+    private let lock = NSLock()
+    private var source: (() -> ByteAccounting)?
+
+    func set(_ source: @escaping () -> ByteAccounting) {
+        lock.withLock { self.source = source }
+    }
+
+    var accounting: ByteAccounting? {
+        lock.withLock { source }?()
+    }
+
+    /// Model-layer and expert bytes read so far; zero before the weights open.
+    var cumulative: (deterministic: UInt64, expert: UInt64) {
+        guard let accounting else { return (0, 0) }
+        return (accounting.deterministicBytesRead ?? 0, accounting.expertBytesRead ?? 0)
     }
 }
 
@@ -338,8 +391,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
     let publication: HuggingFaceRepoRef
     let stopTokenIDs: [Int]
     let residencyCeilingBytes: UInt64?
+    let holdsRoutedExperts: Bool
     let latch: RunCancellationLatch
     let continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
+    let runReads: Qwen4RunReads
+    let payloadFlow: RunPayloadFlowMeter?
 
     private let started = MonotonicClock.now()
     private let startedAt = Date()
@@ -349,16 +405,33 @@ final class Qwen4RunEngine: @unchecked Sendable {
     private var sentry: Qwen4BudgetSentry?
     private var reads: (() -> ByteAccounting)?
     private var prefillBytes: ByteAccounting?
+    private var expertStore: Qwen4ExpertStore?
+    private var routedLayerCount = 0
+    private var prefillTileStart = DeepSeekV41ExpertTileCounts()
+    private var decodeTileStart = DeepSeekV41ExpertTileCounts()
+    private var evictionsStart = 0
     private var thermalTrail = [ThermalTransition]()
     private var lines = [String]()
+    /// The pass in flight, as its layer boundaries name it: the phase's name
+    /// and stage, and which prompt pass it is while the prompt is read in.
+    private var passName = "prefill"
+    private var passStage = RunGenerationStage.prefill
+    private var passPrompt: RunPromptPassProgress?
+    /// The last step's logits, for the run's digest; the step's own array.
+    private var lastLogits = [Float]()
+    private var finishReason: String?
 
     init(
         request: RunRequest, handle: RunHandleID, chat: Qwen4ChatContext?,
         policy: Qwen4MemoryPolicy, source: Qwen4ContainerSource,
         publication: HuggingFaceRepoRef, stopTokenIDs: [Int],
-        residencyCeilingBytes: UInt64?, latch: RunCancellationLatch,
+        residencyCeilingBytes: UInt64?, holdsRoutedExperts: Bool,
+        latch: RunCancellationLatch,
+        reads: Qwen4RunReads = Qwen4RunReads(), payloadFlow: RunPayloadFlowMeter? = nil,
         continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
     ) {
+        self.runReads = reads
+        self.payloadFlow = payloadFlow
         self.request = request
         self.handle = handle
         self.chat = chat
@@ -367,6 +440,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
         self.publication = publication
         self.stopTokenIDs = stopTokenIDs
         self.residencyCeilingBytes = residencyCeilingBytes
+        self.holdsRoutedExperts = holdsRoutedExperts
         self.latch = latch
         self.continuation = continuation
     }
@@ -380,17 +454,24 @@ final class Qwen4RunEngine: @unchecked Sendable {
         do {
             held = try runTurn()
             if let held { Qwen4HeldConversations.hold(held) }
+            // The last window closes before the terminal event, as the
+            // other runners close theirs.
+            payloadFlow?.finish()
             continuation.yield(.finished(summary(cancelled: false)))
             continuation.finish()
         } catch let stopped as Qwen4ChatSession.Stopped where stopped.underlying is Cancelled {
+            payloadFlow?.finish()
             continuation.yield(.cancelled(summary(cancelled: true)))
             continuation.finish()
         } catch is Cancelled {
+            payloadFlow?.finish()
             continuation.yield(.cancelled(summary(cancelled: true)))
             continuation.finish()
         } catch let stopped as Qwen4ChatSession.Stopped {
+            payloadFlow?.finish()
             continuation.finish(throwing: Self.runError(stopped.underlying))
         } catch {
+            payloadFlow?.finish()
             continuation.finish(throwing: Self.runError(error))
         }
         request.artifact.scope?.release()
@@ -425,6 +506,16 @@ final class Qwen4RunEngine: @unchecked Sendable {
             + (schedule.readAheadBytes == 0
                 ? "none"
                 : "\(plan.readAheadDepth) steps, \(schedule.readAheadBytes) B held")
+    }
+
+    static func heldPoolLine(previous: Int, next: Int, total: Int) -> String {
+        if next == 0 {
+            return "experts: dropped held pool (\(previous)/\(total) a layer) to stream"
+        }
+        if previous == 0 {
+            return "experts: holding \(next)/\(total) a layer"
+        }
+        return "experts: resized held pool \(previous) -> \(next)/\(total) a layer"
     }
 
     static func runError(_ error: Error) -> Error {
@@ -494,9 +585,12 @@ final class Qwen4RunEngine: @unchecked Sendable {
             block = promptIDs.count
         }
         let budget = request.memoryBudgetBytes
+        let previousHeld =
+            held?.rung == .layerDenseAndHead ? (held?.model.experts.held?.width ?? 0) : 0
         guard
             let plan = ladder.choice(
-                budgetBytes: budget, positions: positions, blockTokens: block)
+                budgetBytes: budget, positions: positions, blockTokens: block,
+                holdsExperts: holdsRoutedExperts, previousHeldExpertsPerLayer: previousHeld)
         else {
             // Refused before anything changed: the held state stays for a
             // budget that holds this turn.
@@ -510,9 +604,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
             throw RunError.budgetBelowMinimum(
                 declared: budget, minimum: floor.requiredBytes, model: .qwen4_35BA3B)
         }
+        let heldNote =
+            plan.heldExpertsPerLayer > 0
+            ? ", holds \(plan.heldExpertsPerLayer)/\(container.config.routedExpertCount) experts/layer"
+            : ""
         lines.append(
             "plan: \(plan.rung.rawValue), \(plan.contextPositions) positions, passes of "
-                + "\(plan.passTokens), requires \(plan.requiredBytes) B of \(budget) B; "
+                + "\(plan.passTokens)\(heldNote), requires \(plan.requiredBytes) B of \(budget) B; "
                 + (continued ? "continued from the held state" : "prefilled from the conversation"))
         continuation.yield(.log(lines.last!))
         try checkCancelled()
@@ -529,6 +627,29 @@ final class Qwen4RunEngine: @unchecked Sendable {
             if model.streamSchedule != plan.streamSchedule {
                 try model.setStreamSchedule(plan.streamSchedule)
             }
+            let currentHeld = model.experts.held?.width ?? 0
+            if currentHeld != plan.heldExpertsPerLayer {
+                MLX.Memory.clearCache()
+                if currentHeld > 0, plan.heldExpertsPerLayer > 0 {
+                    let liveWithOldAndNewLayer =
+                        plan.pinnedBytes + UInt64(current.session.state.residentBytes)
+                        + ladder.census.heldExpertBytes(width: currentHeld)
+                        + plan.heldExpertResizeBytes
+                    if liveWithOldAndNewLayer > budget {
+                        // Budget dropped below what old+one-new-layer hold: free the
+                        // old slabs first without dropping pinned dense+head weights.
+                        try model.setHeldExpertsPerLayer(0)
+                    }
+                }
+                try model.setHeldExpertsPerLayer(
+                    plan.heldExpertsPerLayer,
+                    streamingSlots: plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil)
+                lines.append(
+                    Self.heldPoolLine(
+                        previous: currentHeld, next: model.experts.held?.width ?? 0,
+                        total: container.config.routedExpertCount))
+                continuation.yield(.log(lines.last!))
+            }
         } else {
             // Another rung: the held weights go before the new ones are read,
             // so the two are never resident together.
@@ -543,6 +664,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             var options = Qwen4ModelOptions()
             options.residency = residency
             options.expertPoolSlots = plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil
+            options.heldExpertsPerLayer = plan.heldExpertsPerLayer
             // ADR 0013: complete verification hashed every one of these bytes
             // and the rooted authority rechecks each file's identity on open,
             // so a tile is not hashed again on every read.
@@ -552,6 +674,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
             options.streamSchedule = plan.streamSchedule
             model = try Qwen4Model(container: container, options: options)
         }
+        expertStore = model.experts
+        routedLayerCount = container.expertLayouts.count
+        prefillTileStart = model.experts.tileCounts(.prefill) ?? DeepSeekV41ExpertTileCounts()
+        decodeTileStart = model.experts.tileCounts(.decode) ?? DeepSeekV41ExpertTileCounts()
+        evictionsStart = model.experts.tileEvictions
         lines.append(Self.streamLine(plan, schedule: model.streamSchedule))
         continuation.yield(.log(lines.last!))
         continuation.yield(
@@ -562,7 +689,8 @@ final class Qwen4RunEngine: @unchecked Sendable {
                     effectiveKnobs: Self.effectiveKnobs(
                         request.knobs, plan: plan, schedule: model.streamSchedule,
                         headTileRows: container.headLayout.geometry.rows),
-                    artifactRoot: request.artifact.root.path, startedAt: startedAt)))
+                    artifactRoot: request.artifact.root.path, startedAt: startedAt,
+                    residency: Self.residency(plan: plan, model: model))))
         let session = try heldSession
             ?? Qwen4ChatSession(model: model, stopTokenIDs: stopTokenIDs)
         let sentry = Qwen4BudgetSentry(declaredBudgetBytes: budget, floorBytes: entryFootprint)
@@ -571,13 +699,15 @@ final class Qwen4RunEngine: @unchecked Sendable {
         let experts = model.experts.readAccounting
         let readsAtStart = counters.snapshot
         let expertsAtStart = experts.snapshot.expertBytesRead
-        reads = {
+        let accounting: () -> ByteAccounting = {
             let dense = counters.snapshot.since(readsAtStart).totalBytes
             let routed = experts.snapshot.expertBytesRead - expertsAtStart
             return ByteAccounting(
                 totalBytesRead: dense + routed, deterministicBytesRead: dense,
                 expertBytesRead: routed)
         }
+        reads = accounting
+        runReads.set(accounting)
         try sentry.check()
 
         // The turn. Each prompt pass is published as `RunPhase.promptPass`,
@@ -588,11 +718,20 @@ final class Qwen4RunEngine: @unchecked Sendable {
             of: session.fedTokenIDs(for: input).count, passTokens: plan.passTokens,
             lastTokenAlone: session.turnCount > 0
         ).count
+        // The layer grid's progress is the fraction of this pass's layers
+        // done, published at each layer's boundary (``layerCompleted``); a
+        // pass starts at zero, its first layer in flight.
+        passName = "prefill"
+        passStage = .prefill
+        passPrompt = RunPromptPassProgress(pass: 1, of: passCount)
         phase(
             "prefill", stage: .prefill, fraction: 0, detail: "pass 1 of \(passCount)",
-            promptPass: RunPromptPassProgress(pass: 1, of: passCount))
+            promptPass: passPrompt)
         let decode = chat?.decodeAnswer
         var turnStarted = MonotonicClock.now()
+        // The stream reader's counters at the turn's start: each token states
+        // what the reader did since the one before.
+        var readerAtPreviousToken = model.streamReadAhead
         let observer = Qwen4ChatSession.Observer(
             checkpoint: { [self] in
                 try checkCancelled()
@@ -600,12 +739,23 @@ final class Qwen4RunEngine: @unchecked Sendable {
             },
             prefillPass: { [self] done, total in
                 guard done < total else { return }
+                passPrompt = RunPromptPassProgress(pass: done + 1, of: total)
                 phase(
-                    "prefill", stage: .prefill, fraction: Double(done) / Double(max(1, total)),
-                    detail: "pass \(done + 1) of \(total)",
-                    promptPass: RunPromptPassProgress(pass: done + 1, of: total))
+                    "prefill", stage: .prefill, fraction: 0,
+                    detail: "pass \(done + 1) of \(total)", promptPass: passPrompt)
             },
             token: { [self] index, tokenID, _ in
+                let reader = model.streamReadAhead
+                let pass = reader.map { now in
+                    let before = readerAtPreviousToken
+                    return RunStreamReaderPass(
+                        busySeconds: now.busySeconds - (before?.busySeconds ?? 0),
+                        bytes: now.bytesRead - (before?.bytesRead ?? 0),
+                        waitSeconds: now.waitSeconds - (before?.waitSeconds ?? 0),
+                        reads: now.itemsRead - (before?.itemsRead ?? 0),
+                        readsInFlight: now.readsInFlight)
+                }
+                readerAtPreviousToken = reader
                 let now = MonotonicClock.now()
                 let seconds = MonotonicClock.seconds(since: turnStarted)
                 turnStarted = now
@@ -620,10 +770,28 @@ final class Qwen4RunEngine: @unchecked Sendable {
                     .token(
                         TokenEvent(
                             index: index, tokenID: tokenID, text: nil,
-                            secondsSincePreviousToken: seconds, isPrefillToken: index == 0)))
+                            secondsSincePreviousToken: seconds, isPrefillToken: index == 0,
+                            streamReader: pass)))
                 continuation.yield(.telemetry(telemetry(phase: index == 0 ? "prefill" : "decode")))
-                if index == 0 {
-                    phase("decode", stage: .decode, detail: "token 1")
+            },
+            layer: { [self] completed, total in
+                layerCompleted(completed, of: total)
+            },
+            decodeStep: { [self] index in
+                // V4.1's names: the token this pass generates, counting the
+                // one prefill sampled as the first.
+                passName = "decode token \(index + 1)"
+                passStage = .decode
+                passPrompt = nil
+                phase(passName, stage: .decode, fraction: 0, detail: "reading layers")
+            },
+            passCompleted: { [self] prefill, passes, seconds, timings, logits in
+                lastLogits = logits
+                if let summary = Self.phaseSummary(
+                    prefill: prefill, passIndex: prefill ? 0 : generated.count, passes: passes,
+                    seconds: seconds, timings: timings)
+                {
+                    continuation.yield(.phaseSummary(summary))
                 }
             })
         let turn: Qwen4ChatSession.Turn
@@ -646,6 +814,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             }
             throw stopped
         }
+        finishReason = turn.finishReason
         lines.append(
             "turn \(turn.index + 1): fed \(turn.fedTokenIDs.count) ids in passes \(turn.passes), "
                 + "generated \(turn.generatedTokenIDs.count) (\(turn.finishReason)), positions "
@@ -658,6 +827,74 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 role: "assistant", text: decode(turn.generatedTokenIDs),
                 to: chat.historyKeyThroughUser),
             entryFootprintBytes: entryFootprint)
+    }
+
+    /// One layer of the pass in flight is done: the grid's fraction for it.
+    /// Called on the run's thread after the layer's own `eval`; it yields
+    /// one event and samples nothing, so it adds no forcing point and no
+    /// system call to the pass.
+    private func layerCompleted(_ completed: Int, of total: Int) {
+        continuation.yield(
+            .phase(
+                RunPhase(
+                    name: passName, generationStage: passStage,
+                    fraction: Double(completed) / Double(max(1, total)),
+                    detail: "block \(completed)/\(total)", promptPass: passPrompt)))
+    }
+
+    /// What the budget bought: the rung, the bytes each resident kind
+    /// holds, and what streams.
+    static func residency(plan: Qwen4MemoryPlan, model: Qwen4Model) -> RunResidency {
+        let resident = model.residentBytes
+        var bytes = [String: UInt64]()
+        if resident.layerDense > 0 { bytes["layerDense"] = UInt64(resident.layerDense) }
+        if resident.finalMixer > 0 { bytes["finalMixer"] = UInt64(resident.finalMixer) }
+        if resident.head > 0 { bytes["head"] = UInt64(resident.head) }
+        if resident.experts > 0 { bytes["experts"] = UInt64(resident.experts) }
+        let residency = plan.rung.residency
+        var streams = [String]()
+        if residency?.pinsLayerDense != true { streams += ["layerDense", "finalMixer"] }
+        if residency?.pinsHead != true { streams.append("head") }
+        if residency?.pinsExperts != true { streams.append("experts") }
+        return RunResidency(
+            plan: plan.rung.rawValue, residentBytes: bytes, streams: streams,
+            requiredBytes: plan.requiredBytes,
+            heldExpertsPerLayer: residency?.pinsExperts == true
+                ? nil : model.experts.heldExpertsPerLayer,
+            heldExpertBytes: residency?.pinsExperts == true ? nil : plan.heldExpertBytes)
+    }
+
+    /// Where a pass's time went, from ``Qwen4PassTimings``: the brackets the
+    /// pass has without profiling, each its own term, and the rest left as
+    /// the residual. Nil when no bracket measured anything.
+    static func phaseSummary(
+        prefill: Bool, passIndex: Int, passes: Int, seconds: Double, timings: Qwen4PassTimings
+    ) -> RunPhaseSummary? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        let layers = timings.layers > 0 ? timings.layers : nil
+        let candidates: [(String, Double, Int?)] = [
+            (RunPhaseTermName.deterministicRead, timings.denseReadSeconds, nil),
+            (RunPhaseTermName.outputHeadRead, timings.headReadSeconds, nil),
+            (RunPhaseTermName.stagerWait, timings.readAheadWaitSeconds, nil),
+            (RunPhaseTermName.ngramRowRead, timings.ngramSeconds, nil),
+            (RunPhaseTermName.routingWithScoreWait, timings.routerSeconds, layers),
+            (RunPhaseTermName.expertIOWait, timings.expertWaitSeconds, nil),
+            (RunPhaseTermName.expertStackCopy, timings.expertCopySeconds, nil),
+            (RunPhaseTermName.gpuWait, timings.layerEvalSeconds, layers),
+        ]
+        let terms = candidates.filter { $0.1.isFinite && $0.1 > 0 }.map {
+            RunPhaseTerm(name: $0.0, seconds: $0.1, count: $0.2)
+        }
+        guard !terms.isEmpty else { return nil }
+        return RunPhaseSummary(
+            passKind: prefill ? .prefill : .decode, passIndex: passIndex,
+            passCount: max(1, passes), passSeconds: seconds, terms: terms)
+    }
+
+    /// SHA-256 over the float32 logits, little-endian, in vocabulary order:
+    /// V4.1's digest, so the two are the same kind of string.
+    static func logitsDigest(_ logits: [Float]) -> String {
+        SHA256.hexString(SHA256.hash(DeepSeekV4LogitsDump.rawBytes(logits)))
     }
 
     private func telemetry(phase: String) -> RunTelemetry {
@@ -676,6 +913,43 @@ final class Qwen4RunEngine: @unchecked Sendable {
         let thermal = ThermalStateName(name: ThermalState.currentName)
         if thermalTrail.last?.state != thermal {
             thermalTrail.append(ThermalTransition(state: thermal, atSeconds: elapsed, phase: phase))
+        }
+        let expertTelemetry: RunExpertTelemetry?
+        if let store = expertStore, !store.isResident {
+            let prefillCounts = store.tileCounts(.prefill) ?? DeepSeekV41ExpertTileCounts()
+            let decodeCounts = store.tileCounts(.decode) ?? DeepSeekV41ExpertTileCounts()
+            let prefillHits = max(0, prefillCounts.hits - prefillTileStart.hits)
+            let prefillMisses = max(0, prefillCounts.reads - prefillTileStart.reads)
+            let decodeHits = max(0, decodeCounts.hits - decodeTileStart.hits)
+            let decodeMisses = max(0, decodeCounts.reads - decodeTileStart.reads)
+            let evictions = max(0, store.tileEvictions - evictionsStart)
+            let heldWidth = store.heldExpertsPerLayer
+            expertTelemetry = RunExpertTelemetry(
+                phaseSeconds: 0,
+                ioWaitSeconds: 0,
+                bytesRead: accounting.expertBytesRead ?? 0,
+                cachePolicy: heldWidth > 0 ? "per-layer-lru" : "no-cache",
+                cacheHits: prefillHits + decodeHits,
+                cacheMisses: prefillMisses + decodeMisses,
+                cacheEvictions: evictions,
+                cacheRejectedAdmissions: 0,
+                pinnedExpertCount: heldWidth * routedLayerCount,
+                decodeCacheHits: decodeHits,
+                decodeCacheMisses: decodeMisses)
+        } else {
+            expertTelemetry = nil
+        }
+        let instrumentation: RunInstrumentationTelemetry?
+        if expertTelemetry != nil || sentry != nil {
+            instrumentation = RunInstrumentationTelemetry(
+                expert: expertTelemetry,
+                budgetSentry: sentry.map {
+                    RunBudgetSentryTelemetry(
+                        checks: $0.samples, worstOvershootBytes: $0.worstOvershoot,
+                        allowanceBytes: 0)
+                })
+        } else {
+            instrumentation = nil
         }
         return RunTelemetry(
             at: Date(), elapsed: elapsed, phase: phase,
@@ -704,12 +978,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             thermalState: thermal,
             lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled,
             batteryLevel: nil,
-            instrumentation: sentry.map {
-                RunInstrumentationTelemetry(
-                    budgetSentry: RunBudgetSentryTelemetry(
-                        checks: $0.samples, worstOvershootBytes: $0.worstOvershoot,
-                        allowanceBytes: 0))
-            })
+            instrumentation: instrumentation)
     }
 
     private func summary(cancelled: Bool) -> RunSummary {
@@ -722,6 +991,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 "budget: added \(sentry.addedBytes) B above \(sentry.floorBytes) B, "
                     + "\(sentry.samples) checks")
         }
+        // The digest of the logits the last id was chosen from, computed once
+        // here from the array the pass already read back.
+        let digest = !cancelled && !lastLogits.isEmpty && !generated.isEmpty
+            ? RunLogitsDigest(tokenIndex: generated.count - 1, hex: Self.logitsDigest(lastLogits))
+            : nil
         return RunSummary(
             handle: handle, model: .qwen4_35BA3B, tokenIDs: generated, text: nil,
             wallSeconds: wall,
@@ -731,11 +1005,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
             peakFootprintBytes: final.peakFootprintBytes,
             budgetRespected: final.budgetRespected,
             thermalTrail: thermalTrail,
+            logitsDigest: digest,
             resultJSON: nil, resultJSONFilename: nil,
             headline: cancelled
                 ? "Qwen4 stopped after \(generated.count) token(s)"
                 : "Qwen4 generated \(generated.count) token(s)",
             lines: lines,
-            gitRevision: BuildInfo.gitRevision)
+            gitRevision: BuildInfo.gitRevision,
+            finishReason: cancelled ? nil : finishReason)
     }
 }

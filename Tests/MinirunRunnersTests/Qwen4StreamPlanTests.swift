@@ -120,7 +120,8 @@ final class Qwen4StreamPlanTests: XCTestCase {
                             plan.streamSchedule,
                             Qwen4StreamSchedule(
                                 readAheadBytes: plan.readAheadBytes,
-                                headWindowTiles: plan.headWindowTiles), label)
+                                headWindowTiles: plan.headWindowTiles,
+                                readsInFlight: plan.readsInFlight), label)
                         XCTAssertGreaterThanOrEqual(plan.headWindowTiles, 1, label)
                         XCTAssertLessThanOrEqual(plan.headWindowTiles, census.widestHeadWindowTiles, label)
                         let deepest = terms.holdingTheHead
@@ -195,6 +196,41 @@ final class Qwen4StreamPlanTests: XCTestCase {
                     census.layerDenseBytes + census.finalMixerBytes + census.headBytes, label)
             }
         }
+    }
+
+    /// The reads in flight: the default, never more than the depth, one
+    /// without read-ahead; the file cache on unless asked.
+    func testTheReadsInFlightAreBoundedByTheDepth() throws {
+        let config = try Qwen4MemoryPlanTests.realConfig("a")
+        let census = Qwen4MemoryPlanTests.realCensus("a")
+        let standing = Self.devices[0].1.withContext(Self.standingPositions)
+        func plan(_ policy: Qwen4MemoryPolicy, budget: UInt64? = nil) throws -> Qwen4MemoryPlan {
+            try Qwen4MemoryPlan.admitted(
+                rung: .floor, census: census, config: config, policy: policy, budgetBytes: budget,
+                blockTokens: Self.standingBlock)
+        }
+        let roomy = try plan(standing)
+        XCTAssertEqual(roomy.readAheadDepth, 7)
+        XCTAssertEqual(roomy.readsInFlight, Qwen4MemoryPlan.defaultReadsInFlight)
+        XCTAssertEqual(roomy.streamSchedule.readsInFlight, roomy.readsInFlight)
+        XCTAssertEqual(roomy.streamSchedule.bypassesFileCache, Qwen4MemoryPlan.defaultBypassesFileCache)
+        var two = standing
+        two.statedReadAheadDepth = 2
+        two.statedReadsInFlight = 8
+        XCTAssertEqual(try plan(two).readsInFlight, 2)
+        var serial = standing
+        serial.statedReadAheadDepth = 0
+        serial.statedReadsInFlight = 8
+        serial.streamsBypassFileCache = true
+        let none = try plan(serial)
+        XCTAssertEqual(none.readsInFlight, 1)
+        XCTAssertFalse(none.streamSchedule.bypassesFileCache)
+        var uncached = standing
+        uncached.streamsBypassFileCache = true
+        uncached.statedReadsInFlight = 3
+        let three = try plan(uncached)
+        XCTAssertEqual(three.streamSchedule.readsInFlight, 3)
+        XCTAssertTrue(three.streamSchedule.bypassesFileCache)
     }
 
     /// What the floor holds as the conversation grows, on the phone and the

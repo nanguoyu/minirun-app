@@ -266,6 +266,10 @@ final class RunTraceRecorder: @unchecked Sendable {
         /// produced it, which for the prefill token is the prefill pass.
         let seconds: Double
         let prefill: Bool
+        /// The stream reader's share of the pass, where the run has one
+        /// (Qwen4): busy seconds, bytes, the pass's wait. Written since
+        /// 2026-12-06.
+        var reader: RunStreamReaderPass? = nil
     }
 
     struct ThermalLine: Codable, Equatable {
@@ -322,6 +326,9 @@ final class RunTraceRecorder: @unchecked Sendable {
         let elapsed: TimeInterval
         let declaredBudgetBytes: UInt64
         let knobs: RunKnobs
+        /// What the budget bought, for a runner that states it this way
+        /// (Qwen4's rung, what it holds and what streams); absent otherwise.
+        var residency: RunResidency? = nil
     }
 
     /// One pass's wall time as the runner attributed it: what the
@@ -334,6 +341,9 @@ final class RunTraceRecorder: @unchecked Sendable {
         let index: Int?
         let prefill: Bool
         let seconds: Double
+        /// The passes `seconds` covers, when more than one: a prompt read in
+        /// several passes is attributed as one prefill.
+        var passes: Int? = nil
         /// Seconds of each term inside the pass, by the runner's term name.
         let terms: [String: Double]
         /// Terms reported beside the pass (work that overlapped it), absent
@@ -344,6 +354,7 @@ final class RunTraceRecorder: @unchecked Sendable {
             index = summary.passIndex
             prefill = summary.passKind == .prefill
             seconds = summary.passSeconds
+            passes = summary.passCount > 1 ? summary.passCount : nil
             terms = summary.insideTerms.reduce(into: [:]) { $0[$1.name, default: 0] += $1.seconds }
             let outside = summary.besideTerms.reduce(into: [String: Double]()) {
                 $0[$1.name, default: 0] += $1.seconds
@@ -387,6 +398,19 @@ final class RunTraceRecorder: @unchecked Sendable {
         var thermalTrail: [ThermalLine]? = nil
         var lowPowerMode: Bool? = nil
         var logitsDigest: String? = nil
+        /// `eos` when the last generated id is the end-of-turn id (counted in
+        /// `tokens`: the prefill's id, the decode tokens, and that one is the
+        /// last of them), `length` at the limit; absent when the runner did
+        /// not say.
+        var finishReason: String? = nil
+        var heldExpertsPerLayer: Int? = nil
+        var heldExpertBytes: UInt64? = nil
+        var expertCachePolicy: String? = nil
+        var expertCacheHits: Int? = nil
+        var expertCacheMisses: Int? = nil
+        var decodeExpertCacheHits: Int? = nil
+        var decodeExpertCacheMisses: Int? = nil
+        var expertBytesPerToken: UInt64? = nil
     }
 
     // MARK: Location

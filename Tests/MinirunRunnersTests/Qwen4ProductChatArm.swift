@@ -134,6 +134,14 @@ enum Qwen4ProductChatArm {
         var seconds = [Double]()
         var summary: RunSummary?
         var error: Error?
+        var accepted: RunAcceptance?
+        /// Every phase the run published, in order.
+        var phases = [RunPhase]()
+        var passSummaries = [RunPhaseSummary]()
+        /// The payload flow's windows, summed.
+        var flowDeterministicBytes: UInt64 = 0
+        var flowExpertBytes: UInt64 = 0
+        var flowWindows = 0
     }
 
     final class Box: @unchecked Sendable {
@@ -144,6 +152,18 @@ enum Qwen4ProductChatArm {
     static func drive(_ session: RunSession) -> Turn {
         let box = Box()
         let done = DispatchSemaphore(value: 0)
+        let flowDone = DispatchSemaphore(value: 0)
+        let flowBox = Box()
+        Task.detached {
+            if let flow = session.payloadFlow {
+                for await sample in flow {
+                    flowBox.turn.flowDeterministicBytes += sample.deterministicBytes
+                    flowBox.turn.flowExpertBytes += sample.expertBytes
+                    flowBox.turn.flowWindows += 1
+                }
+            }
+            flowDone.signal()
+        }
         Task.detached {
             do {
                 for try await event in session.events {
@@ -155,6 +175,12 @@ enum Qwen4ProductChatArm {
                         box.turn.summary = summary
                     case .log(let line):
                         print("qwen4-product-chat: \(line)")
+                    case .accepted(let acceptance):
+                        box.turn.accepted = acceptance
+                    case .phase(let phase):
+                        box.turn.phases.append(phase)
+                    case .phaseSummary(let summary):
+                        box.turn.passSummaries.append(summary)
                     default:
                         break
                     }
@@ -165,7 +191,62 @@ enum Qwen4ProductChatArm {
             done.signal()
         }
         done.wait()
+        flowDone.wait()
+        box.turn.flowDeterministicBytes = flowBox.turn.flowDeterministicBytes
+        box.turn.flowExpertBytes = flowBox.turn.flowExpertBytes
+        box.turn.flowWindows = flowBox.turn.flowWindows
         return box.turn
+    }
+
+    /// What the layer grid was told, checked against the passes the turn
+    /// ran: every pass publishes its layers' boundaries in order, `block 1/L`
+    /// to `block L/L`, each after a phase at fraction zero, so the count is
+    /// `L` times the passes (the prefill's and one a decode step).
+    static func layerCheck(_ turn: Turn, layers: Int) -> [String: Any] {
+        var boundaries = 0
+        var passes = 0
+        var expectedNext = 1
+        var inOrder = true
+        for phase in turn.phases where phase.generationStage == .prefill
+            || phase.generationStage == .decode
+        {
+            if phase.detail.hasPrefix("block ") {
+                boundaries += 1
+                if phase.detail != "block \(expectedNext)/\(layers)"
+                    || phase.fraction != Double(expectedNext) / Double(layers)
+                {
+                    inOrder = false
+                }
+                expectedNext = expectedNext == layers ? 1 : expectedNext + 1
+            } else if phase.fraction == 0 {
+                passes += 1
+                if expectedNext != 1 { inOrder = false }
+            }
+        }
+        return [
+            "layerBoundaries": boundaries, "passesStarted": passes,
+            "layerBoundariesExpected": layers * passes, "layerBoundariesInOrder": inOrder,
+        ]
+    }
+
+    /// The decode passes' split, summed, and the prefill's: seconds by term.
+    static func splitRecord(_ turn: Turn) -> [String: Any] {
+        func sum(_ summaries: [RunPhaseSummary]) -> [String: Any] {
+            var terms = [String: Double]()
+            for summary in summaries {
+                for term in summary.insideTerms { terms[term.name, default: 0] += term.seconds }
+            }
+            let seconds = summaries.reduce(0) { $0 + $1.passSeconds }
+            return [
+                "passes": summaries.count, "seconds": seconds, "terms": terms,
+                "unattributedSeconds": seconds - terms.values.reduce(0, +),
+                "balanced": summaries.allSatisfy(\.isBalanced),
+            ]
+        }
+        return [
+            "prefill": sum(turn.passSummaries.filter { $0.passKind == .prefill }),
+            "decode": sum(turn.passSummaries.filter { $0.passKind == .decode }),
+        ]
     }
 
     @discardableResult
@@ -203,6 +284,8 @@ enum Qwen4ProductChatArm {
                     .first { $0.rung == configuration.rung }?.bytes,
                 "the device does not offer \(configuration.rung.rawValue)")
         let plan = try XCTUnwrap(ladder.choice(budgetBytes: budget, positions: configuration.positions))
+        let layers = try Qwen4ProductArtifact.openContainer(authority, publication: publication)
+            .config.numberOfLayers
         let openSeconds = MonotonicClock.seconds(since: opened)
         print(
             "qwen4-product-chat: budget \(budget) B, plan \(plan.rung.rawValue) requires "
@@ -255,6 +338,26 @@ enum Qwen4ProductChatArm {
                 "text": decode(turn.tokens),
                 "lines": turn.summary?.lines ?? [],
             ]
+            record.merge(layerCheck(turn, layers: layers)) { $1 }
+            record["passSplit"] = splitRecord(turn)
+            if let residency = turn.accepted?.residency {
+                record["residency"] = [
+                    "plan": residency.plan, "residentBytes": residency.residentBytes,
+                    "streams": residency.streams,
+                ]
+            }
+            record["logitsDigest"] = turn.summary?.logitsDigest?.hex ?? NSNull()
+            record["summaryFinishReason"] = turn.summary?.finishReason ?? NSNull()
+            let bytes = turn.summary?.finalTelemetry.bytes
+            record["payloadFlow"] = [
+                "windows": turn.flowWindows,
+                "deterministicBytes": turn.flowDeterministicBytes,
+                "expertBytes": turn.flowExpertBytes,
+                "matchesRunBytes": bytes.map {
+                    $0.deterministicBytesRead == turn.flowDeterministicBytes
+                        && $0.expertBytesRead == turn.flowExpertBytes
+                } ?? false,
+            ]
             if let expected {
                 record["expectedTokenIDs"] = expected
                 record["matchesExpected"] = expected == turn.tokens
@@ -266,6 +369,13 @@ enum Qwen4ProductChatArm {
         }
         let turn1 = turnRecord(0, configuration.prompt, first, configuration.expected)
         let turn2 = turnRecord(1, configuration.turn2, second, configuration.turn2Expected)
+        for (index, turn) in [turn1, turn2].enumerated() {
+            print(
+                "qwen4-product-chat: turn \(index + 1) layer boundaries "
+                    + "\(turn["layerBoundaries"]!) of \(turn["layerBoundariesExpected"]!) "
+                    + "(\(layers) layers x \(turn["passesStarted"]!) passes), in order "
+                    + "\(turn["layerBoundariesInOrder"]!); split \(turn["passSplit"]!)")
+        }
         let peak = footprint?.peakFootprintBytes ?? 0
         var record: [String: Any] = [
             "arm": "product-chat",

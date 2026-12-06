@@ -131,6 +131,83 @@
             XCTAssertEqual(heights.count, 16)
         }
 
+        /// A Qwen4 run's panel, in flight and finished: the strip naming the
+        /// layer in flight and then every layer done, the split, the data
+        /// flow, and no card without content.
+        func testAQwen4RunDrawsLiveAndFinished() async throws {
+            let controller = RunController()
+            let ended = expectation(description: "turn ended")
+            controller.onTurnEnded = { _ in ended.fulfill() }
+            let runner = MockDecodeRunner(entry: CatalogFixtures.qwen4)
+            runner.qwen4Shape.decodeTokens = 6
+            runner.qwen4Shape.wallScale = 0.2
+            controller.start(
+                runner: runner,
+                request: RunRequest(
+                    model: .qwen4_35BA3B,
+                    artifact: ArtifactReference(root: URL(fileURLWithPath: "/tmp/model")),
+                    prompt: .tokenIDs(Array(1...30)), memoryBudgetBytes: 3_480_000_000,
+                    maximumNewTokens: 7,
+                    workingDirectory: URL(fileURLWithPath: NSTemporaryDirectory())),
+                linkCeiling: nil, layerCount: 40, storedBytesPerLayer: 40_000_000,
+                widenedBytesPerLayer: 40_000_000)
+            // In flight: a decode pass part way through its layers.
+            var live: RunSnapshot?
+            for _ in 0..<600 {
+                let snapshot = controller.snapshot
+                if snapshot.tokens.count >= 3, snapshot.generationStage == .decode,
+                    let progress = snapshot.passLayerProgress, progress.completed >= 10,
+                    progress.completed < 30
+                {
+                    live = snapshot
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            await fulfillment(of: [ended], timeout: 60)
+            let finished = controller.snapshot
+            controller.clear()
+            let running = try XCTUnwrap(live, "no snapshot in the middle of a decode pass")
+            XCTAssertTrue(
+                LayerLadderAccessibility.visibleSummary(for: running.ladder).hasPrefix("layer "))
+            XCTAssertEqual(
+                LayerLadderAccessibility.visibleSummary(for: finished.ladder), "40 of 40 layers done")
+            for (name, snapshot) in [("running", running), ("finished", finished)] {
+                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "phone")] {
+                    for scheme in [ColorScheme.light, ColorScheme.dark] {
+                        let drawn = try render(
+                            InstrumentPanelView(snapshot: snapshot).sections,
+                            width: width, scheme: scheme)
+                        let url = try write(drawn, named: "qwen4-panel-\(name)-\(device)-\(scheme)")
+                        XCTAssertGreaterThan(drawn.size.height, 400, "\(name) \(url.path)")
+                    }
+                }
+            }
+        }
+
+        /// "Where the time went" for a Qwen4 pass and a V4.1 pass, drawn: the
+        /// bar's slices and the legend's rows are counted against each other,
+        /// and the rows sum to the pass.
+        func testEverySliceOfWhereTheTimeWentHasARow() throws {
+            let splits = [
+                ("qwen4", InstrumentEvidenceTests.qwen4DecodeSplit),
+                ("v41", InstrumentEvidenceTests.v41DecodeSplit),
+            ]
+            for (name, summary) in splits {
+                let bar = PhaseSplitBar(summary: summary)
+                XCTAssertEqual(bar.slices.count, bar.rows.count, name)
+                XCTAssertEqual(
+                    bar.rows.reduce(0) { $0 + $1.seconds }, summary.passSeconds,
+                    accuracy: 1e-9, name)
+                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "phone")] {
+                    for scheme in [ColorScheme.light, ColorScheme.dark] {
+                        let drawn = try render(bar, width: width, scheme: scheme)
+                        try write(drawn, named: "time-split-\(name)-\(device)-\(scheme)")
+                    }
+                }
+            }
+        }
+
         func testAFinishedReplyDrawsItsFooter() throws {
             var reply = Message(
                 role: .assistant, text: "The capital of Austria is **Vienna**.")

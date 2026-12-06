@@ -256,7 +256,7 @@ public final class Qwen4Container: @unchecked Sendable {
     /// the container's counter when the bytes are adopted
     /// (``adoptTensors(_:)``), so a pass is charged what it uses.
     public func readTensorBytes(
-        _ names: [String], category: Qwen4ReadCounter.Category
+        _ names: [String], category: Qwen4ReadCounter.Category, uncached: Bool = false
     ) throws -> Qwen4ReadBytes {
         var byFile = [String: [Qwen4Manifest.Tensor]]()
         for name in names {
@@ -273,6 +273,7 @@ public final class Qwen4Container: @unchecked Sendable {
         do {
             for file in byFile.keys.sorted() {
                 try fileAccess.withDescriptor(reference(file)) { descriptor in
+                    if uncached { try Self.bypassFileCache(descriptor, path: file) }
                     for tensor in byFile[file]!.sorted(by: { $0.name < $1.name }) {
                         guard case .stream(_, let offset) = tensor.placement else { continue }
                         let buffer = try Self.read(
@@ -319,6 +320,15 @@ public final class Qwen4Container: @unchecked Sendable {
         return try AffineWeights(
             packed: packed, scales: scales, biases: biases, groupSize: quantization.groupSize,
             bits: quantization.bits)
+    }
+
+    /// Turns the file cache off for `descriptor` (`F_NOCACHE`): its reads
+    /// fill the caller's buffer without leaving their pages cached. Pages
+    /// already cached are still read from the cache.
+    static func bypassFileCache(_ descriptor: Int32, path: String) throws {
+        guard fcntl(descriptor, F_NOCACHE, 1) != -1 else {
+            throw StorageCoreError.posix(operation: "fcntl(F_NOCACHE)", path: path, code: errno)
+        }
     }
 
     static func dtype(_ tensor: Qwen4Manifest.Tensor) throws -> DType {
@@ -432,7 +442,9 @@ public final class Qwen4Container: @unchecked Sendable {
     /// file: one `pread` of `count` tile strides into one allocation, not yet
     /// arrays (``headTiles(_:)``). The bytes are each tile's, as
     /// ``headTile(_:)`` reads them one at a time.
-    public func readHeadWindow(first: Int, count: Int) throws -> Qwen4ReadBytes {
+    public func readHeadWindow(
+        first: Int, count: Int, uncached: Bool = false
+    ) throws -> Qwen4ReadBytes {
         let file = try manifest.tileFile(unit: "global00", kind: "head")
         guard count >= 1, first >= 0, first + count <= headLayout.tileCount else {
             throw Qwen4Error.artifact(
@@ -441,7 +453,8 @@ public final class Qwen4Container: @unchecked Sendable {
         let counter = Qwen4ReadCounter()
         let bytes = count * headLayout.tileStride
         let buffer = try fileAccess.withDescriptor(reference(file.path)) { descriptor in
-            try Self.read(
+            if uncached { try Self.bypassFileCache(descriptor, path: file.path) }
+            return try Self.read(
                 descriptor: descriptor, path: file.path, offset: headLayout.tileOffset(first),
                 bytes: bytes, reads: counter, category: .head)
         }

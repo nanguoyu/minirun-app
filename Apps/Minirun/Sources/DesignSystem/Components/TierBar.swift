@@ -192,7 +192,11 @@ struct TierItem: Identifiable {
                         : "nothing fits yet"),
                 TierItem(
                     name: "Experts", color: MRColor.tierHot, bytes: plan.hotSetBytes,
-                    note: plan.hotSetBytes > 0 ? "every routed expert" : "after the head"),
+                    note: plan.residentExpertPartCount > 0
+                        ? "every routed expert"
+                        : (plan.qwen4HeldExpertsPerLayer > 0
+                            ? "\(plan.qwen4HeldExpertsPerLayer)/\(plan.qwen4RoutedExperts) a layer"
+                            : "after the head")),
                 TierItem(
                     name: "Headroom", color: MRColor.tierFree, bytes: plan.freeBytes,
                     note: plan.conversationTokenCeiling.map {

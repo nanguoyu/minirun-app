@@ -52,6 +52,12 @@ public struct Qwen4ModelOptions: Sendable {
     /// token, `3 * num_experts_per_tok` (design section 6's eight expert
     /// slots).
     public var expertPoolSlots: Int?
+    /// Routed experts each layer holds across tokens (``Qwen4ExpertSlabPool``),
+    /// from `num_experts_per_tok` to every routed expert; 0, the default,
+    /// streams them through the pool of ``expertPoolSlots`` instead. The
+    /// memory plan states it (`Qwen4MemoryPlan.heldExpertsPerLayer`). Ignored
+    /// when every expert is resident.
+    public var heldExpertsPerLayer: Int = 0
     public var expertQueueDepth: Int = 4
     /// Read whole tiles and check each tile's SHA-256.
     public var verifiesTileDigests: Bool = true
@@ -68,8 +74,28 @@ public struct Qwen4ModelOptions: Sendable {
     /// it (`Qwen4MemoryPlan.streamSchedule`); the default reads each item on
     /// the pass's thread when needed, one head tile at a time.
     public var streamSchedule: Qwen4StreamSchedule = .serial
+    /// Keep every pass's routed experts (``Qwen4Model/routingLog``), so an
+    /// expert residency can be replayed against a real run; off in a product
+    /// run.
+    public var recordsRouting = false
 
     public init() {}
+}
+
+/// The routed experts of one pass, for a replay of the expert residency.
+public struct Qwen4PassRouting: Codable, Sendable, Equatable {
+    /// `prefill` or `decode`.
+    public let phase: String
+    public let tokens: Int
+    /// `[layer]`: a one-token pass's experts in the router's order; a longer
+    /// pass's distinct experts, ascending, the set its expert-major walk reads.
+    public let layers: [[Int]]
+
+    public init(phase: String, tokens: Int, layers: [[Int]]) {
+        self.phase = phase
+        self.tokens = tokens
+        self.layers = layers
+    }
 }
 
 /// One pass's answer.
@@ -86,6 +112,13 @@ public struct Qwen4Step {
     public let seconds: Double
     /// The passes a prefill took, in tokens; one entry for a decode step.
     public var passes: [Int] = []
+    /// What the read-ahead threads did during this pass (summed over a
+    /// prefill's passes); nil without them.
+    public var streamReader: Qwen4StreamReaderPass?
+    /// Where the pass's thread spent its time, from the brackets the pass
+    /// has without profiling (``Qwen4PassTimings``); summed over a prefill's
+    /// passes.
+    public var timings = Qwen4PassTimings()
 
     /// `self` followed by `next`: the routing and attention rows of both,
     /// the logits of `next`, the seconds summed.
@@ -99,7 +132,19 @@ public struct Qwen4Step {
                 .map { $0 + $1 },
             attentionRows: rows, seconds: seconds + next.seconds)
         result.passes = passes + next.passes
+        result.streamReader = Self.sum(streamReader, next.streamReader)
+        result.timings = timings.adding(next.timings)
         return result
+    }
+
+    static func sum(
+        _ a: Qwen4StreamReaderPass?, _ b: Qwen4StreamReaderPass?
+    ) -> Qwen4StreamReaderPass? {
+        guard let a else { return b }
+        guard let b else { return a }
+        return Qwen4StreamReaderPass(
+            busySeconds: a.busySeconds + b.busySeconds, bytes: a.bytes + b.bytes,
+            waitSeconds: a.waitSeconds + b.waitSeconds, reads: a.reads + b.reads)
     }
 }
 
@@ -143,7 +188,7 @@ struct Qwen4LayerWeights {
 public final class Qwen4Model {
     public let container: Qwen4Container
     public var config: Qwen4Config { container.config }
-    public let options: Qwen4ModelOptions
+    public private(set) var options: Qwen4ModelOptions
     public let experts: Qwen4ExpertStore
     let gatedDeltaNetGeometry: Qwen4GatedDeltaNet.Geometry
     let attentionGeometry: Qwen4SparseAttentionGeometry
@@ -152,6 +197,10 @@ public final class Qwen4Model {
     /// The one-token passes' profile, when ``Qwen4ModelOptions/profile`` asks.
     public let profile: Qwen4DecodeProfile?
     private var readTimingsAtFirstToken: DeepSeekV41ExpertReadTimings.Snapshot?
+    /// Every pass's routed experts, when ``Qwen4ModelOptions/recordsRouting``
+    /// asks; empty otherwise.
+    public private(set) var routingLog: [Qwen4PassRouting] = []
+    private var passPhase = "prefill"
 
     private var pinnedLayers: [Qwen4LayerWeights]?
     private var pinnedFinalMixer: Qwen4GatedResidual.Weights?
@@ -198,11 +247,18 @@ public final class Qwen4Model {
         hasher = Qwen4NGramHasher(geometry: container.ngramGeometry)
         profile = options.profile == .off ? nil : Qwen4DecodeProfile(mode: options.profile)
 
+        let defaultSlots = options.expertPoolSlots ?? 3 * config.expertsPerToken
         if options.residency.pinsExperts {
             experts = try Qwen4ExpertStore(residentFrom: container)
+        } else if options.heldExpertsPerLayer > 0 {
+            experts = try Qwen4ExpertStore(
+                container: container, heldExpertsPerLayer: options.heldExpertsPerLayer,
+                streamingSlots: defaultSlots, queueDepth: options.expertQueueDepth,
+                verifiesTileDigests: options.verifiesTileDigests,
+                readTimings: profile == nil ? nil : DeepSeekV41ExpertReadTimings())
         } else {
             experts = try Qwen4ExpertStore(
-                container: container, slots: options.expertPoolSlots ?? 3 * config.expertsPerToken,
+                container: container, slots: defaultSlots,
                 queueDepth: options.expertQueueDepth,
                 verifiesTileDigests: options.verifiesTileDigests,
                 readTimings: profile == nil ? nil : DeepSeekV41ExpertReadTimings())
@@ -270,11 +326,14 @@ public final class Qwen4Model {
         if schedule.readAheadBytes > 0, !items.isEmpty {
             let layerNames = layerTensorNames
             let mixerNames = finalMixerTensorNames
+            let uncached = schedule.bypassesFileCache
             streamReader = Qwen4StreamReader(
-                items: items, itemBytes: itemBytes, aheadBytes: schedule.readAheadBytes
+                items: items, itemBytes: itemBytes, aheadBytes: schedule.readAheadBytes,
+                readsInFlight: Swift.max(1, schedule.readsInFlight)
             ) { [container] item in
                 try Qwen4Model.read(
-                    item, container: container, layerNames: layerNames, mixerNames: mixerNames)
+                    item, container: container, layerNames: layerNames, mixerNames: mixerNames,
+                    uncached: uncached)
             }
         }
         streamItems = items
@@ -286,15 +345,17 @@ public final class Qwen4Model {
     /// call it.
     private static func read(
         _ item: Qwen4StreamItem, container: Qwen4Container, layerNames: [[String]],
-        mixerNames: [String]
+        mixerNames: [String], uncached: Bool
     ) throws -> Qwen4ReadBytes {
         switch item {
         case .layer(let layer):
-            return try container.readTensorBytes(layerNames[layer], category: .layerDense)
+            return try container.readTensorBytes(
+                layerNames[layer], category: .layerDense, uncached: uncached)
         case .finalMixer:
-            return try container.readTensorBytes(mixerNames, category: .finalMixer)
+            return try container.readTensorBytes(
+                mixerNames, category: .finalMixer, uncached: uncached)
         case .headWindow(let first, let count):
-            return try container.readHeadWindow(first: first, count: count)
+            return try container.readHeadWindow(first: first, count: count, uncached: uncached)
         }
     }
 
@@ -303,7 +364,18 @@ public final class Qwen4Model {
         if let streamReader { return try streamReader.take(index) }
         return try Self.read(
             streamItems[index], container: container, layerNames: layerTensorNames,
-            mixerNames: finalMixerTensorNames)
+            mixerNames: finalMixerTensorNames, uncached: streamSchedule.bypassesFileCache)
+    }
+
+    /// Item `index`, its seconds charged to `clock`: a read on this thread,
+    /// or with read-ahead the wait for the reader's.
+    private func streamed(_ index: Int, clock: Qwen4PassClock, head: Bool) throws
+        -> Qwen4ReadBytes
+    {
+        let bracket: WritableKeyPath<Qwen4PassTimings, Double> =
+            streamReader != nil
+            ? \.readAheadWaitSeconds : head ? \.headReadSeconds : \.denseReadSeconds
+        return try clock.time(bracket) { try streamed(index) }
     }
 
     /// What the read-ahead thread did so far; nil without one.
@@ -314,8 +386,18 @@ public final class Qwen4Model {
                 boundBytes: $0.aheadBytes, peakAheadBytes: statistics.peakAheadBytes,
                 cycleItems: $0.items.count, cycleBytes: UInt64($0.itemBytes.reduce(0, +)),
                 itemsRead: statistics.itemsRead, readSeconds: statistics.readSeconds,
-                waitSeconds: statistics.waitSeconds)
+                waitSeconds: statistics.waitSeconds, readsInFlight: $0.readsInFlight,
+                peakReadsInFlight: statistics.peakInFlight, busySeconds: statistics.busySeconds,
+                bytesRead: statistics.bytesRead)
         }
+    }
+
+    /// Switch or resize the routed-expert store between turns without touching
+    /// pinned dense weights or the output head. Call between passes, never
+    /// while a lease is outstanding.
+    public func setHeldExpertsPerLayer(_ width: Int, streamingSlots: Int? = nil) throws {
+        try experts.setHeldExpertsPerLayer(width, streamingSlots: streamingSlots)
+        options.heldExpertsPerLayer = experts.heldExpertsPerLayer
     }
 
     // MARK: - Residency
@@ -382,9 +464,14 @@ public final class Qwen4Model {
     ///   passes, then the last in a pass of its own: the shape of mlx-lm's
     ///   and mlx-vlm's `generate_step`, which prefill all but the last id and
     ///   feed the last as the first step (16 then 1 for a 17-id turn).
+    /// - Parameter onLayerCompleted: called on the pass's thread after each
+    ///   layer's closing `eval`, with the layers this pass has completed and
+    ///   the pass's layer count; a prefill in several passes counts each
+    ///   pass from 1. It adds no forcing point: the layer was evaluated.
     public func prefill(
         _ tokens: [Int], state: inout Qwen4ModelState, passTokens: Int? = nil,
-        lastTokenAlone: Bool = false
+        lastTokenAlone: Bool = false,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Qwen4Step {
         guard !tokens.isEmpty else { throw Qwen4Error.operatorInput("a prefill needs a token") }
         let body = lastTokenAlone ? tokens.count - 1 : tokens.count
@@ -392,28 +479,39 @@ public final class Qwen4Model {
         guard length >= 1 else {
             throw Qwen4Error.operatorInput("a prefill pass of \(length) tokens")
         }
-        experts.pool?.countingPhase = .prefill
+        experts.countingPhase = .prefill
+        passPhase = "prefill"
         var step: Qwen4Step?
         for first in stride(from: 0, to: body, by: length) {
             let pass = Array(tokens[first..<Swift.min(body, first + length)])
-            let next = try self.pass(pass, state: &state)
+            let next = try self.pass(pass, state: &state, onLayerCompleted: onLayerCompleted)
             step = step.map { $0.followed(by: next) } ?? next
         }
         if body < tokens.count {
-            let next = try self.pass([tokens[body]], state: &state)
+            let next = try self.pass(
+                [tokens[body]], state: &state, onLayerCompleted: onLayerCompleted)
             step = step.map { $0.followed(by: next) } ?? next
         }
         return step!
     }
 
-    /// One token at `state.position`.
-    public func decode(_ token: Int, state: inout Qwen4ModelState) throws -> Qwen4Step {
-        experts.pool?.countingPhase = .decode
-        return try pass([token], state: &state)
+    /// One token at `state.position`; `onLayerCompleted` as for ``prefill(_:state:passTokens:lastTokenAlone:onLayerCompleted:)``.
+    public func decode(
+        _ token: Int, state: inout Qwen4ModelState,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
+    ) throws -> Qwen4Step {
+        experts.countingPhase = .decode
+        passPhase = "decode"
+        return try pass([token], state: &state, onLayerCompleted: onLayerCompleted)
     }
 
-    private func pass(_ tokens: [Int], state: inout Qwen4ModelState) throws -> Qwen4Step {
+    private func pass(
+        _ tokens: [Int], state: inout Qwen4ModelState,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
+    ) throws -> Qwen4Step {
         let started = MonotonicClock.now()
+        let readerAtStart = streamReader?.statistics
+        let clock = Qwen4PassClock()
         let config = self.config
         let n = tokens.count
         let start = state.position
@@ -471,13 +569,19 @@ public final class Qwen4Model {
                 // transient is gone before the MoE's (Qwen4PassTransient).
                 // Where the graph is cut changes no value.
                 var layerState = [MLXArray]()
-                let weights = try pinnedLayers?[layer]
-                    ?? loadLayer(spec, arrays: container.adoptTensors(streamed(layer)))
+                let weights: Qwen4LayerWeights
+                if let pinned = pinnedLayers?[layer] {
+                    weights = pinned
+                } else {
+                    let bytes = try streamed(layer, clock: clock, head: false)
+                    weights = try loadLayer(spec, arrays: container.adoptTensors(bytes))
+                }
                 profile?.charge(.layerLoad)
                 if let pleWeights = weights.ple {
                     let before = ple
-                    let result = try runPLE(
-                        hidden: hidden, tokens: tokens, weights: pleWeights, state: ple)
+                    let result = try clock.time(\.ngramSeconds) {
+                        try runPLE(hidden: hidden, tokens: tokens, weights: pleWeights, state: ple)
+                    }
                     hidden = hidden + result.output
                     eval(hidden)
                     ple = result.state
@@ -578,7 +682,10 @@ public final class Qwen4Model {
                     forcing: [feedForward.mixed] + (feedForward.inject.map { [$0] } ?? []))
                 let moe = try mixtureOfExperts(
                     feedForward.mixed, weights: weights, unit: Qwen4Manifest.layerUnit(layer),
-                    profile: profile)
+                    profile: profile, clock: clock)
+                // Held slots stay leased until the gathers on them are
+                // evaluated, at the layer's end below.
+                defer { moe.operand?.complete() }
                 profile?.recordRouting(layer: layer, experts: moe.selection.ids[0])
                 routing.append(moe.selection.ids)
                 gaps.append(moe.selection.boundaryGapSteps)
@@ -587,14 +694,21 @@ public final class Qwen4Model {
                 }
                 hidden = try Qwen4GatedResidual.update(
                     residual: hidden, branch: moe.output, inject: feedForwardInject)
-                eval([hidden] + layerState)
+                clock.time(\.layerEvalSeconds) { eval([hidden] + layerState) }
                 profile?.countSync()
                 profile?.charge(.feedForwardUpdate)
             }
+            clock.timings.layers += 1
+            onLayerCompleted?(layer + 1, plan.layers.count)
         }
 
-        let finalMixer = try pinnedFinalMixer
-            ?? loadFinalMixer(arrays: container.adoptTensors(streamed(plan.layers.count)))
+        let finalMixer: Qwen4GatedResidual.Weights
+        if let pinnedFinalMixer {
+            finalMixer = pinnedFinalMixer
+        } else {
+            let bytes = try streamed(plan.layers.count, clock: clock, head: false)
+            finalMixer = try loadFinalMixer(arrays: container.adoptTensors(bytes))
+        }
         let mixed = try Qwen4GatedResidual.mix(
             hidden, weights: finalMixer, convention: convention, eps: eps
         ).mixed
@@ -602,7 +716,7 @@ public final class Qwen4Model {
         eval(last)
         profile?.countSync()
         profile?.charge(.finalMixer)
-        let logits = try headLogits(last, profile: profile)
+        let logits = try headLogits(last, profile: profile, clock: clock)
         profile?.charge(.head, forcing: [logits])
         let values = logits.asType(.float32).asArray(Float.self)
         if let bad = values.firstIndex(where: { !$0.isFinite }) {
@@ -629,15 +743,31 @@ public final class Qwen4Model {
         if let convolution = state.ple.convolution { eval(convolution) }
         state.position = start + n
         state.append(checkpoints)
+        if options.recordsRouting {
+            routingLog.append(
+                Qwen4PassRouting(
+                    phase: passPhase, tokens: n,
+                    layers: routing.map { ids in
+                        n == 1 ? ids[0] : Array(Set(ids.flatMap { $0 })).sorted()
+                    }))
+        }
         if let profile {
             profile.countSync(state.ple.convolution == nil ? 0 : 1)
             profile.charge(.stateFinish)
             profile.endToken()
         }
-        return Qwen4Step(
+        var step = Qwen4Step(
             logits: values, greedyTokenID: greedy, routing: routing, routingBoundaryGapSteps: gaps,
             attentionRows: attentionRows, seconds: MonotonicClock.seconds(since: started),
-            passes: [n])
+            passes: [n], timings: clock.timings)
+        if let before = readerAtStart, let after = streamReader?.statistics {
+            step.streamReader = Qwen4StreamReaderPass(
+                busySeconds: after.busySeconds - before.busySeconds,
+                bytes: after.bytesRead - before.bytesRead,
+                waitSeconds: after.waitSeconds - before.waitSeconds,
+                reads: after.itemsRead - before.itemsRead)
+        }
+        return step
     }
 
     // MARK: - Pieces
@@ -669,17 +799,23 @@ public final class Qwen4Model {
     /// Route, then the routed experts and the shared expert (design 3.6).
     private func mixtureOfExperts(
         _ x: MLXArray, weights: Qwen4LayerWeights, unit: String,
-        profile: Qwen4DecodeProfile? = nil
-    ) throws -> (output: MLXArray, selection: Qwen4Router.Selection) {
+        profile: Qwen4DecodeProfile? = nil, clock: Qwen4PassClock? = nil
+    ) throws -> (
+        output: MLXArray, selection: Qwen4Router.Selection, operand: Qwen4ExpertOperand?
+    ) {
         let topK = config.expertsPerToken
-        let selection = try Qwen4Router.select(
-            hidden: x, routerWeight: weights.router, topK: topK,
-            arithmetic: container.behaviour.routerArithmetic)
+        let select = {
+            try Qwen4Router.select(
+                hidden: x, routerWeight: weights.router, topK: topK,
+                arithmetic: self.container.behaviour.routerArithmetic)
+        }
+        let selection = try clock.map { try $0.time(\.routerSeconds, select) } ?? select()
         profile?.countSync()
         profile?.charge(.router, forcing: [selection.weights])
         let tokens = x.shape[0]
         let outputs: MLXArray
         var shared: MLXArray?
+        var leased: Qwen4ExpertOperand?
         if experts.isResident {
             let whole = try experts.stacks(unit: unit, experts: [0])
             outputs = try Qwen4MoE.expertOutputs(x, experts: whole.stacks, indices: selection.indices)
@@ -693,20 +829,23 @@ public final class Qwen4Model {
                 asyncEval(shared!)
             }
             profile?.charge(.expertPrefetch)
-            let operand = try experts.stacks(unit: unit, experts: union, profile: profile)
+            let operand = try experts.operand(
+                unit: unit, experts: union, profile: profile, clock: clock)
             profile?.charge(.expertArrays)
             let local = MLXArray(
                 selection.ids.flatMap { $0.map { operand.slot[$0]! } }, [tokens, topK])
             outputs = try Qwen4MoE.expertOutputs(x, experts: operand.stacks, indices: local)
+            operand.fence([outputs])
+            leased = operand
         } else {
-            outputs = try expertMajorOutputs(x, ids: selection.ids, unit: unit)
+            outputs = try expertMajorOutputs(x, ids: selection.ids, unit: unit, clock: clock)
         }
         profile?.charge(.expertProducts, forcing: [outputs])
         let routed = (outputs * expandedDimensions(selection.weights, axis: -1))
             .sum(axis: 1).asType(x.dtype)
         let sharedOutput = try shared ?? Qwen4MoE.shared(x, expert: weights.shared)
         profile?.charge(.sharedExpert, forcing: [sharedOutput])
-        return (routed + sharedOutput, selection)
+        return (routed + sharedOutput, selection, leased)
     }
 
     /// The most (token, slot) rows one gather takes, so a hot expert in a
@@ -720,7 +859,9 @@ public final class Qwen4Model {
     /// index, the shape a decode step's down projection has, and the gate
     /// and up products take the token's row once per slot; nothing is summed
     /// here, so the slot sum is the same expression as in a decode step.
-    private func expertMajorOutputs(_ x: MLXArray, ids: [[Int]], unit: String) throws -> MLXArray {
+    private func expertMajorOutputs(
+        _ x: MLXArray, ids: [[Int]], unit: String, clock: Qwen4PassClock? = nil
+    ) throws -> MLXArray {
         let tokens = x.shape[0]
         let slots = ids.first?.count ?? 0
         var rowsOfExpert = [Int: [Int]]()
@@ -736,7 +877,9 @@ public final class Qwen4Model {
         produced.reserveCapacity(tokens * slots)
         if let first = runs.first { try experts.prefetch(unit: unit, experts: first) }
         for (index, run) in runs.enumerated() {
-            let operand = try experts.stacks(unit: unit, experts: run)
+            let operand = try experts.operand(unit: unit, experts: run, clock: clock)
+            // Every piece is evaluated before the next run claims a slot.
+            defer { operand.complete() }
             if index + 1 < runs.count { try experts.prefetch(unit: unit, experts: runs[index + 1]) }
             var flatRows = [Int]()
             var local = [Int32]()
@@ -759,6 +902,7 @@ public final class Qwen4Model {
                 let piece = affineGatherMM(activated, stacks.down, rhsIndices: indices)
                     .reshaped([count, stacks.hidden])
                 eval(piece)
+                operand.fence([piece])
                 pieces.append(piece)
                 produced.append(contentsOf: chunk)
             }
@@ -770,7 +914,7 @@ public final class Qwen4Model {
     }
 
     private func headLogits(
-        _ hidden: MLXArray, profile: Qwen4DecodeProfile? = nil
+        _ hidden: MLXArray, profile: Qwen4DecodeProfile? = nil, clock: Qwen4PassClock? = nil
     ) throws -> MLXArray {
         var parts = [MLXArray]()
         if let pinnedHead {
@@ -783,7 +927,9 @@ public final class Qwen4Model {
             for index in firstHeadItem..<streamItems.count {
                 try autoreleasepool {
                     let started = profile == nil ? 0 : MonotonicClock.now()
-                    let tiles = try container.headTiles(streamed(index))
+                    let bytes = try clock.map { try streamed(index, clock: $0, head: true) }
+                        ?? streamed(index)
+                    let tiles = try container.headTiles(bytes)
                     if let profile { profile.carve(.headRead, nanoseconds: MonotonicClock.now() &- started) }
                     let window = try tiles.map { try Qwen4Head.logits(hidden, head: $0) }
                     eval(window)

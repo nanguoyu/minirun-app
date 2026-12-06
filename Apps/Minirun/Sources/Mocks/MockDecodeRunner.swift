@@ -39,6 +39,12 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
     /// archived record's token exactly, which is what the tests pin.
     var turnIndex = 0
 
+    /// The Qwen4-shaped run's figures and pace; a test shortens it.
+    var qwen4Shape = Qwen4ReviewRun()
+    /// Handles of Qwen4-shaped runs asked to stop.
+    let qwen4Lock = NSLock()
+    var qwen4Cancelled = Set<RunHandleID>()
+
     private let lock = NSLock()
     private var instrumentContinuations:
         [RunHandleID: AsyncStream<InstrumentSample>.Continuation] = [:]
@@ -151,6 +157,10 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
         lock.lock()
         cancelled.remove(handle)
         lock.unlock()
+
+        if entry.id == .qwen4_35BA3B {
+            return startQwen4(request, handle: handle)
+        }
 
         let (events, continuation) = AsyncThrowingStream<RunEvent, Error>.makeStream(
             bufferingPolicy: .bufferingNewest(64))
@@ -691,6 +701,292 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
         ]
         return try? JSONSerialization.data(
             withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+    }
+}
+
+// MARK: - A Qwen4-shaped run
+
+/// The events a Qwen4 turn publishes, in the order and shape
+/// `Qwen4RunEngine` publishes them (`Sources/MinirunRunners/Qwen4DecodeRunner.swift`;
+/// `Qwen4DecodeRunnerTests` holds the engine to the same order on the
+/// fixture): no instrument stream, the layer grid driven by phase fractions at
+/// each layer boundary, one prompt pass, a pass split per pass, payload flow in
+/// half-second windows, telemetry whose budget is what the run added above its
+/// entry footprint, and a turn that ends at the end-of-turn id.
+///
+/// The figures are the first iPhone 16 Pro run's
+/// (`docs/experiments/2026-12-06-qwen4-iphone-first-run/`): 30 prompt ids
+/// read in 6.95 s, 0.546 s a decode token, 566 MB a decode token, peak
+/// 2.667 GB added. The split's shares are a shape for review, not a
+/// measurement: this runner reads nothing.
+struct Qwen4ReviewRun: Sendable {
+    var layers = 40
+    var decodeTokens = 12
+    var prefillSeconds = 6.95
+    var decodeSecondsPerToken = 0.546
+    var prefillBytes: UInt64 = 4_613_159_680
+    var expertBytesPerToken: UInt64 = 566_000_000
+    var denseBytesPerToken: UInt64 = 298_752
+    var entryFootprintBytes: UInt64 = 86_968_256
+    var peakAddedBytes: UInt64 = 2_666_923_952
+    /// Wall seconds per simulated second; the review does not need to wait
+    /// the phone's whole pace.
+    var wallScale = 0.5
+
+    static let prefillShares: [(String, Double)] = [
+        (RunPhaseTermName.expertIOWait, 0.52), (RunPhaseTermName.expertStackCopy, 0.09),
+        (RunPhaseTermName.gpuWait, 0.17), (RunPhaseTermName.routingWithScoreWait, 0.05),
+        (RunPhaseTermName.ngramRowRead, 0.01),
+    ]
+    static let decodeShares: [(String, Double)] = [
+        (RunPhaseTermName.expertIOWait, 0.44), (RunPhaseTermName.expertStackCopy, 0.11),
+        (RunPhaseTermName.gpuWait, 0.21), (RunPhaseTermName.routingWithScoreWait, 0.09),
+        (RunPhaseTermName.ngramRowRead, 0.02),
+    ]
+
+    static func summary(
+        prefill: Bool, index: Int, seconds: Double, layers: Int
+    ) -> RunPhaseSummary {
+        RunPhaseSummary(
+            passKind: prefill ? .prefill : .decode, passIndex: index, passSeconds: seconds,
+            terms: (prefill ? prefillShares : decodeShares).map {
+                RunPhaseTerm(
+                    name: $0.0, seconds: seconds * $0.1,
+                    count: $0.0 == RunPhaseTermName.gpuWait
+                        || $0.0 == RunPhaseTermName.routingWithScoreWait ? layers : nil)
+            })
+    }
+}
+
+extension MockDecodeRunner {
+    func startQwen4(_ request: RunRequest, handle: RunHandleID) -> RunSession {
+        // Unbounded, as the engine's: forty layer events a pass would push a
+        // pass's split out of a bounded buffer while the panel catches up.
+        let (events, continuation) = AsyncThrowingStream<RunEvent, Error>.makeStream()
+        let (flow, flowContinuation) = AsyncStream<RunPayloadFlowSample>.makeStream(
+            bufferingPolicy: .bufferingNewest(120))
+        let task = Task {
+            await self.driveQwen4(
+                request: request, handle: handle, shape: self.qwen4Shape,
+                continuation: continuation, flow: flowContinuation)
+        }
+        return RunSession(
+            handle: handle, events: events, payloadFlow: flow,
+            cancel: { [weak self] in
+                self?.markQwen4Cancelled(handle)
+                task.cancel()
+            })
+    }
+
+    // swiftlint:disable:next function_body_length
+    func driveQwen4(
+        request: RunRequest, handle: RunHandleID, shape: Qwen4ReviewRun,
+        continuation: AsyncThrowingStream<RunEvent, Error>.Continuation,
+        flow: AsyncStream<RunPayloadFlowSample>.Continuation
+    ) async {
+        defer { request.artifact.scope?.release() }
+        let startedAt = Date()
+        let layers = shape.layers
+        let budget = request.memoryBudgetBytes
+        let peakAdded = min(shape.peakAddedBytes, budget / 100 * 77)
+        let replyCount = max(1, min(request.maximumNewTokens, shape.decodeTokens + 1))
+        let reply = PreviewReplies.tokens(
+            model: request.model, turnIndex: turnIndex, count: replyCount)
+
+        var elapsed = 0.0
+        var dense: UInt64 = 0
+        var experts: UInt64 = 0
+        var windowDense: UInt64 = 0
+        var windowExperts: UInt64 = 0
+        var windowSeconds = 0.0
+        var sequence: UInt64 = 0
+        var added: UInt64 = 0
+        var peak: UInt64 = 0
+        var tokens = [TokenEvent]()
+        var prefillSeconds: Double?
+        var prefillBytes: ByteAccounting?
+        var decodeSeconds = 0.0
+        var passName = "prefill"
+        var stage = RunGenerationStage.prefill
+        var prompt: RunPromptPassProgress? = RunPromptPassProgress(pass: 1, of: 1)
+        var thermalTrail = [ThermalTransition]()
+
+        func accounting() -> ByteAccounting {
+            ByteAccounting(
+                totalBytesRead: dense + experts, deterministicBytesRead: dense,
+                expertBytesRead: experts)
+        }
+        func telemetry(_ phase: String) -> RunTelemetry {
+            let decodeTokens = max(0, tokens.count - 1)
+            let decodeBytes = prefillBytes.flatMap { accounting().subtracting($0) }
+            return RunTelemetry(
+                at: Date(), elapsed: elapsed, phase: phase,
+                tokensPerSecond: decodeTokens > 0 && decodeSeconds > 0
+                    ? Double(decodeTokens) / decodeSeconds : nil,
+                generationStage: phase == "prefill"
+                    ? .prefill : phase == "decode" ? .decode : .terminal,
+                bytes: accounting(),
+                bytesPerSecond: elapsed > 0 ? Double(dense + experts) / elapsed : nil,
+                completedTokenBytes: accounting(), prefillBytes: prefillBytes,
+                bytesPerToken: decodeTokens > 0
+                    ? decodeBytes.map { $0.totalBytesRead / UInt64(decodeTokens) } : nil,
+                prefillSeconds: prefillSeconds, decodeSeconds: decodeSeconds,
+                decodeTokensCompleted: decodeTokens, byteAccountingReported: true,
+                declaredBudgetBytes: budget,
+                footprintBytes: shape.entryFootprintBytes + added,
+                peakFootprintBytes: peak, entryFootprintBytes: shape.entryFootprintBytes,
+                residentBytes: shape.entryFootprintBytes + added / 12, availableBytes: nil,
+                mlxActiveBytes: added / 10 * 9, mlxCacheBytes: 150_000_000,
+                mlxPeakBytes: peak / 10 * 9, thermalState: .nominal, lowPowerMode: false,
+                batteryLevel: nil,
+                instrumentation: RunInstrumentationTelemetry(
+                    budgetSentry: RunBudgetSentryTelemetry(
+                        checks: UInt64(2 * tokens.count + 2), worstOvershootBytes: 0,
+                        allowanceBytes: 0)))
+        }
+        func phase(_ fraction: Double, _ detail: String) {
+            continuation.yield(
+                .phase(
+                    RunPhase(
+                        name: passName, generationStage: stage, fraction: fraction,
+                        detail: detail, promptPass: prompt)))
+        }
+        /// One layer of a pass: its share of the pass's seconds and bytes,
+        /// a flow window when half a second has gone by, the boundary.
+        func layer(_ index: Int, seconds: Double, dense layerDense: UInt64, experts layerExperts: UInt64)
+            async -> Bool
+        {
+            try? await Task.sleep(for: .seconds(seconds * shape.wallScale))
+            if Task.isCancelled || isQwen4Cancelled(handle) { return false }
+            elapsed += seconds
+            dense += layerDense
+            experts += layerExperts
+            windowDense += layerDense
+            windowExperts += layerExperts
+            windowSeconds += seconds
+            added = min(peakAdded, added + peakAdded / UInt64(layers * 2))
+            peak = max(peak, added)
+            if windowSeconds >= 0.5 {
+                flow.yield(
+                    RunPayloadFlowSample(
+                        sequence: sequence, at: Date(), intervalSeconds: windowSeconds,
+                        deterministicBytes: windowDense, expertBytes: windowExperts))
+                sequence += 1
+                windowDense = 0
+                windowExperts = 0
+                windowSeconds = 0
+            }
+            phase(Double(index + 1) / Double(layers), "block \(index + 1)/\(layers)")
+            return true
+        }
+        func stop() {
+            flow.finish()
+            let final = telemetry("cancelled")
+            continuation.yield(
+                .cancelled(
+                    RunSummary(
+                        handle: handle, model: request.model, tokenIDs: tokens.map(\.tokenID),
+                        text: nil, wallSeconds: elapsed, tokensPerSecond: final.tokensPerSecond,
+                        finalTelemetry: final, peakFootprintBytes: peak,
+                        budgetRespected: peak <= budget, thermalTrail: thermalTrail,
+                        resultJSON: nil, resultJSONFilename: nil,
+                        headline: "Qwen4 stopped after \(tokens.count) token(s)", lines: [],
+                        gitRevision: BuildRevision.current)))
+            continuation.finish()
+        }
+
+        continuation.yield(
+            .phase(
+                RunPhase(name: "preparing", generationStage: .preparing, detail: "opening the container")))
+        try? await Task.sleep(for: .milliseconds(300))
+        continuation.yield(
+            .accepted(
+                RunAcceptance(
+                    handle: handle, model: request.model, declaredBudgetBytes: budget,
+                    effectiveKnobs: request.knobs, artifactRoot: request.artifact.root.path,
+                    startedAt: startedAt,
+                    residency: RunResidency(
+                        plan: "layer-dense-and-head",
+                        residentBytes: ["layerDense": 1_620_000_000, "head": 508_000_000],
+                        streams: ["experts"]))))
+        phase(0, "pass 1 of 1")
+        thermalTrail.append(ThermalTransition(state: .nominal, atSeconds: 0.2, phase: "prefill"))
+        for index in 0..<layers {
+            guard
+                await layer(
+                    index, seconds: shape.prefillSeconds / Double(layers),
+                    dense: shape.denseBytesPerToken / UInt64(layers),
+                    experts: (shape.prefillBytes - shape.denseBytesPerToken) / UInt64(layers))
+            else { return stop() }
+        }
+        prefillSeconds = elapsed
+        prefillBytes = accounting()
+        continuation.yield(
+            .phaseSummary(
+                Qwen4ReviewRun.summary(
+                    prefill: true, index: 0, seconds: shape.prefillSeconds, layers: layers)))
+        var event = TokenEvent(
+            index: 0, tokenID: reply[0].tokenID, text: reply[0].text,
+            secondsSincePreviousToken: elapsed, isPrefillToken: true)
+        tokens.append(event)
+        continuation.yield(.token(event))
+        continuation.yield(.telemetry(telemetry("prefill")))
+
+        for index in 1..<max(1, reply.count) {
+            passName = "decode token \(index + 1)"
+            stage = .decode
+            prompt = nil
+            phase(0, "reading layers")
+            // The first decode token is the slowest, as on the phone.
+            let seconds = index == 1 ? 1.05 : shape.decodeSecondsPerToken
+            for layerIndex in 0..<layers {
+                guard
+                    await layer(
+                        layerIndex, seconds: seconds / Double(layers),
+                        dense: shape.denseBytesPerToken / UInt64(layers),
+                        experts: shape.expertBytesPerToken / UInt64(layers))
+                else { return stop() }
+            }
+            decodeSeconds += seconds
+            continuation.yield(
+                .phaseSummary(
+                    Qwen4ReviewRun.summary(
+                        prefill: false, index: index, seconds: seconds, layers: layers)))
+            event = TokenEvent(
+                index: index, tokenID: reply[index].tokenID, text: reply[index].text,
+                secondsSincePreviousToken: seconds, isPrefillToken: false)
+            tokens.append(event)
+            continuation.yield(.token(event))
+            continuation.yield(.telemetry(telemetry("decode")))
+        }
+        if windowSeconds > 0 {
+            flow.yield(
+                RunPayloadFlowSample(
+                    sequence: sequence, at: Date(), intervalSeconds: windowSeconds,
+                    deterministicBytes: windowDense, expertBytes: windowExperts))
+        }
+        flow.finish()
+        let final = telemetry("finished")
+        let text = tokens.compactMap(\.text).joined()
+        continuation.yield(
+            .finished(
+                RunSummary(
+                    handle: handle, model: request.model, tokenIDs: tokens.map(\.tokenID),
+                    text: text.isEmpty ? nil : text, wallSeconds: elapsed + 0.4,
+                    tokensPerSecond: final.tokensPerSecond, finalTelemetry: final,
+                    peakFootprintBytes: peak, budgetRespected: peak <= budget,
+                    thermalTrail: thermalTrail, resultJSON: nil, resultJSONFilename: nil,
+                    headline: "Qwen4 generated \(tokens.count) token(s)", lines: [],
+                    gitRevision: BuildRevision.current, finishReason: "length")))
+        continuation.finish()
+    }
+
+    private func markQwen4Cancelled(_ handle: RunHandleID) {
+        qwen4Lock.withLock { _ = qwen4Cancelled.insert(handle) }
+    }
+
+    private func isQwen4Cancelled(_ handle: RunHandleID) -> Bool {
+        qwen4Lock.withLock { qwen4Cancelled.contains(handle) }
     }
 }
 
