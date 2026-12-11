@@ -145,6 +145,20 @@ final class JobCounters: @unchecked Sendable {
         defer { lock.unlock() }
         return networkOverflowed || wastedOverflowed
     }
+
+    private var lastLiveReport: ContinuousClock.Instant?
+
+    /// Whether `interval` has passed since the last report this asked for,
+    /// for the job's reports while a range is on its way. Asked from the
+    /// transport's callback, which cannot wait for the actor.
+    func liveReportIsDue(every interval: Duration) -> Bool {
+        let now = ContinuousClock.now
+        lock.lock()
+        defer { lock.unlock() }
+        if let last = lastLiveReport, now - last < interval { return false }
+        lastLiveReport = now
+        return true
+    }
 }
 
 /// The latches a running job checks.

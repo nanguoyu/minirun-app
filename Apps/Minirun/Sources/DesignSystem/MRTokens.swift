@@ -184,8 +184,10 @@ public enum MRLayout {
     public static let pageMarkSize: CGFloat = 64
     /// The model's mark on a new chat.
     public static let newChatMarkSize: CGFloat = 56
-    /// The Send and Stop control.
+    /// The Send and Stop control at the default text size.
     public static let sendButtonSize: CGFloat = 32
+    /// The most it grows with the text (`ComposerControlSize`).
+    public static let sendButtonMaxSize: CGFloat = 56
     /// How far a control floating at the foot of a screen sits above the
     /// bottom safe area: the chat's composer, the iPhone's Settings capsule.
     public static let floatingFoot: CGFloat = MRSpace.s2
@@ -422,16 +424,20 @@ public enum MRMotion {
     /// over this when it ends.
     public static let orbitGlide: TimeInterval = 0.4
     /// One turn of `MRColor.instrumentsBreath` around the Instruments button
-    /// while a reply is written.
-    public static let instrumentsHuePeriod: TimeInterval = 6
-    /// One breath of the glow behind the Instruments button, from
-    /// `instrumentsBreathGlow` low to high and back.
-    public static let instrumentsBreathPeriod: TimeInterval = 3
+    /// while a reply is written: two breaths, so the whole loop repeats.
+    public static let instrumentsHuePeriod: TimeInterval = 4.8
+    /// One breath of the Instruments button, its symbol and its glow
+    /// together, from their low ends to their high ends and back.
+    public static let instrumentsBreathPeriod: TimeInterval = 2.4
+    /// The symbol's size through a breath, against its own.
+    public static let instrumentsBreathScale: ClosedRange<Double> = 1...1.12
     /// The glow's opacity through a breath.
-    public static let instrumentsBreathGlow: ClosedRange<Double> = 0.25...0.75
-    /// The longest between two frames of the button's colour: the hues move
-    /// slowly, so 30 frames a second are as smooth as 60.
-    public static let instrumentsBreathFrameInterval: TimeInterval = 1.0 / 30
+    public static let instrumentsBreathGlow: ClosedRange<Double> = 0.15...0.7
+    /// The glow's size through a breath, against its circle.
+    public static let instrumentsBreathGlowScale: ClosedRange<Double> = 0.75...1.2
+    /// The longest between two frames of the breath: the symbol's edge moves
+    /// with its size, so 60 frames a second keep it from stepping.
+    public static let instrumentsBreathFrameInterval: TimeInterval = 1.0 / 60
     /// A notice rises this far as it fades in.
     public static let noticeRise: CGFloat = 8
     /// The dial's thumb travels at most this far past Minimum before it

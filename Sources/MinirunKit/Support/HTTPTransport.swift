@@ -497,6 +497,15 @@ public final class HTTPDownloadSink: @unchecked Sendable {
         return state == .sealed
     }
 
+    /// Body bytes this response has written into the file past its offset,
+    /// so far. The manager reads it to report a range while it is on its way;
+    /// a rolled-back response is back at zero.
+    var bodyBytesWritten: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return written
+    }
+
     /// Network bytes that this response made unusable. The manager reads this
     /// once after revoking the capability and adds it to the job's waste
     /// counter. Keeping the value in the sink makes rollback, cancellation and

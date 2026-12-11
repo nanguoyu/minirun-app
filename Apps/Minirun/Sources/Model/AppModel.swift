@@ -1156,6 +1156,10 @@ final class AppModel {
     private(set) var publishedModelsOrigin: ModelCatalogSnapshot.Origin
     private(set) var isRefreshingPublishedModels = false
     private var hasCompletedPublishedModelLoad: Bool
+    /// Models whose entry a binding is fetching at launch while the list
+    /// holds none for them: Qwen4's, from its publication's tree, when no
+    /// earlier launch left its entry. Until the fetch ends their chats load.
+    private var modelsAwaitingBinding: Set<ModelID> = []
     private var didAttemptPublishedModelLoadThisLaunch = false
     private var publishedResolutionsInFlight: Set<PublishedModelReference> = []
     private var publishedResolutionFailures: [PublishedModelReference: CatalogError] = [:]
@@ -1791,10 +1795,15 @@ final class AppModel {
         else { return }
         if binding.descriptor != nil {
             applyCatalog(snapshot, replacingPublishedModels: false)
+        } else {
+            modelsAwaitingBinding.insert(.qwen4_35BA3B)
         }
         binding.isPreparing = true
         Task { @MainActor [weak self] in
-            defer { binding.isPreparing = false }
+            defer {
+                binding.isPreparing = false
+                self?.modelsAwaitingBinding.remove(.qwen4_35BA3B)
+            }
             do {
                 try await binding.bindPublication()
                 guard let self else { return }
@@ -4512,6 +4521,15 @@ final class AppModel {
             && catalogError == nil
     }
 
+    /// Whether a chat on `id` waits for the list: before its first answer,
+    /// or while a binding fetches the entry the list does not hold yet. Once
+    /// both have ended, a model the list does not hold is one this version
+    /// cannot use.
+    func isAwaitingCatalogEntry(for id: ModelID) -> Bool {
+        if isAwaitingInitialCatalog { return true }
+        return modelsAwaitingBinding.contains(id) && entry(id) == nil
+    }
+
     /// Refresh the fast Hugging Face repository index. This operation never
     /// walks an artifact tree and therefore cannot itself update verification,
     /// byte counts or download plans.
@@ -5306,9 +5324,25 @@ extension AppModel {
         return UserNotice("That didn't work. Try again.", details: outcome)
     }
 
+    /// The name a chat, its row and its notices give its model: the list's
+    /// entry, else the name the model is published under where this build
+    /// knows it before the list does (Qwen4's publication, the bundled list,
+    /// the fast index), else its identifier.
+    func displayName(of id: ModelID) -> String {
+        if let entry = entry(id) { return entry.descriptor.displayName }
+        if let reference = Qwen4Binding.reference, reference.id == id {
+            return reference.displayName
+        }
+        if let bundled = ModelCatalog.bundled.descriptor(id) { return bundled.displayName }
+        if let published = publishedModels.first(where: { $0.id == id }) {
+            return published.displayName
+        }
+        return id.rawValue
+    }
+
     /// The notice above the composer of a chat whose model cannot answer.
     func modelAvailabilityNotice(for id: ModelID) -> UserNotice? {
-        let name = entry(id)?.descriptor.displayName ?? id.rawValue
+        let name = displayName(of: id)
         let drive = installed.installations(of: id).first.flatMap(installed.driveName(of:))
         return modelAvailability(for: id).notice(model: name, drive: drive)
     }
@@ -5318,7 +5352,7 @@ extension AppModel {
     /// writing, Send refused, then saving. Nil when the chat can send.
     func blockingNotice(for id: UUID) -> UserNotice? {
         guard let conversation = conversation(id) else { return nil }
-        if isAwaitingInitialCatalog { return .loadingModels }
+        if isAwaitingCatalogEntry(for: conversation.settings.model) { return .loadingModels }
         if let notice = modelAvailabilityNotice(for: conversation.settings.model) {
             return notice
         }
@@ -5402,6 +5436,10 @@ extension AppModel {
             /// focus, so on an iPhone the keyboard comes up under it.
             case chatNew = "chat-new"
             case chatFinished = "chat-finished"
+            /// A chat whose earlier reply has its figures and whose last
+            /// reply has none, as a reply restored from an earlier build or
+            /// stopped before its first sample is kept.
+            case chatNoFigures = "chat-no-figures"
             case chatLong = "chat-long"
             case chatReading = "chat-reading"
             case chatWriting = "chat-writing"
@@ -5729,6 +5767,24 @@ extension AppModel {
                             createdAt: Date().addingTimeInterval(-100),
                             telemetry: reviewTelemetry(), thought: true),
                     ], level: "xhigh")
+            case .chatNoFigures:
+                reviewConversation(
+                    title: title ?? Self.reviewQuestion, opens: opens,
+                    messages: [
+                        Message(
+                            role: .user, text: title ?? Self.reviewQuestion,
+                            createdAt: Date().addingTimeInterval(-300)),
+                        Message(
+                            role: .assistant, text: Self.reviewShortReply,
+                            createdAt: Date().addingTimeInterval(-280),
+                            telemetry: reviewTelemetry()),
+                        Message(
+                            role: .user, text: "And why is the sunset red?",
+                            createdAt: Date().addingTimeInterval(-120)),
+                        Message(
+                            role: .assistant, text: Self.reviewSunsetReply,
+                            createdAt: Date().addingTimeInterval(-100)),
+                    ])
             case .chatLong:
                 reviewConversation(
                     title: title ?? Self.reviewQuestion, opens: opens,
@@ -5908,6 +5964,10 @@ extension AppModel {
         private static let reviewShortReply =
             "Sunlight is scattered by the molecules in the air, and blue light, with its "
             + "shorter wavelength, is scattered far more than red."
+
+        private static let reviewSunsetReply =
+            "At sunset the light crosses far more air, so most of the blue is scattered "
+            + "away before it reaches you and the reds and oranges are left."
 
         private static let reviewLongReply = """
             Sunlight looks white, but it is a mix of every colour. When it reaches the \

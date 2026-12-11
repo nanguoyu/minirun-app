@@ -194,7 +194,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertEqual(
             paused,
             ModelRowLine(
-                text: "Paused, \(MRFormat.size(32_500_000_000)) of \(MRFormat.size(64_000_000_000))"))
+                text: "Paused, 32.50 GB of 64.0 GB"))
 
         let checking = ModelRowLine.resolve(
             size: 1, phase: .checking(checked: 1, total: 3, fraction: 0.33), copy: nil)
@@ -828,6 +828,153 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertTrue(model.isAwaitingInitialCatalog)
     }
 
+    // MARK: A restored chat while Qwen4's entry is still being bound
+
+    /// A first launch: the fast index has arrived, Qwen4's tree has not. Its
+    /// entry is not in the list yet, so a restored Qwen4 chat is still
+    /// loading, not a model this version "can't use"; a chat on a model the
+    /// list already holds is not held by that wait. When the tree lands the
+    /// chat has its name and its thinking control.
+    @MainActor
+    func testARestoredQwen4ChatLoadsUntilItsBindingLandsThenThinks() async throws {
+        let gate = CatalogFetchGate()
+        let launch = try FirstLaunch(qwen4Trees: GatedQwen4Hub(gate: gate))
+        let model = launch.model
+        XCTAssertNotNil(model.entry(launch.otherModel))
+
+        await gate.waitUntilEntered()
+        await model.refreshPublishedModels()
+        XCTAssertNil(model.catalogError)
+        XCTAssertFalse(model.isAwaitingInitialCatalog, "the fast index has arrived")
+        XCTAssertNil(model.entry(.qwen4_35BA3B), "Qwen4's tree is still on its way")
+
+        XCTAssertEqual(model.blockingNotice(for: launch.chat), .loadingModels)
+        XCTAssertNotEqual(model.blockingNotice(for: launch.otherChat), .loadingModels)
+        // What the chat screen's notice reads (`ConversationView`).
+        XCTAssertTrue(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
+        XCTAssertFalse(model.isAwaitingCatalogEntry(for: launch.otherModel))
+
+        await gate.release()
+        for _ in 0..<300 where model.entry(.qwen4_35BA3B) == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(model.entry(.qwen4_35BA3B))
+        XCTAssertFalse(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
+        XCTAssertEqual(
+            model.blockingNotice(for: launch.chat)?.text,
+            "Qwen4 35B-A3B isn't on this device.")
+        XCTAssertFalse(model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
+    }
+
+    /// The same first launch with Qwen4's tree unreachable: once the binding
+    /// has failed the list is settled without Qwen4, and the chat says so.
+    @MainActor
+    func testARestoredQwen4ChatSaysItCannotBeUsedOnceItsBindingFails() async throws {
+        let gate = CatalogFetchGate()
+        let launch = try FirstLaunch(qwen4Trees: GatedQwen4Hub(gate: gate, fails: true))
+        let model = launch.model
+
+        await gate.waitUntilEntered()
+        await model.refreshPublishedModels()
+        XCTAssertEqual(model.blockingNotice(for: launch.chat), .loadingModels)
+
+        await gate.release()
+        for _ in 0..<300 where model.blockingNotice(for: launch.chat) == .loadingModels {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(model.entry(.qwen4_35BA3B))
+        XCTAssertEqual(
+            model.blockingNotice(for: launch.chat)?.text,
+            UserNotice.cannotUse(model: "Qwen4 35B-A3B").text)
+        XCTAssertTrue(model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
+    }
+
+    /// While Qwen4's entry is awaited, its chat, the chat's row and the
+    /// notice name the model as it is published, and Chat Settings' Model
+    /// row reads as loading, with Qwen4 listed as loading, rather than "No
+    /// Models". Once the binding has failed the row says what it says of a
+    /// model the list does not hold, and a name known nowhere stays the
+    /// identifier everywhere.
+    @MainActor
+    func testWhileQwen4IsAwaitedItsChatNamesItAndChatSettingsReadsLoading() async throws {
+        let gate = CatalogFetchGate()
+        let launch = try FirstLaunch(qwen4Trees: GatedQwen4Hub(gate: gate, fails: true))
+        let model = launch.model
+        await gate.waitUntilEntered()
+        await model.refreshPublishedModels()
+        XCTAssertTrue(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
+
+        XCTAssertEqual(model.displayName(of: .qwen4_35BA3B), "Qwen4 35B-A3B")
+        let unknown = ModelID.discoveredHuggingFaceRepository("someone/unpublished")
+        XCTAssertEqual(model.displayName(of: unknown), unknown.rawValue)
+
+        let waiting = ChatSettingsModelRow(model, current: .qwen4_35BA3B)
+        XCTAssertEqual(waiting.title, ChatSettingsText.loading)
+        XCTAssertEqual(
+            waiting.unavailable.first { $0.id == .qwen4_35BA3B },
+            .init(id: .qwen4_35BA3B, name: "Qwen4 35B-A3B", reason: ChatSettingsText.loading))
+        XCTAssertFalse(waiting.unavailable.contains { $0.reason == "Not supported" })
+
+        await gate.release()
+        for _ in 0..<300 where model.isAwaitingCatalogEntry(for: .qwen4_35BA3B) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let settled = ChatSettingsModelRow(model, current: .qwen4_35BA3B)
+        XCTAssertEqual(settled.title, ChatSettingsText.noModels)
+        XCTAssertFalse(settled.unavailable.contains { $0.id == .qwen4_35BA3B })
+        XCTAssertFalse(settled.opens)
+        XCTAssertEqual(
+            model.blockingNotice(for: launch.chat),
+            UserNotice.cannotUse(model: "Qwen4 35B-A3B").with(
+                details: "Qwen4 35B-A3B: \(ModelRunAvailability.missingFromCatalog.reason)"))
+    }
+
+    /// A later launch over a saved list. With the entry an earlier launch
+    /// bound, the chat has it at once, while the tree is fetched again and
+    /// offline; without one (a build that pins a new publication), the chat
+    /// loads until the binding lands, as on a first launch.
+    @MainActor
+    func testALaterLaunchUsesTheRememberedQwen4EntryAndWaitsOnlyWithoutIt() async throws {
+        let saved = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .cached,
+            models: ProductCatalogPolicy.applying(to: ModelCatalog.bundled).models)
+
+        // The first launch binds and remembers the entry.
+        let defaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!
+        let first = try FirstLaunch(qwen4Trees: GatedQwen4Hub(gate: nil), defaults: defaults)
+        for _ in 0..<300 where first.model.entry(.qwen4_35BA3B) == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(defaults.data(forKey: Qwen4Binding.rememberedEntryKey))
+
+        // Relaunched over the saved list and offline: known at once.
+        let offline = CatalogFetchGate()
+        let later = try FirstLaunch(
+            qwen4Trees: GatedQwen4Hub(gate: offline, fails: true), defaults: defaults,
+            snapshot: saved, store: first.store)
+        XCTAssertFalse(later.model.isAwaitingInitialCatalog)
+        XCTAssertNotNil(later.model.entry(.qwen4_35BA3B))
+        XCTAssertNotEqual(later.model.blockingNotice(for: later.chat), .loadingModels)
+        XCTAssertFalse(later.model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
+        await offline.release()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertNotNil(later.model.entry(.qwen4_35BA3B), "a failed fetch keeps the saved entry")
+
+        // Relaunched over the saved list with no remembered entry.
+        let pending = CatalogFetchGate()
+        let fresh = try FirstLaunch(qwen4Trees: GatedQwen4Hub(gate: pending), snapshot: saved)
+        await pending.waitUntilEntered()
+        XCTAssertFalse(fresh.model.isAwaitingInitialCatalog, "the saved list is in hand")
+        XCTAssertNil(fresh.model.entry(.qwen4_35BA3B))
+        XCTAssertEqual(fresh.model.blockingNotice(for: fresh.chat), .loadingModels)
+        await pending.release()
+        for _ in 0..<300 where fresh.model.entry(.qwen4_35BA3B) == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotEqual(fresh.model.blockingNotice(for: fresh.chat), .loadingModels)
+        XCTAssertFalse(fresh.model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
+    }
+
     /// The invariant behind the fix above, at the seam that would have to break
     /// for it to regress: no scan may run against a snapshot with zero models.
     @MainActor
@@ -1444,5 +1591,90 @@ private final class BlockingCatalogSource: PublishedModelSource, @unchecked Send
         lock.lock()
         lists += 1
         lock.unlock()
+    }
+}
+
+/// An App as a launch builds one, over the recorded Hub, with two chats
+/// restored from its store: one on Qwen4 and one on a model the bundled list
+/// holds. Qwen4's binding starts as `AppModel.live` starts it.
+@MainActor
+private struct FirstLaunch {
+    let model: AppModel
+    let store: ConversationStore
+    let chat: UUID
+    let otherChat: UUID
+    let otherModel: ModelID
+
+    init(
+        qwen4Trees: GatedQwen4Hub,
+        defaults: UserDefaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+        snapshot: ModelCatalogSnapshot = ProductCatalogPolicy.applying(to: ModelCatalog.bundled),
+        store: ConversationStore? = nil
+    ) throws {
+        let bundled = ProductCatalogPolicy.applying(to: ModelCatalog.bundled)
+        let otherModel = try XCTUnwrap(
+            bundled.models.first { $0.id != .qwen4_35BA3B }?.id,
+            "the bundled list names no model")
+        let store = store ?? ConversationStore(
+            directory: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
+                "FirstLaunch-\(UUID().uuidString)", isDirectory: true))
+        if store.load().conversations.isEmpty {
+            for id in [ModelID.qwen4_35BA3B, otherModel] {
+                var conversation = Conversation(
+                    settings: ConversationSettings(model: id, memoryBudgetBytes: 4_000_000_000))
+                conversation.append(Message(role: .user, text: "Hi"))
+                conversation.append(Message(role: .assistant, text: "Hello."))
+                try store.save(conversation)
+            }
+        }
+        let model = AppModel(
+            catalogSnapshot: snapshot,
+            catalogService: ModelCatalog(
+                live: CatalogFetchSpy(snapshot: CatalogFixtures.snapshot.labelled(.live)),
+                bundled: snapshot, cache: nil),
+            runtimes: .product, store: store,
+            userDefaults: defaults, persistsDefaults: false,
+            downloadServices: .preview(entries: []),
+            startDiscovery: false,
+            qwen4: Qwen4Binding(transport: qwen4Trees, defaults: defaults))
+        model.bindQwen4Publication()
+        self.model = model
+        self.store = store
+        self.otherModel = otherModel
+        chat = try XCTUnwrap(
+            model.conversations.first { $0.settings.model == .qwen4_35BA3B }?.id)
+        otherChat = try XCTUnwrap(
+            model.conversations.first { $0.settings.model == otherModel }?.id)
+    }
+}
+
+/// The recorded Hub, with every request for Qwen4's publication held until
+/// `gate` opens and then, when `fails`, refused as an unreachable Hub.
+private struct GatedQwen4Hub: HTTPTransport {
+    let gate: CatalogFetchGate?
+    let fails: Bool
+    private let recorded: RecordedHubTransport
+
+    init(gate: CatalogFetchGate?, fails: Bool = false) throws {
+        self.gate = gate
+        self.fails = fails
+        recorded = try RecordedHubTransport(
+            contentsOf: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("UITests/RecordedHub.json"))
+    }
+
+    func data(for request: HTTPRequest) async throws -> HTTPResponse {
+        if request.url.absoluteString.contains(Qwen4Publication.repository) {
+            await gate?.enterAndWait()
+            if fails { throw HTTPTransportError.notHTTP(url: request.url.absoluteString) }
+        }
+        return try await recorded.data(for: request)
+    }
+
+    func download(_ request: HTTPRequest, into sink: HTTPDownloadSink) async throws
+        -> HTTPResponse
+    {
+        throw HTTPTransportError.notHTTP(url: request.url.absoluteString)
     }
 }

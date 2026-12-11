@@ -19,15 +19,19 @@ public enum MRFormat {
     /// A size, decimal, to three significant digits: "517 GB", "3.41 GB",
     /// "47.6 GB", "566 MB", "1.56 TB". Zero is "None" and anything under a
     /// megabyte is "Less than 1 MB", so no size reads "0 MB".
-    public static func size(_ bytes: UInt64) -> String {
+    ///
+    /// `precision` fixes the decimals instead, in the same unit: a
+    /// transfer's running figure has two ("12.43 GB"), so it moves in steps
+    /// of 10 MB (`DESIGN.md` section 2).
+    public static func size(_ bytes: UInt64, precision: Int? = nil) -> String {
         if bytes == 0 { return "None" }
         if bytes < 1_000_000 { return "Less than 1 MB" }
-        return bytesDecimal(bytes)
+        return bytesDecimal(bytes, precision: precision)
     }
 
     /// The same size for VoiceOver: "47.6 gigabytes".
-    public static func spokenSize(_ bytes: UInt64) -> String {
-        spokenUnits(size(bytes))
+    public static func spokenSize(_ bytes: UInt64, precision: Int? = nil) -> String {
+        spokenUnits(size(bytes, precision: precision))
     }
 
     /// "566 MB per token".

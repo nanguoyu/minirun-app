@@ -2,6 +2,7 @@ import Foundation
 import MinirunKit
 import MinirunRunners
 import StorageCore
+import SwiftUI
 import XCTest
 import iOSBench
 
@@ -296,7 +297,294 @@ final class Qwen4EarlierCopyTests: XCTestCase {
         }
     }
 
+    /// The update's figure is the bytes on the drive, the file on its way
+    /// included. A file of a real update is a layer bundle of hundreds of
+    /// megabytes; counting only the files that had landed, the figure stood
+    /// still for the length of one and then jumped by its size. Paused, and
+    /// asked again as after a relaunch, it is what the part files hold.
+    func testTheUpdatesFigureCountsTheFileOnItsWay() async throws {
+        let installed = makeInstalled()
+        let row = try await verifiedEarlierCopy(in: installed)
+        let manager = ScriptedUpdateManager(store: store, served: pinnedFiles)
+        manager.holdsAfterLeading = true
+        manager.bytesInFlightAfterLeading = 24
+        let model = makeModel(installed: installed, manager: manager)
+        let manifest = UInt64(pinnedFiles["manifest.json"]!.count)
+        let total = manifest + 32
+
+        let running = Task { await model.update(installedModel: row) }
+        try await until(
+            "the figure counts the tile on its way",
+            detail: "\(String(describing: model.updateState(of: row)))"
+        ) {
+            model.updateState(of: row) == .updating(bytes: manifest + 24, total: total)
+        }
+        await model.pauseUpdate(of: row)
+        await running.value
+        XCTAssertEqual(model.updateState(of: row), .paused(bytes: manifest + 24, total: total))
+
+        await model.checkForUpdate(of: row)
+        XCTAssertEqual(model.updateState(of: row), .paused(bytes: manifest + 24, total: total))
+    }
+
+    /// A paused update continues through the real download manager. The
+    /// page resumed it with the grant of the copy's location, whose folder is
+    /// not the copy's own, and the manager refused it as a folder that had
+    /// moved: Continue Update said "Update failed because its folder was
+    /// moved or deleted." It resumes from the job's own record of the
+    /// copy's folder, as a download does, and ends at the pinned commit.
+    func testAPausedUpdateContinuesThroughTheDownloadManager() async throws {
+        let installed = makeInstalled()
+        let row = try await verifiedEarlierCopy(in: installed)
+        let served = root.appendingPathComponent("pinned", isDirectory: true)
+        // The manifest in four pieces a third of a second apart, so the
+        // pause lands while it is on its way.
+        let manager = DownloadManager(
+            transport: PacedFolderTransport(
+                folder: served, revision: pinned.revision, piece: 256,
+                interval: .milliseconds(300)),
+            storage: storage, stateStore: store,
+            catalogEndpoint: URL(string: "http://127.0.0.1:9")!)
+        let model = makeModel(installed: installed, manager: manager)
+
+        let running = Task { await model.update(installedModel: row) }
+        try await until("the update runs") {
+            if case .updating? = model.updateState(of: row) { return true }
+            return false
+        }
+        await model.pauseUpdate(of: row)
+        await running.value
+        guard case .paused? = model.updateState(of: row) else {
+            return XCTFail("\(String(describing: model.updateState(of: row)))")
+        }
+
+        await model.update(installedModel: row)
+        try await until(
+            "the copy is current", detail: "\(String(describing: model.updateState(of: row)))"
+        ) {
+            model.updateState(of: row) == .current
+        }
+        let updated = try scannedCopy(in: installed)
+        XCTAssertEqual(updated.verification, .fullyVerified)
+        XCTAssertEqual(
+            ledger.carryForwardCandidate(rootPath: updated.rootPath)?.evidence?.repository, pinned)
+    }
+
+    // MARK: The page, driven
+
+    /// The model page updating the earlier copy through the real download
+    /// manager, from the pinned commit's files served at a paced rate
+    /// (``PacedFolderTransport``): 240 MB in four new files, no network. The
+    /// figure moves at least once a second while bytes arrive, never goes
+    /// back, and is right after a pause and a resume.
+    ///
+    /// A drive, for watching the page: it runs only with
+    /// `MINIRUN_UPDATE_DRIVE=1` (`TEST_RUNNER_MINIRUN_UPDATE_DRIVE=1` through
+    /// `xcodebuild test`), and takes about a minute.
+    func testThePageFollowsAnUpdateFromAPacedSource() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["MINIRUN_UPDATE_DRIVE"] == "1",
+            "set MINIRUN_UPDATE_DRIVE=1 to drive an update of 240 MB on the page")
+        let megabyte = 1 << 20
+        let served = root.appendingPathComponent("pinned-large", isDirectory: true)
+        try Qwen4ContainerFixture.write(
+            into: served, sourceRevision: Qwen4Publication.sourceRevision, gate: 5,
+            formatVersion: Qwen4Publication.containerFormatVersion,
+            largeFiles: [
+                ("layer01/layer01-experts.bundle", 24 * megabyte),
+                ("layer02/layer02-experts.bundle", 48 * megabyte),
+                ("layer03/layer03-experts.bundle", 72 * megabyte),
+                ("mtp00/mtp00-experts.bundle", 96 * megabyte),
+            ])
+        pinnedTree = try Qwen4ContainerFixture.publishedTree(of: served)
+        let installed = makeInstalled()
+        let row = try await verifiedEarlierCopy(in: installed)
+        // About 6.5 MB a second for each file on its way, four at a time.
+        let manager = DownloadManager(
+            transport: PacedFolderTransport(
+                folder: served, revision: pinned.revision, piece: 64 << 10,
+                interval: .milliseconds(10)),
+            storage: storage, stateStore: store,
+            catalogEndpoint: URL(string: "http://127.0.0.1:9")!)
+        let model = makeModel(installed: installed, manager: manager)
+        model.transitionScene(to: .active)
+        await model.checkForUpdate(of: row)
+        guard case .available(let total, _)? = model.updateState(of: row) else {
+            return XCTFail("\(String(describing: model.updateState(of: row)))")
+        }
+
+        let page = try host(
+            NavigationStack { ModelDetailView(modelID: .qwen4_35BA3B) }.environment(model))
+        defer { page.close() }
+        try await Task.sleep(for: .seconds(2))
+
+        let figures = FigureSamples()
+        let sampler = Task { @MainActor in
+            while !Task.isCancelled {
+                figures.add(model.updateState(of: row))
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        defer { sampler.cancel() }
+
+        var running = Task { await model.update(installedModel: row) }
+        try await until("a third of the update", seconds: 60) { figures.last >= total / 3 }
+        await model.pauseUpdate(of: row)
+        await running.value
+        guard case .paused(let paused, _)? = model.updateState(of: row) else {
+            return XCTFail("\(String(describing: model.updateState(of: row)))")
+        }
+        try await Task.sleep(for: .seconds(3))
+        running = Task { await model.update(installedModel: row) }
+        await running.value
+        try await until("the copy is current", seconds: 60) {
+            model.updateState(of: row) == .current
+        }
+        try await Task.sleep(for: .seconds(2))
+        sampler.cancel()
+
+        // Never back, and after the resume on from where the pause left it.
+        let shown = figures.samples.compactMap(\.bytes)
+        for (earlier, later) in zip(shown, shown.dropFirst()) {
+            XCTAssertLessThanOrEqual(earlier, later, "the figure went back")
+        }
+        let afterPause = figures.samples.drop { $0.state != .paused(bytes: paused, total: total) }
+        let resumedAt = afterPause.first { if case .updating? = $0.state { return true } else { return false } }
+        XCTAssertGreaterThanOrEqual(resumedAt?.bytes ?? 0, paused)
+        // At least once a second while bytes arrive: from the first byte to
+        // the last, the time it was paused left out.
+        var gaps: [Double] = []
+        var changed: (at: ContinuousClock.Instant, bytes: UInt64)?
+        for sample in figures.samples {
+            guard case .updating(let bytes, _)? = sample.state, bytes > 0, bytes < total else {
+                if case .paused? = sample.state { changed = nil }
+                continue
+            }
+            if let last = changed, bytes != last.bytes {
+                let parts = (sample.at - last.at).components
+                gaps.append(Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+            }
+            if changed == nil || bytes != changed?.bytes { changed = (sample.at, bytes) }
+        }
+        print(
+            "[update-drive] \(gaps.count) changes, longest \(gaps.max() ?? 0) s, "
+                + "paused at \(paused) of \(total)")
+        XCTAssertGreaterThan(gaps.count, 20)
+        XCTAssertLessThanOrEqual(gaps.max() ?? 0, 1.0, "seconds between figures: \(gaps)")
+        let updated = try scannedCopy(in: installed)
+        XCTAssertEqual(updated.verification, .fullyVerified)
+        XCTAssertEqual(
+            ledger.carryForwardCandidate(rootPath: updated.rootPath)?.evidence?.repository, pinned)
+    }
+
+    /// The same page at the size of a real update, without writing one: a
+    /// new file declared at 12.4 GB, its served file and its part file in
+    /// the copy made sparse (`truncate`), the part already holding 10.2 GB.
+    /// The transfer goes on from there through the real download manager at
+    /// about 20 MB a second and writes only what arrives; the file never
+    /// finishes, so its digest is never read. Above 10 GB the figure the
+    /// page writes, in steps of 10 MB, changes at least once a second.
+    ///
+    /// A drive, for watching the page: it runs only with
+    /// `MINIRUN_UPDATE_DRIVE=large` (`TEST_RUNNER_MINIRUN_UPDATE_DRIVE=large`
+    /// through `xcodebuild test`), and takes about half a minute.
+    func testThePageFollowsALargeUpdateInStepsOfTenMegabytes() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["MINIRUN_UPDATE_DRIVE"] == "large",
+            "set MINIRUN_UPDATE_DRIVE=large to drive an update of 12.4 GB on the page")
+        let large = "layer04/layer04-experts.bundle"
+        let declared: UInt64 = 12_400_000_000
+        let held: UInt64 = 10_200_000_000
+        let served = root.appendingPathComponent("pinned", isDirectory: true)
+        try Self.sparseFile(at: served.appendingPathComponent(large), bytes: declared)
+        pinnedTree = (pinnedTree + [
+            RepoFile(
+                path: large, sizeBytes: declared,
+                digest: .sha256(hex: String(repeating: "0", count: 64)), isPayload: true)
+        ]).sorted { $0.path < $1.path }
+        let installed = makeInstalled()
+        let row = try await verifiedEarlierCopy(in: installed)
+        let part = copy.appendingPathComponent(large + DownloadManager.partSuffix)
+        try Self.sparseFile(at: part, bytes: held)
+        let manager = DownloadManager(
+            transport: PacedFolderTransport(
+                folder: served, revision: pinned.revision, piece: 256 << 10,
+                interval: .milliseconds(10)),
+            storage: storage, stateStore: store,
+            catalogEndpoint: URL(string: "http://127.0.0.1:9")!)
+        let model = makeModel(installed: installed, manager: manager)
+        model.transitionScene(to: .active)
+        await model.checkForUpdate(of: row)
+        guard case .available? = model.updateState(of: row) else {
+            return XCTFail("\(String(describing: model.updateState(of: row)))")
+        }
+
+        let page = try host(
+            NavigationStack { ModelDetailView(modelID: .qwen4_35BA3B) }.environment(model))
+        defer { page.close() }
+        try await Task.sleep(for: .seconds(2))
+
+        let figures = FigureSamples()
+        let sampler = Task { @MainActor in
+            while !Task.isCancelled {
+                figures.add(model.updateState(of: row))
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        defer { sampler.cancel() }
+
+        let running = Task { await model.update(installedModel: row) }
+        try await until("the figure past the bytes held", seconds: 30) { figures.last > held }
+        try await Task.sleep(for: .seconds(20))
+        await model.pauseUpdate(of: row)
+        await running.value
+        sampler.cancel()
+
+        let shown = figures.samples.compactMap(\.bytes)
+        for (earlier, later) in zip(shown, shown.dropFirst()) {
+            XCTAssertLessThanOrEqual(earlier, later, "the figure went back")
+        }
+        // The text the page writes, from the first figure past the bytes
+        // held to the pause.
+        var gaps: [Double] = []
+        var changed: (at: ContinuousClock.Instant, text: String)?
+        var whole: UInt64 = 0
+        for sample in figures.samples {
+            guard case .updating(let bytes, let total)? = sample.state, bytes > held else {
+                continue
+            }
+            whole = total
+            let text = DownloadWords.runningFigure(bytes, of: total).value
+            if let last = changed, text != last.text {
+                let parts = (sample.at - last.at).components
+                gaps.append(Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+            }
+            if changed?.text != text { changed = (sample.at, text) }
+        }
+        let allocated =
+            try part.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize
+            ?? 0
+        print(
+            "[update-drive-large] \(gaps.count) changes of the text, longest \(gaps.max() ?? 0) s, "
+                + "last \(changed?.text ?? "none") \(DownloadWords.runningFigure(0, of: whole).detail), "
+                + "part file \(allocated) bytes allocated")
+        XCTAssertGreaterThan(whole, 10_000_000_000)
+        XCTAssertGreaterThan(gaps.count, 15)
+        XCTAssertLessThanOrEqual(gaps.max() ?? 0, 1.0, "seconds between figures: \(gaps)")
+    }
+
     // MARK: Fixtures
+
+    /// A file of `bytes` that holds no blocks: its length set, nothing
+    /// written, so it reads as zeros and costs the disk nothing.
+    private static func sparseFile(at url: URL, bytes: UInt64) throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        XCTAssertTrue(FileManager.default.createFile(atPath: url.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: bytes)
+    }
 
     private static func contents(of tree: [RepoFile], in folder: URL) throws -> [String: Data] {
         Dictionary(
@@ -331,7 +619,7 @@ final class Qwen4EarlierCopyTests: XCTestCase {
             ]))
     }
 
-    private func makeModel(installed: InstalledModels, manager: ScriptedUpdateManager) -> AppModel {
+    private func makeModel(installed: InstalledModels, manager: any DownloadManaging) -> AppModel {
         let snapshot = (try? snapshot()) ?? CatalogFixtures.snapshot
         let listed = snapshot.descriptor(.qwen4_35BA3B)!
         let fixture = CatalogFixtures.qwen4
@@ -418,14 +706,118 @@ final class Qwen4EarlierCopyTests: XCTestCase {
     }
 
     private func until(
-        _ what: String, detail: @autoclosure () -> String = "",
+        _ what: String, detail: @autoclosure () -> String = "", seconds: Int = 10,
         _ condition: @escaping () -> Bool
     ) async throws {
-        for _ in 0..<1000 {
+        for _ in 0..<(seconds * 100) {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTFail("waited 10 s for \(what) \(detail())")
+        XCTFail("waited \(seconds) s for \(what) \(detail())")
+    }
+
+    /// `view` in a window on screen, as the App shows a page, so its
+    /// appearance and tasks run.
+    private func host<Content: View>(_ view: Content) throws -> HostedPage {
+        #if os(macOS)
+            let host = NSHostingView(rootView: view.frame(width: 440, height: 900))
+            host.frame = NSRect(x: 0, y: 0, width: 440, height: 900)
+            let window = NSWindow(
+                contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            window.orderFrontRegardless()
+            return HostedPage(window: window)
+        #else
+            let scene = try XCTUnwrap(
+                UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.frame = scene.screen.bounds
+            window.rootViewController = UIHostingController(rootView: view)
+            window.makeKeyAndVisible()
+            return HostedPage(window: window)
+        #endif
+    }
+}
+
+/// The update's figure as the page had it, sampled.
+@MainActor
+private final class FigureSamples {
+    struct Sample {
+        let at: ContinuousClock.Instant
+        let state: ModelUpdateState?
+
+        /// The figure the page shows, while it shows one.
+        var bytes: UInt64? {
+            switch state {
+            case .updating(let bytes, _)?, .paused(let bytes, _)?: return bytes
+            default: return nil
+            }
+        }
+    }
+
+    private(set) var samples: [Sample] = []
+
+    func add(_ state: ModelUpdateState?) {
+        samples.append(Sample(at: .now, state: state))
+    }
+
+    var last: UInt64 { samples.compactMap(\.bytes).last ?? 0 }
+}
+
+/// The pinned commit's files from a folder, as the Hub's resolve answers a
+/// ranged request (206, the range, its length, the commit), `piece` bytes at
+/// a time and `interval` apart, as a slow link delivers them. It answers
+/// nothing else and opens no connection.
+final class PacedFolderTransport: HTTPTransport, @unchecked Sendable {
+    private let folder: URL
+    private let revision: String
+    private let piece: Int
+    private let interval: Duration
+
+    init(folder: URL, revision: String, piece: Int, interval: Duration) {
+        self.folder = folder
+        self.revision = revision
+        self.piece = piece
+        self.interval = interval
+    }
+
+    func data(for request: HTTPRequest) async throws -> HTTPResponse {
+        HTTPResponse(statusCode: 404, headers: [:], body: nil)
+    }
+
+    func download(_ request: HTTPRequest, into sink: HTTPDownloadSink) async throws
+        -> HTTPResponse
+    {
+        let marker = "/resolve/\(revision)/"
+        guard let found = request.url.path.range(of: marker), let range = request.byteRange
+        else {
+            throw HTTPTransportError.notHTTP(url: request.url.absoluteString)
+        }
+        let url = folder.appendingPathComponent(String(request.url.path[found.upperBound...]))
+        let size = try FileDigestComputer.byteCount(ofFileAt: url)
+        let response = HTTPResponse(
+            statusCode: 206,
+            headers: [
+                "content-length": "\(range.upperBound - range.lowerBound + 1)",
+                "content-range": "bytes \(range.lowerBound)-\(range.upperBound)/\(size)",
+                "x-repo-commit": revision,
+            ],
+            body: nil)
+        try sink.admit(response)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: range.lowerBound)
+        var offset = range.lowerBound
+        while offset <= range.upperBound {
+            let count = Int(min(UInt64(piece), range.upperBound - offset + 1))
+            let data = try handle.read(upToCount: count) ?? Data()
+            guard !data.isEmpty else { break }
+            try sink.write(data)
+            offset += UInt64(data.count)
+            if offset <= range.upperBound { try await Task.sleep(for: interval) }
+        }
+        try sink.seal()
+        return response
     }
 }
 
@@ -470,6 +862,13 @@ final class EarlierCopyStorage: StorageManaging, @unchecked Sendable {
     }
 
     func bookmarkData(for url: URL) throws -> Data { Data(url.path.utf8) }
+
+    /// A job's own bookmark, which is its folder's path here.
+    func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark {
+        let url = URL(fileURLWithPath: String(decoding: data, as: UTF8.self), isDirectory: true)
+        return ResolvedStorageBookmark(
+            scope: StorageScope(url: url, coding: coding), bookmarkData: data, wasStale: false)
+    }
 
     private final class PathCoding: SecurityScopedURLCoding, @unchecked Sendable {
         func bookmarkData(for url: URL) throws -> Data { Data(url.path.utf8) }
@@ -542,6 +941,8 @@ final class ScriptedUpdateManager: DownloadManaging, @unchecked Sendable {
     private var written: [String] = []
     private var holding = false
     private var holdsLeading = false
+    private var inFlightAfterLeading: UInt64 = 0
+    private var inFlight: [DownloadJobID: UInt64] = [:]
 
     init(store: any DownloadStateStore, served: [String: Data]) {
         self.store = store
@@ -551,6 +952,12 @@ final class ScriptedUpdateManager: DownloadManaging, @unchecked Sendable {
     var holdsAfterLeading: Bool {
         get { lock.withLock { holdsLeading } }
         set { lock.withLock { holdsLeading = newValue } }
+    }
+    /// Bytes of the next file that are in its part file when the transfer
+    /// holds after its leading files, as a file part way down the link.
+    var bytesInFlightAfterLeading: UInt64 {
+        get { lock.withLock { inFlightAfterLeading } }
+        set { lock.withLock { inFlightAfterLeading = newValue } }
     }
     var isHolding: Bool { lock.withLock { holding } }
     var resumeCount: Int { lock.withLock { resumes } }
@@ -628,9 +1035,10 @@ final class ScriptedUpdateManager: DownloadManaging, @unchecked Sendable {
         let state = lock.withLock { states[job] }
         let total = state?.plan.totalBytes ?? 0
         let done = state?.fileStates.values.reduce(UInt64(0)) { $0 + $1.bytesOnDisk } ?? 0
+        let partial = lock.withLock { inFlight[job] ?? 0 }
         return DownloadProgress(
             job: job, planTotalBytes: total, verifiedBytes: 0, fetchedUnverifiedBytes: done,
-            inFlightBytes: 0, remainingBytes: total - done,
+            inFlightBytes: partial, remainingBytes: total - done - partial,
             filesTotal: state?.plan.files.count ?? 0, filesVerified: 0, filesFailed: 0,
             networkBytes: 0, wastedBytes: 0, instantaneousBytesPerSecond: 0,
             smoothedBytesPerSecond: 0, estimatedTimeRemaining: nil, startedAt: Date(), elapsed: 0)
@@ -752,6 +1160,11 @@ final class ScriptedUpdateManager: DownloadManaging, @unchecked Sendable {
         for file in leading { place(file.path, in: directory, for: job) }
         emit(.progress(progress(of: job)), for: job)
         if holdsAfterLeading {
+            let partial = bytesInFlightAfterLeading
+            if partial > 0 {
+                lock.withLock { inFlight[job] = partial }
+                emit(.progress(progress(of: job)), for: job)
+            }
             lock.withLock { holding = true }
             return
         }

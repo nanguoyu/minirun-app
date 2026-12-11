@@ -32,6 +32,10 @@ final class FixtureOrigin: @unchecked Sendable {
     /// observe a pause; this makes the window real rather than making the test
     /// race for it.
     private var responseDelay: TimeInterval = 0
+    /// How a file's bytes are paced on the way out, as a slow link delivers
+    /// them. A localhost range of a megabyte otherwise lands in one read, and
+    /// nothing can be seen of the bytes in between.
+    private var bodyPace: (piece: Int, interval: TimeInterval)?
 
     let repoID: String
     private(set) var server: LocalHTTPServer!
@@ -81,6 +85,14 @@ final class FixtureOrigin: @unchecked Sendable {
     func delayResponses(by seconds: TimeInterval) {
         lock.lock()
         responseDelay = seconds
+        lock.unlock()
+    }
+
+    /// Serve each file's bytes `piece` bytes at a time, `interval` seconds
+    /// apart; nil serves them at once.
+    func paceBodies(piece: Int, every interval: TimeInterval) {
+        lock.lock()
+        bodyPace = (piece, interval)
         lock.unlock()
     }
 
@@ -137,6 +149,7 @@ final class FixtureOrigin: @unchecked Sendable {
             injectedFailures[request.path] = pending
         }
         let delay = responseDelay
+        let pace = bodyPace
         lock.unlock()
 
         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
@@ -201,7 +214,9 @@ final class FixtureOrigin: @unchecked Sendable {
                 "x-repo-commit": served,
             ]
             guard let range = request.range, !refuseRanges else {
-                return LocalHTTPServer.Response(status: 200, headers: headers, body: body)
+                var whole = LocalHTTPServer.Response(status: 200, headers: headers, body: body)
+                whole.pace = pace
+                return whole
             }
             let last = min(range.last ?? UInt64(body.count - 1), UInt64(body.count - 1))
             guard range.first <= last else {
@@ -210,7 +225,9 @@ final class FixtureOrigin: @unchecked Sendable {
             let slice = body.subdata(in: Int(range.first)..<Int(last) + 1)
             var partial = headers
             partial["content-range"] = "bytes \(range.first)-\(last)/\(body.count)"
-            return LocalHTTPServer.Response(status: 206, headers: partial, body: slice)
+            var response = LocalHTTPServer.Response(status: 206, headers: partial, body: slice)
+            response.pace = pace
+            return response
         }
 
         return LocalHTTPServer.Response(status: 404, body: Data("no route\n".utf8))

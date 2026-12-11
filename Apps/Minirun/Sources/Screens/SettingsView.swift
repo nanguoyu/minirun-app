@@ -56,10 +56,24 @@ enum SettingsLayout {
 }
 
 /// One section of Settings, by name.
+///
+/// In the iPhone and iPad sheet a page's title is inline, as the list of
+/// pages' is, and the page says so itself. Left `.automatic` it takes the
+/// mode of the item under it. A route that opens the sheet on a page
+/// (`openSettings`) lays the page out while the list under it, not yet
+/// drawn, is still `.automatic`: the iPad then drew a large title over the
+/// page's first header and kept it.
 struct SettingsSectionView: View {
     let section: AppModel.SettingsSection
 
     var body: some View {
+        page
+            #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+            #endif
+    }
+
+    @ViewBuilder private var page: some View {
         switch section {
         case .general: GeneralSettingsView()
         case .storage: StorageSettingsView()

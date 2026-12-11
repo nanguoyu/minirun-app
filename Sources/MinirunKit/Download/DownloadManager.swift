@@ -257,6 +257,28 @@ public actor DownloadManager: DownloadManaging {
     /// Time constant of the smoothed rate, in seconds.
     private static let rateTimeConstant: Double = 30
 
+    /// How often a job reports while bytes of a range arrive. A range is
+    /// ``DownloadOptions/chunkBytes`` (64 MiB), seconds long on a slow link;
+    /// reported only when it ended, the figures stood still and then jumped.
+    static let liveReportInterval: Duration = .milliseconds(500)
+
+    /// A range on its way: where it starts in its file, and the sink that
+    /// counts what it has written there.
+    private struct LiveRange {
+        let lower: UInt64
+        let sink: HTTPDownloadSink
+
+        /// The file's bytes on disk with this range's so far, at most `size`.
+        func held(of size: UInt64) -> UInt64 {
+            let (sum, overflow) = lower.addingReportingOverflow(sink.bodyBytesWritten)
+            return overflow ? size : min(size, sum)
+        }
+    }
+
+    /// The ranges on their way, by job and file. Read by ``progress(of:)``;
+    /// what a range wrote is in its file's recorded state once it ends.
+    private var liveRanges: [DownloadJobID: [String: LiveRange]] = [:]
+
     private let transport: any HTTPTransport
     private let storage: any StorageManaging
     private let stateStore: any DownloadStateStore
@@ -1569,7 +1591,7 @@ public actor DownloadManager: DownloadManaging {
                 do {
                     try await fetchRange(
                         file, from: onDisk, to: upper, repo: repo, into: prepared,
-                        counters: counters, control: control)
+                        counters: counters, control: control, job: id)
                 } catch {
                     fetchFailure = error
                 }
@@ -1799,7 +1821,7 @@ public actor DownloadManager: DownloadManaging {
     private func fetchRange(
         _ file: RepoFile, from lower: UInt64, to upper: UInt64,
         repo: HuggingFaceRepoRef, into part: OpenArtifactLeaf, counters: JobCounters,
-        control: JobControl
+        control: JobControl, job id: DownloadJobID
     ) async throws {
         var headers: [String: String] = [:]
         if let token = token?() { headers["authorization"] = "Bearer \(token)" }
@@ -1812,7 +1834,12 @@ public actor DownloadManager: DownloadManaging {
             sink = try HTTPDownloadSink(
                 borrowing: part.descriptor, request: request,
                 expectedObjectLength: file.sizeBytes,
-                onBytes: { counters.addNetwork($0) },
+                onBytes: { [weak self] bytes in
+                    counters.addNetwork(bytes)
+                    if counters.liveReportIsDue(every: Self.liveReportInterval) {
+                        Task { await self?.reportLiveProgress(id) }
+                    }
+                },
                 cancellationRequested: {
                     control.isCancelled || control.mustAbortForPersistenceFailure
                         || cancellation.isCancelled
@@ -1821,10 +1848,26 @@ public actor DownloadManager: DownloadManaging {
             throw DownloadError.interrupted(
                 path: file.path, atByte: lower, underlying: error.description)
         }
+        liveRanges[id, default: [:]][file.path] = LiveRange(lower: lower, sink: sink)
         defer {
             cancellation.cancel()
             sink.abort()
             counters.addWasted(sink.discardedBodyBytes)
+            // However the range ended, what it wrote stays counted until the
+            // file is read again: a report between two ranges, or after a
+            // pause, never shows less than the bytes already shown.
+            if let range = liveRanges[id]?.removeValue(forKey: file.path) {
+                let landed = range.held(of: file.sizeBytes)
+                switch jobs[id]?.state.fileStates[file.path] ?? .pending {
+                case .pending where landed > 0:
+                    setState(id, file.path, .partial(bytesOnDisk: landed))
+                case .partial(let recorded) where landed > recorded:
+                    setState(id, file.path, .partial(bytesOnDisk: landed))
+                default:
+                    break
+                }
+            }
+            if liveRanges[id]?.isEmpty == true { liveRanges[id] = nil }
         }
 
         let response: HTTPResponse
@@ -3222,6 +3265,18 @@ public actor DownloadManager: DownloadManaging {
         jobs[id] = job
     }
 
+    /// A report while ranges are on their way, at most every
+    /// ``liveReportInterval`` and only while bytes arrive. Nothing once the
+    /// job has left running: a late report must not follow its pause, its
+    /// check or its end.
+    private func reportLiveProgress(_ id: DownloadJobID) {
+        guard let job = jobs[id], job.runState == .running, !job.control.isCancelled,
+            !job.control.mustAbortForPersistenceFailure, liveRanges[id]?.isEmpty == false
+        else { return }
+        sampleRate(id)
+        hub.emit(.progress(progress(of: id)), for: id)
+    }
+
     private func progress(of id: DownloadJobID) -> DownloadProgress {
         guard let job = jobs[id] else {
             return DownloadProgress(
@@ -3238,6 +3293,7 @@ public actor DownloadManager: DownloadManaging {
         var verifiedFiles = 0
         var fetchedFiles = 0
         var failedFiles = 0
+        let live = liveRanges[id] ?? [:]
 
         // Each bucket is summed independently rather than one of them being
         // derived by subtraction. Derivation would make
@@ -3247,12 +3303,15 @@ public actor DownloadManager: DownloadManaging {
         for file in job.state.plan.files {
             switch job.state.fileStates[file.path] ?? .pending {
             case .pending:
-                remaining += file.sizeBytes
+                let held = live[file.path]?.held(of: file.sizeBytes) ?? 0
+                inFlight += held
+                remaining += file.sizeBytes - held
             case .failed:
                 failedFiles += 1
                 remaining += file.sizeBytes
             case .partial(let bytes):
-                let held = min(bytes, file.sizeBytes)
+                let held = max(
+                    min(bytes, file.sizeBytes), live[file.path]?.held(of: file.sizeBytes) ?? 0)
                 inFlight += held
                 remaining += file.sizeBytes - held
             case .fetched:

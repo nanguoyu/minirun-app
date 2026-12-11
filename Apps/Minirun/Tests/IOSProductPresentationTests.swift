@@ -324,6 +324,11 @@ final class IOSProductPresentationTests: XCTestCase {
         var inspected = 0
         for (name, source) in try screenSources() {
             for block in Self.blocks(after: ".toolbar {", in: source) {
+                // An item that hides the bar's shared glass has no system
+                // capsule to measure against, so it owns its own width: the
+                // Mac inspector's Share and segments, laid out across the
+                // inspector's title bar.
+                if block.contains(".sharedBackgroundVisibility(.hidden)") { continue }
                 inspected += 1
                 for token in forbidden {
                     XCTAssertFalse(

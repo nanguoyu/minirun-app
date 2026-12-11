@@ -293,6 +293,28 @@ private final class DiscardFailureTransport: HTTPTransport, @unchecked Sendable 
     }
 }
 
+/// A job's events with the moment each arrived.
+private final class TimedEvents: @unchecked Sendable {
+    struct Timed {
+        let event: DownloadEvent
+        let at: ContinuousClock.Instant
+    }
+
+    private let lock = NSLock()
+    private var log: [Timed] = []
+
+    func append(_ event: DownloadEvent) {
+        let now = ContinuousClock.now
+        lock.withLock { log.append(Timed(event: event, at: now)) }
+    }
+
+    var events: [Timed] { lock.withLock { log } }
+
+    var progress: [DownloadProgress] {
+        events.compactMap { if case .progress(let p) = $0.event { return p } else { return nil } }
+    }
+}
+
 /// A transport whose first body request waits on a gate, so a test can act on
 /// a job that is certainly still running.
 private final class HoldingTransport: HTTPTransport, @unchecked Sendable {
@@ -2051,6 +2073,117 @@ final class DownloadManagerTests: XCTestCase {
             XCTAssertEqual(
                 try Data(contentsOf: destination.appendingPathComponent(file.path)),
                 origin.bytes(of: file.path), file.path)
+        }
+    }
+
+    /// The figures move with the bytes, not with the ranged requests: a range
+    /// of a slow link is seconds long, and a page that waited for it stood
+    /// still and then jumped. While bytes arrive the job reports at least once
+    /// a second, the bytes on the drive never go back, and a pause and a
+    /// resume carry on from what the part file holds.
+    func testProgressFollowsTheBytesOfARangeAndHoldsThroughAPauseAndAResume() async throws {
+        // One megabyte a range, served at 512 KB a second: two seconds a range.
+        origin.paceBodies(piece: 64 << 10, every: 0.125)
+        let manager = makeManager()
+        let plan = try await manager.plan(for: descriptor())
+        let large = try XCTUnwrap(plan.files.first { $0.path == FixtureArtifact.largeFilePath })
+        let chunk: UInt64 = 1 << 20
+        let job = try await manager.start(
+            plan, into: DownloadDestination(directory: destination),
+            options: testOptions(chunkBytes: chunk, concurrentFiles: 1))
+
+        let log = TimedEvents()
+        let collector = Task {
+            for await event in manager.events(for: job) {
+                log.append(event)
+                if event.isTerminal { break }
+            }
+        }
+        defer { collector.cancel() }
+
+        // A figure inside one of the large file's ranges, which only a
+        // report between a range's first byte and its last can give (the
+        // other files are a few kilobytes, one range each).
+        func insideARange(_ progress: DownloadProgress) -> Bool {
+            progress.inFlightBytes > 16 << 10 && progress.inFlightBytes % chunk != 0
+        }
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline, !log.progress.contains(where: insideARange) {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        guard log.progress.contains(where: insideARange) else {
+            return XCTFail(
+                "no figure inside a range in 20 s; in flight: "
+                    + "\(log.progress.map(\.inFlightBytes))")
+        }
+        try await manager.pause(job)
+        let paused = try await waitForJobState(manager, job, .paused)
+        let pausedOnDisk = Self.onDisk(paused.progress)
+        let part = destination.appendingPathComponent(large.path + DownloadManager.partSuffix)
+        let partBytes = try XCTUnwrap(
+            FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)
+        XCTAssertEqual(
+            paused.progress.inFlightBytes, partBytes.uint64Value,
+            "the paused figure is what the part file holds")
+        let beforePause = log.progress.map(Self.onDisk).max() ?? 0
+        XCTAssertGreaterThanOrEqual(pausedOnDisk, beforePause, "the pause went back")
+
+        try await manager.resume(job, scope: nil)
+        try await waitUntilTerminal(log, within: 30)
+        XCTAssertTrue(log.events.contains { if case .finished = $0.event { return true }; return false })
+
+        // Never back, from the first report to the last.
+        let figures = log.events.compactMap { timed -> UInt64? in
+            switch timed.event {
+            case .progress(let p), .paused(let p), .resumed(let p): return Self.onDisk(p)
+            default: return nil
+            }
+        }
+        for (earlier, later) in zip(figures, figures.dropFirst()) {
+            XCTAssertLessThanOrEqual(earlier, later, "the figure went back: \(figures)")
+        }
+        XCTAssertGreaterThanOrEqual(
+            log.progress.filter(insideARange).count, 4,
+            "figures inside ranges: \(log.progress.map(\.inFlightBytes))")
+
+        // At least once a second while the large file's bytes arrive: from
+        // its start to its check, leaving out the time it was paused (it is
+        // the largest, so the last to start, and alone on the link).
+        var gaps: [Double] = []
+        var previous: ContinuousClock.Instant?
+        for timed in log.events {
+            switch timed.event {
+            case .fileStarted(let path, _, _) where path == large.path:
+                previous = timed.at
+            case .paused:
+                previous = nil
+            case .progress, .fileVerified:
+                if let last = previous { gaps.append(Self.seconds(timed.at - last)) }
+                if previous != nil { previous = timed.at }
+                if case .fileVerified(let path, _, _) = timed.event, path == large.path {
+                    previous = nil
+                }
+            default:
+                break
+            }
+        }
+        XCTAssertGreaterThanOrEqual(gaps.count, 6, "seconds between figures: \(gaps)")
+        XCTAssertLessThanOrEqual(gaps.max() ?? 0, 1.0, "seconds between figures: \(gaps)")
+    }
+
+    private static func onDisk(_ progress: DownloadProgress) -> UInt64 {
+        progress.verifiedBytes + progress.fetchedUnverifiedBytes + progress.inFlightBytes
+    }
+
+    private static func seconds(_ duration: Duration) -> Double {
+        let parts = duration.components
+        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+    }
+
+    private func waitUntilTerminal(_ log: TimedEvents, within seconds: TimeInterval) async throws {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline, !log.events.contains(where: { $0.event.isTerminal }) {
+            try await Task.sleep(nanoseconds: 50_000_000)
         }
     }
 

@@ -514,8 +514,17 @@ final class InstrumentPanelRenderTests: XCTestCase {
             try InstrumentRender.keep(
                 saved, named: "\(place)-instruments-saved-reply-\(look)", in: self)
             drawn += 1
+            // A last reply that kept no figures (section 8).
+            let withoutFigures = try await InstrumentRender.draw(
+                InstrumentPanelView(
+                    snapshot: RunSnapshot(), messages: InstrumentReplyWithoutFiguresTests.chat(),
+                    allRuns: []),
+                width: width, dark: dark)
+            try InstrumentRender.keep(
+                withoutFigures, named: "\(place)-instruments-no-figures-\(look)", in: self)
+            drawn += 1
         }
-        XCTAssertEqual(drawn, 2 * (3 * 6 + 3))
+        XCTAssertEqual(drawn, 2 * (3 * 6 + 4))
     }
 
     func testThePanelDrawsAtTheOtherWidths() async throws {

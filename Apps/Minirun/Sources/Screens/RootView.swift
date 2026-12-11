@@ -454,6 +454,9 @@ enum ConversationDeletionWording {
         static let inspectorMinimumWidth: CGFloat = MRLayout.inspectorWidth.lowerBound
         static let inspectorIdealWidth: CGFloat = 360
         static let inspectorMaximumWidth: CGFloat = MRLayout.inspectorWidth.upperBound
+        /// The inspector's bar in its title bar: the inspector's narrowest
+        /// width less the title bar's margins.
+        static let inspectorPanelBarWidth: CGFloat = inspectorMinimumWidth - 2 * MRSpace.s4
     }
 
     /// Sidebar, detail and inspector, in one window. Settings takes the whole
@@ -470,6 +473,9 @@ enum ConversationDeletionWording {
             }
         }
 
+        /// The inspector sits on the split view, not on its detail, so it
+        /// runs the window's full height with a title bar of its own (owner,
+        /// 2026-12-11).
         private var chats: some View {
             NavigationSplitView {
                 MacSidebar()
@@ -480,6 +486,32 @@ enum ConversationDeletionWording {
             } detail: {
                 detail
             }
+            .inspector(isPresented: inspectorPresented) {
+                Group {
+                    // Built only while shown: its toolbar items would
+                    // otherwise join the window's with it closed.
+                    if model.conversationPanel != nil, let id = openConversationID {
+                        MacConversationInspector(conversationID: id)
+                            .id(id)
+                    }
+                }
+                .inspectorColumnWidth(
+                    min: ConversationWorkspaceLayout.inspectorMinimumWidth,
+                    ideal: ConversationWorkspaceLayout.inspectorIdealWidth,
+                    max: ConversationWorkspaceLayout.inspectorMaximumWidth)
+            }
+        }
+
+        private var openConversationID: UUID? {
+            guard case .conversation(let id) = model.destination, model.conversation(id) != nil
+            else { return nil }
+            return id
+        }
+
+        private var inspectorPresented: Binding<Bool> {
+            Binding(
+                get: { model.conversationPanel != nil && openConversationID != nil },
+                set: { if !$0 { model.conversationPanel = nil } })
         }
 
         @ViewBuilder private var detail: some View {
@@ -610,8 +642,7 @@ enum ConversationDeletionWording {
         }
 
         private func modelName(_ conversation: Conversation) -> String {
-            model.entry(conversation.settings.model)?.descriptor.displayName
-                ?? conversation.settings.model.rawValue
+            model.displayName(of: conversation.settings.model)
         }
     }
 
@@ -655,25 +686,19 @@ enum ConversationDeletionWording {
         }
 
         private func name(_ id: ModelID) -> String {
-            model.entry(id)?.descriptor.displayName ?? id.rawValue
+            model.displayName(of: id)
         }
     }
 
     /// The open chat: its title and model in the window's title, Instruments
-    /// and the inspector toggle trailing, and the inspector itself.
+    /// and the inspector toggle trailing. The inspector is the split view's
+    /// (`MacRootView`).
     private struct MacChatDetail: View {
         let conversationID: UUID
         @Environment(AppModel.self) private var model
 
         var body: some View {
             ConversationView(conversationID: conversationID)
-                .inspector(isPresented: inspectorPresented) {
-                    MacConversationInspector(conversationID: conversationID)
-                        .inspectorColumnWidth(
-                            min: ConversationWorkspaceLayout.inspectorMinimumWidth,
-                            ideal: ConversationWorkspaceLayout.inspectorIdealWidth,
-                            max: ConversationWorkspaceLayout.inspectorMaximumWidth)
-                }
                 .navigationTitle(title)
                 .navigationSubtitle(subtitle)
                 .toolbarTitleMenu {
@@ -731,27 +756,23 @@ enum ConversationDeletionWording {
         private var subtitle: String {
             if let notice = model.visualReviewNotice { return notice }
             guard let conversation else { return "" }
-            return model.entry(conversation.settings.model)?.descriptor.displayName
-                ?? conversation.settings.model.rawValue
-        }
-
-        private var inspectorPresented: Binding<Bool> {
-            Binding(
-                get: { model.conversationPanel != nil },
-                set: { if !$0 { model.conversationPanel = nil } })
+            return model.displayName(of: conversation.settings.model)
         }
     }
 
-    /// Instruments and Chat Settings, one at a time, chosen at the top.
-    private struct MacConversationInspector: View {
+    /// Instruments and Chat Settings, one at a time, chosen in the
+    /// inspector's own title bar (owner, 2026-12-11): Share and the
+    /// segments are its toolbar, and the panel under them shows the
+    /// inspector's surface, so the column is one surface top to bottom.
+    struct MacConversationInspector: View {
         let conversationID: UUID
         @Environment(AppModel.self) private var model
 
+        /// The toolbar item of Share and the segments.
+        static let barItemID = "inspector-panel-bar"
+
         var body: some View {
             VStack(spacing: 0) {
-                ConversationPanelBar(conversationID: conversationID)
-                    .padding(.horizontal, MRSpace.s4)
-                    .padding(.vertical, MRSpace.s2)
                 switch model.conversationPanel ?? .chatSettings {
                 case .chatSettings:
                     ConversationSettingsView(conversationID: conversationID)
@@ -760,9 +781,19 @@ enum ConversationDeletionWording {
                 }
             }
             .frame(maxHeight: .infinity, alignment: .top)
+            .scrollContentBackground(.hidden)
             #if DEBUG
                 .background(ConversationInspectorGeometryProbe())
             #endif
+            .toolbar {
+                // Share and the segments as the title bar's own controls,
+                // each on its glass, not one capsule.
+                ToolbarItem(id: Self.barItemID, placement: .automatic) {
+                    ConversationPanelBar(conversationID: conversationID)
+                        .frame(width: ConversationWorkspaceLayout.inspectorPanelBarWidth)
+                }
+                .sharedBackgroundVisibility(.hidden)
+            }
         }
     }
 
@@ -879,7 +910,7 @@ enum ConversationDeletionWording {
         }
 
         private func name(_ id: ModelID) -> String {
-            model.entry(id)?.descriptor.displayName ?? id.rawValue
+            model.displayName(of: id)
         }
     }
 

@@ -15,11 +15,13 @@
     /// The file is `{"responses": [{"url", "body", "next"?}]}`: `url` is the
     /// exact request, `body` the JSON the Hub answered (reduced to the fields
     /// the App reads), and `next` the `Link: rel="next"` target where the Hub
-    /// paginated. A request the file does not hold is answered 404.
+    /// paginated. A request the file does not hold is answered 404. A row
+    /// may add `delay`, the seconds it waits before answering, so a review
+    /// can hold a launch in the state where that answer has not arrived.
     struct RecordedHubTransport: HTTPTransport {
         static let launchArgument = "-MinirunRecordedHub"
 
-        private let responses: [String: (body: Data, next: String?)]
+        private let responses: [String: (body: Data, next: String?, delay: Double)]
 
         init(contentsOf file: URL) throws {
             let data = try Data(contentsOf: file)
@@ -28,7 +30,7 @@
             else {
                 throw CatalogError.malformedResponse("\(file.lastPathComponent) holds no responses")
             }
-            var responses: [String: (body: Data, next: String?)] = [:]
+            var responses: [String: (body: Data, next: String?, delay: Double)] = [:]
             for row in rows {
                 guard let url = row["url"] as? String, let body = row["body"] else {
                     throw CatalogError.malformedResponse(
@@ -36,7 +38,8 @@
                 }
                 responses[url] = (
                     try JSONSerialization.data(withJSONObject: body, options: [.fragmentsAllowed]),
-                    row["next"] as? String
+                    row["next"] as? String,
+                    (row["delay"] as? NSNumber)?.doubleValue ?? 0
                 )
             }
             self.responses = responses
@@ -60,6 +63,7 @@
             guard let recorded = responses[request.url.absoluteString] else {
                 return HTTPResponse(statusCode: 404, headers: [:], body: nil)
             }
+            if recorded.delay > 0 { try await Task.sleep(for: .seconds(recorded.delay)) }
             var headers = ["content-type": "application/json"]
             if let next = recorded.next { headers["link"] = "<\(next)>; rel=\"next\"" }
             return HTTPResponse(statusCode: 200, headers: headers, body: recorded.body)

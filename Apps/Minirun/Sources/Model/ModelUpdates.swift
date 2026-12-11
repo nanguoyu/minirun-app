@@ -36,6 +36,18 @@ enum ModelUpdateState: Equatable, Sendable {
     case checkFailed
 }
 
+extension DownloadProgress {
+    /// The job's bytes on the drive: checked, landed, and those of the files
+    /// on their way. The update's figure, as ``ProgressSnapshot/bytesOnDisk``
+    /// is a download's; without the files on their way it stood still while
+    /// a file of hundreds of megabytes came in, then jumped by its size.
+    var bytesOnDisk: UInt64 {
+        let (landed, first) = verifiedBytes.addingReportingOverflow(fetchedUnverifiedBytes)
+        let (all, second) = landed.addingReportingOverflow(inFlightBytes)
+        return first || second ? .max : all
+    }
+}
+
 extension AppModel {
     /// The update state of `artifact`, nil until ``checkForUpdate(of:)`` has
     /// looked.

@@ -349,11 +349,11 @@ struct ModelPageStateBlock: View {
     /// The update's figure, bar and one word: "Updating" while it fetches,
     /// "Paused" while it waits to continue.
     private func updateProgress(bytes: UInt64, total: UInt64, caption: String) -> some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
+        let figure = DownloadWords.runningFigure(bytes, of: total)
+        return VStack(alignment: .leading, spacing: MRSpace.s2) {
             MRDisplayFigure(
-                label: "Updated", value: MRFormat.size(bytes), numericValue: Double(bytes),
-                detail: "of \(MRFormat.size(total))",
-                spokenValue: "\(MRFormat.spokenSize(bytes)) of \(MRFormat.spokenSize(total))")
+                label: "Updated", value: figure.value, numericValue: Double(bytes),
+                detail: figure.detail, spokenValue: figure.spoken)
             MRLinearProgress(
                 "Update", fraction: total > 0 ? min(1, Double(bytes) / Double(total)) : 0)
             Text(caption)
@@ -370,7 +370,7 @@ struct ModelPageStateBlock: View {
     /// The state's notice, then what the last check or removal of the copy
     /// left to say.
     private var notice: UserNotice? {
-        let name = model.entry(modelID)?.descriptor.displayName ?? modelID.rawValue
+        let name = model.displayName(of: modelID)
         if let notice = ModelPagePresentation.notice(for: state, model: name) { return notice }
         guard let copy = model.installed.preferredArtifact(for: modelID) else { return nil }
         if let removal = model.localCopyRemovalNotice(for: copy) { return removal }

@@ -43,6 +43,9 @@ final class LocalHTTPServer: @unchecked Sendable {
         var headers: [String: String]
         var body: Data
         var repeatedBody: RepeatedBody?
+        /// Write `body` in pieces of `piece` bytes with `interval` seconds
+        /// between them, as a slow link delivers it. Nil writes it at once.
+        var pace: (piece: Int, interval: TimeInterval)?
 
         init(status: Int, headers: [String: String] = [:], body: Data = Data()) {
             self.status = status
@@ -194,7 +197,17 @@ final class LocalHTTPServer: @unchecked Sendable {
             // A HEAD-like 302 still gets its body written; the body is the tiny
             // human-readable note the real origin sends, and writing it keeps
             // content-length honest.
-            _ = write(response.body, to: fd)
+            guard let pace = response.pace, pace.piece > 0 else {
+                _ = write(response.body, to: fd)
+                return
+            }
+            var offset = 0
+            while offset < response.body.count {
+                let end = min(offset + pace.piece, response.body.count)
+                guard write(response.body.subdata(in: offset..<end), to: fd) else { return }
+                offset = end
+                if offset < response.body.count { Thread.sleep(forTimeInterval: pace.interval) }
+            }
         }
     }
 

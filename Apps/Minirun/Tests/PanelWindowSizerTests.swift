@@ -289,9 +289,11 @@
 
         #if DEBUG
             /// An open chat's window toolbar holds Instruments and the
-            /// inspector toggle once each, with the inspector closed and open.
+            /// inspector toggle once each, with the inspector closed and open;
+            /// the inspector's segments are in the window once while it is
+            /// open, in its own title bar, and not at all while it is closed.
             func testAnOpenChatsToolbarHoldsEachItemOnce() async throws {
-                for panel in ["none", "Chat Settings"] {
+                for panel in ["none", "Chat Settings", "Instruments"] {
                     let model = AppModel.visualReviewPreview(
                         arguments: ["-MinirunReviewPreview", "YES", "-MinirunPanel", panel])
                     let controller = NSHostingController(rootView: RootView().environment(model))
@@ -319,6 +321,12 @@
                     XCTAssertEqual(
                         labels.filter { $0.hasSuffix("Inspector") }.count, 1,
                         "\(panel): \(labels)")
+                    let identifiers = (window.toolbar?.items ?? []).map(\.itemIdentifier.rawValue)
+                    XCTAssertEqual(
+                        identifiers.filter {
+                            $0.contains(MacConversationInspector.barItemID)
+                        }.count,
+                        panel == "none" ? 0 : 1, "\(panel): \(identifiers)")
                 }
             }
         #endif
@@ -329,26 +337,36 @@
             /// named `mac-window-*`.
             func testWindowCapturesForReview() async throws {
                 let review = ["Minirun", "-MinirunReviewPreview", "YES"]
-                let cases: [(String, [String])] = [
-                    ("chat-instruments", ["-MinirunPanel", "Instruments"]),
-                    ("chat-settings", ["-MinirunPanel", "Chat Settings"]),
-                    ("chat", ["-MinirunPanel", "none"]),
-                    ("home", ["-MinirunReviewModel", "deepseek-v41-flash"]),
+                let wide = ConversationWorkspaceLayout.defaultWindowWidth
+                let narrow = ConversationWorkspaceLayout.minimumWindowWidth
+                let cases: [(String, [String], CGFloat)] = [
+                    ("chat-instruments", ["-MinirunPanel", "Instruments"], wide),
+                    ("chat-settings", ["-MinirunPanel", "Chat Settings"], wide),
+                    ("chat", ["-MinirunPanel", "none"], wide),
+                    ("chat-instruments-narrow", ["-MinirunPanel", "Instruments"], narrow),
+                    ("chat-settings-narrow", ["-MinirunPanel", "Chat Settings"], narrow),
+                    ("home", ["-MinirunReviewModel", "deepseek-v41-flash"], wide),
+                    // No chat to inspect: no inspector, whatever the panel.
+                    (
+                        "home-instruments",
+                        ["-MinirunReviewModel", "deepseek-v41-flash", "-MinirunPanel", "Instruments"],
+                        wide
+                    ),
                 ]
                 for look in ["light", "dark"] {
-                    for (name, arguments) in cases {
+                    for (name, arguments, width) in cases {
                         let model = AppModel.visualReviewPreview(arguments: review + arguments)
                         let png = try await capture(
                             RootView().environment(model), look: look,
                             size: NSSize(
-                                width: ConversationWorkspaceLayout.defaultWindowWidth,
+                                width: width,
                                 height: ConversationWorkspaceLayout.defaultWindowHeight),
-                            name: name, sidebarRowsAtLeast: name == "home" ? 0 : 2)
+                            name: name, sidebarRowsAtLeast: name.hasPrefix("home") ? 0 : 2)
                         attach(png, named: "mac-window-\(name)-\(look)")
                         // The chats, and nothing else; a launch with no chats
                         // lists none.
                         XCTAssertGreaterThanOrEqual(
-                            sidebarRows, name == "home" ? 0 : 2,
+                            sidebarRows, name.hasPrefix("home") ? 0 : 2,
                             "the sidebar lists the chats (\(name))")
                     }
                     // Settings takes the window, its pages in the sidebar.
@@ -383,8 +401,16 @@
                     backing: .buffered, defer: false)
                 window.isReleasedWhenClosed = false
                 window.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua)
+                // The content has its size before it meets the window, as
+                // the App's window has its default size from the start.
+                // Handed over unsized, the controller's empty view shrinks
+                // the window to one point. A window grown from there with a
+                // chat whose inspector is closed makes AppKit assert,
+                // "Cannot unregister separator item", when the split view
+                // leaves it, for Settings or as the window is freed. The
+                // App's window never passes through that size.
+                controller.view.frame = NSRect(origin: .zero, size: size)
                 window.contentViewController = controller
-                window.setContentSize(size)
                 window.orderFront(nil)
                 defer { window.orderOut(nil) }
                 // At least 1.4 s, longer while the sidebar is still filling

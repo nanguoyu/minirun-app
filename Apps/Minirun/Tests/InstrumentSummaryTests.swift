@@ -486,3 +486,160 @@ final class MemoryPlanLayoutTests: XCTestCase {
         }
     }
 }
+
+/// A reply with no figures (one restored from an earlier build, one whose
+/// engine stopped or failed before its first sample) is shown as such, by
+/// `DESIGN.md` section 8: never "Done" over an empty bar with no
+/// gauges. Instruments opened from the toolbar or by itself after a reply
+/// lands on the chat's last reply, whatever it kept.
+@MainActor
+final class InstrumentReplyWithoutFiguresTests: XCTestCase {
+    typealias F = InstrumentFixtures
+
+    /// A question and a reply with figures, then a question and a reply
+    /// without.
+    static func chat() -> [Message] {
+        [
+            Message(role: .user, text: "Why is the sky blue?", createdAt: F.start.addingTimeInterval(-300)),
+            Message(
+                role: .assistant, text: "Blue light scatters most.",
+                createdAt: F.start.addingTimeInterval(-280),
+                telemetry: InstrumentReplyChoiceTests.telemetry(0)),
+            Message(role: .user, text: "And the sunset?", createdAt: F.start.addingTimeInterval(-120)),
+            Message(
+                role: .assistant, text: "The blue is scattered away.",
+                createdAt: F.start.addingTimeInterval(-100)),
+        ]
+    }
+
+    /// A reply the engine accepted that ended before its first sample.
+    static func endedWithoutSamples(_ state: RunSnapshot.State) -> RunSnapshot {
+        var snapshot = F.snapshot(.qwen4, .stopped)
+        snapshot.state = state
+        snapshot.telemetry = nil
+        snapshot.phaseSummaries = []
+        snapshot.flow = []
+        snapshot.summary = nil
+        snapshot.reproducibility = nil
+        return snapshot
+    }
+
+    func testTheLastReplyWithoutFiguresShowsAsSuchAfterARelaunch() throws {
+        let messages = Self.chat()
+        let shown = try XCTUnwrap(
+            InstrumentReply.shown(chosen: nil, snapshot: RunSnapshot(), saved: messages))
+        XCTAssertEqual(shown.number, 2, "the panel stays on the chat's last reply")
+        XCTAssertEqual(shown.source, .saved(messages[3]))
+        XCTAssertFalse(shown.hasFigures)
+        XCTAssertEqual(
+            InstrumentPanelView.content(for: shown, snapshot: RunSnapshot()), .withoutFigures,
+            "a reply without figures drew the summary of a finished one")
+
+        // Its own button is not in the transcript; a choice of it lands on
+        // the same state.
+        XCTAssertFalse(MessageBlock.offersInstruments(messages[3]))
+        let chosen = try XCTUnwrap(
+            InstrumentReply.shown(chosen: messages[3].id, snapshot: RunSnapshot(), saved: messages))
+        XCTAssertFalse(chosen.hasFigures)
+        XCTAssertEqual(
+            InstrumentPanelView.content(for: chosen, snapshot: RunSnapshot()), .withoutFigures)
+    }
+
+    func testAReplyWithFiguresIsUnchanged() throws {
+        let messages = Self.chat()
+        let earlier = try XCTUnwrap(
+            InstrumentReply.shown(chosen: messages[1].id, snapshot: RunSnapshot(), saved: messages))
+        XCTAssertTrue(earlier.hasFigures)
+        XCTAssertTrue(MessageBlock.offersInstruments(messages[1]))
+        XCTAssertEqual(
+            InstrumentPanelView.content(for: earlier, snapshot: RunSnapshot()), .saved(messages[1]))
+
+        let measured = Array(messages.prefix(2))
+        let relaunched = try XCTUnwrap(
+            InstrumentReply.shown(chosen: nil, snapshot: RunSnapshot(), saved: measured))
+        XCTAssertTrue(relaunched.hasFigures)
+        XCTAssertEqual(
+            InstrumentPanelView.content(for: relaunched, snapshot: RunSnapshot()), .saved(measured[1]))
+
+        for state in [F.State.done, .stopped, .writing, .reading] {
+            let snapshot = F.snapshot(.qwen4, state)
+            let live = try XCTUnwrap(
+                InstrumentReply.shown(chosen: nil, snapshot: snapshot, saved: measured))
+            XCTAssertEqual(live.source, .live, "\(state)")
+            XCTAssertTrue(live.hasFigures, "\(state)")
+            XCTAssertEqual(
+                InstrumentPanelView.content(for: live, snapshot: snapshot), .live(.measurements),
+                "\(state)")
+        }
+        // Accepted, before its first sample, while it is written: the
+        // summary waits for its figures.
+        var accepted = Self.endedWithoutSamples(.running)
+        accepted.phase = RunPhase(name: "prefill", generationStage: .prefill, fraction: 0)
+        XCTAssertEqual(InstrumentPanelPresentation(snapshot: accepted), .measurements)
+        XCTAssertTrue(try XCTUnwrap(InstrumentReply.shown(chosen: nil, snapshot: accepted, saved: [])).hasFigures)
+    }
+
+    func testAReplyThatEndedBeforeItsFirstSampleShowsAsSuch() throws {
+        let messages = Self.chat()
+        let fault = RunFault(
+            kind: .thermal(.critical), at: F.start, bytesReadSoFar: nil, tokensCompleted: 0)
+        for state in [RunSnapshot.State.cancelled, .finished, .halted(fault)] {
+            let snapshot = Self.endedWithoutSamples(state)
+            XCTAssertEqual(InstrumentPanelPresentation(snapshot: snapshot), .withoutFigures, "\(state)")
+            let shown = try XCTUnwrap(
+                InstrumentReply.shown(chosen: nil, snapshot: snapshot, saved: messages))
+            XCTAssertEqual(shown.source, .live)
+            XCTAssertFalse(shown.hasFigures, "\(state)")
+            XCTAssertEqual(
+                InstrumentPanelView.content(for: shown, snapshot: snapshot), .withoutFigures,
+                "\(state)")
+        }
+    }
+
+    /// The review state the screens are driven in: the last reply has no
+    /// figures and the one before has.
+    func testTheReviewChatEndsWithAReplyWithoutFigures() throws {
+        let model = AppModel.reviewFixture(
+            .chatNoFigures, arguments: [],
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!)
+        let id = try XCTUnwrap(model.selectedConversation?.id)
+        let messages = try XCTUnwrap(model.conversation(id)?.messages)
+        let replies = messages.filter { $0.role == .assistant }
+        XCTAssertEqual(replies.count, 2)
+        XCTAssertNotNil(replies[0].telemetry)
+        XCTAssertNil(replies[1].telemetry)
+        let snapshot = model.runSnapshot(for: id)
+        let shown = try XCTUnwrap(
+            InstrumentReply.shown(chosen: model.instrumentsReplyID, snapshot: snapshot, saved: messages))
+        XCTAssertEqual(InstrumentPanelView.content(for: shown, snapshot: snapshot), .withoutFigures)
+    }
+
+    /// A finished reply's layer bar is whole: the live one's cells are all
+    /// done at its end, and a saved one, whose layers were not kept, draws
+    /// the whole bar. A stopped saved reply keeps the empty track.
+    func testAFinishedReplyFillsTheLayerBar() async throws {
+        let model = AppModel.reviewFixture(
+            .chatFinished, arguments: [],
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!)
+        let id = try XCTUnwrap(model.conversations.first?.id)
+        for _ in 0..<200 where model.isRunning(id) {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let live = InstrumentStatus(snapshot: model.runSnapshot(for: id))
+        XCTAssertEqual(live.stage, .done)
+        XCTAssertFalse(live.cells.isEmpty)
+        XCTAssertTrue(live.cells.allSatisfy { $0.status == .done })
+
+        let saved = try XCTUnwrap(model.conversation(id)?.messages.last)
+        XCTAssertNotNil(saved.telemetry)
+        let relaunched = InstrumentStatus(message: saved)
+        XCTAssertEqual(relaunched.stage, .done)
+        XCTAssertTrue(relaunched.isWhole)
+        XCTAssertEqual(relaunched.spokenValue, "Done, all layers")
+
+        var stopped = saved
+        stopped.failure = .stopped
+        XCTAssertEqual(InstrumentStatus(message: stopped).stage, .stopped)
+        XCTAssertFalse(InstrumentStatus(message: stopped).isWhole)
+    }
+}

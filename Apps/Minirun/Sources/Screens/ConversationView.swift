@@ -274,8 +274,24 @@ struct ConversationView: View {
     }
 
     /// A new chat says what will answer before anything is typed: the
-    /// model's mark, its name and the memory it has.
+    /// model's mark, its name and the memory it has, centred over the
+    /// composer. Where that is taller than the room left (the largest text
+    /// sizes, the keyboard up) it scrolls instead of shortening its words.
     private func introduction(_ conversation: Conversation) -> some View {
+        ViewThatFits(in: .vertical) {
+            introductionHeader(conversation)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            ScrollView {
+                introductionHeader(conversation)
+            }
+            #if os(iOS)
+                .scrollDismissesKeyboard(.interactively)
+            #endif
+        }
+        .transition(.opacity)
+    }
+
+    private func introductionHeader(_ conversation: Conversation) -> some View {
         Button {
             showChatSettings()
         } label: {
@@ -299,8 +315,6 @@ struct ConversationView: View {
         .accessibilityValue(
             "\(MRFormat.spokenSize(conversation.settings.memoryBudgetBytes)) of memory")
         .accessibilityIdentifier("chat-introduction")
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .transition(.opacity)
     }
 
     // MARK: Transcript
@@ -589,7 +603,7 @@ struct ConversationView: View {
         let plan = model.budgetPlan(for: conversation)
         return ConversationNotices.blocking(
             ConversationNotices.BlockingInput(
-                awaitingCatalog: model.isAwaitingInitialCatalog,
+                awaitingCatalog: model.isAwaitingCatalogEntry(for: conversation.settings.model),
                 availability: model.modelAvailability(for: conversation.settings.model),
                 modelName: modelName,
                 driveName: unavailableDriveName(for: conversation.settings.model),
@@ -842,7 +856,7 @@ struct ConversationView: View {
 
     private var modelName: String {
         guard let conversation else { return "" }
-        return entry?.descriptor.displayName ?? conversation.settings.model.rawValue
+        return model.displayName(of: conversation.settings.model)
     }
 
     private var displayTitle: String {
@@ -1229,8 +1243,11 @@ struct ChatStatusLine: Equatable, Sendable {
 ///
 /// When the figures do not all fit, the name gives way first by truncating at
 /// its end, down to a few characters; then context leaves. Rate and memory
-/// are never dropped or truncated. Values change at most twice a second and
-/// without animation.
+/// are never dropped or truncated: when they do not fit beside the name (the
+/// accessibility text sizes on an iPhone), the name takes the first row and
+/// the figures, context included, follow under it, each figure that does not
+/// fit moving whole to the next row. Values change at most twice a second
+/// and without animation.
 struct ChatStatusLineView: View {
     let line: ChatStatusLine
     var onOpenChatSettings: () -> Void = {}
@@ -1246,30 +1263,12 @@ struct ChatStatusLineView: View {
 
     var body: some View {
         let line = shown ?? self.line
-        HStack(spacing: MRSpace.s3) {
-            Button(action: onOpenChatSettings) {
-                Text(line.modelName)
-                    .foregroundStyle(Self.textColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(minWidth: nameMinimum, alignment: .leading)
-                    .frame(minHeight: Self.rowHeight)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Chat Settings")
-            .accessibilityIdentifier("status-line-model")
-            Spacer(minLength: 0)
-            Button(action: onOpenInstruments) {
-                ViewThatFits(in: .horizontal) {
-                    figures(line, includesContext: true)
-                    figures(line, includesContext: false)
-                }
-                .frame(minHeight: Self.rowHeight)
-                .contentShape(Rectangle())
-            }
-            .layoutPriority(1)
-            .accessibilityLabel("Instruments")
-            .accessibilityIdentifier("status-line-figures")
+        // The first whose name at its shortest and figures fit on one line;
+        // the stacked form takes any width.
+        ViewThatFits(in: .horizontal) {
+            oneLine(line, includesContext: true)
+            oneLine(line, includesContext: false)
+            stacked(line)
         }
         .buttonStyle(.plain)
         .font(MRTextStyle.footnote.font.monospacedDigit())
@@ -1311,19 +1310,68 @@ struct ChatStatusLineView: View {
         #endif
     }
 
-    private func figures(_ line: ChatStatusLine, includesContext: Bool) -> some View {
+    /// The name on the left and the figures on the right. Its ideal width
+    /// is the name at its shortest and the figures whole, so the line takes
+    /// this form whenever that much fits.
+    private func oneLine(_ line: ChatStatusLine, includesContext: Bool) -> some View {
         HStack(spacing: MRSpace.s3) {
-            if let rate = line.rate { Text(rate).foregroundStyle(Self.textColor) }
-            Text(line.memory).foregroundStyle(Self.textColor)
-            if includesContext, let context = line.context {
-                Text(context)
-                    .foregroundStyle(
-                        line.contextIsHigh
-                            ? AnyShapeStyle(MRColor.attention) : AnyShapeStyle(Self.textColor))
+            nameButton(line)
+                .frame(minWidth: nameMinimum, idealWidth: nameMinimum, maxWidth: .infinity, alignment: .leading)
+            figuresButton {
+                HStack(spacing: MRSpace.s3) { figures(line, includesContext: includesContext) }
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .layoutPriority(1)
+        }
+    }
+
+    /// The name on its own row, the figures under it, wrapping between
+    /// figures and never inside one.
+    private func stacked(_ line: ChatStatusLine) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            nameButton(line)
+            figuresButton {
+                FlowRow(spacing: MRSpace.s3, lineSpacing: 0) { figures(line, includesContext: true) }
             }
         }
-        .lineLimit(1)
-        .fixedSize()
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func nameButton(_ line: ChatStatusLine) -> some View {
+        Button(action: onOpenChatSettings) {
+            Text(line.modelName)
+                .foregroundStyle(Self.textColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: nameMinimum, alignment: .leading)
+                .frame(minHeight: Self.rowHeight)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Chat Settings")
+        .accessibilityIdentifier("status-line-model")
+    }
+
+    private func figuresButton(@ViewBuilder _ content: () -> some View) -> some View {
+        Button(action: onOpenInstruments) {
+            content()
+                .frame(minHeight: Self.rowHeight)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("Instruments")
+        .accessibilityIdentifier("status-line-figures")
+    }
+
+    @ViewBuilder
+    private func figures(_ line: ChatStatusLine, includesContext: Bool) -> some View {
+        if let rate = line.rate { Text(rate).foregroundStyle(Self.textColor) }
+        Text(line.memory).foregroundStyle(Self.textColor)
+        if includesContext, let context = line.context {
+            Text(context)
+                .foregroundStyle(
+                    line.contextIsHigh
+                        ? AnyShapeStyle(MRColor.attention) : AnyShapeStyle(Self.textColor))
+        }
     }
 
     private func schedule(_ new: ChatStatusLine) {
@@ -1387,8 +1435,9 @@ struct ComposerProgress: Equatable, Sendable {
 /// The message field, Send (Stop while a reply is written) and the status
 /// line, on one surface of Liquid Glass floating over the transcript.
 ///
-/// Send is a 32-point tinted circle at the field's trailing edge. While a
-/// reply is written the same control is Stop, a stop square inside a ring
+/// Send is a 32-point tinted circle at the field's trailing edge, growing
+/// with the text (`ComposerControlSize`). While a reply is written the same
+/// control is Stop, a stop square inside a ring
 /// that fills as the prompt is read and then turns at one pace
 /// (`MRReplyRing`); after Stop it is a spinner until the reply has ended.
 /// On the Mac, Return sends and Shift-Return starts a new line.
@@ -1574,6 +1623,7 @@ struct ComposerThinking {
 struct ComposerThinkingControl: View {
     let thinking: ComposerThinking
     @State private var isOpen = false
+    private var size = ComposerControlSize()
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -1641,7 +1691,7 @@ struct ComposerThinkingControl: View {
     private var label: some View {
         HStack(spacing: MRSpace.s1) {
             Image(systemName: thinks ? "lightbulb.max.fill" : "lightbulb")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: size.glyph(15), weight: .semibold))
             if showsName {
                 Text(thinking.current.title)
                     .font(MRTextStyle.footnote.font.weight(.semibold))
@@ -1650,18 +1700,37 @@ struct ComposerThinkingControl: View {
         }
         .foregroundStyle(thinks ? AnyShapeStyle(.tint) : AnyShapeStyle(Self.restColor))
         .padding(.horizontal, showsName ? MRSpace.s3 : 0)
-        .frame(minWidth: MRLayout.sendButtonSize, minHeight: MRLayout.sendButtonSize)
+        .frame(minWidth: size.diameter, minHeight: size.diameter)
         .background {
             if thinks { Capsule().fill(.tint.opacity(0.14)) }
         }
         .contentShape(Capsule())
         #if os(iOS)
-            // The 44-point target, without the row growing past the
-            // 32-point control (as Send does).
+            // At least the 44-point target, without the row growing past
+            // the control (as Send does).
             .frame(minWidth: MRLayout.minimumTouchTarget, minHeight: MRLayout.minimumTouchTarget)
             .contentShape(Rectangle())
-            .padding(.vertical, (MRLayout.sendButtonSize - MRLayout.minimumTouchTarget) / 2)
+            .padding(.vertical, min(0, size.diameter - MRLayout.minimumTouchTarget) / 2)
         #endif
+    }
+}
+
+/// The size of the composer's round controls, Send (Stop) and the thinking
+/// control: 32 points at the default text size and below, then as tall as
+/// one line of the field as the text grows, at most 56, so the field's row
+/// stays one line high. Their glyphs scale with them.
+struct ComposerControlSize: DynamicProperty {
+    /// One line of the field: 22 points of body text at the default size,
+    /// inside the field's 5 points above and below.
+    @ScaledMetric(relativeTo: .body) private var fieldLine: CGFloat = 22
+
+    var diameter: CGFloat {
+        min(max(MRLayout.sendButtonSize, fieldLine + 10), MRLayout.sendButtonMaxSize)
+    }
+
+    /// A glyph drawn `points` tall in the 32-point control, at this size.
+    func glyph(_ points: CGFloat) -> CGFloat {
+        points * diameter / MRLayout.sendButtonSize
     }
 }
 
@@ -1676,8 +1745,11 @@ struct ComposerSendStopButton: View {
     let onStop: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var controlSize = ComposerControlSize()
 
-    private static let size = MRLayout.sendButtonSize
+    private var size: CGFloat { controlSize.diameter }
+    /// The touch target: the circle, and never less than 44 points.
+    private var target: CGFloat { max(size, MRLayout.minimumTouchTarget) }
 
     var body: some View {
         Button {
@@ -1690,27 +1762,27 @@ struct ComposerSendStopButton: View {
                 if isRunning {
                     MRReplyRing(
                         stage: isStopping ? .stopping : progress.stage, isStalled: isStalled,
-                        diameter: Self.size, lineWidth: 2.5)
+                        diameter: size, lineWidth: 2.5)
                         .transition(.opacity)
                 }
                 if !isStopping {
                     Image(systemName: isRunning ? "stop.fill" : "arrow.up")
-                        .font(.system(size: isRunning ? 11 : 15, weight: .bold))
+                        .font(.system(size: controlSize.glyph(isRunning ? 11 : 15), weight: .bold))
                         .foregroundStyle(isRunning ? AnyShapeStyle(.tint) : AnyShapeStyle(.white))
                         .contentTransition(MRMotion.symbolTransition(reduceMotion: reduceMotion))
                 }
             }
-            .frame(width: Self.size, height: Self.size)
+            .frame(width: size, height: size)
             #if os(iOS)
-                .frame(width: MRLayout.minimumTouchTarget, height: MRLayout.minimumTouchTarget)
+                .frame(width: target, height: target)
             #endif
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
         #if os(iOS)
-            // The 44-point target, without the layout growing past the
-            // 32-point circle.
-            .padding((Self.size - MRLayout.minimumTouchTarget) / 2)
+            // At least the 44-point target, without the layout growing past
+            // the circle.
+            .padding((size - target) / 2)
             .hoverEffect(.highlight)
         #endif
         .disabled(isRunning ? isStopping : !canSend)
@@ -1835,7 +1907,7 @@ struct MessageBlock: View {
 
     /// A reply with saved figures has a button that opens Instruments on it.
     static func offersInstruments(_ message: Message) -> Bool {
-        message.role == .assistant && message.telemetry != nil
+        InstrumentReply.hasFigures(message)
     }
 
     /// The reply as drawn: its reasoning apart from its answer.

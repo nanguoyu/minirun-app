@@ -187,6 +187,10 @@ struct InstrumentStatus: Equatable {
     /// "Layer 17 of 40" while a layer is computed; nil otherwise.
     let layerCaption: String?
     let cells: [LayerCell]
+    /// An earlier reply that finished, whose layers were not kept: every
+    /// layer of its last pass was computed, so the bar is whole, as the live
+    /// reply's is at its end.
+    var isWhole = false
 
     var word: String { stage.word }
 
@@ -253,6 +257,7 @@ struct InstrumentStatus: Equatable {
         trailing = nil
         layerCaption = nil
         cells = []
+        isWhole = stage == .done
     }
 
     /// What VoiceOver reads for the whole status: "Writing, Token 15, 16 of
@@ -262,6 +267,8 @@ struct InstrumentStatus: Equatable {
         if let trailing { parts.append(trailing) }
         if !cells.isEmpty {
             parts.append(LayerLadderAccessibility.spokenValue(for: cells))
+        } else if isWhole {
+            parts.append("all layers")
         }
         return parts.joined(separator: ", ")
     }
@@ -328,6 +335,8 @@ enum LayerLadderAccessibility {
 /// element, "Layers", valued "{done} of {total}".
 struct LayerBar: View {
     let cells: [LayerCell]
+    /// Drawn whole when there are no cells: an earlier reply that finished.
+    var isWhole = false
     var height: CGFloat = 10
 
     @Environment(\.colorSchemeContrast) private var contrast
@@ -336,10 +345,11 @@ struct LayerBar: View {
         GeometryReader { geometry in
             let metrics = LayerLadderGeometry.metrics(
                 availableWidth: geometry.size.width, cellCount: cells.count)
-            // Before the engine names its layers, and for an earlier reply,
-            // the bar's track holds its place.
+            // Before the engine names its layers, and for an earlier reply
+            // that did not finish, the bar's track holds its place; an
+            // earlier reply that finished fills it.
             if cells.isEmpty {
-                Capsule().fill(contrast == .increased ? AnyShapeStyle(.tertiary) : AnyShapeStyle(MRColor.track))
+                Capsule().fill(fill(isWhole ? .done : .pending))
                     .frame(height: height)
             }
             HStack(spacing: metrics.spacing) {
@@ -949,7 +959,7 @@ struct InstrumentStatusRow: View {
                     .contentTransition(.identity)
                     .animation(nil, value: status.layerCaption)
             }
-            LayerBar(cells: status.cells)
+            LayerBar(cells: status.cells, isWhole: status.isWhole)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Stage")

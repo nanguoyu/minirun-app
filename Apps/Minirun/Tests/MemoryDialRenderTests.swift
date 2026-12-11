@@ -413,7 +413,7 @@ final class MemoryDialTests: XCTestCase {
             MemoryDialText.availableWhenReplyFinishes, MemoryDialText.of(plan.deviceCeilingBytes),
             MemoryDialText.use(3_410_000_000),
             ChatSettingsText.noChatSelected, ChatSettingsText.noModels,
-            ChatSettingsText.chooseModel, ChatSettingsText.replyLength,
+            ChatSettingsText.chooseModel, ChatSettingsText.loading, ChatSettingsText.replyLength,
             ChatSettingsText.advanced,
             ChatSettingsText.expertReadAhead, ChatSettingsText.expertCacheSize,
             ReplyLengthOptions.rangeHint(ceiling: 12_584),

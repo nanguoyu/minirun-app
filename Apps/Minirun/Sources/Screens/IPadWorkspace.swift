@@ -171,11 +171,12 @@ struct ConversationPanelPicker: View {
     }
 }
 
-/// The inspector's top row, its bar: Instruments' Share at the leading side
-/// and the two segments centred. The inspector has no title bar of its own,
-/// and no Done: the inspector button in the window's toolbar closes it. The
-/// leading place is kept, empty, on Chat Settings, so the segments do not
-/// move between the two.
+/// The inspector's bar: Instruments' Share at the leading side and the two
+/// segments centred. On the iPad it is the inspector's top row, since the
+/// inspector there has no title bar of its own; on the Mac it is the toolbar
+/// of the inspector's own title bar. No Done: the inspector button in the
+/// window's toolbar closes it. The leading place is kept, empty, on Chat
+/// Settings, so the segments do not move between the two.
 struct ConversationPanelBar: View {
     let conversationID: UUID
 
@@ -193,6 +194,11 @@ struct ConversationPanelBar: View {
                 if model.conversationPanel == .instruments {
                     InstrumentShareBarButton(conversationID: conversationID)
                         .buttonStyle(.borderless)
+                        #if os(macOS)
+                            // In the title bar a borderless symbol is
+                            // otherwise drawn white, lost on the light grey.
+                            .foregroundStyle(.secondary)
+                        #endif
                         #if os(iOS)
                             // As a bar's button: the symbol stops growing
                             // with the segments beside it, and a long press

@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.7.2 (2026121104), 2026-12-11
+## 0.7.2 (2026121105), 2026-12-11
+
+- Interface: the chat page fits the screen at every accessibility text size,
+  with the status line wrapping and Send, Stop and the thinking control growing
+  with the text; Instruments on a reply that kept no figures says so; a chat
+  restored at launch reads as loading until its model is known, never as
+  unusable; Settings pages opened directly on an iPad have one title; the
+  Instruments button breathes while a reply is written; on the Mac the
+  inspector runs the window's full height with Share and its tabs in its own
+  title bar; and an update's progress moves steadily, with two decimals, and a
+  paused update continues where it stopped.
 
 - Qwen4 35B-A3B now publishes container v2 (`EXPB` co-located expert bundles,
   pinned at `6426c575` on `nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun`), cutting

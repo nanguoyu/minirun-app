@@ -500,8 +500,7 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         }
 
         private func modelName(_ conversation: Conversation) -> String {
-            model.entry(conversation.settings.model)?.descriptor.displayName
-                ?? conversation.settings.model.rawValue
+            model.displayName(of: conversation.settings.model)
         }
     }
 

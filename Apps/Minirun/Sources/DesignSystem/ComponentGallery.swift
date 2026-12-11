@@ -237,8 +237,8 @@
         private var figureSection: some View {
             MRSection("Figures") {
                 MRDisplayFigure(
-                    label: "Downloaded", value: "47.6 GB", numericValue: 47.6,
-                    detail: "of 517 GB", spokenValue: "47.6 gigabytes of 517 gigabytes")
+                    label: "Downloaded", value: "47.60 GB", numericValue: 47.6,
+                    detail: "of 517 GB", spokenValue: "47.60 gigabytes of 517 gigabytes")
                 MRDisplayFigure(
                     label: "Memory", value: "3.48 GB", numericValue: 3.48, detail: "of 5.80 GB")
                 MRDisplayFigure(

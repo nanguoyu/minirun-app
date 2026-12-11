@@ -11,7 +11,9 @@ import SwiftUI
 // MARK: - Layout
 
 /// A row that wraps instead of cramming: a child that does not fit moves to
-/// the next line at its natural size. The component gallery's swatches use it.
+/// the next line at its natural size, and one wider than a whole line is
+/// given the line's width. The component gallery's swatches and the chat's
+/// status line at the largest text sizes use it.
 struct FlowRow: Layout {
     var spacing: CGFloat = MRSpace.s2
     var lineSpacing: CGFloat = MRSpace.s2
@@ -31,7 +33,7 @@ struct FlowRow: Layout {
         for row in arrange(subviews, in: bounds.width) {
             var x = bounds.minX
             for index in row.indices {
-                let size = subviews[index].sizeThatFits(.unspecified)
+                let size = Self.size(of: subviews[index], in: bounds.width)
                 subviews[index].place(
                     at: CGPoint(x: x, y: y + (row.height - size.height) / 2),
                     proposal: ProposedViewSize(size))
@@ -51,7 +53,7 @@ struct FlowRow: Layout {
         var rows: [Row] = []
         var row = Row()
         for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+            let size = Self.size(of: subviews[index], in: width)
             let next = row.indices.isEmpty ? size.width : row.width + spacing + size.width
             if !row.indices.isEmpty && next > width {
                 rows.append(row)
@@ -67,6 +69,14 @@ struct FlowRow: Layout {
         }
         if !row.indices.isEmpty { rows.append(row) }
         return rows
+    }
+
+    /// A child's natural size, or, when that is wider than a line, its size
+    /// at the line's width.
+    private static func size(of subview: LayoutSubview, in width: CGFloat) -> CGSize {
+        let natural = subview.sizeThatFits(.unspecified)
+        guard natural.width > width, width.isFinite else { return natural }
+        return subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
     }
 }
 
@@ -1109,14 +1119,16 @@ struct MRReplyRing: View {
 
 // MARK: The Instruments button
 
-/// How the bar's Instruments button moves (owner, 2026-12-10: it breathes in
-/// colour while a reply is written). A function of the time alone, as the
-/// ring around Stop is (`ReplyRingMotion`): it never sees a token.
+/// How the bar's Instruments button moves while a reply is written (owner,
+/// 2026-12-10, and his choice of 2026-12-11): the symbol and a glow of the
+/// hues behind it breathe together, and the hues turn. A function of the
+/// time alone, as the ring around Stop is (`ReplyRingMotion`): it never sees
+/// a token.
 enum InstrumentsButtonMotion {
     enum Mode: Equatable, Sendable {
         /// The plain symbol: no reply is written.
         case still
-        /// Hues turning and a glow breathing, with the clock.
+        /// Breathing and turning, with the clock.
         case breathing
         /// Coloured and not moving, under Reduce Motion.
         case held
@@ -1127,38 +1139,55 @@ enum InstrumentsButtonMotion {
         return reduceMotion ? .held : .breathing
     }
 
-    /// One frame: how far the hues have turned (0 up to 1) and the glow's
-    /// opacity.
+    /// One frame: how far the hues have turned (0 up to 1), the glow's
+    /// opacity and size, and the symbol's size.
     struct Frame: Equatable, Sendable {
         var turn: Double
         var glow: Double
+        /// The glow against its own diameter (`MRInstrumentsSymbol.glowDiameter`).
+        var glowScale: Double
+        /// The symbol against its own size.
+        var glyphScale: Double
     }
 
-    /// The frame `elapsed` seconds after the reply started. The glow starts
-    /// at its low end, so the button comes in softly.
+    /// The frame `elapsed` seconds after the reply started. A breath starts
+    /// at its low end, so the button comes in softly: the symbol at its own
+    /// size, the glow faint and small.
     static func frame(at elapsed: TimeInterval) -> Frame {
         let t = max(0, elapsed)
-        let turn = (t / MRMotion.instrumentsHuePeriod).truncatingRemainder(dividingBy: 1)
         let phase = (t / MRMotion.instrumentsBreathPeriod).truncatingRemainder(dividingBy: 1)
-        let lift = (1 - cos(2 * .pi * phase)) / 2
-        let glow = MRMotion.instrumentsBreathGlow
-        return Frame(turn: turn, glow: glow.lowerBound + (glow.upperBound - glow.lowerBound) * lift)
+        let turn = (t / MRMotion.instrumentsHuePeriod).truncatingRemainder(dividingBy: 1)
+        return frame(turn: turn, lift: (1 - cos(2 * .pi * phase)) / 2)
     }
 
-    /// Under Reduce Motion: the hues where they start, the glow halfway.
+    /// Under Reduce Motion: the hues where they start, the glow halfway,
+    /// the symbol at its own size.
     static let heldFrame = Frame(
-        turn: 0,
-        glow: (MRMotion.instrumentsBreathGlow.lowerBound + MRMotion.instrumentsBreathGlow.upperBound)
-            / 2)
+        turn: 0, glow: blend(MRMotion.instrumentsBreathGlow, 0.5),
+        glowScale: blend(MRMotion.instrumentsBreathGlowScale, 0.5), glyphScale: 1)
+
+    /// The frame `lift` of the way through a breath (0 low, 1 full).
+    private static func frame(turn: Double, lift: Double) -> Frame {
+        Frame(
+            turn: turn,
+            glow: blend(MRMotion.instrumentsBreathGlow, lift),
+            glowScale: blend(MRMotion.instrumentsBreathGlowScale, lift),
+            glyphScale: blend(MRMotion.instrumentsBreathScale, lift))
+    }
+
+    private static func blend(_ range: ClosedRange<Double>, _ amount: Double) -> Double {
+        range.lowerBound + (range.upperBound - range.lowerBound) * amount
+    }
 }
 
 /// The symbol of the bar's Instruments button (`gauge.with.needle`). While a
-/// reply is written it takes the hues of `MRColor.instrumentsBreath` and a
-/// soft glow of them breathes behind it.
+/// reply is written it takes the hues of `MRColor.instrumentsBreath` and
+/// breathes with a glow of them behind it.
 ///
 /// `isWriting` is the one input that changes, once when a reply starts and
-/// once when it ends. The frames come from a clock inside this view, so the
-/// bar around it and the transcript are not redrawn with them.
+/// once when it ends. The frames come from a clock inside this view, and
+/// they move it by scale and opacity alone, which take no room: the bar
+/// around it and the transcript are not laid out or redrawn with them.
 struct MRInstrumentsSymbol: View {
     let isWriting: Bool
 
@@ -1167,7 +1196,7 @@ struct MRInstrumentsSymbol: View {
     /// When the breath began: the reply's start, or this view's first frame.
     @State private var start = Date()
 
-    /// The glow's circle, before its blur.
+    /// The glow's circle, before its blur and its breath.
     static let glowDiameter: CGFloat = 24
     static let glowBlur: CGFloat = 6
 
@@ -1211,10 +1240,12 @@ struct MRInstrumentsSymbol: View {
         symbol
             .foregroundStyle(
                 contrast == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(hues(frame.turn)))
+            .scaleEffect(frame.glyphScale)
             .background {
                 Circle()
                     .fill(hues(frame.turn))
                     .frame(width: Self.glowDiameter, height: Self.glowDiameter)
+                    .scaleEffect(frame.glowScale)
                     .blur(radius: Self.glowBlur)
                     .opacity(frame.glow)
                     .allowsHitTesting(false)

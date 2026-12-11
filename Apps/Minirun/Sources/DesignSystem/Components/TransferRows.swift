@@ -233,7 +233,8 @@ enum DownloadWords {
             return ("Downloading, \(lowercasedFirst(MRFormat.timeLeft(secondsLeft)))", false)
         case .paused(let bytes, let total):
             guard let bytes, total > 0 else { return ("Paused", false) }
-            return ("Paused, \(MRFormat.size(bytes)) of \(MRFormat.size(total))", false)
+            let figure = runningFigure(bytes, of: total)
+            return ("Paused, \(figure.value) \(figure.detail)", false)
         case .interrupted(_, _, let cause):
             return (shortCause(cause, device: device), true)
         case .checking:
@@ -260,15 +261,34 @@ enum DownloadWords {
         }
     }
 
+    /// A transfer's running figure, the bytes done of the whole, as a
+    /// download and an update show it: the bytes in their unit with two
+    /// decimals ("12.43 GB"), so the figure moves in steps of 10 MB, and the
+    /// whole to three significant digits ("of 18.6 GB"). `DESIGN.md`
+    /// section 2.
+    static func runningFigure(_ bytes: UInt64, of total: UInt64)
+        -> (value: String, detail: String, spoken: String)
+    {
+        let decimals = 2
+        return (
+            MRFormat.size(bytes, precision: decimals), "of \(MRFormat.size(total))",
+            "\(MRFormat.spokenSize(bytes, precision: decimals)) of \(MRFormat.spokenSize(total))"
+        )
+    }
+
     /// The figure on the page: what is on the drive, of the whole.
-    static func figure(_ phase: DownloadPhase) -> (value: String, detail: String, bytes: UInt64, total: UInt64)? {
+    static func figure(_ phase: DownloadPhase)
+        -> (value: String, detail: String, spoken: String, bytes: UInt64, total: UInt64)?
+    {
         switch phase {
         case .downloading(let bytes, let total, _):
-            return (MRFormat.size(bytes), "of \(MRFormat.size(total))", bytes, total)
+            let figure = runningFigure(bytes, of: total)
+            return (figure.value, figure.detail, figure.spoken, bytes, total)
         case .paused(let bytes?, let total), .interrupted(let bytes?, let total, _),
             .failed(let bytes?, let total, _):
             guard total > 0 else { return nil }
-            return (MRFormat.size(bytes), "of \(MRFormat.size(total))", bytes, total)
+            let figure = runningFigure(bytes, of: total)
+            return (figure.value, figure.detail, figure.spoken, bytes, total)
         default:
             return nil
         }
@@ -558,7 +578,7 @@ struct ModelDownloadBlock: View {
                     MRDisplayFigure(
                         label: "Downloaded", value: figure.value,
                         numericValue: Double(figure.bytes), detail: figure.detail,
-                        spokenValue: "\(MRFormat.spokenSize(figure.bytes)) of \(MRFormat.spokenSize(figure.total))")
+                        spokenValue: figure.spoken)
                 }
                 if let fraction = phase.fraction {
                     MRLinearProgress("Download", fraction: fraction)

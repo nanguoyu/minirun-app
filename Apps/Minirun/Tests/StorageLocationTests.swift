@@ -2265,7 +2265,7 @@ final class StorageLocationTests: XCTestCase {
             (.downloading(bytes: 1_000_000_000, total: total, secondsLeft: nil), "Downloading", nil, .pause),
             (
                 .paused(bytes: 32_500_000_000, total: 64_000_000_000),
-                "Paused, 32.5 GB of 64.0 GB", nil, .resume(isEnabled: true)
+                "Paused, 32.50 GB of 64.0 GB", nil, .resume(isEnabled: true)
             ),
             (
                 .interrupted(bytes: 1, total: total, cause: .noInternet),
@@ -2305,7 +2305,7 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(
             DownloadWords.figure(.downloading(bytes: 47_600_000_000, total: total, secondsLeft: nil))
                 .map { [$0.value, $0.detail] },
-            ["47.6 GB", "of 517 GB"])
+            ["47.60 GB", "of 517 GB"])
         XCTAssertEqual(
             DownloadWords.caption(.downloading(bytes: 1, total: total, secondsLeft: 4 * 3600)),
             "About 4 hours left")
@@ -2322,6 +2322,31 @@ final class StorageLocationTests: XCTestCase {
                 XCTAssertFalse(text.localizedCaseInsensitiveContains("transfer"), text)
             }
         }
+    }
+
+    /// Each screen's running figure, the download on the model page and on
+    /// its row, and the update on the model page, has two decimals in its
+    /// unit, the whole three significant digits (owner, 2026-12-11): 10 MB
+    /// more is a new figure above 10 GB.
+    func testEachRunningFigureMovesInStepsOfTenMegabytes() {
+        let total: UInt64 = 18_600_000_000
+        let download = DownloadWords.figure(
+            .downloading(bytes: 12_434_000_000, total: total, secondsLeft: nil))
+        XCTAssertEqual(download?.value, "12.43 GB")
+        XCTAssertEqual(download?.detail, "of 18.6 GB")
+        XCTAssertEqual(download?.spoken, "12.43 gigabytes of 18.6 gigabytes")
+        XCTAssertNotEqual(
+            DownloadWords.figure(.downloading(bytes: 12_444_000_000, total: total, secondsLeft: nil))?
+                .value, download?.value)
+        XCTAssertEqual(
+            DownloadWords.figure(.paused(bytes: 12_434_000_000, total: total))?.value, "12.43 GB")
+        XCTAssertEqual(
+            DownloadWords.rowLine(.paused(bytes: 12_434_000_000, total: total)).text,
+            "Paused, 12.43 GB of 18.6 GB")
+        let update = DownloadWords.runningFigure(12_434_000_000, of: total)
+        XCTAssertEqual(update.value, "12.43 GB")
+        XCTAssertEqual(update.detail, "of 18.6 GB")
+        XCTAssertEqual(update.spoken, "12.43 gigabytes of 18.6 gigabytes")
     }
 
     /// The bar under a stopped download is drawn from bytes that were counted,

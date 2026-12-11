@@ -589,9 +589,13 @@ enum Qwen4ContainerFixture {
     /// `sourceRevision` is the source commit the manifest states; `gate` is
     /// the fill byte of one tile, so two releases can differ in one file of
     /// the same size, as the publication's tiles do.
+    ///
+    /// `largeFiles` are further payload files of the given sizes, written a
+    /// megabyte at a time (each megabyte filled with its own byte), for a
+    /// release whose update moves hundreds of megabytes.
     static func write(
         into container: URL, sourceRevision: String = Qwen4Publication.sourceRevision,
-        gate: UInt8 = 2, formatVersion: Int? = nil
+        gate: UInt8 = 2, formatVersion: Int? = nil, largeFiles: [(path: String, bytes: Int)] = []
     ) throws {
         let payload: [(String, Data)] = [
             ("layer00/layer00-deterministic.bin", Data(repeating: 1, count: 64)),
@@ -610,13 +614,33 @@ enum Qwen4ContainerFixture {
         func record(_ data: Data) -> [String: Any] {
             ["bytes": data.count, "sha256": FileDigestComputer.sha256(of: data)]
         }
+        var large: [String: [String: Any]] = [:]
+        for (index, file) in largeFiles.enumerated() {
+            let url = container.appendingPathComponent(file.path)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: url)
+            var written = 0
+            while written < file.bytes {
+                let count = min(1 << 20, file.bytes - written)
+                let fill = UInt8(truncatingIfNeeded: index &* 31 &+ (written >> 20))
+                try handle.write(contentsOf: Data(repeating: fill, count: count))
+                written += count
+            }
+            try handle.close()
+            large[file.path] = [
+                "bytes": file.bytes, "sha256": try FileDigestComputer.sha256(ofFileAt: url),
+            ]
+        }
         var manifest: [String: Any] = [
             "format": "qwen4_moe_container",
             "source": [
                 "repo": Qwen4Publication.sourceRepository,
                 "revision": sourceRevision,
             ],
-            "files": Dictionary(uniqueKeysWithValues: payload.map { ($0.0, record($0.1)) }),
+            "files": Dictionary(uniqueKeysWithValues: payload.map { ($0.0, record($0.1)) })
+                .merging(large) { first, _ in first },
             "metadata_files": [
                 "config.json": record(config),
                 "tiktoken.model": [
@@ -646,11 +670,12 @@ enum Qwen4ContainerFixture {
         where try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
             let path = String(
                 url.resolvingSymlinksInPath().standardizedFileURL.path.dropFirst(base.count + 1))
-            let data = try Data(contentsOf: url)
+            let size = try XCTUnwrap(
+                FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)
             files.append(
                 RepoFile(
-                    path: path, sizeBytes: UInt64(data.count),
-                    digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                    path: path, sizeBytes: size.uint64Value,
+                    digest: try FileDigestComputer.digest(ofFileAt: url, algorithm: .sha256),
                     isPayload: !path.hasSuffix(".json") && !path.hasSuffix(".model")
                         && path != "LICENSE"))
         }

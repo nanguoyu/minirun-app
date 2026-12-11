@@ -2378,31 +2378,66 @@ final class InstrumentsAfterReplyTests: XCTestCase {
         XCTAssertEqual(Motion.mode(isWriting: true, reduceMotion: true), .held)
     }
 
-    /// The breath is a function of the time alone: it starts at the glow's
-    /// low end, is fullest half a breath in, and repeats; the hues turn once
-    /// a period. Under Reduce Motion one frame, inside the glow's bounds.
-    func testTheBreathFollowsTheClockAlone() {
+    /// The breath is a function of the time alone (owner, 2026-12-11): the
+    /// symbol and its glow start at their low ends, the symbol at its own
+    /// size; they are fullest half a breath in, 1.12 times the symbol, and
+    /// back at the end; the hues turn once in two breaths, so the loop
+    /// repeats every hue period.
+    func testTheButtonBreathesWithItsGlowFromTheClockAlone() {
         typealias Motion = InstrumentsButtonMotion
-        let glow = MRMotion.instrumentsBreathGlow
         let breath = MRMotion.instrumentsBreathPeriod
+        let hue = MRMotion.instrumentsHuePeriod
+        let scale = MRMotion.instrumentsBreathScale
+        let glow = MRMotion.instrumentsBreathGlow
+        let glowScale = MRMotion.instrumentsBreathGlowScale
         XCTAssertGreaterThanOrEqual(MRColor.instrumentsBreath.count, 3, "more than one hue")
-        XCTAssertEqual(Motion.frame(at: 0), Motion.Frame(turn: 0, glow: glow.lowerBound))
-        XCTAssertEqual(Motion.frame(at: breath / 2).glow, glow.upperBound, accuracy: 1e-9)
-        XCTAssertEqual(Motion.frame(at: breath).glow, glow.lowerBound, accuracy: 1e-9)
+        XCTAssertEqual(breath, 2.4)
+        XCTAssertEqual(hue, 2 * breath)
+        XCTAssertEqual(scale, 1...1.12)
+
+        let start = Motion.frame(at: 0)
         XCTAssertEqual(
-            Motion.frame(at: MRMotion.instrumentsHuePeriod / 4).turn, 0.25, accuracy: 1e-9)
-        for step in 0..<200 {
-            let t = Double(step) * 0.137
+            start,
+            Motion.Frame(
+                turn: 0, glow: glow.lowerBound, glowScale: glowScale.lowerBound, glyphScale: 1))
+        let full = Motion.frame(at: breath / 2)
+        XCTAssertEqual(full.glyphScale, scale.upperBound, accuracy: 1e-9)
+        XCTAssertEqual(full.glow, glow.upperBound, accuracy: 1e-9)
+        XCTAssertEqual(full.glowScale, glowScale.upperBound, accuracy: 1e-9)
+        let end = Motion.frame(at: breath)
+        XCTAssertEqual(end.glyphScale, 1, accuracy: 1e-9)
+        XCTAssertEqual(end.glow, glow.lowerBound, accuracy: 1e-9)
+        XCTAssertEqual(end.turn, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(Motion.frame(at: hue / 4).turn, 0.25, accuracy: 1e-9)
+
+        for step in 0..<300 {
+            let t = Double(step) * 0.093
             let frame = Motion.frame(at: t)
+            XCTAssertTrue(scale.contains(frame.glyphScale), "\(t)")
             XCTAssertTrue(glow.contains(frame.glow), "\(t)")
+            XCTAssertTrue(glowScale.contains(frame.glowScale), "\(t)")
             XCTAssertTrue((0..<1).contains(frame.turn), "\(t)")
-            let later = Motion.frame(at: t + breath * MRMotion.instrumentsHuePeriod)
+            // The symbol and its glow rise and fall together.
+            let rise = (frame.glyphScale - scale.lowerBound) / (scale.upperBound - scale.lowerBound)
+            let glowRise = (frame.glow - glow.lowerBound) / (glow.upperBound - glow.lowerBound)
+            XCTAssertEqual(rise, glowRise, accuracy: 1e-9, "\(t)")
+            let later = Motion.frame(at: t + hue)
+            XCTAssertEqual(later.glyphScale, frame.glyphScale, accuracy: 1e-9, "\(t)")
             XCTAssertEqual(later.glow, frame.glow, accuracy: 1e-9, "\(t)")
             let apart = abs(later.turn - frame.turn)
             XCTAssertLessThan(min(apart, 1 - apart), 1e-9, "\(t)")
         }
-        XCTAssertTrue(glow.contains(Motion.heldFrame.glow))
-        XCTAssertGreaterThan(Motion.heldFrame.glow, glow.lowerBound)
+    }
+
+    /// Under Reduce Motion one frame: coloured, the glow between its bounds,
+    /// the symbol at its own size.
+    func testUnderReduceMotionTheButtonHoldsOneFrameAtItsSize() {
+        let held = InstrumentsButtonMotion.heldFrame
+        XCTAssertEqual(held.glyphScale, 1)
+        XCTAssertEqual(held.turn, 0)
+        XCTAssertTrue(MRMotion.instrumentsBreathGlow.contains(held.glow))
+        XCTAssertGreaterThan(held.glow, MRMotion.instrumentsBreathGlow.lowerBound)
+        XCTAssertTrue(MRMotion.instrumentsBreathGlowScale.contains(held.glowScale))
     }
 }
 

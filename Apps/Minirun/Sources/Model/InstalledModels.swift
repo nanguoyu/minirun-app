@@ -1437,11 +1437,10 @@ final class InstalledModels {
         }
         if let pending = Self.pendingUpdate(of: artifact, in: updateJobs) {
             let progress = pending.progress
-            let done = progress.verifiedBytes + progress.fetchedUnverifiedBytes
             updates[root] =
                 pending.state == .paused
-                ? .paused(bytes: done, total: progress.planTotalBytes)
-                : .updating(bytes: done, total: progress.planTotalBytes)
+                ? .paused(bytes: progress.bytesOnDisk, total: progress.planTotalBytes)
+                : .updating(bytes: progress.bytesOnDisk, total: progress.planTotalBytes)
             return
         }
         do {
@@ -1475,14 +1474,16 @@ final class InstalledModels {
             let job: DownloadJobID?
             if let pending {
                 if pending.state == .paused {
-                    let granted = try grantedRoot(of: currentRow(of: artifact))
-                    try await manager.resume(pending.job, scope: granted.scope)
+                    // From the job's own record of the copy's folder, as a
+                    // download resumes. The location's grant names the
+                    // folder above the copy, and the manager refused it as a
+                    // folder that had moved.
+                    try await manager.resume(pending.job, scope: nil)
                 }
                 job = pending.job
                 let progress = pending.progress
                 updates[root] = .updating(
-                    bytes: progress.verifiedBytes + progress.fetchedUnverifiedBytes,
-                    total: progress.planTotalBytes)
+                    bytes: progress.bytesOnDisk, total: progress.planTotalBytes)
             } else {
                 guard let plan = try await updatePlan(for: artifact, updateJobs: updateJobs)
                 else {
@@ -1512,8 +1513,7 @@ final class InstalledModels {
                     switch event {
                     case .progress(let progress):
                         updates[root] = .updating(
-                            bytes: progress.verifiedBytes + progress.fetchedUnverifiedBytes,
-                            total: progress.planTotalBytes)
+                            bytes: progress.bytesOnDisk, total: progress.planTotalBytes)
                     case .finished:
                         break eventLoop
                     case .failed(let error, _):
@@ -1522,8 +1522,7 @@ final class InstalledModels {
                         return
                     case .paused(let progress):
                         updates[root] = .paused(
-                            bytes: progress.verifiedBytes + progress.fetchedUnverifiedBytes,
-                            total: progress.planTotalBytes)
+                            bytes: progress.bytesOnDisk, total: progress.planTotalBytes)
                         return
                     case .cancelled:
                         // What the cancelled transfer left is kept; the copy

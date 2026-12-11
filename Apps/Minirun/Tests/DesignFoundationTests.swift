@@ -27,6 +27,23 @@ final class DesignFoundationTests: XCTestCase {
         XCTAssertEqual(MRFormat.size(99_970_000_000), "100 GB")
     }
 
+    /// A transfer's running figure: two decimals in the size's own unit, so
+    /// it moves in steps of 10 MB past a gigabyte (owner, 2026-12-11). At
+    /// three significant digits an 18.6 GB update stepped by 100 MB.
+    func testARunningFigureHasTwoDecimalsInItsUnit() {
+        XCTAssertEqual(MRFormat.size(12_434_000_000, precision: 2), "12.43 GB")
+        XCTAssertEqual(MRFormat.size(12_444_999_999, precision: 2), "12.44 GB")
+        XCTAssertEqual(MRFormat.size(264_000_000_000, precision: 2), "264.00 GB")
+        XCTAssertEqual(MRFormat.size(566_000_000, precision: 2), "566.00 MB")
+        XCTAssertEqual(MRFormat.size(999_996_000_000, precision: 2), "1.00 TB")
+        XCTAssertEqual(MRFormat.size(0, precision: 2), "None")
+        XCTAssertEqual(MRFormat.size(999_999, precision: 2), "Less than 1 MB")
+        XCTAssertEqual(MRFormat.spokenSize(12_434_000_000, precision: 2), "12.43 gigabytes")
+        // Ten megabytes apart is a new figure, also above 10 GB.
+        XCTAssertNotEqual(
+            MRFormat.size(10_430_000_000, precision: 2), MRFormat.size(10_440_000_000, precision: 2))
+    }
+
     func testNoSizeReadsZeroMegabytes() {
         XCTAssertEqual(MRFormat.size(0), "None")
         XCTAssertEqual(MRFormat.size(999_999), "Less than 1 MB")

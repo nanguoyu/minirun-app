@@ -5,18 +5,27 @@ enum InstrumentPanelPresentation: Equatable {
     case idle
     case preparing
     case measurements
+    /// Accepted, and ended before the engine reported a figure: stopped or
+    /// failed before its first sample.
+    case withoutFigures
     case unavailable
 
     init(snapshot: RunSnapshot) {
         if snapshot.state == .idle {
             self = .idle
         } else if snapshot.acceptance != nil {
-            self = .measurements
+            self = snapshot.state.isRunning || Self.hasFigures(snapshot) ? .measurements : .withoutFigures
         } else if snapshot.state.isRunning {
             self = .preparing
         } else {
             self = .unavailable
         }
+    }
+
+    /// Whether a reply's snapshot holds a figure: a sample of its gauges,
+    /// a pass split for Time, or a window for Disk.
+    static func hasFigures(_ snapshot: RunSnapshot) -> Bool {
+        snapshot.telemetry != nil || !snapshot.phaseSummaries.isEmpty || !snapshot.flow.isEmpty
     }
 }
 
@@ -33,13 +42,24 @@ struct InstrumentReply: Equatable, Identifiable {
     let number: Int
     let date: Date?
     let source: Source
+    /// False for a reply that kept no figures: one restored from an earlier
+    /// build, or one that ended before its first sample. The panel shows it
+    /// as such (`InstrumentPanelView.Content.withoutFigures`).
+    var hasFigures = true
 
     var title: String { "Reply \(number)" }
+
+    /// Whether a saved reply kept its figures. The transcript's Instruments
+    /// button and the panel read the same answer.
+    static func hasFigures(_ message: Message) -> Bool {
+        message.role == .assistant && message.telemetry != nil
+    }
 
     /// What the panel shows. A reply chosen from its own Instruments button
     /// in the transcript, while it is in the chat and has its figures; the
     /// live reply otherwise, which once it ends is the chat's last reply;
-    /// with no live reply (after a relaunch), the last saved one.
+    /// with no live reply (after a relaunch), the last saved one. A last
+    /// reply without figures stays the one shown, with `hasFigures` false.
     ///
     /// One reply, never a list: a chat of hundreds of replies costs the
     /// panel one lookup.
@@ -47,7 +67,7 @@ struct InstrumentReply: Equatable, Identifiable {
         let live = InstrumentPanelPresentation(snapshot: snapshot) != .idle
         let lastReply = saved.last(where: { $0.role == .assistant })
         if let chosen, let index = saved.firstIndex(where: { $0.id == chosen }),
-            saved[index].role == .assistant, saved[index].telemetry != nil
+            hasFigures(saved[index])
         {
             let message = saved[index]
             let number = saved[...index].filter { $0.role == .assistant }.count
@@ -69,12 +89,13 @@ struct InstrumentReply: Equatable, Identifiable {
             }
             return InstrumentReply(
                 id: "live", number: max(1, count), date: lastReply?.createdAt ?? snapshot.startedAt,
-                source: .live)
+                source: .live,
+                hasFigures: InstrumentPanelPresentation(snapshot: snapshot) != .withoutFigures)
         }
         guard let lastReply else { return nil }
         return InstrumentReply(
             id: lastReply.id.uuidString, number: count, date: lastReply.createdAt,
-            source: .saved(lastReply))
+            source: .saved(lastReply), hasFigures: hasFigures(lastReply))
     }
 }
 
@@ -211,11 +232,30 @@ struct InstrumentPanelView: View {
 
     // MARK: Content
 
+    /// What the panel draws for the reply on screen.
+    enum Content: Equatable {
+        case noReply
+        /// A reply that kept no figures: the gauge symbol and "No Figures",
+        /// in place of the summary and every section.
+        case withoutFigures
+        case saved(Message)
+        case live(InstrumentPanelPresentation)
+    }
+
+    static func content(for reply: InstrumentReply?, snapshot: RunSnapshot) -> Content {
+        guard let reply else { return .noReply }
+        if !reply.hasFigures { return .withoutFigures }
+        switch reply.source {
+        case .saved(let message): return .saved(message)
+        case .live: return .live(InstrumentPanelPresentation(snapshot: snapshot))
+        }
+    }
+
     @ViewBuilder private var content: some View {
         let reply = shownReply
         let footer = RecordFooter(
             showsAllRuns: !runs.isEmpty, onAllRuns: { showingAllRuns = true })
-        switch reply?.source {
+        switch Self.content(for: reply, snapshot: snapshot) {
         case .saved(let message):
             // An earlier reply says which it is; the chat's last one needs no
             // name.
@@ -223,27 +263,40 @@ struct InstrumentPanelView: View {
             SavedReplySections(
                 message: message, title: (reply?.number ?? replies) < replies ? reply?.title : nil,
                 footer: footer)
-        case .live:
-            liveContent(footer: footer)
-        case nil:
-            Section {
-                ContentUnavailableView(
-                    "No Replies Yet", systemImage: "gauge.with.needle",
-                    description: Text("Send a message to see it here."))
-                    .listRowBackground(Color.clear)
-            }
+        case .live(let presentation):
+            liveContent(presentation, footer: footer)
+        case .withoutFigures:
+            Self.withoutFigures
+        case .noReply:
+            Self.noReplies
         }
     }
 
-    @ViewBuilder private func liveContent(footer: RecordFooter) -> some View {
-        switch InstrumentPanelPresentation(snapshot: snapshot) {
+    private static var noReplies: some View {
+        Section {
+            ContentUnavailableView(
+                "No Replies Yet", systemImage: "gauge.with.needle",
+                description: Text("Send a message to see it here."))
+                .listRowBackground(Color.clear)
+        }
+    }
+
+    /// A reply with no figures: the state alone, with no stage, bar,
+    /// gauges or sentence (section 8).
+    private static var withoutFigures: some View {
+        Section {
+            ContentUnavailableView("No Figures", systemImage: "gauge.with.needle")
+                .listRowBackground(Color.clear)
+                .accessibilityIdentifier("instruments-no-figures")
+        }
+    }
+
+    @ViewBuilder private func liveContent(
+        _ presentation: InstrumentPanelPresentation, footer: RecordFooter
+    ) -> some View {
+        switch presentation {
         case .idle:
-            Section {
-                ContentUnavailableView(
-                    "No Replies Yet", systemImage: "gauge.with.needle",
-                    description: Text("Send a message to see it here."))
-                    .listRowBackground(Color.clear)
-            }
+            Self.noReplies
         case .unavailable:
             Section {
                 ContentUnavailableView(
@@ -254,6 +307,8 @@ struct InstrumentPanelView: View {
             Section {
                 InstrumentSummary(snapshot: snapshot)
             }
+        case .withoutFigures:
+            Self.withoutFigures
         case .measurements:
             LiveSections(snapshot: snapshot, plan: acceptedPlan, footer: footer)
         }

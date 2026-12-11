@@ -90,15 +90,7 @@ struct ConversationSettingsView: View {
 
     private func modelRow(_ conversation: Conversation) -> some View {
         let current = conversation.settings.model
-        let choices = model.modelPickerChoices(current: current)
-        let available = Set(choices.compactMap(\.modelID))
-        let unavailable = model.entries.filter { !available.contains($0.id) }
-        let title: String
-        if available.contains(current) {
-            title = model.entry(current)?.descriptor.displayName ?? ChatSettingsText.chooseModel
-        } else {
-            title = choices.isEmpty ? ChatSettingsText.noModels : ChatSettingsText.chooseModel
-        }
+        let row = ChatSettingsModelRow(model, current: current)
         return LabeledContent(ChatSettingsText.model) {
             Menu {
                 Picker(
@@ -107,7 +99,7 @@ struct ConversationSettingsView: View {
                         get: { current },
                         set: { model.selectModel($0, in: conversationID) })
                 ) {
-                    ForEach(choices) { choice in
+                    ForEach(row.choices) { choice in
                         if let id = choice.modelID {
                             Text(choice.displayName).tag(id)
                         }
@@ -115,15 +107,13 @@ struct ConversationSettingsView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
-                if !unavailable.isEmpty {
+                if !row.unavailable.isEmpty {
                     Section {
-                        ForEach(unavailable, id: \.id) { entry in
+                        ForEach(row.unavailable, id: \.id) { item in
                             Button {
                             } label: {
-                                Text(entry.descriptor.displayName)
-                                if let reason = ChatSettingsText.reason(
-                                    model.modelAvailability(for: entry.id))
-                                {
+                                Text(item.name)
+                                if let reason = item.reason {
                                     Text(reason)
                                 }
                             }
@@ -132,11 +122,11 @@ struct ConversationSettingsView: View {
                     }
                 }
             } label: {
-                ChatSettingsMenuLabel(title: title)
+                ChatSettingsMenuLabel(title: row.title)
             }
-            .disabled(choices.isEmpty)
+            .disabled(!row.opens)
             .accessibilityLabel(ChatSettingsText.model)
-            .accessibilityValue(title)
+            .accessibilityValue(row.title)
             .accessibilityIdentifier("chat-settings-model")
         }
     }
@@ -215,6 +205,7 @@ enum ChatSettingsText {
     static let noChatSelected = "No Chat Selected"
     static let model = "Model"
     static let noModels = "No Models"
+    static let loading = "Loading…"
     static let chooseModel = "Choose a Model"
     static let replyLength = "Reply length"
     static let draftAhead = "Draft ahead"
@@ -228,6 +219,56 @@ enum ChatSettingsText {
     /// the model layer's words.
     static func reason(_ availability: ModelRunAvailability) -> String? {
         availability.isAvailable ? nil : availability.productReason
+    }
+}
+
+/// The Model row of Chat Settings: its value, the models it offers, the
+/// models it lists disabled with their reason, and whether it opens.
+struct ChatSettingsModelRow: Equatable {
+    struct Unavailable: Equatable {
+        let id: ModelID
+        let name: String
+        let reason: String?
+    }
+
+    let choices: [ModelPickerChoice]
+    let title: String
+    let unavailable: [Unavailable]
+    let opens: Bool
+
+    @MainActor
+    init(_ model: AppModel, current: ModelID) {
+        choices = model.modelPickerChoices(current: current)
+        let available = Set(choices.compactMap(\.modelID))
+        // A model whose entry is still awaited is loading, not yet a model
+        // this version cannot use; the chat's own model is listed as such
+        // before its entry arrives.
+        var unavailable = model.entries.filter { !available.contains($0.id) }.map { entry in
+            Unavailable(
+                id: entry.id, name: entry.descriptor.displayName,
+                reason: model.isAwaitingCatalogEntry(for: entry.id)
+                    ? ChatSettingsText.loading
+                    : ChatSettingsText.reason(model.modelAvailability(for: entry.id)))
+        }
+        let awaitsCurrent = model.isAwaitingCatalogEntry(for: current)
+        if awaitsCurrent, !available.contains(current),
+            !unavailable.contains(where: { $0.id == current })
+        {
+            unavailable.insert(
+                Unavailable(
+                    id: current, name: model.displayName(of: current),
+                    reason: ChatSettingsText.loading),
+                at: 0)
+        }
+        self.unavailable = unavailable
+        if available.contains(current) {
+            title = model.entry(current)?.descriptor.displayName ?? ChatSettingsText.chooseModel
+        } else if awaitsCurrent {
+            title = ChatSettingsText.loading
+        } else {
+            title = choices.isEmpty ? ChatSettingsText.noModels : ChatSettingsText.chooseModel
+        }
+        opens = !choices.isEmpty
     }
 }
 
