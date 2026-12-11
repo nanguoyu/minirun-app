@@ -1,4 +1,5 @@
 import Foundation
+import MinirunKit
 import MinirunRunners
 import SwiftUI
 import XCTest
@@ -16,23 +17,41 @@ final class IOSProductPresentationTests: XCTestCase {
     func testDestinationUsesACompactSheetAndDoesNotOfferIgnoredPolicies() throws {
         let source = try screen("DestinationPicker.swift")
 
-        XCTAssertTrue(source.contains("#if os(macOS)\n            .frame(minWidth: 560"))
+        XCTAssertTrue(source.contains("#else\n            .frame(width: 480)"))
+        XCTAssertTrue(source.contains(".presentationSizing(.form)"))
         XCTAssertFalse(source.contains("PreconditionCard("))
         XCTAssertFalse(source.contains("powerAcknowledged"))
         XCTAssertFalse(source.contains("allow metered networks"))
         XCTAssertFalse(source.contains("require external power"))
         XCTAssertFalse(source.contains("ASM2464"))
-        XCTAssertTrue(source.contains("Some external drives may need their own power"))
+        // Decision D6: no transfer options and no powered-hub note on the sheet.
+        XCTAssertFalse(source.contains("Some external drives may need their own power"))
+        XCTAssertFalse(source.contains("Advanced transfer options"))
+        XCTAssertFalse(source.contains("Nothing downloads until"))
     }
 
-    func testFindModelsUsesNativeIOSDiscoveryControls() throws {
+    /// Models is one system list with a search field, pull to refresh and a
+    /// More menu; there is no separate sheet to open and close.
+    func testModelsUsesNativeSearchRefreshAndAMoreMenu() throws {
         let source = try screen("ModelCatalogView.swift")
 
-        XCTAssertTrue(source.contains(".searchable("))
-        XCTAssertTrue(source.contains("text: $query"))
-        XCTAssertTrue(source.contains("ToolbarItem(placement: .cancellationAction)"))
+        XCTAssertTrue(source.contains(".searchable(text: $query, prompt: \"Search\")"))
+        // On the iPhone, a magnifier in the top bar opens the field (owner,
+        // 2026-12-09); Chats does the same.
+        XCTAssertTrue(source.contains("TopBarSearch(text: $query, isOpen: $isSearchOpen)"))
+        XCTAssertTrue(source.contains("TopBarSearchButton(isOpen: $isSearchOpen, identifier: \"models-search\")"))
+        let chats = try screen("ConversationListView.swift")
+        XCTAssertTrue(chats.contains(".modifier(TopBarSearch(text: $query, isOpen: $isSearchOpen))"))
+        XCTAssertTrue(chats.contains(".safeAreaBar(edge: .top, spacing: 0)"))
+        XCTAssertTrue(chats.contains(".toolbar(isOpen ? .hidden : .automatic, for: .navigationBar)"))
+        XCTAssertEqual(
+            chats.components(separatedBy: ".searchable(text: $query)").count - 1, 1,
+            "only the iPad's sidebar keeps the system's field")
+        XCTAssertTrue(source.contains(".refreshable"))
         XCTAssertTrue(source.contains("ToolbarItem(placement: .primaryAction)"))
-        XCTAssertTrue(source.contains(".contentShape(Rectangle())"))
+        XCTAssertTrue(source.contains("Label(\"More\", systemImage: \"ellipsis\")"))
+        XCTAssertFalse(source.contains(".sheet("))
+        XCTAssertFalse(source.contains("ToolbarItem(placement: .cancellationAction)"))
     }
 
     /// A phone does not get a desktop table.
@@ -44,31 +63,44 @@ final class IOSProductPresentationTests: XCTestCase {
     /// arrangement `#if os(iOS)` could never produce.
     func testModelAndDownloadEvidenceStayCompactOnIOS() throws {
         let modelDetail = try screen("ModelDetailView.swift")
-        let downloadDetail = try screen("DownloadDetailView.swift")
+        let files = try screen("DownloadDetailView.swift")
 
-        XCTAssertTrue(modelDetail.contains("compactHistoryCard"))
-        XCTAssertTrue(modelDetail.contains("desktopHistoryTable(records)"))
-        XCTAssertTrue(downloadDetail.contains("MRListRow(minimumWideWidth: 460"))
-        XCTAssertFalse(downloadDetail.contains("#if os(macOS)\n        private func"))
-        XCTAssertFalse(downloadDetail.contains("mrCard("))
+        // Recent runs left the model page for Instruments.
+        XCTAssertFalse(modelDetail.contains("compactHistoryCard"))
+        XCTAssertFalse(modelDetail.contains("desktopHistoryTable"))
+        // Show Files is one system list with a search field on every platform.
+        XCTAssertTrue(files.contains("List {"))
+        XCTAssertTrue(files.contains(".searchable(text: $query"))
+        XCTAssertFalse(files.contains("#if os(macOS)\n        private func"))
+        XCTAssertFalse(files.contains("mrCard("))
     }
 
-    func testRemovingStorageAccessExplainsTheImpactBeforeActing() throws {
+    /// Removing a folder asks once, in a system dialog whose button repeats
+    /// the verb, and says what happens to the files.
+    func testRemovingAFolderAsksOnceAndSaysTheFilesStay() throws {
         let source = try screen("StorageSettingsView.swift")
 
-        XCTAssertTrue(source.contains("Stop using this folder?"))
-        XCTAssertTrue(source.contains("No files will be deleted"))
-        XCTAssertTrue(source.contains("pendingLocationRemoval"))
+        XCTAssertEqual(StorageCopy.removeTitle("K3NVME"), "Remove K3NVME?")
+        XCTAssertEqual(StorageCopy.remove, "Remove")
+        XCTAssertEqual(
+            StorageCopy.removeMessage,
+            "Minirun stops using this folder. Its files stay where they are.")
+        XCTAssertTrue(source.contains(".confirmationDialog("))
+        XCTAssertTrue(source.contains("pendingRemoval"))
+        XCTAssertTrue(source.contains(".swipeActions("))
+        XCTAssertTrue(source.contains(".contextMenu {"))
     }
 
-    func testThemeAndVersionFollowThePlatformAndBuildSettings() throws {
+    /// The app follows the system appearance: General has no Theme setting
+    /// (decision D7), and the version comes from the build settings.
+    func testAppearanceAndVersionFollowThePlatformAndBuildSettings() throws {
         let settings = try screen("SettingsView.swift")
         let iosPlist = try projectFile("Info-iOS.plist")
         let macOSPlist = try projectFile("Info-macOS.plist")
         let project = try projectFile("project.yml")
 
-        XCTAssertTrue(settings.contains("dynamicTypeSize.isAccessibilitySize"))
-        XCTAssertTrue(settings.contains("horizontalSizeClass == .compact"))
+        XCTAssertFalse(settings.contains("Theme"))
+        XCTAssertFalse(settings.contains("AppAppearance"))
         for plist in [iosPlist, macOSPlist] {
             XCTAssertTrue(plist.contains("$(MARKETING_VERSION)"))
             XCTAssertTrue(plist.contains("$(CURRENT_PROJECT_VERSION)"))
@@ -87,73 +119,72 @@ final class IOSProductPresentationTests: XCTestCase {
         XCTAssertFalse(project.contains("CURRENT_PROJECT_VERSION: \"1\""))
     }
 
-    func testPreferenceRowsStackOnlyWhenWidthOrTypeRequiresIt() {
-        XCTAssertTrue(
-            PreferenceRowLayoutPolicy.usesVerticalLayout(
-                horizontalSizeClass: .compact,
-                dynamicTypeSize: .large))
-        XCTAssertFalse(
-            PreferenceRowLayoutPolicy.usesVerticalLayout(
-                horizontalSizeClass: .regular,
-                dynamicTypeSize: .large))
-        XCTAssertTrue(
-            PreferenceRowLayoutPolicy.usesVerticalLayout(
-                horizontalSizeClass: .regular,
-                dynamicTypeSize: .accessibility1))
-    }
-
     func testEmptyChatsUsesOneClearPrimaryActionForEachReadinessState() {
-        let storage = EmptyChatsPresentation(
-            readiness: .needsStorage,
-            modelName: { _ in "Kimi K3" })
-        XCTAssertEqual(storage.title, "Choose a model folder")
-        XCTAssertEqual(storage.primary, EmptyChatsButton(title: "Choose Storage", action: .storage))
-        XCTAssertEqual(storage.secondary, EmptyChatsButton(title: "Find Models", action: .models))
+        let name: (ModelID) -> String = { _ in "Kimi K3" }
+
+        let storage = EmptyChatsPresentation(readiness: .needsStorage, modelName: name)
+        XCTAssertEqual(storage.title, "Download a model to start.")
+        XCTAssertNil(storage.detail)
+        XCTAssertEqual(storage.primary, EmptyChatsButton(title: "Browse Models", action: .models))
+
+        let none = EmptyChatsPresentation(readiness: .needsModel, modelName: name)
+        XCTAssertEqual(none, storage, "no model on this device is one state, whatever the folders")
 
         let verification = EmptyChatsPresentation(
-            readiness: .needsVerification(model: .kimiK3),
-            modelName: { _ in "Kimi K3" })
-        XCTAssertEqual(verification.title, "Verify Kimi K3")
-        XCTAssertEqual(verification.primary?.action, .models)
+            readiness: .needsVerification(model: .kimiK3), modelName: name)
+        XCTAssertEqual(verification.title, "Kimi K3 needs a file check.")
+        XCTAssertEqual(verification.figure, .mark(.kimiK3))
+        XCTAssertEqual(verification.primary?.action, .checkFiles(.kimiK3))
         XCTAssertFalse(verification.showsProgress)
 
-        let ready = EmptyChatsPresentation(
-            readiness: .ready(model: .kimiK3),
-            modelName: { _ in "Kimi K3" })
-        XCTAssertEqual(ready.primary, EmptyChatsButton(title: "New chat", action: .newChat))
-        XCTAssertNil(ready.secondary)
+        let ready = EmptyChatsPresentation(readiness: .ready(model: .kimiK3), modelName: name)
+        XCTAssertEqual(ready.title, "Chat with Kimi K3")
+        XCTAssertEqual(ready.figure, .mark(.kimiK3))
+        XCTAssertNil(ready.detail)
+        XCTAssertEqual(ready.primary, EmptyChatsButton(title: "New Chat", action: .newChat))
 
-        let loading = EmptyChatsPresentation(
-            readiness: .loadingCatalog,
-            modelName: { _ in "Kimi K3" })
+        let loading = EmptyChatsPresentation(readiness: .loadingCatalog, modelName: name)
         XCTAssertTrue(loading.showsProgress)
+        XCTAssertNil(loading.title, "loading is a progress indicator and no text")
+        XCTAssertNil(loading.detail)
         XCTAssertNil(loading.primary)
+
+        let offline = EmptyChatsPresentation(readiness: .catalogUnavailable, modelName: name)
+        XCTAssertEqual(offline.title, "Can't load models")
+        XCTAssertEqual(offline.detail, "Check your connection.")
+        XCTAssertEqual(offline.primary, EmptyChatsButton(title: "Try Again", action: .retryCatalog))
+
+        let scanning = EmptyChatsPresentation(readiness: .scanningStorage, modelName: name)
+        XCTAssertTrue(scanning.showsProgress)
+        XCTAssertEqual(scanning.detail, "Looking for models\u{2026}")
+        XCTAssertNil(scanning.primary)
     }
 
-    /// About is a product page now, so its three links are text links in a
-    /// definition list rather than three 60-point rows with tinted icons. The
-    /// rule that produced those rows still holds in its new shape: a link is
-    /// never a lone bordered button, and it is never a SwiftUI `Link`, which
-    /// is AppKit-backed on macOS and draws as an unrenderable placeholder in
-    /// the `ImageRenderer` this page is reviewed with.
-    func testAboutStatesItsLinksAsTextLinksAndItsBuildAsTwoFigures() throws {
+    /// About: icon, name, version, three links and Acknowledgements, as a
+    /// system form. The links are system `Link`s, which carry the link trait.
+    /// The Lobe Icons attribution is a licence requirement and stays, on the
+    /// Acknowledgements page.
+    func testAboutShowsVersionLinksAndAcknowledgements() throws {
         let source = try screen("AboutView.swift")
 
-        XCTAssertEqual(AboutPresentation.linksTitle, "Links")
+        XCTAssertEqual(AboutPresentation.title, "About")
         XCTAssertEqual(AboutPresentation.websiteTitle, "Website")
         XCTAssertEqual(AboutPresentation.privacyTitle, "Privacy Policy")
         XCTAssertEqual(AboutPresentation.termsTitle, "Terms of Service")
-        XCTAssertEqual(AboutPresentation.buildTitle, "This build")
-        XCTAssertTrue(source.contains("MRPageSection(title: AboutPresentation.linksTitle)"))
-        XCTAssertTrue(source.contains("linkFact("))
-        XCTAssertTrue(source.contains(".mrTextLink()"))
-        XCTAssertFalse(source.contains("Link(destination:"))
-        XCTAssertFalse(source.contains(".buttonStyle(.bordered)"))
-        XCTAssertFalse(source.contains(".buttonStyle(.borderedProminent)"))
-        // The attribution the bundled publisher marks carry a licence
-        // obligation for is prose on the page, not a notice file nothing opens.
+        XCTAssertEqual(AboutPresentation.acknowledgementsTitle, "Acknowledgements")
+        XCTAssertEqual(AboutPresentation.version(short: "0.7.1", build: "2026120603"),
+            "Version 0.7.1 (2026120603)")
+        XCTAssertTrue(source.contains("Link(destination: url)"))
+        XCTAssertTrue(source.contains("NavigationLink(AboutPresentation.acknowledgementsTitle)"))
+        for removed in [
+            "Conversations stay in Minirun", "Run large models on this device",
+            "Opens in your browser", "This build",
+        ] {
+            XCTAssertFalse(source.contains(removed), removed)
+        }
         XCTAssertTrue(AboutPresentation.iconsNotice.contains("Lobe Icons"))
         XCTAssertTrue(AboutPresentation.iconsNotice.contains("MIT"))
+        XCTAssertTrue(AboutPresentation.iconsNotice.contains("trademarks of their owners"))
         XCTAssertEqual(AboutPresentation.iconsSourceURL.host, "github.com")
     }
 
@@ -189,8 +220,8 @@ final class IOSProductPresentationTests: XCTestCase {
         // number: the budget's ceiling, bounded by the capability above.
         let source = try screen("ConversationSettingsView.swift")
         XCTAssertTrue(source.contains("model.responseTokenCeiling(for: conversation)"))
-        XCTAssertTrue(source.contains("\"1 to \\(MRFormat.grouped(ceiling)) tokens\""))
-        // No tier sentence under it: the range is the whole statement.
+        XCTAssertTrue(source.contains("\"Enter 1 to \\(MRFormat.grouped(ceiling)).\""))
+        // No tier sentence under it: the range shows only on a wrong entry.
         XCTAssertFalse(source.contains("output tokens\""))
         XCTAssertFalse(source.contains("experimentalTierNote"))
         let page = try screen("ModelDetailView.swift")
@@ -213,7 +244,7 @@ final class IOSProductPresentationTests: XCTestCase {
             var images: [String: UIImage] = [:]
             for state in ComposerRenderState.allCases {
                 let renderer = ImageRenderer(
-                    content: state.view.frame(width: 390).background(MRColor.abyss))
+                    content: state.view.frame(width: 390).background(MRColor.background))
                 renderer.scale = 3
                 let image = try XCTUnwrap(renderer.uiImage, state.rawValue)
                 images[state.rawValue] = image
@@ -224,10 +255,10 @@ final class IOSProductPresentationTests: XCTestCase {
             }
 
             XCTAssertEqual(images.count, ComposerRenderState.allCases.count)
-            // A 44-point control plus a 38-point field, in one band.
+            // The field row and the status line, on one surface.
             for (name, image) in images {
                 XCTAssertGreaterThanOrEqual(image.size.height, 44, name)
-                XCTAssertLessThanOrEqual(image.size.height, 80, name)
+                XCTAssertLessThanOrEqual(image.size.height, 110, name)
             }
             XCTAssertNotEqual(
                 images["send-enabled"]?.pngData(),
@@ -236,6 +267,12 @@ final class IOSProductPresentationTests: XCTestCase {
         }
 
         private enum ComposerRenderState: String, CaseIterable {
+            static func status(live: ChatStatusLine.Live?) -> ChatStatusLine {
+                ChatStatusLine.resolve(
+                    modelName: "Qwen4 35B-A3B", limitBytes: 3_500_000_000, live: live,
+                    lastReply: nil, contextFraction: live == nil ? nil : 0.12)
+            }
+
             case sendDisabled = "send-disabled"
             case sendEnabled = "send-enabled"
             case stopRunning = "stop-running"
@@ -246,20 +283,25 @@ final class IOSProductPresentationTests: XCTestCase {
                 case .sendDisabled:
                     ConversationComposerBar(
                         text: .constant(""), isRunning: false, isStopping: false,
-                        canSend: false, isInputDisabled: false, onSend: {}, onStop: {})
+                        canSend: false, status: Self.status(live: nil), onSend: {}, onStop: {})
                 case .sendEnabled:
                     ConversationComposerBar(
                         text: .constant("Where is the capital of China?"),
                         isRunning: false, isStopping: false,
-                        canSend: true, isInputDisabled: false, onSend: {}, onStop: {})
+                        canSend: true, status: Self.status(live: nil), onSend: {}, onStop: {})
                 case .stopRunning:
                     ConversationComposerBar(
                         text: .constant(""), isRunning: true, isStopping: false,
-                        canSend: false, isInputDisabled: true, onSend: {}, onStop: {})
+                        canSend: false, progress: ComposerProgress(stage: .reading(0.4)),
+                        status: Self.status(
+                            live: .init(
+                                phase: .writing, tokensPerSecond: 1.8,
+                                usedBytes: 2_700_000_000, limitBytes: 3_500_000_000)),
+                        onSend: {}, onStop: {})
                 case .stopStopping:
                     ConversationComposerBar(
                         text: .constant(""), isRunning: true, isStopping: true,
-                        canSend: false, isInputDisabled: true, onSend: {}, onStop: {})
+                        canSend: false, status: Self.status(live: nil), onSend: {}, onStop: {})
                 }
             }
         }
@@ -294,26 +336,19 @@ final class IOSProductPresentationTests: XCTestCase {
         }
         XCTAssertGreaterThan(inspected, 4, "the scan must actually find the toolbars")
 
-        // The conversation's own bar item is reached through a property, so the
-        // block scan cannot see it. It is the second instance of the same rule.
+        // The chat's bar items are reached through properties, so the block
+        // scan cannot see them. They are the second instance of the same rule.
         let conversation = try screen("ConversationView.swift")
-        let menu = try XCTUnwrap(
-            Self.blocks(after: "private var panelMenu: some View {", in: conversation).first)
-        XCTAssertFalse(
-            menu.contains(".frame("),
-            "the ellipsis menu is a bar item: the capsule is its target, not a hand-set frame")
+        for property in [
+            "private var titleButton: some View {", "private var instrumentsButton: some View {",
+            "private var inspectorToggle: some View {",
+        ] {
+            let item = try XCTUnwrap(Self.blocks(after: property, in: conversation).first, property)
+            XCTAssertFalse(
+                item.contains(".frame("),
+                "\(property) is a bar item: the capsule is its target, not a hand-set frame")
+        }
 
-        let storage = try screen("StorageSettingsView.swift")
-        XCTAssertTrue(storage.contains("StorageRefreshButton(placement: .navigationBar)"))
-        XCTAssertTrue(storage.contains(".mrOutlineAction(placement)"))
-    }
-
-    /// A modal that routes into a chat gets out of the way when it does.
-    func testFindModelsDismissesItselfWhenItOpensAChat() throws {
-        let source = try screen("ModelCatalogView.swift")
-        XCTAssertTrue(source.contains(".mrDismissesWhenAChatOpens()"))
-        XCTAssertTrue(
-            try screen("RootView.swift").contains("struct DismissesWhenAChatOpens"))
     }
 
     /// The Chats stack acknowledges a programmatic route the same way the
@@ -324,8 +359,8 @@ final class IOSProductPresentationTests: XCTestCase {
         XCTAssertTrue(source.contains("model.activatePendingConversationNavigation()"))
         XCTAssertEqual(
             source.components(separatedBy: "activatePendingConversationNavigation()").count - 1,
-            2,
-            "both the compact stack and the regular-width split acknowledge the route")
+            3,
+            "the compact stack, the iPhone's regular-width split and the iPad's root acknowledge the route")
     }
 
     /// A wide Chats window has one empty state: the detail column's. The
@@ -336,7 +371,8 @@ final class IOSProductPresentationTests: XCTestCase {
         let list = try screen("ConversationListView.swift")
         XCTAssertTrue(
             root.contains("ConversationListView(openSettings: model.openSettings, isSidebar: true)"))
-        XCTAssertTrue(list.contains("if !isSidebar {\n                        ChatsEmptyState(openSettings: openSettings)"))
+        XCTAssertTrue(list.contains("if !isSidebar {"))
+        XCTAssertTrue(list.contains("ChatsEmptyState(openSettings: openSettings)"))
         let home = try XCTUnwrap(
             Self.blocks(after: "private struct IOSChatHome: View {", in: root).first)
         XCTAssertTrue(home.contains("ChatsEmptyState(openSettings: model.openSettings)"))
@@ -344,42 +380,104 @@ final class IOSProductPresentationTests: XCTestCase {
         XCTAssertTrue(list.contains("struct ChatsEmptyState: View"))
     }
 
-    /// The iPad's two sidebars are built one way, and the chat's column is one
-    /// surface under its bar (0.7, iPad mini: a white rectangle behind the
-    /// Settings rows with no selection, a white band behind the chat's title).
-    /// `IPadSurfacesUITests` reads the colours themselves.
-    func testTheIPadSidebarsAreOneConstructionAndTheChatColumnOneSurface() throws {
+    /// No tab bar: the iPhone's root is the Chats list, Settings is pinned at
+    /// its foot and opens as a sheet, and Models is a page of Settings. No
+    /// custom fill behind the bars.
+    func testTheShellIsTheChatsListWithSettingsAtItsFoot() throws {
         let root = try screen("RootView.swift")
+        let phone = try XCTUnwrap(
+            Self.blocks(after: "struct PhoneRootView: View {", in: root).first)
+        XCTAssertFalse(phone.contains("TabView"), "the iPhone's root has a TabView")
+        XCTAssertFalse(phone.contains("Tab("), "the iPhone's root has tabs")
+        XCTAssertTrue(phone.contains(".sheet(isPresented: settingsPresented)"))
+        XCTAssertFalse(root.contains("CompactModelsRoot"), "Models is a tab's root")
+        XCTAssertFalse(root.contains("RegularModelsRoot"), "Models is a tab's root")
+        for name in ["CompactChatsRoot", "RegularChatsRoot"] {
+            let block = try XCTUnwrap(
+                Self.blocks(after: "private struct \(name): View {", in: root).first, name)
+            XCTAssertTrue(block.contains("model.openSettingsRoot()"), name)
+        }
+        // On the phone's own list (owner, 2026-12-09) Settings is a glass
+        // capsule at the lower leading corner, the material of the top bar's
+        // buttons: no row, no hairline, no fill painted behind it. The list
+        // scrolls under it. The phone's split view keeps the sidebar's row.
+        let compact = try XCTUnwrap(
+            Self.blocks(after: "private struct CompactChatsRoot: View {", in: root).first)
+        XCTAssertTrue(compact.contains(".mrSettingsCapsule {"), "the iPhone's list has no capsule")
+        XCTAssertFalse(compact.contains(".mrSettingsFooter"), "the iPhone's list has the row")
+        XCTAssertFalse(compact.contains("Color(uiColor:"), "a fill behind the capsule")
+        let regular = try XCTUnwrap(
+            Self.blocks(after: "private struct RegularChatsRoot: View {", in: root).first)
+        XCTAssertTrue(regular.contains(".mrSettingsFooter {"), "the phone's sidebar has no row")
+        for surface in [".mrTabSurface()", ".mrWorkspaceSurface()", ".mrSidebarSurface()", "MRColor."] {
+            XCTAssertFalse(root.contains(surface), "the shell paints \(surface)")
+        }
+        let capsule = try XCTUnwrap(
+            Self.blocks(after: "struct SettingsCapsule: ViewModifier {", in: root).first)
+        XCTAssertTrue(capsule.contains(".safeAreaBar(edge: .bottom, alignment: .leading"))
+        XCTAssertTrue(capsule.contains(".glassEffect(.regular.interactive(), in: .capsule)"))
+        XCTAssertTrue(capsule.contains("Label(\"Settings\", systemImage: \"gearshape\")"))
+        XCTAssertTrue(capsule.contains("\"settings-button\""))
+        XCTAssertTrue(capsule.contains("minHeight: 44"), "the capsule is not a 44-point target")
+        XCTAssertTrue(capsule.contains(".scrollEdgeEffectHidden(true, for: .bottom)"), "a band")
+        XCTAssertTrue(capsule.contains("TopBarSearchOpenKey"), "the capsule stays up for the search")
+        XCTAssertTrue(
+            capsule.contains("keyboardWillShowNotification"), "the capsule rides up on a keyboard")
+        XCTAssertFalse(capsule.contains("Divider()"), "a hairline over the capsule")
+        XCTAssertFalse(capsule.contains(".background"), "a band behind the capsule")
+        // The sidebars' Settings: one full-width row under a hairline, not a
+        // floating control.
+        let footer = try XCTUnwrap(
+            Self.blocks(after: "struct SettingsFooter: ViewModifier {", in: root).first)
+        XCTAssertTrue(footer.contains(".safeAreaBar(edge: .bottom"))
+        XCTAssertTrue(footer.contains("var title: LocalizedStringKey = \"Settings\""))
+        XCTAssertTrue(footer.contains("var systemImage = \"gearshape\""))
+        XCTAssertTrue(footer.contains("\"settings-button\""))
+        XCTAssertTrue(footer.contains("Divider()"))
+        XCTAssertTrue(footer.contains(".buttonStyle(.plain)"))
+        XCTAssertFalse(footer.contains(".glass"), "the sidebar's row is a floating glass button")
+        XCTAssertTrue(SettingsSections.shown.contains(.models), "Settings has no Models page")
+
         let list = try screen("ConversationListView.swift")
-
-        let index = try XCTUnwrap(
-            Self.blocks(after: "private struct IOSSettingsIndex: View {", in: root).first)
-        let rail = try XCTUnwrap(index.components(separatedBy: "} else {").first)
-        XCTAssertTrue(rail.contains("List(selection: selection)"))
-        XCTAssertTrue(rail.contains(".mrSidebarList()"))
-        XCTAssertFalse(rail.contains(".mrSettingsRow()"), "a row background hides the selection")
-
         let sidebar = try XCTUnwrap(
             Self.blocks(after: "private var sidebarList: some View {", in: list).first)
         XCTAssertTrue(sidebar.contains("List(selection: sidebarSelection)"))
-        XCTAssertTrue(sidebar.contains(".mrSidebarList()"))
+        XCTAssertTrue(sidebar.contains(".listStyle(.sidebar)"))
+        // The system's selection, a grey platter under primary text, as on
+        // the Mac: no hand-built row background and no accent fill.
         XCTAssertFalse(sidebar.contains(".listRowBackground("))
+        XCTAssertFalse(sidebar.contains("mrSidebarRowBackground"))
+        XCTAssertFalse(sidebar.contains("accentFill"))
         XCTAssertTrue(sidebar.contains("followsSelection: true"))
 
-        let chats = try XCTUnwrap(
-            Self.blocks(after: "private struct RegularChatsRoot: View {", in: root).first)
-        let inspector = try XCTUnwrap(chats.range(of: ".inspector(isPresented: inspectorPresented)"))
-        let surface = try XCTUnwrap(
-            chats.range(of: ".mrWorkspaceSurface()"),
-            "the chat column paints its surface outside the inspector's container")
-        XCTAssertLessThan(inspector.lowerBound, surface.lowerBound)
+        for name in ["RegularChatsRoot", "IPadRootView"] {
+            let chats = try XCTUnwrap(
+                Self.blocks(after: "struct \(name): View {", in: root).first, name)
+            XCTAssertTrue(chats.contains(".inspector(isPresented: inspectorPresented)"), name)
+        }
+    }
 
-        // Both wide tabs paint their surface on the tab's root, so the strip
-        // behind the top tab control is the page's whichever tab came first.
-        let settings = try XCTUnwrap(
-            Self.blocks(after: "private struct RegularSettingsRoot: View {", in: root).first)
-        XCTAssertTrue(chats.contains(".mrTabSurface()"))
-        XCTAssertTrue(settings.contains(".mrTabSurface()"))
+    /// The iPad's root is one split view with no tab bar: the sidebar is the
+    /// chat list with Settings at its foot, with no Chats and Models switch,
+    /// and Settings is a page-sized sheet.
+    func testTheIPadRootIsOneSplitViewWithNoTabView() throws {
+        let root = try screen("RootView.swift")
+        let pad = try XCTUnwrap(
+            Self.blocks(after: "struct IPadRootView: View {", in: root).first,
+            "no iPad root")
+        XCTAssertTrue(pad.contains("NavigationSplitView("))
+        XCTAssertFalse(pad.contains("TabView"), "the iPad's root has a TabView")
+        XCTAssertFalse(pad.contains("Tab("), "the iPad's root has tabs")
+        XCTAssertFalse(pad.contains("Picker("), "the sidebar has a switch")
+        XCTAssertFalse(pad.contains("ModelCatalogView("), "Models is in the sidebar")
+        XCTAssertFalse(root.contains("SidebarPlaceSwitch"))
+        XCTAssertTrue(pad.contains(".mrSettingsFooter { model.openSettingsRoot() }"))
+        XCTAssertTrue(pad.contains(".sheet(isPresented: settingsPresented)"))
+        XCTAssertTrue(pad.contains(".presentationSizing(.page)"))
+        let body = try XCTUnwrap(Self.blocks(after: "struct RootView: View {", in: root).first)
+        XCTAssertTrue(body.contains("userInterfaceIdiom == .pad"))
+        XCTAssertTrue(body.contains("IPadRootView()"))
+        XCTAssertTrue(body.contains("PhoneRootView()"))
     }
 
     /// Every `Sources/Screens` file, by name.

@@ -195,6 +195,9 @@ public struct Qwen4SparseAttentionWeights {
     /// `indexer.q_layernorm`, `indexer.k_layernorm`: `[indexer_head_dim]`.
     public let indexerQueryNorm: MLXArray
     public let indexerKeyNorm: MLXArray
+    /// Optional row-concatenated `[q_proj | k_proj | v_proj | index_qk_proj]`
+    /// sharing the same underlying memory as the four slices above.
+    public let mergedInputProjection: AffineWeights?
 
     public init(
         queryAndGate: AffineWeights,
@@ -205,7 +208,8 @@ public struct Qwen4SparseAttentionWeights {
         keyNorm: MLXArray,
         indexerProjection: AffineWeights,
         indexerQueryNorm: MLXArray,
-        indexerKeyNorm: MLXArray
+        indexerKeyNorm: MLXArray,
+        mergedInputProjection: AffineWeights? = nil
     ) {
         self.queryAndGate = queryAndGate
         self.key = key
@@ -216,6 +220,7 @@ public struct Qwen4SparseAttentionWeights {
         self.indexerProjection = indexerProjection
         self.indexerQueryNorm = indexerQueryNorm
         self.indexerKeyNorm = indexerKeyNorm
+        self.mergedInputProjection = mergedInputProjection
     }
 
     /// Refuses a weight set whose shapes do not match `geometry`.
@@ -236,6 +241,13 @@ public struct Qwen4SparseAttentionWeights {
         try check(
             "index_qk_proj", indexerProjection,
             out: (g.indexerHeads + 1) * g.indexerHeadDimension, in: g.hiddenSize)
+        if let merged = mergedInputProjection {
+            let totalOut =
+                g.heads * g.headDimension * 2
+                + 2 * g.keyValueHeads * g.headDimension
+                + (g.indexerHeads + 1) * g.indexerHeadDimension
+            try check("merged_qkv_index_proj", merged, out: totalOut, in: g.hiddenSize)
+        }
         for (name, vector, width) in [
             ("q_norm", queryNorm, g.headDimension), ("k_norm", keyNorm, g.headDimension),
             ("q_layernorm", indexerQueryNorm, g.indexerHeadDimension),
@@ -254,6 +266,19 @@ public struct Qwen4SparseAttentionWeights {
 /// `1 + w` (offset one) or the stored weight (folded), cast back to `x`'s dtype.
 enum Qwen4SparseAttentionNorm {
     static func apply(
+        _ x: MLXArray, weight: MLXArray, geometry: Qwen4SparseAttentionGeometry
+    ) -> MLXArray {
+        let mode: Qwen4MetalKernels.RMSNormMode =
+            geometry.normConvention == .offsetOne ? .offsetOne : .foldedFloat32
+        if let fused = Qwen4MetalKernels.groupedRMSNorm(
+            x, weight: weight, groupSize: nil, eps: geometry.normEpsilon, mode: mode)
+        {
+            return fused
+        }
+        return applyReference(x, weight: weight, geometry: geometry)
+    }
+
+    static func applyReference(
         _ x: MLXArray, weight: MLXArray, geometry: Qwen4SparseAttentionGeometry
     ) -> MLXArray {
         let y = x.asType(.float32)
@@ -313,24 +338,45 @@ public struct Qwen4SparseAttentionRotary: Sendable, Equatable {
         return (cosines, sines)
     }
 
-    /// Rotates `x`, `[n, width]` or `[n, heads, width]` with one position per
-    /// leading row, on its first ``dimension`` channels.
-    func apply(_ x: MLXArray, positions: [Int]) -> MLXArray {
-        precondition(x.shape[0] == positions.count && x.ndim >= 2)
+    /// Precomputed `[positions.count, 1, dimension / 2]` cosines and sines for
+    /// sharing across `[n, heads, width]` tensors at the same positions.
+    func trigArrays(_ positions: [Int], extraMiddleDims: Int = 1) -> (cosines: MLXArray, sines: MLXArray) {
         let half = dimension / 2
-        let width = x.shape[x.ndim - 1]
         let (c, s) = table(positions)
         var shape = [positions.count]
-        shape.append(contentsOf: repeatElement(1, count: x.ndim - 2))
+        shape.append(contentsOf: repeatElement(1, count: extraMiddleDims))
         shape.append(half)
-        let cosines = MLXArray(c, shape)
-        let sines = MLXArray(s, shape)
+        return (MLXArray(c, shape), MLXArray(s, shape))
+    }
+
+    /// Rotates `x`, `[n, width]` or `[n, heads, width]` with precomputed
+    /// cosines and sines broadcastable to `x`'s leading dimensions.
+    func apply(_ x: MLXArray, cosines: MLXArray, sines: MLXArray) -> MLXArray {
+        if let fused = Qwen4MetalKernels.qsaPartialRoPE(
+            x, cosines: cosines, sines: sines, dimension: dimension)
+        {
+            return fused
+        }
+        return applyReference(x, cosines: cosines, sines: sines)
+    }
+
+    func applyReference(_ x: MLXArray, cosines: MLXArray, sines: MLXArray) -> MLXArray {
+        let half = dimension / 2
+        let width = x.shape[x.ndim - 1]
         let y = x.asType(.float32)
         let first = y[.ellipsis, 0..<half]
         let second = y[.ellipsis, half..<dimension]
         var parts = [first * cosines - second * sines, second * cosines + first * sines]
         if width > dimension { parts.append(y[.ellipsis, dimension...]) }
         return concatenated(parts, axis: -1).asType(x.dtype)
+    }
+
+    /// Rotates `x`, `[n, width]` or `[n, heads, width]` with one position per
+    /// leading row, on its first ``dimension`` channels.
+    func apply(_ x: MLXArray, positions: [Int]) -> MLXArray {
+        precondition(x.shape[0] == positions.count && x.ndim >= 2)
+        let (cosines, sines) = trigArrays(positions, extraMiddleDims: x.ndim - 2)
+        return apply(x, cosines: cosines, sines: sines)
     }
 }
 

@@ -168,11 +168,6 @@ final class ExpertResidencyDialTableTests: XCTestCase {
         XCTAssertEqual(base.budget(for: .balanced), 14_934_376_896)
         let balanced = base.with(budgetBytes: base.budget(for: .balanced))
         XCTAssertEqual(balanced.residentExpertPartCount, 0)
-        XCTAssertTrue(
-            base.explanation(for: .balanced).hasSuffix(
-                "Every routed expert would fit in this share, but this device's GPU keeps at "
-                    + "most 304 GB resident."),
-            base.explanation(for: .balanced))
         // Generous still holds what the ceiling admits.
         let generous = base.with(budgetBytes: base.budget(for: .generous))
         XCTAssertEqual(generous.residentExpertPartCount, 119)
@@ -181,7 +176,6 @@ final class ExpertResidencyDialTableTests: XCTestCase {
         // no GPU reason is given.
         let small = plan(memory: 256 * gib, ceiling: 64 * gib)
         XCTAssertNil(small.balancedFullResidencyLimit)
-        XCTAssertFalse(small.explanation(for: .balanced).contains("routed expert"))
     }
 
     /// A part whose array exceeds the device's largest buffer is left out of
@@ -214,11 +208,6 @@ final class ExpertResidencyDialTableTests: XCTestCase {
         XCTAssertEqual(base.fullExpertResidency, .notEveryExpertOffered)
         XCTAssertEqual(base.balancedFullResidencyLimit, .notEveryExpertOffered)
         XCTAssertEqual(base.budget(for: .balanced), 14_934_376_896)
-        XCTAssertTrue(
-            base.explanation(for: .balanced).hasSuffix(
-                "but some of their arrays are larger than the largest buffer this device's "
-                    + "GPU allocates."),
-            base.explanation(for: .balanced))
     }
 
     /// The ceiling holds the experts back even where the budget would pay

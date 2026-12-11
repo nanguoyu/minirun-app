@@ -33,8 +33,17 @@ protocol VerificationBackgroundWork: AnyObject {
     func end(success: Bool)
     /// True between an accepted `begin` and its `end` or expiration.
     var isRunning: Bool { get }
-    /// Why the last `begin` was refused, when it was. Shown, not logged.
+    /// Why the last `begin` was refused, when it was. The detail behind
+    /// ``refusalNotice``.
     var refusal: String? { get }
+}
+
+extension VerificationBackgroundWork {
+    /// The notice for a refused `begin`: the check goes on while Minirun is
+    /// open. The system's reason is the detail.
+    var refusalNotice: UserNotice? {
+        refusal.map { UserNotice.keepOpenToFinishChecking(details: $0) }
+    }
 }
 
 /// macOS, previews, and any platform that does not suspend the app.
@@ -141,7 +150,7 @@ final class UnsuspendedVerificationWork: VerificationBackgroundWork {
             do {
                 try BGTaskScheduler.shared.submit(request)
             } catch {
-                refusal = Self.sentence(for: error)
+                refusal = Self.diagnostic(for: error)
                 Self.current = nil
                 return false
             }
@@ -232,7 +241,7 @@ final class UnsuspendedVerificationWork: VerificationBackgroundWork {
             if Self.current === self { Self.current = nil }
         }
 
-        private static func sentence(for error: Error) -> String {
+        private static func diagnostic(for error: Error) -> String {
             let code = (error as NSError).code
             guard (error as NSError).domain == BGTaskScheduler.errorDomain else {
                 return String(describing: error)

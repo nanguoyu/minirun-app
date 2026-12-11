@@ -61,7 +61,7 @@ import StorageCore
 /// decode pass — 66% — outside every term above
 /// (`docs/experiments/2026-08-15-v4-stated-gate-8gb.md`). These eight terms
 /// carve named pieces off that remainder. They are the audit's candidates
-/// (`docs/2026-08-14-decode-performance-audit.md` §2) turned into
+/// (`docs/archive/2026-08-14-decode-performance-audit.md` §2) turned into
 /// measurements, and like the six above no two can be on the stack together:
 ///
 /// - ``expertBackendLifecycleSeconds`` is the `PagedRoutedExpertBackend`

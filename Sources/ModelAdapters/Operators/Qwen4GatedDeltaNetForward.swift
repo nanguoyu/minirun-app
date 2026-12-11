@@ -136,50 +136,127 @@ extension Qwen4GatedDeltaNet {
         let firstKept = tokens - Swift.min(tokens, keptPositionStates)
 
         // Projections, modeling lines 526-533, in the activation dtype.
-        let qkv = affineMM(x, weights.inProjQKV).asType(dtype)
-        let z = affineMM(x, weights.inProjZ).asType(dtype)
-        let b = affineMM(x, weights.inProjB).asType(dtype)
-        let a = affineMM(x, weights.inProjA).asType(dtype)
+        let qkv: MLXArray
+        let z: MLXArray
+        let b: MLXArray
+        let a: MLXArray
+        if let merged = weights.mergedInputProjection {
+            let all = affineMM(x, merged).asType(dtype)
+            let c = g.convChannels
+            let v = g.valueDim
+            let h = g.valueHeads
+            qkv = all[0..., 0..<c]
+            z = all[0..., c..<(c + v)]
+            b = all[0..., (c + v)..<(c + v + h)]
+            a = all[0..., (c + v + h)...]
+        } else {
+            qkv = affineMM(x, weights.inProjQKV).asType(dtype)
+            z = affineMM(x, weights.inProjZ).asType(dtype)
+            b = affineMM(x, weights.inProjB).asType(dtype)
+            a = affineMM(x, weights.inProjA).asType(dtype)
+        }
 
         // Convolution over the cached inputs and the new rows.
         let window = concatenated([start.convInputs, qkv], axis: 0)
         let convolved = convolution(window, weight: weights.conv, tokens: tokens, dtype: dtype)
 
         // Heads, lines 545-557, widened to float32 as the rule does (410-413).
-        let wide = convolved.asType(.float32)
-        let q = wide[0..., 0..<g.keyDim].reshaped([tokens, g.keyHeads, g.keyHeadDim])
-        let k = wide[0..., g.keyDim..<(2 * g.keyDim)]
-            .reshaped([tokens, g.keyHeads, g.keyHeadDim])
-        let v = wide[0..., (2 * g.keyDim)...].reshaped([tokens, g.valueHeads, g.valueHeadDim])
-
-        let (beta, logDecay) = gates(b: b, a: a, weights: weights, dtype: dtype)
-        let (queries, keys) = normalisedQueriesAndKeys(q: q, k: k, geometry: g)
-
-        // The sequential rule, lines 432-443, one position at a time.
-        let decay = exp(logDecay)
-        var recurrent = start.recurrent
-        var outputs: [MLXArray] = []
-        var recurrentStates: [MLXArray] = []
-        outputs.reserveCapacity(tokens)
-        var evaluatedThrough = 0
-        for position in 0..<tokens {
-            let step = deltaRuleStep(
-                state: recurrent, query: queries[position], key: keys[position],
-                value: v[position], decay: decay[position], beta: beta[position])
-            recurrent = step.state
-            outputs.append(step.output)
-            if position >= firstKept { recurrentStates.append(recurrent) }
-            if tokens > evaluationChunk, (position + 1).isMultiple(of: evaluationChunk) {
-                eval([recurrent] + outputs[evaluatedThrough...])
-                evaluatedThrough = position + 1
-            }
+        let queries: MLXArray
+        let keys: MLXArray
+        let v: MLXArray
+        if let prepared = Qwen4MetalKernels.gdnPrepareQKV(
+            convolved: convolved, eps: l2Epsilon, keyHeads: g.keyHeads,
+            valueHeads: g.valueHeads, keyHeadDim: g.keyHeadDim, valueHeadDim: g.valueHeadDim)
+        {
+            queries = prepared.queries
+            keys = prepared.keys
+            v = prepared.values
+        } else {
+            let wide = convolved.asType(.float32)
+            let q = wide[0..., 0..<g.keyDim].reshaped([tokens, g.keyHeads, g.keyHeadDim])
+            let k = wide[0..., g.keyDim..<(2 * g.keyDim)]
+                .reshaped([tokens, g.keyHeads, g.keyHeadDim])
+            v = wide[0..., (2 * g.keyDim)...].reshaped([tokens, g.valueHeads, g.valueHeadDim])
+            (queries, keys) = normalisedQueriesAndKeys(q: q, k: k, geometry: g)
         }
-        // Line 448: the rule's output in the activation dtype.
-        let core = stacked(outputs, axis: 0).asType(dtype)
 
-        let normed = gatedNorm(
-            core, gate: z.reshaped([tokens, g.valueHeads, g.valueHeadDim]),
-            weight: weights.normWeight, eps: g.eps, dtype: dtype)
+        let beta: MLXArray
+        let decay: MLXArray
+        if let fusedGates = Qwen4MetalKernels.gdnGates(
+            b: b, a: a, aLog: weights.aLog, dtBias: weights.dtBias, dtype: dtype,
+            expDecay: true)
+        {
+            beta = fusedGates.beta
+            decay = fusedGates.decayOrLogDecay
+        } else {
+            let pair = gates(b: b, a: a, weights: weights, dtype: dtype)
+            beta = pair.beta
+            decay = exp(pair.logDecay)
+        }
+
+        // The sequential rule, lines 432-443. On Metal GPU, run the fused
+        // register-resident recurrence over the unkept prefix (or whole pass)
+        // in one dispatch so state[Hv, Dk, Dv] is loaded and stored once.
+        var recurrent = start.recurrent
+        var recurrentStates: [MLXArray] = []
+        let coreFloat32: MLXArray
+        if firstKept == tokens,
+            let fused = Qwen4MetalKernels.gdnRecurrence(
+                state: recurrent, queries: queries, keys: keys, values: v,
+                decay: decay, beta: beta)
+        {
+            recurrent = fused.state
+            coreFloat32 = fused.outputs
+        } else if firstKept > 0 && firstKept < tokens,
+            let prefix = Qwen4MetalKernels.gdnRecurrence(
+                state: recurrent, queries: queries[0..<firstKept], keys: keys[0..<firstKept],
+                values: v[0..<firstKept], decay: decay[0..<firstKept], beta: beta[0..<firstKept])
+        {
+            recurrent = prefix.state
+            var tailOutputs: [MLXArray] = [prefix.outputs]
+            tailOutputs.reserveCapacity(1 + tokens - firstKept)
+            recurrentStates.reserveCapacity(tokens - firstKept)
+            for position in firstKept..<tokens {
+                let step = deltaRuleStep(
+                    state: recurrent, query: queries[position], key: keys[position],
+                    value: v[position], decay: decay[position], beta: beta[position])
+                recurrent = step.state
+                recurrentStates.append(recurrent)
+                tailOutputs.append(expandedDimensions(step.output, axis: 0))
+            }
+            coreFloat32 = concatenated(tailOutputs, axis: 0)
+        } else {
+            var outputs: [MLXArray] = []
+            outputs.reserveCapacity(tokens)
+            var evaluatedThrough = 0
+            for position in 0..<tokens {
+                let step = deltaRuleStep(
+                    state: recurrent, query: queries[position], key: keys[position],
+                    value: v[position], decay: decay[position], beta: beta[position])
+                recurrent = step.state
+                outputs.append(step.output)
+                if position >= firstKept { recurrentStates.append(recurrent) }
+                if tokens > evaluationChunk, (position + 1).isMultiple(of: evaluationChunk) {
+                    eval([recurrent] + outputs[evaluatedThrough...])
+                    evaluatedThrough = position + 1
+                }
+            }
+            coreFloat32 = stacked(outputs, axis: 0)
+        }
+
+        // Line 448: the rule's output in the activation dtype, fused directly
+        // into the gated RMSNorm when on Metal GPU.
+        let gateZ = z.reshaped([tokens, g.valueHeads, g.valueHeadDim])
+        let normed: MLXArray
+        if let fusedNorm = Qwen4MetalKernels.gdnGatedRMSNorm(
+            x: coreFloat32, gate: gateZ, weight: weights.normWeight, eps: g.eps, dtype: dtype)
+        {
+            normed = fusedNorm
+        } else {
+            normed = gatedNorm(
+                coreFloat32.asType(dtype), gate: gateZ,
+                weight: weights.normWeight, eps: g.eps, dtype: dtype)
+        }
         let output = affineMM(normed.reshaped([tokens, g.valueDim]), weights.outProj)
 
         let kept = g.convKernel - 1
@@ -213,6 +290,17 @@ extension Qwen4GatedDeltaNet {
     static func convolution(
         _ window: MLXArray, weight: MLXArray, tokens: Int, dtype: DType
     ) -> MLXArray {
+        if let fused = Qwen4MetalKernels.gdnCausalConvSiLU(
+            window: window, weight: weight, tokens: tokens, dtype: dtype)
+        {
+            return fused
+        }
+        return convolutionReference(window, weight: weight, tokens: tokens, dtype: dtype)
+    }
+
+    static func convolutionReference(
+        _ window: MLXArray, weight: MLXArray, tokens: Int, dtype: DType
+    ) -> MLXArray {
         let kernel = weight.shape[1]
         let wide = window.asType(.float32)
         let taps = weight.asType(.float32)
@@ -234,6 +322,18 @@ extension Qwen4GatedDeltaNet {
     static func gates(
         b: MLXArray, a: MLXArray, weights: Weights, dtype: DType
     ) -> (beta: MLXArray, logDecay: MLXArray) {
+        if let fused = Qwen4MetalKernels.gdnGates(
+            b: b, a: a, aLog: weights.aLog, dtBias: weights.dtBias, dtype: dtype,
+            expDecay: false)
+        {
+            return (fused.beta, fused.decayOrLogDecay)
+        }
+        return gatesReference(b: b, a: a, weights: weights, dtype: dtype)
+    }
+
+    static func gatesReference(
+        b: MLXArray, a: MLXArray, weights: Weights, dtype: DType
+    ) -> (beta: MLXArray, logDecay: MLXArray) {
         let beta = sigmoid(b.asType(.float32)).asType(dtype).asType(.float32)
         let biased = a.asType(.float32) + weights.dtBias.asType(.float32)
         let logDecay = -exp(weights.aLog.asType(.float32)) * K3Activation.softplus(biased)
@@ -244,6 +344,17 @@ extension Qwen4GatedDeltaNet {
     /// with the epsilon inside the root (236-239, 415-417), and the query
     /// divided by `sqrt(Dk)` after it (420). Float32 throughout.
     static func normalisedQueriesAndKeys(
+        q: MLXArray, k: MLXArray, geometry g: Geometry
+    ) -> (MLXArray, MLXArray) {
+        if let fused = Qwen4MetalKernels.gdnNormaliseQK(
+            q: q, k: k, eps: l2Epsilon, valueHeads: g.valueHeads)
+        {
+            return fused
+        }
+        return normalisedQueriesAndKeysReference(q: q, k: k, geometry: g)
+    }
+
+    static func normalisedQueriesAndKeysReference(
         q: MLXArray, k: MLXArray, geometry g: Geometry
     ) -> (MLXArray, MLXArray) {
         let factor = g.valueHeadsPerKeyHead
@@ -275,6 +386,24 @@ extension Qwen4GatedDeltaNet {
         state: MLXArray, query: MLXArray, key: MLXArray, value: MLXArray, decay: MLXArray,
         beta: MLXArray
     ) -> (state: MLXArray, output: MLXArray) {
+        if let fused = Qwen4MetalKernels.gdnRecurrence(
+            state: state,
+            queries: expandedDimensions(query, axis: 0),
+            keys: expandedDimensions(key, axis: 0),
+            values: expandedDimensions(value, axis: 0),
+            decay: expandedDimensions(decay, axis: 0),
+            beta: expandedDimensions(beta, axis: 0))
+        {
+            return (fused.state, fused.outputs.squeezed(axis: 0))
+        }
+        return deltaRuleStepReference(
+            state: state, query: query, key: key, value: value, decay: decay, beta: beta)
+    }
+
+    static func deltaRuleStepReference(
+        state: MLXArray, query: MLXArray, key: MLXArray, value: MLXArray, decay: MLXArray,
+        beta: MLXArray
+    ) -> (state: MLXArray, output: MLXArray) {
         let decayed = state * decay.reshaped([-1, 1, 1])
         let keyRow = expandedDimensions(key, axis: 1)  // [Hv, 1, Dk]
         let memory = matmul(keyRow, decayed).squeezed(axis: 1)  // [Hv, Dv]
@@ -294,6 +423,17 @@ extension Qwen4GatedDeltaNet {
     ///   - x: `[T, Hv, Dv]` in the activation dtype.
     ///   - gate: `z`, `[T, Hv, Dv]`.
     static func gatedNorm(
+        _ x: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float, dtype: DType
+    ) -> MLXArray {
+        if let fused = Qwen4MetalKernels.gdnGatedRMSNorm(
+            x: x, gate: gate, weight: weight, eps: eps, dtype: dtype)
+        {
+            return fused
+        }
+        return gatedNormReference(x, gate: gate, weight: weight, eps: eps, dtype: dtype)
+    }
+
+    static func gatedNormReference(
         _ x: MLXArray, gate: MLXArray, weight: MLXArray, eps: Float, dtype: DType
     ) -> MLXArray {
         let wide = x.asType(.float32)

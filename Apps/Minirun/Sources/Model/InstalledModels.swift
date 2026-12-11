@@ -49,6 +49,27 @@ enum InstalledArtifactAccessError: Error, Equatable, CustomStringConvertible {
     }
 }
 
+extension InstalledArtifactAccessError {
+    /// The notice for a file check this refused or could not record.
+    /// `drive` names the drive holding the files, when known.
+    func notice(modelName: String, drive: String?) -> UserNotice {
+        switch self {
+        case .notInCurrentScan, .locationUnavailable:
+            return UserNotice(
+                "Connect \(drive ?? "the drive") to check these files.", details: description)
+        case .verificationEvidenceUnavailable:
+            return UserNotice(
+                "\(modelName)'s files have changed.", action: .checkFiles,
+                details: description)
+        case .missingStorageAuthority, .outsideRegisteredLocation,
+            .verificationEvidenceNotRecorded:
+            return UserNotice(
+                "The file check couldn't finish. Try again.", kind: .failure,
+                action: .checkFiles, details: description)
+        }
+    }
+}
+
 enum InstalledArtifactRemovalError: Error, Equatable, CustomStringConvertible {
     case verificationInProgress(path: String)
     case removalInProgress(path: String)
@@ -59,6 +80,15 @@ enum InstalledArtifactRemovalError: Error, Equatable, CustomStringConvertible {
             return "removal refused while '\(path)' is being verified"
         case .removalInProgress(let path):
             return "removal refused because '\(path)' is already being removed"
+        }
+    }
+
+    var notice: UserNotice {
+        switch self {
+        case .verificationInProgress:
+            return UserNotice("Stop the file check first.", details: description)
+        case .removalInProgress:
+            return UserNotice("Removing…", kind: .plain, details: description)
         }
     }
 }
@@ -109,6 +139,19 @@ final class InstalledModels {
             case .cancelled, .failed: return true
             }
         }
+
+        /// The notice after Add Folder, or nil when the row appearing says
+        /// it (added) or the person cancelled the picker.
+        var notice: UserNotice? {
+            switch self {
+            case .added, .cancelled:
+                return nil
+            case .alreadyRegistered:
+                return UserNotice("That folder is already added.", kind: .plain)
+            case .failed(let reason):
+                return UserNotice("Minirun can't use that folder.", details: reason)
+            }
+        }
     }
 
     private(set) var lastAddOutcome: AddOutcome?
@@ -121,7 +164,13 @@ final class InstalledModels {
     /// A verification the operator started, and how far it has got.
     private(set) var verificationInFlight: String?
     private(set) var verificationProgress: ArtifactVerificationProgress?
+    /// The last check's result per root path, as the verifier or the error
+    /// stated it. A diagnostic: Copy Details and tests read it, and the
+    /// person sees ``verificationNotices``.
     private(set) var verificationOutcome: [String: String] = [:]
+    /// The notice a model's page shows after its last file check, per root
+    /// path. Absent when the check passed: the page's New Chat says that.
+    private(set) var verificationNotices: [String: UserNotice] = [:]
     /// A verification the system stopped before it finished.
     ///
     /// This is not a failure and not a cancellation. Every file it had already
@@ -473,12 +522,16 @@ final class InstalledModels {
                     record.state, checkedAt: record.checkedAt, to: row, in: report)
                 onReportChanged?(report)
                 verificationOutcome[row.rootPath] = record.detail
+                verificationNotices[row.rootPath] = nil
                 applied = true
             } catch {
                 // Refused, and named. The copy stays exactly as the scan found
-                // it — unverified — and the row keeps offering the full pass.
+                // it, unverified, and the row keeps offering the full pass.
                 verificationOutcome[row.rootPath] =
                     "The transfer's own check could not be recorded: \(error)"
+                verificationNotices[row.rootPath] = UserNotice(
+                    "\(row.displayName) needs a file check.", action: .checkFiles,
+                    details: verificationOutcome[row.rootPath])
             }
         }
         if applied { refresh() }
@@ -818,7 +871,7 @@ final class InstalledModels {
         // The system panel names the model and the size, because that panel may
         // be the only place this work is visible for the next half hour.
         backgroundWork.begin(
-            title: "Verifying \(artifact.displayName)",
+            title: "Checking \(artifact.displayName)",
             subtitle: Self.backgroundSubtitle(for: request, artifact: artifact),
             totalBytes: artifact.bytesOnDisk
         ) { [weak self] in
@@ -929,18 +982,25 @@ final class InstalledModels {
                     selected: verificationReport.ok.count
                         + verificationReport.missing.count)
                 self.verificationOutcome[artifact.rootPath] = sentence
+                let damaged = Self.damagedFileCount(verificationReport)
+                self.verificationNotices[artifact.rootPath] =
+                    verificationReport.isComplete
+                    ? nil
+                    : UserNotice(
+                        damaged == 1
+                            ? "1 file didn't download correctly."
+                            : "\(MRFormat.grouped(damaged)) files didn't download correctly.",
+                        kind: .failure, action: .downloadAgain, details: sentence)
                 self.verificationSucceeded = verificationReport.isComplete
                 self.pendingAnnouncement = VerificationAnnouncement(
                     rootPath: artifact.rootPath,
                     title: verificationReport.isComplete
-                        ? "\(target.displayName) verified"
-                        : "\(target.displayName) did not verify",
+                        ? "\(target.displayName) is ready"
+                        : "\(target.displayName) has damaged files",
                     body: verificationReport.isComplete
                         ? Self.verifiedSummary(
-                            artifact: target, progress: self.verificationProgress,
-                            files: verificationReport.ok.count,
-                            carryForward: verificationReport.carryForward)
-                        : sentence,
+                            artifact: target, progress: self.verificationProgress)
+                        : "Open Minirun to download them again.",
                     isFailure: !verificationReport.isComplete)
             } catch is CancellationError {
                 guard self.verificationToken == token else { return }
@@ -954,10 +1014,12 @@ final class InstalledModels {
                 // descriptions are for — so the notification carries it rather
                 // than the word "failed".
                 self.verificationOutcome[artifact.rootPath] = "\(error)"
+                let notice = self.checkFailureNotice(error, artifact: artifact)
+                self.verificationNotices[artifact.rootPath] = notice
                 self.pendingAnnouncement = VerificationAnnouncement(
                     rootPath: artifact.rootPath,
-                    title: "\(artifact.displayName) was not verified",
-                    body: "\(error)", isFailure: true)
+                    title: "\(artifact.displayName)'s file check didn't finish",
+                    body: notice.text, isFailure: true)
             }
         }
         verificationTask = task
@@ -988,16 +1050,18 @@ final class InstalledModels {
         _ artifact: DiscoveredArtifact, _ request: ArtifactVerificationRequest
     ) {
         guard verificationExpired else {
-            verificationOutcome[artifact.rootPath] = "Cancelled"
+            verificationOutcome[artifact.rootPath] = "Stopped"
+            verificationNotices[artifact.rootPath] = UserNotice("Stopped", kind: .plain)
             return
         }
         verificationExpired = false
         // One sentence, shown on the row and held with the paused pass, because
         // two spellings of one state is one spelling too many.
-        let reason = "Paused where it stopped; open Minirun to continue from there."
+        let reason = "Open Minirun to continue."
         pausedVerification = PausedVerification(
             artifact: artifact, request: request, reason: reason)
         verificationOutcome[artifact.rootPath] = reason
+        verificationNotices[artifact.rootPath] = UserNotice(reason, kind: .plain)
     }
 
     /// The system is taking its background time back. Stop on the next chunk
@@ -1060,26 +1124,43 @@ final class InstalledModels {
     ) -> String {
         switch request {
         case .full:
-            return "Digesting \(MRFormat.measuredBytes(artifact.bytesOnDisk))"
+            return "Checking \(MRFormat.size(artifact.bytesOnDisk))"
         case .spotCheck:
-            return "Digesting a sample of the largest files"
+            return ""
         }
     }
 
-    /// "1.56 TB, 470 files" — the two numbers that say which pass this was.
+    /// The model's size, "1.56 TB": the notification under "{model} is ready".
     private static func verifiedSummary(
-        artifact: DiscoveredArtifact, progress: ArtifactVerificationProgress?,
-        files: Int, carryForward: ArtifactCarryForwardSummary? = nil
+        artifact: DiscoveredArtifact, progress: ArtifactVerificationProgress?
     ) -> String {
-        // A pass that carried evidence forward read a few files, not a
-        // terabyte. Saying "1.56 TB, 631 files" would be a claim about this
-        // pass that this pass did not make.
-        if let carryForward, carryForward.carriedForward > 0 {
-            return "\(MRFormat.grouped(carryForward.reread)) re-read, "
-                + "\(MRFormat.grouped(carryForward.carriedForward)) carried forward"
+        // The scan's size of the model, never the pass's: a pass that carried
+        // evidence forward read a few files, not the whole model.
+        MRFormat.size(artifact.bytesOnDisk)
+    }
+
+    /// Files a check found missing, the wrong size, with another digest or
+    /// unreadable.
+    private static func damagedFileCount(_ report: VerificationReport) -> Int {
+        report.missing.count + report.wrongSize.count + report.wrongDigest.count
+            + report.unreadable.count
+    }
+
+    /// The drive name of the folder an artifact was found in.
+    func driveName(of artifact: DiscoveredArtifact) -> String? {
+        report.locations.first { $0.rootPath == artifact.locationPath }?.displayName
+    }
+
+    /// The notice for a file check that stopped on an error.
+    private func checkFailureNotice(
+        _ error: Error, artifact: DiscoveredArtifact
+    ) -> UserNotice {
+        if let access = error as? InstalledArtifactAccessError {
+            return access.notice(modelName: artifact.displayName, drive: driveName(of: artifact))
         }
-        let bytes = progress?.bytesToCheck ?? artifact.bytesOnDisk
-        return "\(MRFormat.measuredBytes(bytes)), \(MRFormat.grouped(files)) files"
+        return UserNotice(
+            "The file check couldn't finish. Try again.", kind: .failure,
+            action: .checkFiles, details: String(describing: error))
     }
 
     /// Publish the verifier's confirmed result immediately. The asynchronous
@@ -1132,5 +1213,421 @@ final class InstalledModels {
 
     func cancelVerification() {
         verificationTask?.cancel()
+    }
+
+    // MARK: - Updating a copy in place
+
+    /// Whether each copy, by its folder, can move to the commit the catalogue
+    /// pins now, and how far a move has got (``ModelUpdateState``).
+    private(set) var updates: [String: ModelUpdateState] = [:]
+    /// The copies, by folder, whose update the person started this launch.
+    /// A failed look for an update is not a failed update, and the page says
+    /// "Update failed." only for these.
+    private(set) var updatesStarted: Set<String> = []
+    @ObservationIgnored private var updatePlans: [String: PublicationUpdatePlan] = [:]
+
+    #if DEBUG
+        /// Copies whose update state the review fixture set. A look for an
+        /// update leaves them as they are.
+        @ObservationIgnored private var reviewHeldUpdates: Set<String> = []
+
+        /// Puts the update of the copy at `root` in `state` for a screenshot;
+        /// `started` as if the person had pressed Update.
+        func holdUpdateForReview(_ state: ModelUpdateState, at root: String, started: Bool = false) {
+            updates[root] = state
+            reviewHeldUpdates.insert(root)
+            if started { updatesStarted.insert(root) }
+        }
+
+        /// Puts what the last check of the copy at `root` said, for a
+        /// screenshot of where Copy Details carries it.
+        func holdCheckDetailsForReview(_ details: String, at root: String) {
+            verificationOutcome[root] = details
+        }
+    #endif
+
+    /// The plan from the commit `artifact` holds to the one the catalogue
+    /// pins, or nil when it holds the pinned one or is no copy of an earlier
+    /// commit (``earlierCommit(of:listed:record:updateJobs:)``). Its table is
+    /// the copy's full record at that commit, or that commit's tree. Reads
+    /// the Hub and file sizes, no file body.
+    func updatePlan(
+        for artifact: DiscoveredArtifact, updateJobs: [DownloadUpdateJob] = []
+    ) async throws -> PublicationUpdatePlan? {
+        guard let model = artifact.model, let listed = catalog.descriptor(model)?.source.repo
+        else { return nil }
+        let record = ledger.carryForwardCandidate(rootPath: artifact.rootPath)
+        guard !Self.isVerified(artifact, at: listed, record: record),
+            let from = earlierCommit(
+                of: artifact, listed: listed, record: record, updateJobs: updateJobs)
+        else { return nil }
+        let tree = HuggingFaceTreeClient(transport: treeTransport)
+        let installed: [RepoFile]
+        if let record, record.state == .fullyVerified, let evidence = record.evidence,
+            evidence.repository == from
+        {
+            installed = evidence.files.map(\.repoFile)
+        } else {
+            installed = try await tree.files(in: from)
+        }
+        let target = try await tree.files(in: listed)
+        return try await withGrantedRoot(of: currentRow(of: artifact)) { root in
+            try PublicationUpdatePlan.between(
+                model: model, from: from, installed: installed, to: listed, target: target,
+                sizeOnDisk: { path in
+                    var metadata = stat()
+                    guard lstat(root.appendingPathComponent(path).path, &metadata) == 0,
+                        metadata.st_mode & S_IFMT == S_IFREG, metadata.st_size >= 0
+                    else { return nil }
+                    return UInt64(metadata.st_size)
+                })
+        }
+    }
+
+    /// Whether `artifact` is fully verified at `listed`: nothing to update.
+    private static func isVerified(
+        _ artifact: DiscoveredArtifact, at listed: HuggingFaceRepoRef,
+        record: ArtifactVerificationRecord?
+    ) -> Bool {
+        guard artifact.verification == .fullyVerified, let record,
+            record.state == .fullyVerified, let repository = record.evidence?.repository
+        else { return false }
+        return repository.repoID.caseInsensitiveCompare(listed.repoID) == .orderedSame
+            && repository.revision == listed.revision
+    }
+
+    /// The earlier commit of the listed repository that `artifact` holds, or
+    /// held when an update of it began: the commit its record names, else
+    /// the retained release its own manifest or index states, else the commit
+    /// an update job of this folder started from. Nil for a copy of no
+    /// earlier commit.
+    ///
+    /// The record is not taken when it names the listed commit itself: a
+    /// pass at the new commit over a copy part way through an update fails
+    /// and records that commit, and the copy still needs the update to
+    /// finish. Taking it there read as nothing to update, and the page
+    /// offered no way on.
+    private func earlierCommit(
+        of artifact: DiscoveredArtifact, listed: HuggingFaceRepoRef,
+        record: ArtifactVerificationRecord?, updateJobs: [DownloadUpdateJob]
+    ) -> HuggingFaceRepoRef? {
+        func isEarlier(_ reference: HuggingFaceRepoRef) -> Bool {
+            reference.repoID.caseInsensitiveCompare(listed.repoID) == .orderedSame
+                && reference.revision != listed.revision && reference.isPinnedCommit
+                && listed.isPinnedCommit
+        }
+        if let recorded = record?.evidence?.repository, isEarlier(recorded) { return recorded }
+        if let model = artifact.model,
+            let retained = catalog.retainedPublication(for: model, index: artifact.index),
+            retained.isRepository(listed.repoID), let repository = retained.descriptor.source.repo,
+            isEarlier(repository)
+        {
+            return repository
+        }
+        for job in updateJobs where Self.isSameFolder(job.destinationPath, artifact.rootPath) {
+            let started = HuggingFaceRepoRef(repoID: listed.repoID, revision: job.intent.fromRevision)
+            if job.repository.repoID.caseInsensitiveCompare(listed.repoID) == .orderedSame,
+                isEarlier(started)
+            {
+                return started
+            }
+        }
+        return nil
+    }
+
+    /// Whether `artifact` no longer states the release it held: its identity
+    /// file is the new commit's while other files may still be the earlier
+    /// one's, so neither commit's tree is whole and no chat can read it
+    /// until the update finishes.
+    func isPartWayThroughUpdate(_ artifact: DiscoveredArtifact) -> Bool {
+        guard let model = artifact.model else { return false }
+        return catalog.retainedPublication(for: model, index: artifact.index) == nil
+    }
+
+    /// The row the current scan holds for the folder of `artifact`, or
+    /// `artifact` itself when the scan has none. A grant is given only for
+    /// a row of the current scan, and an update outlives scans: the page's
+    /// row, or the one a return to the screen captured, is replaced by the
+    /// rescan that return starts, and the update was refused as "no longer
+    /// in the current storage scan".
+    private func currentRow(of artifact: DiscoveredArtifact) -> DiscoveredArtifact {
+        report.locations.flatMap(\.artifacts).first {
+            Self.isSameFolder($0.rootPath, artifact.rootPath)
+        } ?? artifact
+    }
+
+    /// The commit `artifact` is verified at: the one its record names, or
+    /// nil for a copy with no positive record.
+    func verifiedRevision(of artifact: DiscoveredArtifact) -> String? {
+        guard artifact.verification == .fullyVerified || artifact.verification == .spotChecked
+        else { return nil }
+        return ledger.carryForwardCandidate(rootPath: artifact.rootPath)?.evidence?.repository
+            .revision
+    }
+
+    /// What the last check of `artifact` said, for Copy Details: this
+    /// session's pass, or the record a checked copy stands on. It names the
+    /// files recorded without a document ID (``VerificationReport/documentIDSentence``).
+    func lastCheckDetails(of artifact: DiscoveredArtifact) -> String? {
+        if let outcome = verificationOutcome[artifact.rootPath] { return outcome }
+        guard artifact.verification == .fullyVerified || artifact.verification == .spotChecked
+        else { return nil }
+        return ledger.carryForwardCandidate(rootPath: artifact.rootPath)?.detail
+    }
+
+    /// The commit the catalogue lists `model` at, or nil while it lists none.
+    func listedRevision(of model: ModelID?) -> String? {
+        model.flatMap { catalog.descriptor($0)?.source.repo?.revision }
+    }
+
+    private static func isSameFolder(_ lhs: String, _ rhs: String) -> Bool {
+        URL(fileURLWithPath: lhs).standardizedFileURL.path
+            == URL(fileURLWithPath: rhs).standardizedFileURL.path
+    }
+
+    /// An update of `artifact` the manager holds and has not finished.
+    private static func pendingUpdate(
+        of artifact: DiscoveredArtifact, in updateJobs: [DownloadUpdateJob]
+    ) -> DownloadUpdateJob? {
+        updateJobs.first {
+            isSameFolder($0.destinationPath, artifact.rootPath)
+                && ($0.state == .paused || $0.state == .running || $0.state == .verifying)
+        }
+    }
+
+    /// What `plan` offers for `artifact`: an update, or the end of one.
+    private func offer(_ plan: PublicationUpdatePlan, for artifact: DiscoveredArtifact)
+        -> ModelUpdateState
+    {
+        isPartWayThroughUpdate(artifact)
+            ? .unfinished(bytes: plan.fetchBytes, files: plan.fetch.count)
+            : .available(bytes: plan.fetchBytes, files: plan.fetch.count)
+    }
+
+    /// Look for an update of `artifact` and record what it would fetch.
+    ///
+    /// `updateJobs` are the manager's (``DownloadManaging/updateJobs()``): an
+    /// update stopped by a relaunch or by leaving the screen is restored
+    /// paused, and the copy offers to continue it rather than to start
+    /// another.
+    func checkForUpdate(_ artifact: DiscoveredArtifact, updateJobs: [DownloadUpdateJob] = [])
+        async
+    {
+        let root = artifact.rootPath
+        #if DEBUG
+            if reviewHeldUpdates.contains(root) { return }
+        #endif
+        if case .updating? = updates[root] { return }
+        if case .verifying? = updates[root] { return }
+        // Before the catalogue lists the model there is nothing to compare
+        // the copy with. Saying it is current here held until the page went
+        // away, because nothing asked again once the listing arrived.
+        guard let listed = artifact.model.flatMap({ catalog.descriptor($0)?.source.repo }) else {
+            updates[root] = nil
+            updatePlans[root] = nil
+            return
+        }
+        if Self.isVerified(
+            artifact, at: listed,
+            record: ledger.carryForwardCandidate(rootPath: artifact.rootPath))
+        {
+            updates[root] = .current
+            updatePlans[root] = nil
+            return
+        }
+        if let pending = Self.pendingUpdate(of: artifact, in: updateJobs) {
+            let progress = pending.progress
+            let done = progress.verifiedBytes + progress.fetchedUnverifiedBytes
+            updates[root] =
+                pending.state == .paused
+                ? .paused(bytes: done, total: progress.planTotalBytes)
+                : .updating(bytes: done, total: progress.planTotalBytes)
+            return
+        }
+        do {
+            guard let plan = try await updatePlan(for: artifact, updateJobs: updateJobs) else {
+                updates[root] = .current
+                updatePlans[root] = nil
+                return
+            }
+            updatePlans[root] = plan
+            updates[root] = offer(plan, for: artifact)
+        } catch {
+            updates[root] = .checkFailed
+        }
+    }
+
+    /// Move `artifact` to the commit the catalogue pins: resume an update of
+    /// this copy the manager holds paused, or fetch what changed; then remove
+    /// what is no longer published and verify at the new commit, which
+    /// carries every kept file's evidence forward rather than reading it.
+    func update(_ artifact: DiscoveredArtifact, using manager: any DownloadManaging) async {
+        let root = artifact.rootPath
+        #if DEBUG
+            if reviewHeldUpdates.contains(root) { return }
+        #endif
+        if case .updating? = updates[root] { return }
+        if case .verifying? = updates[root] { return }
+        updatesStarted.insert(root)
+        do {
+            let updateJobs = await manager.updateJobs()
+            let pending = Self.pendingUpdate(of: artifact, in: updateJobs)
+            let job: DownloadJobID?
+            if let pending {
+                if pending.state == .paused {
+                    let granted = try grantedRoot(of: currentRow(of: artifact))
+                    try await manager.resume(pending.job, scope: granted.scope)
+                }
+                job = pending.job
+                let progress = pending.progress
+                updates[root] = .updating(
+                    bytes: progress.verifiedBytes + progress.fetchedUnverifiedBytes,
+                    total: progress.planTotalBytes)
+            } else {
+                guard let plan = try await updatePlan(for: artifact, updateJobs: updateJobs)
+                else {
+                    updates[root] = .current
+                    return
+                }
+                updatePlans[root] = plan
+                if plan.fetch.isEmpty {
+                    if !plan.removing.isEmpty {
+                        try await withGrantedRoot(of: currentRow(of: artifact)) { url in
+                            try await manager.removeUnpublished(
+                                plan, in: DownloadDestination(directory: url))
+                        }
+                    }
+                    job = nil
+                } else {
+                    let granted = try grantedRoot(of: currentRow(of: artifact))
+                    job = try await manager.startUpdate(
+                        plan,
+                        into: DownloadDestination(directory: granted.url, scope: granted.scope),
+                        options: DownloadOptions())
+                    updates[root] = .updating(bytes: 0, total: plan.fetchBytes)
+                }
+            }
+            if let job {
+                eventLoop: for await event in manager.events(for: job) {
+                    switch event {
+                    case .progress(let progress):
+                        updates[root] = .updating(
+                            bytes: progress.verifiedBytes + progress.fetchedUnverifiedBytes,
+                            total: progress.planTotalBytes)
+                    case .finished:
+                        break eventLoop
+                    case .failed(let error, _):
+                        updates[root] = .failed(
+                            error.description, reason: TransferFailureReason(error))
+                        return
+                    case .paused(let progress):
+                        updates[root] = .paused(
+                            bytes: progress.verifiedBytes + progress.fetchedUnverifiedBytes,
+                            total: progress.planTotalBytes)
+                        return
+                    case .cancelled:
+                        // What the cancelled transfer left is kept; the copy
+                        // offers the update again, or its end when the copy
+                        // no longer states the release it held.
+                        await checkAgainAfterStop(artifact, using: manager)
+                        return
+                    default:
+                        break
+                    }
+                }
+            }
+            await verifyAfterUpdate(root: root)
+        } catch DownloadError.insufficientFreeSpace(let need, let headroom, let available, _) {
+            let (needed, overflow) = need.addingReportingOverflow(headroom)
+            updates[root] = .failed(
+                "Needs \(MRFormat.measuredBytes(overflow ? .max : needed)) free, "
+                    + "\(MRFormat.measuredBytes(UInt64(max(0, available)))) available.",
+                reason: TransferFailureReason(
+                    DownloadError.insufficientFreeSpace(
+                        needBytes: need, headroomBytes: headroom, availableBytes: available,
+                        volume: nil)))
+        } catch {
+            updates[root] = .failed("\(error)", reason: TransferFailureReason(error: error))
+        }
+    }
+
+    private func checkAgainAfterStop(
+        _ artifact: DiscoveredArtifact, using manager: any DownloadManaging
+    ) async {
+        updates[artifact.rootPath] = nil
+        await refreshAndWait()
+        let row =
+            report.locations.flatMap(\.artifacts).first {
+                Self.isSameFolder($0.rootPath, artifact.rootPath)
+            } ?? artifact
+        await checkForUpdate(row, updateJobs: await manager.updateJobs())
+    }
+
+    /// An update job that finished without this page following it (resumed
+    /// from the Downloads list after a relaunch): the copy ends where an
+    /// update the page drove ends, verified at the new commit, with no step
+    /// left for the person.
+    func finishUpdate(at destination: URL) async {
+        let standardized = destination.standardizedFileURL.path
+        let root =
+            report.locations.flatMap(\.artifacts).first {
+                URL(fileURLWithPath: $0.rootPath).standardizedFileURL.path == standardized
+            }?.rootPath ?? destination.path
+        if case .updating? = updates[root] { return }
+        if case .verifying? = updates[root] { return }
+        await verifyAfterUpdate(root: root)
+    }
+
+    /// Scan again, so the copy's row states the new commit, and verify it
+    /// there: the verifier carries the kept files' evidence forward.
+    private func verifyAfterUpdate(root: String) async {
+        let standardized = URL(fileURLWithPath: root).standardizedFileURL.path
+        func isThisCopy(_ path: String) -> Bool {
+            URL(fileURLWithPath: path).standardizedFileURL.path == standardized
+        }
+        updates[root] = .verifying
+        await refreshAndWait()
+        guard let row = report.locations.flatMap(\.artifacts).first(where: { isThisCopy($0.rootPath) })
+        else {
+            updates[root] = .failed("the updated copy was not found by the scan")
+            return
+        }
+        await verify(row, .full)
+        let verified = report.locations.flatMap(\.artifacts).first { isThisCopy($0.rootPath) }
+        if verified?.verification == .fullyVerified {
+            updates[root] = .current
+            updatePlans[root] = nil
+        } else {
+            updates[root] = .failed(verificationOutcome[root] ?? "the copy did not verify")
+        }
+    }
+
+    /// A security-scoped grant on the copy's folder that the caller owns,
+    /// for a transfer that outlives this call.
+    private func grantedRoot(of artifact: DiscoveredArtifact) throws -> (
+        url: URL, scope: StorageScope
+    ) {
+        let location = try owningLocation(of: artifact)
+        guard let storageKey = location.storageKey else {
+            throw InstalledArtifactAccessError.missingStorageAuthority(path: location.rootPath)
+        }
+        let scope = try storage.resolve(storageKey)
+        do {
+            let remapped = try Self.remappedArtifactAndAuthority(
+                artifact, from: location, to: scope.url)
+            return (remapped.artifact.url, scope)
+        } catch {
+            scope.release()
+            throw error
+        }
+    }
+
+    /// A scan that starts after this call, finished.
+    private func refreshAndWait() async {
+        let target = scanCount + (isScanning ? 2 : 1)
+        refresh()
+        while scanCount < target {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
     }
 }

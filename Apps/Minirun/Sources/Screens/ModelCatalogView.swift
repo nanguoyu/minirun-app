@@ -1,521 +1,435 @@
 import MinirunKit
 import SwiftUI
 
-/// The local model inventory. Published models live behind the explicit
-/// Find Models action instead of sharing one list with bytes on this device.
+#if canImport(AppKit)
+    import AppKit
+#endif
+
+/// What a row of the Models list opens.
+enum ModelListDestination: Hashable {
+    /// A model this build knows in full: on the device, downloading, or
+    /// resolved from the published list.
+    case model(ModelID)
+    /// A published model whose files have not been listed yet. Its page
+    /// loads them when it opens.
+    case published(PublishedModelReference)
+}
+
+/// Models: the models on this device, then the models available to download,
+/// in one list with one search field.
 ///
-/// One surface and hairlines, in the product-page language: the bar with the
-/// scan summary and the sort, then a row per model — mark, name, what it is,
-/// and the sentence that says where it stands.
+/// It is a page of Settings. A row pushes the model's page in the stack that
+/// holds the list: the Settings sheet's on iPhone and iPad, the Models pane's
+/// on the Mac.
 struct ModelCatalogView: View {
     @Environment(AppModel.self) private var model
-
-    var body: some View {
-        ScrollView {
-            ModelCatalogList()
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                catalogBar
-                MRHairline()
-            }
-        }
-        .mrProductPage()
-        .mrPhoneNavigationTitle("Models")
-        #if os(iOS)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    FindModelsButton()
-                }
-            }
-        #endif
-        .task { model.installed.refresh() }
-    }
-
-    private var catalogBar: some View {
-        @Bindable var model = model
-        return VStack(alignment: .leading, spacing: MRSpace.s2) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: MRSpace.s3) {
-                    scanSummary
-                    Spacer()
-                    sortPicker(selection: $model.catalogSort)
-                }
-                VStack(alignment: .leading, spacing: MRSpace.s2) {
-                    scanSummary
-                    sortPicker(selection: $model.catalogSort)
-                }
-            }
-            Text("Models found in folders you added to Storage.")
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.tertiary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.horizontal, pagePadding)
-        .padding(.vertical, MRSpace.s3)
-        .background(MRColor.panel)
-    }
-
-    private var scanSummary: some View {
-        HStack(spacing: MRSpace.s2) {
-            if model.installed.isScanning { ProgressView().controlSize(.small) }
-            Text(installedSummary)
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.secondary)
-        }
-        .help("Counted by scanning the folders listed in Storage.")
-    }
-
-    private func sortPicker(selection: Binding<AppModel.CatalogSort>) -> some View {
-        HStack(spacing: MRSpace.s1) {
-            Text("Sort")
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.tertiary)
-            Picker("Sort", selection: selection) {
-                ForEach(AppModel.CatalogSort.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            #if os(macOS)
-                .frame(maxWidth: 180)
-            #endif
-        }
-    }
-
-    private var pagePadding: CGFloat {
-        #if os(macOS)
-            MRSpace.s5
-        #else
-            MRSpace.s4
-        #endif
-    }
-
-    private var installedSummary: String {
-        if model.installed.locationKeys.isEmpty { return "No storage location added" }
-        return ModelCatalogPresentation.scanSummary(
-            installedCount: model.localEntriesForPresentation.count,
-            mountedLocationCount: model.installed.report.locations.filter(\.isMounted).count,
-            unavailableLocationCount: model.installed.report.locations.filter { !$0.isMounted }.count)
-    }
-}
-
-/// The rows themselves, without the scroll view around them.
-///
-/// Separate for the reason `ModelDetailPage` is separate: `ImageRenderer` draws
-/// nothing at all for a macOS `ScrollView`, and a list nobody can look at
-/// offscreen is a list that gets reviewed by launching the app.
-struct ModelCatalogList: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        LazyVStack(alignment: .leading, spacing: 0) {
-            if !model.installed.hasLocation {
-                noStorageCallout
-                    .padding(.horizontal, pagePadding)
-                    .padding(.top, MRSpace.s4)
-            }
-            if let error = model.artifactRegistrationError {
-                NamedErrorCard(
-                    headline: "A verified download is not registered in Storage.",
-                    message: "Its files were left in place.",
-                    namedError: error,
-                    tone: .caution)
-                .padding(.horizontal, pagePadding)
-                .padding(.top, MRSpace.s4)
-            }
-
-            if model.installed.isScanning && model.localEntriesForPresentation.isEmpty {
-                HStack(spacing: MRSpace.s2) {
-                    ProgressView().controlSize(.small)
-                    Text("Scanning added folders…")
-                        .font(MRType.prose)
-                        .foregroundStyle(MRColor.secondary)
-                }
-                .padding(pagePadding)
-            } else if model.installed.hasLocation
-                && model.localEntriesForPresentation.isEmpty
-            {
-                emptyLocalInventory
-                    .padding(pagePadding)
-            } else {
-                ForEach(model.localEntriesForPresentation) { entry in
-                    localRow(entry)
-                        .padding(.horizontal, pagePadding)
-                        .overlay(alignment: .top) { MRHairline() }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func localRow(_ entry: CatalogEntry) -> some View {
-        NavigationLink {
-            ModelDetailView(modelID: entry.id)
-        } label: {
-            HStack(spacing: MRSpace.s3) {
-                CatalogModelRowContent(entry: entry)
-                MRDisclosureChevron()
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("Opens model details")
-        .accessibilityIdentifier("model-row-\(entry.id.rawValue)")
-    }
-
-    private var pagePadding: CGFloat {
-        #if os(macOS)
-            MRSpace.s5
-        #else
-            MRSpace.s4
-        #endif
-    }
-
-    /// Nothing has gone wrong here — nobody has told the app where to look yet.
-    /// The amber caution card said the opposite, and it was the first thing a
-    /// new install saw on both of the screens that ask for a folder.
-    @ViewBuilder private var noStorageCallout: some View {
-        #if os(iOS)
-            EmptyStateView(
-                systemImage: "folder.badge.plus",
-                headline: "No model folders added",
-                message: "Add a folder in Storage so Minirun can find local model containers.",
-                actionTitle: "Open Storage",
-                action: { model.openSettings(.storage) })
-                .frame(minHeight: 360)
-        #else
-            VStack(alignment: .leading, spacing: MRSpace.s3) {
-                MRInlineNote(
-                    message: "Add a folder in Storage so Minirun can find local model "
-                        + "containers.",
-                    title: "No model folders added",
-                    tone: .idle,
-                    systemImage: "folder.badge.plus")
-                NavigationLink("Open Storage") { StorageSettingsView() }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(MRColor.accent)
-                    .font(MRType.control)
-                    .frame(minHeight: MRPageControl.linkHeight)
-            }
-        #endif
-    }
-
-    private var emptyLocalInventory: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            Image(systemName: "cube.transparent")
-                .font(.system(size: 24))
-                .foregroundStyle(MRColor.tertiary)
-                .accessibilityHidden(true)
-            Text("No local models found")
-                .font(MRType.headline)
-                .foregroundStyle(MRColor.primary)
-            Text(
-                "The added folders do not currently contain a recognized Minirun model. "
-                    + "Use Find Models to browse published containers."
-            )
-            .font(MRType.prose)
-            .foregroundStyle(MRColor.secondary)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: 520, alignment: .leading)
-    }
-}
-
-/// A textual product action, deliberately distinct from Refresh. It opens the
-/// remote discovery surface; it does not turn the local inventory into a
-/// storefront or move the window when the sheet appears.
-struct FindModelsButton: View {
-    @State private var isPresented = false
-
-    var body: some View {
-        Button("Find Models") { isPresented = true }
-            .help("Browse Minirun models published on Hugging Face")
-            .accessibilityLabel("find models")
-            .accessibilityIdentifier("find-models")
-            .sheet(isPresented: $isPresented) {
-                RemoteModelBrowserView()
-            }
-    }
-}
-
-/// Hugging Face discovery is a modal browser: a complete published list with
-/// local search, explicit refresh and a route to the same model
-/// detail/download flow. Opening it is cache-first and refreshes the small
-/// indexed repository list once per launch; it never walks model trees merely
-/// to reveal the browser.
-private struct RemoteModelBrowserView: View {
-    @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
     @State private var query = ""
+    @State private var isSearchOpen = false
+    @State private var isAddingFolder = false
 
     var body: some View {
-        NavigationStack {
-            #if os(macOS)
-                VStack(spacing: 0) {
-                    browserHeader
-                    MRHairline()
-                    browserContent
-                }
-            #else
-                browserContent
-                    .navigationTitle("Find Models")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .searchable(
-                        text: $query,
-                        placement: .navigationBarDrawer(displayMode: .always),
-                        prompt: "Search models")
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { dismiss() }
-                        }
+        search(ModelCatalogList(query: query, addFolder: addExistingFolder))
+            .navigationTitle("Models")
+            .refreshable { await refresh() }
+            .toolbar {
+                #if os(iOS)
+                    if Self.searchesFromTheTopBar, !isSearchOpen {
                         ToolbarItem(placement: .primaryAction) {
-                            RemoteCatalogRefreshButton()
+                            TopBarSearchButton(isOpen: $isSearchOpen, identifier: "models-search")
                         }
                     }
+                #endif
+                if !isSearchOpen {
+                    ToolbarItem(placement: .primaryAction) {
+                        Menu {
+                            Button("Add Existing Folder…", systemImage: "folder.badge.plus") {
+                                addExistingFolder()
+                            }
+                            .disabled(model.visualReviewNotice != nil)
+                            Button("Refresh Model List", systemImage: "arrow.clockwise") {
+                                Task { await refresh() }
+                            }
+                        } label: {
+                            Label("More", systemImage: "ellipsis")
+                        }
+                        .accessibilityIdentifier("models-more")
+                    }
+                }
+            }
+            #if os(iOS)
+                .fileImporter(isPresented: $isAddingFolder, allowedContentTypes: [.folder]) { result in
+                    switch result {
+                    case .success(let url): model.installed.addLocation(url)
+                    case .failure(let error):
+                        model.installed.noteAddFailed((error as NSError).localizedDescription)
+                    }
+                }
             #endif
-        }
-        #if os(macOS)
-            .frame(minWidth: 720, idealWidth: 820, minHeight: 560, idealHeight: 680)
-        #else
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-        #endif
-        .mrDismissesWhenAChatOpens()
-        .task { await model.refreshPublishedModelsIfNeeded() }
+            .task {
+                model.installed.refresh()
+                await model.refreshPublishedModelsIfNeeded()
+            }
     }
 
-    #if os(macOS)
-        private var browserHeader: some View {
-            HStack(spacing: MRSpace.s3) {
-                Text("Find Models")
-                    .font(MRType.pageTitle)
-                    .tracking(-0.5)
-                    .foregroundStyle(MRColor.primary)
-                Spacer()
-                RemoteCatalogRefreshButton()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
+    /// The iPhone searches from a magnifier in the top bar (`TopBarSearch`);
+    /// the iPad's Settings sheet and the Mac keep the system's field.
+    @ViewBuilder private func search(_ list: some View) -> some View {
+        #if os(iOS)
+            if Self.searchesFromTheTopBar {
+                list.modifier(TopBarSearch(text: $query, isOpen: $isSearchOpen))
+            } else {
+                list.searchable(text: $query, prompt: "Search")
             }
-            .padding(.horizontal, MRSpace.s4)
-            .frame(height: RemoteModelBrowserPresentation.headerHeight)
-            .background(MRColor.panel)
+        #else
+            list.searchable(text: $query, prompt: "Search")
+        #endif
+    }
+
+    #if os(iOS)
+        private static var searchesFromTheTopBar: Bool {
+            UIDevice.current.userInterfaceIdiom == .phone
         }
     #endif
 
-    private var browserContent: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                statusBar
-
-                if let error = model.catalogError {
-                    NamedErrorCard(
-                        headline: "Hugging Face could not be reached.",
-                        message: model.snapshot.origin == .cached
-                            ? "Showing the last saved model list."
-                            : "No saved model list is available yet.",
-                        namedError: error.description,
-                        tone: .caution)
-                    .padding(MRSpace.s4)
-                }
-                if let warning = model.catalogCacheWarning {
-                    NamedErrorCard(
-                        headline: "The latest models are shown.",
-                        message: "This list could not be saved for offline use.",
-                        namedError: warning,
-                        tone: .caution)
-                    .padding(MRSpace.s4)
-                }
-                if let error = model.downloadSetupError {
-                    NamedErrorCard(
-                        headline: "Downloads are unavailable.",
-                        message: "You can still inspect published and local model details.",
-                        namedError: error)
-                    .padding(MRSpace.s4)
-                }
-
-                if model.isAwaitingInitialCatalog
-                    || model.isRefreshingPublishedModels && publishedModels.isEmpty
-                {
-                    HStack(spacing: MRSpace.s2) {
-                        ProgressView().controlSize(.small)
-                        Text("Loading published models…")
-                            .font(MRType.prose)
-                            .foregroundStyle(MRColor.secondary)
-                    }
-                    .padding(MRSpace.s4)
-                } else if filteredModels.isEmpty {
-                    remoteEmptyState
-                        .padding(MRSpace.s4)
-                } else {
-                    ForEach(filteredModels) { published in
-                        remoteRow(published)
-                            .padding(.horizontal, MRSpace.s4)
-                            .overlay(alignment: .top) { MRHairline() }
-                    }
-                }
-            }
-        }
-        .mrProductPage()
+    private func refresh() async {
+        model.installed.refresh()
+        await model.refreshPublishedModels()
     }
 
-    private var statusBar: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: MRSpace.s3) {
-                publishedStatus
+    private func addExistingFolder() {
+        #if os(macOS)
+            StorageLocationActionPolicy.perform(isReviewPreview: model.visualReviewNotice != nil) {
+                switch FolderChooser.run(startingAt: nil) {
+                case .chose(let url): model.installed.addLocation(url)
+                case .cancelled: model.installed.noteAddCancelled()
+                }
+            }
+        #else
+            isAddingFolder = true
+        #endif
+    }
+}
+
+/// The page a row opens.
+struct ModelListDestinationView: View {
+    let destination: ModelListDestination
+
+    var body: some View {
+        switch destination {
+        case .model(let id): ModelDetailView(modelID: id)
+        case .published(let published): RemoteModelDetailLoader(published: published)
+        }
+    }
+}
+
+/// The list itself, without the search field and the toolbar, so a render
+/// test can draw it.
+struct ModelCatalogList: View {
+    var query: String = ""
+    var addFolder: () -> Void = {}
+
+    @Environment(AppModel.self) private var model
+    @State private var pendingRemoval: DownloadRemovalTarget?
+    @State private var pendingRemovalName = ""
+
+    var body: some View {
+        List { sections }
+            #if os(macOS)
+                .listStyle(.inset)
+            #else
+                .listStyle(.insetGrouped)
+            #endif
+        .overlay {
+            if isSearching && localEntries.isEmpty && unlisted.isEmpty && availableModels.isEmpty {
+                ContentUnavailableView.search(text: query)
+            }
+        }
+        .animation(MRMotion.layout, value: localEntries.map(\.id))
+        .accessibilityIdentifier("models-list")
+        .removeDownloadConfirmation($pendingRemoval, modelName: pendingRemovalName)
+    }
+
+    @ViewBuilder private var sections: some View {
+        if let notice = model.artifactRegistrationNotice {
+            Section {
+                MRNotice(notice) { _ in addFolder() }
+                    .tint(Color.accentColor)
+            }
+        }
+        if showsAddOutcome {
+            Section { AddLocationOutcomeLine().tint(Color.accentColor) }
+        }
+        if !localEntries.isEmpty || !unlisted.isEmpty {
+            Section(ModelCatalogPresentation.localTitle(device: DownloadWords.device)) {
+                ForEach(localEntries) { entry in
+                    row(
+                        .model(entry.id), name: entry.descriptor.displayName,
+                        repositoryID: entry.descriptor.source.repo?.repoID, line: localLine(entry))
+                }
+                ForEach(unlisted) { download in
+                    unlistedRow(download)
+                }
+            }
+        } else if model.installed.isScanning && !isSearching {
+            Section(ModelCatalogPresentation.localTitle(device: DownloadWords.device)) {
+                // Text alone: a scan of a slow drive can take minutes, and a
+                // spinner that lasts that long never lets the screen settle.
+                Text("Looking for models…")
+                    .mrTextStyle(.secondary)
+            }
+        }
+        if let available = availableState {
+            Section {
+                availableContent(available)
+            } header: {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Available")
+                    Spacer(minLength: MRSpace.s2)
+                    if isOffline {
+                        Text("Offline")
+                            .accessibilityIdentifier("models-offline")
+                    }
+                }
+                .textCase(nil)
+            }
+        }
+    }
+
+    /// What the Available section shows, or nil when it is absent.
+    private enum AvailableState {
+        case models([PublishedModelReference])
+        case loading
+        case cannotLoad
+        case none
+    }
+
+    private var availableState: AvailableState? {
+        let available = availableModels
+        if !available.isEmpty { return .models(available) }
+        if isSearching { return nil }
+        if model.isAwaitingInitialCatalog
+            || (model.isRefreshingPublishedModels && publishedModels.isEmpty)
+        {
+            return .loading
+        }
+        if model.catalogError != nil && publishedModels.isEmpty { return .cannotLoad }
+        // Every published model is on this device already.
+        if !publishedModels.isEmpty { return nil }
+        return .none
+    }
+
+    @ViewBuilder private func availableContent(_ state: AvailableState) -> some View {
+        switch state {
+        case .models(let available):
+            ForEach(available, id: \.self) { published in
+                let details = model.resolvedEntry(for: published) ?? model.entry(published.id)
+                row(
+                    details != nil ? .model(published.id) : .published(published),
+                    name: published.displayName, repositoryID: published.repository.repoID,
+                    line: availableLine(details))
+            }
+        case .loading:
+            HStack {
                 Spacer()
-                #if os(macOS)
-                    TextField("Search models", text: $query)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 260)
-                #endif
+                ProgressView()
+                    .accessibilityLabel("Loading")
+                Spacer()
             }
-            publishedStatus
-        }
-        .padding(MRSpace.s4)
-        .background(MRColor.panel)
-    }
-
-    private var publishedStatus: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(RemoteModelBrowserPresentation.summary(count: publishedModels.count))
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.primary)
-            Text(
-                ModelCatalogPresentation.sourceStatus(
-                    origin: model.publishedModelsOrigin,
-                    isRefreshing: model.isRefreshingPublishedModels,
-                    hasRefreshError: model.catalogError != nil,
-                    isReviewPreview: model.visualReviewNotice != nil)
-            )
-            .font(MRType.prose)
-            .foregroundStyle(MRColor.tertiary)
+        case .cannotLoad:
+            VStack(alignment: .leading, spacing: MRSpace.s1) {
+                Text("Can't load models")
+                    .mrTextStyle(.headline)
+                Text("Check your connection.")
+                    .mrTextStyle(.secondary)
+                Button("Try Again") { Task { await model.refreshPublishedModels() } }
+                    .tint(Color.accentColor)
+                    .padding(.top, MRSpace.s1)
+            }
+            .padding(.vertical, MRSpace.s1)
+            .accessibilityIdentifier("models-cannot-load")
+        case .none:
+            Text("No Models")
+                .mrTextStyle(.secondary)
         }
     }
 
-    private func remoteRow(_ published: PublishedModelReference) -> some View {
-        let hasLocalCopy = !model.installed.installations(of: published.id).isEmpty
-        let resolved = model.resolvedEntry(for: published)
-        let localEntry = hasLocalCopy ? model.entry(published.id) : nil
-        let details = resolved ?? localEntry
-        return NavigationLink {
-            if localEntry != nil {
-                // The browser may list a newer commit than the verified copy
-                // on disk. Opening that row must keep the local descriptor and
-                // verification authority intact; updates are a separate,
-                // explicit download operation.
-                ModelDetailView(modelID: published.id)
-            } else {
-                RemoteModelDetailLoader(published: published)
+    @ViewBuilder
+    private func row(
+        _ destination: ModelListDestination, name: String, repositoryID: String?,
+        line: ModelRowLine
+    ) -> some View {
+        let id: ModelID = {
+            switch destination {
+            case .model(let id): return id
+            case .published(let published): return published.id
             }
+        }()
+        // A view destination, not a value: the Settings sheet's stack holds
+        // its pages as a typed path, which a model's page is not part of.
+        NavigationLink {
+            ModelListDestinationView(destination: destination)
         } label: {
-            HStack(spacing: MRSpace.s3) {
-                MRListRow {
-                    MRRowIdentity(
-                        title: published.displayName,
-                        subtitle: details.flatMap {
-                            ModelPurposePresentation.line(for: $0.descriptor)
-                        }
-                    ) {
-                        ModelPublisherMark(
-                            identity: .resolve(
-                                modelID: published.id,
-                                displayName: published.displayName,
-                                repositoryID: published.repository.repoID),
-                            fallbackSystemName: "shippingbox",
-                            fallbackColor: MRColor.tertiary,
-                            size: 32)
-                    }
-                } trailing: {
-                    MRRowStatus(
-                        tone: hasLocalCopy ? .ready : .idle,
-                        sentence: hasLocalCopy ? "On this device" : "Not on this device")
-                    if let details {
-                        MRRowQuantity(
-                            text: MRFormat.publishedBytes(details.descriptor.totalBytes),
-                            provenance: .declared)
-                    } else {
-                        Text("Details load on open")
-                            .font(MRType.prose)
-                            .foregroundStyle(MRColor.tertiary)
-                    }
-                }
-                MRDisclosureChevron()
-            }
-            .contentShape(Rectangle())
+            ModelListRow(modelID: id, name: name, repositoryID: repositoryID, line: line)
+        }
+        .accessibilityIdentifier("model-row-\(id.rawValue)")
+        #if DEBUG
+            .onAppear { DownloadReviewOverride.apply(to: model) }
+        #endif
+    }
+
+    /// A download whose model the catalog does not list: no page to open,
+    /// so the row is a menu with Remove Download….
+    private func unlistedRow(_ download: UnlistedDownload) -> some View {
+        let remove = Button(
+            RemoveDownloadConfirmation.menuTitle, systemImage: "trash", role: .destructive
+        ) {
+            pendingRemovalName = download.name
+            pendingRemoval = .job(download.job)
+        }
+        .disabled(!model.canRemoveDownload(.job(download.job)))
+        return Menu {
+            remove
+        } label: {
+            ModelListRow(
+                modelID: download.model, name: download.name,
+                line: ModelRowLine(
+                    text: download.state,
+                    attention: ModelCatalogPresentation.unlistedAttention))
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Opens model details")
-        .accessibilityIdentifier("published-model-row")
+        .accessibilityIdentifier("unlisted-download-\(download.model.rawValue)")
+        .contextMenu { remove }
     }
 
-    private var remoteEmptyState: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "No published models found"
-                : "No matching models")
-                .font(MRType.headline)
-                .foregroundStyle(MRColor.primary)
-            Text(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Refresh when a connection is available."
-                : "Try a model name or repository name.")
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.secondary)
-        }
+    // MARK: - What the list holds
+
+    /// Downloads whose model the catalog does not list, by search.
+    private var unlisted: [UnlistedDownload] {
+        ModelCatalogPresentation.unlistedDownloads(model, query: query)
+    }
+
+    private var isSearching: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private var publishedModels: [PublishedModelReference] {
         model.publishedModelsForPresentation
     }
 
-    private var filteredModels: [PublishedModelReference] {
-        publishedModels.filter { RemoteModelBrowserPresentation.matches($0, query: query) }
+    /// Models with files on this device or a download, by name.
+    private var localEntries: [CatalogEntry] {
+        var seen = Set<ModelID>()
+        let found = model.localEntriesForPresentation
+            + model.entries.filter { model.downloadPhase(of: $0.id) != nil }
+        return found
+            .filter { seen.insert($0.id).inserted }
+            .filter {
+                ModelCatalogPresentation.matches(
+                    query, names: [$0.descriptor.displayName, $0.id.rawValue,
+                        $0.descriptor.source.repo?.repoID ?? ""])
+            }
+            .sorted {
+                $0.descriptor.displayName.localizedStandardCompare($1.descriptor.displayName)
+                    == .orderedAscending
+            }
+    }
+
+    private var localIDs: Set<ModelID> {
+        Set(model.localEntriesForPresentation.map(\.id)
+            + model.entries.filter { model.downloadPhase(of: $0.id) != nil }.map(\.id))
+    }
+
+    /// Published models not on this device, by name.
+    private var availableModels: [PublishedModelReference] {
+        let local = localIDs
+        return publishedModels.filter { published in
+            !local.contains(published.id)
+                && ModelCatalogPresentation.matches(
+                    query, names: [published.displayName, published.id.rawValue,
+                        published.repository.repoID])
+        }
+    }
+
+    private var isOffline: Bool {
+        model.catalogError != nil && !publishedModels.isEmpty
+    }
+
+    private var showsAddOutcome: Bool {
+        switch model.installed.lastAddOutcome {
+        case .alreadyRegistered?, .failed?: return true
+        default: return false
+        }
+    }
+
+    private var places: [String: ModelCopyPlace] {
+        ModelCatalogPresentation.places(model.installed.report)
+    }
+
+    private func localLine(_ entry: CatalogEntry) -> ModelRowLine {
+        let installations = model.installed.installations(of: entry.id)
+        let places = places
+        let copy = ModelCopyState.described(installations, places: places)
+        return ModelRowLine.resolve(
+            size: copy?.bytesOnDisk ?? entry.descriptor.totalBytes,
+            phase: model.downloadPhase(of: entry.id),
+            copy: ModelCopyState.resolve(installations, places: places),
+            update: copy.flatMap { model.updateState(of: $0) },
+            updateStarted: copy.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
+            limit: limit(entry), device: DownloadWords.device)
+    }
+
+    private func availableLine(_ entry: CatalogEntry?) -> ModelRowLine {
+        guard let entry else { return ModelRowLine(text: "") }
+        return ModelRowLine.resolve(
+            size: entry.descriptor.totalBytes, phase: nil, copy: nil, limit: limit(entry),
+            device: DownloadWords.device)
+    }
+
+    private func limit(_ entry: CatalogEntry) -> String? {
+        ModelRowLine.limit(
+            model.effectiveProductFitness(for: entry),
+            minimumBytes: model.capabilities(for: entry.id)?.minimumBudgetBytes
+                ?? entry.descriptor.minimumBudgetBytes)
     }
 }
 
-/// Tree resolution starts only after a person opens one published row. Until
-/// it completes, no size, layout or download promise is rendered.
-private struct RemoteModelDetailLoader: View {
-    @Environment(AppModel.self) private var model
+/// A published model's page, once its files are listed. Listing them starts
+/// when the row opens.
+struct RemoteModelDetailLoader: View {
     let published: PublishedModelReference
+
+    @Environment(AppModel.self) private var model
     @State private var failure: String?
-    @State private var retryGeneration = 0
+    @State private var attempt = 0
 
     var body: some View {
         Group {
             if model.resolvedEntry(for: published) != nil {
                 ModelDetailView(modelID: published.id)
             } else if let failure {
-                VStack(alignment: .leading, spacing: MRSpace.s3) {
-                    NamedErrorCard(
-                        headline: "Model details could not be loaded.",
-                        message: "No download or verification state was changed.",
-                        namedError: failure,
-                        tone: .caution)
-                    .accessibilityIdentifier("published-model-error")
-                    Button("Try again") {
+                ContentUnavailableView {
+                    Label(
+                        ModelCatalogPresentation.cannotLoadTitle(published.displayName),
+                        systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text("Check your connection.")
+                } actions: {
+                    Button("Try Again") {
                         self.failure = nil
-                        retryGeneration += 1
+                        attempt += 1
                     }
-                    .mrOutlineAction()
                 }
-                .padding(MRSpace.s4)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .mrProductPage()
+                .contextMenu {
+                    Button("Copy Details", systemImage: "doc.on.doc") { MRPasteboard.copy(failure) }
+                }
+                .accessibilityIdentifier("published-model-error")
             } else {
-                VStack(spacing: MRSpace.s3) {
-                    ProgressView()
-                    Text("Loading \(published.displayName) details…")
-                        .font(MRType.pageSubtitle)
-                        .foregroundStyle(MRColor.secondary)
-                    Text("Checking this repository's complete file list.")
-                        .font(MRType.prose)
-                        .foregroundStyle(MRColor.tertiary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .mrProductPage()
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: retryGeneration) {
+        .task(id: attempt) {
             guard model.resolvedEntry(for: published) == nil else { return }
             do {
                 _ = try await model.resolvePublishedModel(published)
@@ -528,97 +442,39 @@ private struct RemoteModelDetailLoader: View {
     }
 }
 
-private struct CatalogModelRowContent: View {
-    @Environment(AppModel.self) private var model
-    let entry: CatalogEntry
+enum ModelCatalogPresentation {
+    /// The first section's title: "On This iPhone", "On This iPad", "On This
+    /// Mac".
+    static func localTitle(device: String) -> String { "On This \(device)" }
 
-    var body: some View {
-        ModelRow(
-            entry: entry,
-            state: model.state(of: entry.id),
-            fitness: model.effectiveProductFitness(for: entry),
-            note: ModelRowPresentation.note(
-                fitness: model.effectiveProductFitness(for: entry),
-                lastRunSecondsPerToken: model.lastRunSecondsPerToken(for: entry.id)),
-            installations: model.installed.installations(of: entry.id),
-            locations: locations,
-            hasStorageLocation: model.installed.hasLocation)
-    }
+    static func cannotLoadTitle(_ model: String) -> String { "Can't load \(model)" }
 
-    private var locations: [String: ModelRowLocation] {
-        Dictionary(
-            model.installed.report.locations.map {
-                ($0.rootPath, ModelRowLocation(name: $0.displayName, isMounted: $0.isMounted))
-            },
-            uniquingKeysWith: { first, _ in first })
-    }
-}
+    /// The orange part of an unlisted download's line.
+    static let unlistedAttention = "Not in the catalog"
 
-private struct RemoteCatalogRefreshButton: View {
-    @Environment(AppModel.self) private var model
-
-    var body: some View {
-        Button {
-            Task { await model.refreshPublishedModels() }
-        } label: {
-            if model.isRefreshingPublishedModels {
-                HStack(spacing: MRSpace.s1) {
-                    ProgressView().controlSize(.small)
-                    Text("Updating…")
-                }
-            } else {
-                Text("Refresh")
-            }
+    /// The downloads "On This …" lists for models the catalog does not list.
+    @MainActor
+    static func unlistedDownloads(_ model: AppModel, query: String) -> [UnlistedDownload] {
+        model.unlistedDownloads.filter {
+            matches(query, names: [$0.name, $0.model.rawValue])
         }
-        .help("Refresh the published model list")
-        .disabled(model.isRefreshingPublishedModels || !model.allowsLiveCatalogRefresh)
-    }
-}
-
-enum RemoteModelBrowserPresentation {
-    static let headerHeight: CGFloat = 52
-
-    static func summary(count: Int) -> String {
-        count == 1 ? "1 published model" : "\(count) published models"
     }
 
-    static func matches(_ published: PublishedModelReference, query: String) -> Bool {
+    /// Whether a search matches any of a model's names. An empty search
+    /// matches everything.
+    static func matches(_ query: String, names: [String]) -> Bool {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return true }
-        let haystacks = [
-            published.displayName, published.id.rawValue, published.repository.repoID,
-        ]
-        return haystacks.contains {
-            $0.localizedCaseInsensitiveContains(needle)
-        }
-    }
-}
-
-enum ModelCatalogPresentation {
-    static func sourceStatus(
-        origin: ModelCatalogSnapshot.Origin,
-        isRefreshing: Bool,
-        hasRefreshError: Bool,
-        isReviewPreview: Bool
-    ) -> String {
-        if isReviewPreview { return "Sample model list" }
-        if isRefreshing { return "Updating the list" }
-        switch origin {
-        case .live: return "Up to date"
-        case .cached: return hasRefreshError ? "Saved list, offline" : "Saved model list"
-        case .bundled: return hasRefreshError ? "Update unavailable" : "Loading…"
-        }
+        return names.contains { $0.localizedCaseInsensitiveContains(needle) }
     }
 
-    static func scanSummary(
-        installedCount: Int, mountedLocationCount: Int, unavailableLocationCount: Int
-    ) -> String {
-        let models = installedCount == 1 ? "1 local model" : "\(installedCount) local models"
-        let mounted = mountedLocationCount == 1
-            ? "1 location mounted" : "\(mountedLocationCount) locations mounted"
-        guard unavailableLocationCount > 0 else { return "\(models), \(mounted)" }
-        let unavailable = unavailableLocationCount == 1
-            ? "1 unavailable" : "\(unavailableLocationCount) unavailable"
-        return "\(models), \(mounted), \(unavailable)"
+    /// Every scanned folder by its path: what it is called and whether its
+    /// drive is plugged in.
+    static func places(_ report: DiscoveryReport) -> [String: ModelCopyPlace] {
+        Dictionary(
+            report.locations.map {
+                ($0.rootPath, ModelCopyPlace(name: $0.displayName, isMounted: $0.isMounted))
+            },
+            uniquingKeysWith: { first, _ in first })
     }
 }

@@ -74,10 +74,7 @@ struct ReplyContinuationProgress: Equatable, Sendable {
         let total = Int64(tokens) * Int64(layers)
         completedUnits = min(total, Int64(finishedTokens) * Int64(layers) + Int64(layersInPass))
         totalUnits = total
-        subtitle =
-            finishedTokens == 0
-            ? "Reading your message"
-            : "\(finishedTokens) of \(tokens) tokens"
+        subtitle = finishedTokens == 0 ? "Reading" : "Writing"
     }
 }
 

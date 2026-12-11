@@ -202,6 +202,10 @@ public struct ArtifactIndexIdentity: Codable, Sendable, Equatable {
     /// so that an operator looking at a strange artifact sees what the document
     /// actually contained instead of "unknown".
     public let topLevelKeys: [String]
+    /// A container manifest's `format_version` (`1` for v1 separate-tile
+    /// containers, `2` for v2 co-located expert-bundle containers). Nil for
+    /// `index.json` documents and for manifests that omit the key.
+    public let containerFormatVersion: Int?
 
     public init(
         shape: ArtifactIndexShape, repositories: [ArtifactSourceRepo], format: String?,
@@ -209,6 +213,7 @@ public struct ArtifactIndexIdentity: Codable, Sendable, Equatable {
         tokenizer: ArtifactTokenizerIdentity? = nil,
         configuration: ArtifactConfigurationIdentity? = nil,
         topLevelKeys: [String],
+        containerFormatVersion: Int? = nil
     ) {
         self.shape = shape
         self.repositories = repositories
@@ -219,6 +224,7 @@ public struct ArtifactIndexIdentity: Codable, Sendable, Equatable {
         self.tokenizer = tokenizer
         self.configuration = configuration
         self.topLevelKeys = topLevelKeys
+        self.containerFormatVersion = containerFormatVersion
     }
 
     /// The identity of a document that is not JSON at all, or is JSON that is
@@ -409,6 +415,14 @@ extension ArtifactIndexIdentity {
         }
         guard let configuration = sealed("config.json"), let tokenizer = sealed("tiktoken.model")
         else { return nil }
+        var containerFormatVersion: Int?
+        if let rawVersion = root["format_version"] {
+            guard let number = rawVersion as? NSNumber,
+                CFGetTypeID(number) != CFBooleanGetTypeID(),
+                let version = Int(exactly: number.doubleValue), version > 0
+            else { return nil }
+            containerFormatVersion = version
+        }
         return ArtifactIndexIdentity(
             shape: .singleSourceUnits,
             repositories: [ArtifactSourceRepo(repoID: repo, revision: revision)],
@@ -422,6 +436,7 @@ extension ArtifactIndexIdentity {
             configuration: ArtifactConfigurationIdentity(
                 file: "config.json", bytes: configuration.bytes, sha256: configuration.sha256,
                 sourceRepo: repo, sourceRevision: revision),
-            topLevelKeys: root.keys.sorted())
+            topLevelKeys: root.keys.sorted(),
+            containerFormatVersion: containerFormatVersion)
     }
 }

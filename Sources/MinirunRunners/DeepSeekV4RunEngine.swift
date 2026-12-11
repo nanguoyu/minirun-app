@@ -999,6 +999,7 @@ final class DeepSeekV4RunEngine {
             footprintBytes: harness.footprintBytes,
             peakFootprintBytes: peak,
             residentBytes: harness.residentBytes,
+            compressedBytes: harness.compressedBytes,
             availableBytes: harness.availableBytes,
             mlxActiveBytes: UInt64(max(0, MLX.Memory.activeMemory)),
             mlxCacheBytes: UInt64(max(0, MLX.Memory.cacheMemory)),

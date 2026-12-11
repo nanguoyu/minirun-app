@@ -484,8 +484,7 @@ final class InstalledModelsTests: XCTestCase {
 
         // Remote discovery remains whole, while the primary Models page is a
         // local inventory containing only the artifact the scan found.
-        XCTAssertEqual(model.visibleEntries.count, model.entries.count)
-        XCTAssertTrue(model.visibleEntries.contains { $0.id == .kimiK3 })
+        XCTAssertTrue(model.entries.contains { $0.id == .kimiK3 })
         XCTAssertEqual(model.localEntriesForPresentation.map(\.id), [.kimiK3])
 
         // Even a conflicting preview-download state must not overwrite what the
@@ -494,14 +493,11 @@ final class InstalledModelsTests: XCTestCase {
         model.download(.kimiK3)?.markReadyForPreview()
         let downloadState = model.state(of: .kimiK3)
         XCTAssertTrue(downloadState.isReady)
-        let leading = ModelRowLeadingState.resolve(
-            installations: installed.installations(of: .kimiK3),
-            hasStorageLocation: installed.hasLocation,
-            downloadState: downloadState)
-        XCTAssertEqual(leading, .scannedIncomplete)
-        XCTAssertEqual(leading.glyphName, "cube")
-        XCTAssertFalse(leading.glyphName.localizedCaseInsensitiveContains("drive"))
-        XCTAssertNotEqual(leading.glyphName, downloadState.glyphName)
+        let copy = ModelCopyState.resolve(
+            installed.installations(of: .kimiK3),
+            places: ModelCatalogPresentation.places(installed.report))
+        XCTAssertEqual(copy, .incomplete)
+        XCTAssertEqual(ModelPagePresentation.state(of: .kimiK3, in: model), .incomplete)
         XCTAssertEqual(model.modelAvailability(for: .kimiK3), .incompleteArtifact)
         XCTAssertNil(
             model.newConversation(),
@@ -534,16 +530,14 @@ final class InstalledModelsTests: XCTestCase {
             startDiscovery: false)
         defer { try? FileManager.default.removeItem(at: store) }
 
-        XCTAssertTrue(model.visibleEntries.contains { $0.id == .minimaxH3 })
-        XCTAssertEqual(model.visibleEntries.count, model.entries.count)
+        XCTAssertTrue(model.entries.contains { $0.id == .minimaxH3 })
         XCTAssertEqual(model.localEntriesForPresentation.map(\.id), [.minimaxH3])
         XCTAssertNil(model.capabilities(for: .minimaxH3), "this build still ships no H3 runner")
         XCTAssertEqual(
-            ModelRowLeadingState.resolve(
-                installations: installed.installations(of: .minimaxH3),
-                hasStorageLocation: installed.hasLocation,
-                downloadState: model.state(of: .minimaxH3)),
-            .scannedIncomplete)
+            ModelCopyState.resolve(
+                installed.installations(of: .minimaxH3),
+                places: ModelCatalogPresentation.places(installed.report)),
+            .incomplete)
     }
 
     /// Models may manage a published H3 container, but the chat picker contains
@@ -680,28 +674,30 @@ final class InstalledModelsTests: XCTestCase {
             descriptor, root: "/Volumes/Test/k3-full-verification")
 
         XCTAssertEqual(FullVerificationConfirmation.bytes(for: artifact), descriptor.totalBytes)
-        let message = FullVerificationConfirmation.message(for: artifact)
-        XCTAssertTrue(message.contains(MRFormat.publishedBytes(descriptor.totalBytes)))
-        XCTAssertTrue(message.contains("may take a long time"))
-        XCTAssertTrue(message.contains("does not modify model files"))
-        XCTAssertTrue(message.contains("can be cancelled"))
+        XCTAssertEqual(
+            FullVerificationConfirmation.message(for: artifact),
+            "This reads \(MRFormat.size(descriptor.totalBytes)).")
+        XCTAssertEqual(FullVerificationConfirmation.title(model: "Kimi K3"), "Check Kimi K3's files?")
+        XCTAssertEqual(FullVerificationConfirmation.actionTitle, "Check Files")
     }
 
-    func testRemovalConfirmationNamesExactModelPathSizeAndPermanence() throws {
+    /// The confirmation names the model, the measured size and the drive,
+    /// once, and that it can't be undone. Never a path.
+    func testRemovalConfirmationNamesModelSizeDriveAndPermanence() throws {
         let descriptor = try XCTUnwrap(ModelCatalog.bundled.descriptor(.kimiK3))
         let artifact = try scannedArtifact(
             descriptor, root: "/Volumes/Test/k3-removal",
             location: "/Volumes/Test")
 
-        let message = LocalCopyRemovalConfirmation.message(
-            modelName: descriptor.displayName, artifact: artifact)
+        let title = RemoveDownloadConfirmation.title(model: descriptor.displayName)
+        let message = RemoveDownloadConfirmation.message(
+            bytes: artifact.bytesOnDisk, drive: "Test")
 
-        XCTAssertTrue(message.contains(descriptor.displayName))
-        XCTAssertTrue(message.contains(artifact.rootPath))
-        XCTAssertTrue(message.contains(MRFormat.measuredBytes(artifact.bytesOnDisk)))
-        XCTAssertTrue(message.localizedCaseInsensitiveContains("permanently"))
-        XCTAssertTrue(message.localizedCaseInsensitiveContains("cannot be undone"))
-        XCTAssertTrue(message.contains("Other copies"))
+        XCTAssertEqual(title, "Remove \(descriptor.displayName)?")
+        XCTAssertTrue(message.contains(MRFormat.size(artifact.bytesOnDisk)))
+        XCTAssertTrue(message.contains("from Test"))
+        XCTAssertTrue(message.hasSuffix("It can't be undone."))
+        XCTAssertFalse(message.contains(artifact.rootPath))
     }
 
     func testLocalCopyRemovalReplaysStorageAuthorityAndForgetsVerificationEvidence()
@@ -788,7 +784,10 @@ final class InstalledModelsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: artifact.rootPath))
         XCTAssertNil(try stateStore.load(job))
         XCTAssertTrue(
-            model.localCopyRemovalMessage(for: artifact)?.contains("Removed") == true)
+            model.localCopyRemovalMessage(for: artifact)?.hasPrefix("removed ") == true)
+        XCTAssertNil(
+            model.localCopyRemovalNotice(for: artifact),
+            "the row leaving the list is the whole confirmation")
     }
 
     func testVerificationResolvesTheOwningLocationAndRemapsTheArtifact() async throws {
@@ -1245,7 +1244,7 @@ final class InstalledModelsTests: XCTestCase {
         XCTAssertTrue(didCancel)
         XCTAssertNil(cancellable.verificationInFlight)
         XCTAssertNil(cancellable.verificationProgress)
-        XCTAssertEqual(cancellable.verificationOutcome[artifact.rootPath], "Cancelled")
+        XCTAssertEqual(cancellable.verificationOutcome[artifact.rootPath], "Stopped")
         XCTAssertEqual(ledger.recordCount, 0)
         XCTAssertTrue(verificationScope.isReleased)
     }
@@ -1732,7 +1731,7 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
             XCTAssertTrue(
                 repository.isPinnedCommit,
                 "\(descriptor.id) is pinned to '\(repository.revision)', not a commit: fill in "
-                    + "the commit step 8b promoted (docs/v41-flash-1017-steps.md, step 11)")
+                    + "the commit step 8b promoted (docs/archive/v41-flash-1017-steps.md, step 11)")
         }
         for retained in ModelCatalog.bundled.retained {
             XCTAssertEqual(retained.descriptor.source.repo?.isPinnedCommit, true)

@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 #if canImport(AppKit)
@@ -7,589 +8,10 @@ import SwiftUI
     import UIKit
 #endif
 
-// MARK: - Hatching
-
-/// 45° hatching, used for exactly two things: unrequested memory to the right
-/// of the dial's thumb, and the refusal zone to its left.
-///
-/// Under Increase Contrast it stops being a pattern and becomes a flat wash, so
-/// the boundary between "asked for" and "not asked for" survives a display that
-/// eats thin lines.
-struct Hatch: View {
-    var color: Color
-    var spacing: CGFloat = 5
-    var lineWidth: CGFloat = 1.5
-
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        GeometryReader { geometry in
-            if contrast == .increased {
-                color.opacity(0.30)
-            } else {
-                Path { path in
-                    let width = geometry.size.width
-                    let height = geometry.size.height
-                    var x = -height
-                    while x < width {
-                        path.move(to: CGPoint(x: x, y: height))
-                        path.addLine(to: CGPoint(x: x + height, y: 0))
-                        x += spacing
-                    }
-                }
-                .stroke(color.opacity(0.55), lineWidth: lineWidth)
-            }
-        }
-        .clipped()
-        .allowsHitTesting(false)
-    }
-}
-
-// MARK: - Numbers with provenance
-
-/// A quantity, rendered in the type that says whether it has been checked.
-///
-/// This is invariant 3 of the product made into a view: mono means the number
-/// came from files, italic means it came from metadata and nobody has looked at
-/// the bytes yet. No screen may print a size without going through here.
-struct ValueText: View {
-    enum Provenance {
-        /// Checked against files. Mono, tabular.
-        case measured
-        /// From an index or a manifest. Italic, never mono.
-        case declared
-        /// A projection. Mono size, secondary colour, `≈` prefix.
-        case projected
-    }
-
-    let text: String
-    var provenance: Provenance = .measured
-    var font: Font?
-    var color: Color?
-
-    var body: some View {
-        Group {
-            switch provenance {
-            case .measured:
-                Text(text)
-                    .font(font ?? MRType.metric)
-                    .foregroundStyle(color ?? MRColor.primary)
-            case .declared:
-                Text(text)
-                    .font(font ?? MRType.declared)
-                    .foregroundStyle(color ?? MRColor.secondary)
-            case .projected:
-                Text("≈ \(text)")
-                    .font(font ?? MRType.metric)
-                    .foregroundStyle(color ?? MRColor.secondary)
-            }
-        }
-        .accessibilityLabel(accessibilityText)
-    }
-
-    private var accessibilityText: String {
-        switch provenance {
-        case .measured: return text
-        case .declared: return "\(text), declared, not yet checked against files"
-        case .projected: return "approximately \(text), a projection"
-        }
-    }
-}
-
-// MARK: - Readouts
-
-/// A big number with a label, a unit and a note about where it came from.
-struct MetricReadout: View {
-    let label: String
-    let value: String
-    var unit: String?
-    var provenance: String?
-    var valueColor: Color = MRColor.primary
-    var spokenValue: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s1) {
-            Text(label).mrLabel()
-            HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
-                Text(value)
-                    .font(MRType.readout)
-                    .foregroundStyle(valueColor)
-                    // One line, always. In the iPad's inspector column
-                    // `0:23 / token` broke after the slash and read as two
-                    // readouts; where a pair does not fit side by side its
-                    // container stacks it (`InstrumentPanelView.rateAndBytes`).
-                    .lineLimit(1)
-                    // Telemetry numerals never animate their value: an animated
-                    // number misrepresents when it was measured.
-                    .animation(nil, value: value)
-                if let unit {
-                    Text(unit)
-                        .font(MRType.caption)
-                        .foregroundStyle(MRColor.tertiary)
-                }
-            }
-            if let provenance {
-                Text(provenance)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.tertiary)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
-        .accessibilityValue(spokenValue ?? "\(value) \(unit ?? "")")
-    }
-}
-
-/// One line of a detail table: name on the left, value on the right.
-struct MetricRow: View {
-    let label: String
-    let value: String
-    var provenance: ValueText.Provenance = .measured
-    var valueColor: Color?
-    var detail: String?
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: MRSpace.s3) {
-            // A label wraps rather than truncating: at the inspector's narrow width
-            // this row was rendering "increased memory li…" beside "1.56 T…",
-            // which is two facts turned into two ellipses. A value that does
-            // not fit loses its middle instead, so its ends — the magnitude and
-            // the unit, or the volume and the leaf directory — survive.
-            //
-            // `lineLimit` and never `fixedSize`. A `Text` free to grow
-            // vertically inside an `HStack` reports its height at the narrowest
-            // width the row could ever offer — one word per line — and that
-            // number becomes the minimum height of the column, of the split
-            // view and of the window. The window cannot honour it, SwiftUI
-            // centres the oversized content, and every column loses its top and
-            // bottom. That is the bug that once hid the entire sidebar, and
-            // this row reintroduced it for one build.
-            Text(label)
-                .font(MRType.caption)
-                .foregroundStyle(MRColor.secondary)
-                .lineLimit(2)
-            Spacer(minLength: MRSpace.s2)
-            VStack(alignment: .trailing, spacing: 1) {
-                ValueText(text: value, provenance: provenance, color: valueColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let detail {
-                    Text(detail)
-                        .font(MRType.micro)
-                        .foregroundStyle(MRColor.tertiary)
-                        .multilineTextAlignment(.trailing)
-                        .lineLimit(2)
-                }
-            }
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-// MARK: - Numeric entry
-
-/// A whole number, typed.
-///
-/// Digits only while typing, and the value is committed clamped into `range`
-/// when the field loses focus or Return is pressed — a half-typed "1" on the
-/// way to "16" must not become the stated value, and an out-of-range entry must
-/// not become one either. Focusing the field selects what is in it, so typing
-/// replaces the number instead of appending to it.
-///
-/// The clamp here is a text-entry rule, not the product's budget rule: this is
-/// a control whose own range is a runner capability, so a number outside it was
-/// never expressible rather than refused after the fact.
-struct IntegerField: View {
-    @Binding var value: Int
-    let range: ClosedRange<Int>
-    var accessibilityLabel: String
-    /// Nil sizes the field to hold the range's widest value whole.
-    var width: CGFloat? = nil
-
-    @State private var text: String
-    @FocusState private var focused: Bool
-
-    /// The text starts as the value, so the first frame already shows it.
-    init(
-        value: Binding<Int>, range: ClosedRange<Int>, accessibilityLabel: String,
-        width: CGFloat? = nil
-    ) {
-        _value = value
-        self.range = range
-        self.accessibilityLabel = accessibilityLabel
-        self.width = width
-        _text = State(initialValue: String(value.wrappedValue))
-    }
-
-    var body: some View {
-        TextField("", text: $text)
-            .textFieldStyle(.plain)
-            .font(MRType.metric)
-            .multilineTextAlignment(.trailing)
-            .padding(.horizontal, MRSpace.s2)
-            .padding(.vertical, MRSpace.s1)
-            .frame(width: width ?? Self.fittingWidth(for: range))
-            .frame(minHeight: MRAccessibility.interactiveDimension(24, onIOS: isIOS))
-            .mrCard(MRColor.raised, radius: MRRadius.control)
-            .focused($focused)
-            #if os(iOS)
-                .keyboardType(.numberPad)
-            #endif
-            .onSubmit { commit() }
-            .onAppear { text = String(value) }
-            .onChange(of: value) { _, newValue in
-                if !focused { text = String(newValue) }
-            }
-            .onChange(of: text) { _, newText in
-                let digits = newText.filter(\.isNumber)
-                if digits != newText { text = digits }
-            }
-            .onChange(of: focused) { _, isFocused in
-                if isFocused {
-                    selectAll()
-                } else {
-                    commit()
-                }
-            }
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityValue("\(value)")
-    }
-
-    private var isIOS: Bool {
-        #if os(iOS)
-            return true
-        #else
-            return false
-        #endif
-    }
-
-    /// The narrowest field that shows every value of `range` whole: one
-    /// monospaced digit advance per digit of its widest value, the horizontal
-    /// padding, and a cursor's width; never narrower than the 72 pt the
-    /// short ranges have always had.
-    static func fittingWidth(for range: ClosedRange<Int>) -> CGFloat {
-        let digits = max(
-            String(range.upperBound).count, String(range.lowerBound).count)
-        let content = CGFloat(digits) * digitAdvance + 2 * MRSpace.s2 + 4
-        return max(72, content.rounded(.up))
-    }
-
-    /// The advance of one digit in ``MRType/metric`` at the current text size.
-    static var digitAdvance: CGFloat {
-        #if os(macOS)
-            let size = NSFont.preferredFont(forTextStyle: .subheadline).pointSize
-            let font = NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-            return ("0" as NSString).size(withAttributes: [.font: font]).width
-        #else
-            let size = UIFont.preferredFont(forTextStyle: .subheadline).pointSize
-            let font = UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
-            return ("0" as NSString).size(withAttributes: [.font: font]).width
-        #endif
-    }
-
-    /// An empty or unparsable field restores the last committed value rather
-    /// than inventing a zero.
-    static func committed(_ text: String, in range: ClosedRange<Int>, current: Int) -> Int {
-        guard let typed = Int(text) else { return current }
-        return min(range.upperBound, max(range.lowerBound, typed))
-    }
-
-    private func commit() {
-        let committed = Self.committed(text, in: range, current: value)
-        value = committed
-        text = String(committed)
-    }
-
-    private func selectAll() {
-        #if os(macOS)
-            DispatchQueue.main.async {
-                NSApp?.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
-            }
-        #elseif canImport(UIKit)
-            DispatchQueue.main.async {
-                UIApplication.shared.sendAction(
-                    #selector(UIResponder.selectAll(_:)), to: nil, from: nil, for: nil)
-            }
-        #endif
-    }
-}
-
-// MARK: - Chips
-
-struct StatusChip: View {
-    enum Tone: Equatable { case neutral, ok, caution, refuse, verify
-
-        var color: Color {
-            switch self {
-            case .neutral: return MRColor.tertiary
-            case .ok: return MRColor.ok
-            case .caution: return MRColor.caution
-            case .refuse: return MRColor.refuse
-            case .verify: return MRColor.verify
-            }
-        }
-    }
-
-    let text: String
-    var tone: Tone = .neutral
-    var systemImage: String?
-
-    var body: some View {
-        HStack(spacing: MRSpace.s1) {
-            if let systemImage {
-                Image(systemName: systemImage).imageScale(.small)
-            }
-            // A chip is one line. `Byte counts balanced` wrapped inside its
-            // capsule at the iPad inspector's width.
-            Text(text)
-                .font(MRType.micro)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-        }
-        .padding(.horizontal, MRSpace.s2)
-        .padding(.vertical, MRSpace.s1)
-        .foregroundStyle(tone.color)
-        .background(
-            Capsule().fill(tone.color.opacity(0.12))
-        )
-        .overlay(Capsule().strokeBorder(tone.color.opacity(0.35), lineWidth: 1))
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
-    }
-}
-
-/// Product-wide accessibility semantics that can be checked without rendering
-/// a platform view hierarchy.
-enum MRAccessibility {
-    /// Apple's minimum comfortable touch target. Visual glyphs stay compact;
-    /// only the invisible interactive frame grows on iOS.
-    static let minimumIOSTouchTarget: CGFloat = 44
-
-    static func interactiveDimension(_ proposed: CGFloat, onIOS: Bool) -> CGFloat {
-        onIOS ? max(minimumIOSTouchTarget, proposed) : proposed
-    }
-
-    static func helpLabel(subject: String) -> String {
-        let subject = subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        return subject.isEmpty ? "More information" : "About \(subject)"
-    }
-
-    /// Legacy call sites still receive a contextual label instead of the old
-    /// indistinguishable “more about this”. New call sites should name their
-    /// short subject explicitly.
-    static func inferredHelpLabel(from explanation: String) -> String {
-        let trimmed = explanation.trimmingCharacters(in: .whitespacesAndNewlines)
-        let clause = String(trimmed.prefix { !".?!".contains($0) })
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return clause.isEmpty ? "More information" : "More information: \(clause)"
-    }
-}
-
-extension View {
-    /// Preserve compact Mac controls while making the same control comfortably
-    /// tappable on iPhone and iPad.
-    @ViewBuilder
-    func mrMinimumTouchTarget() -> some View {
-        #if os(iOS)
-            self
-                .frame(
-                    minWidth: MRAccessibility.minimumIOSTouchTarget,
-                    minHeight: MRAccessibility.minimumIOSTouchTarget)
-                .contentShape(Rectangle())
-        #else
-            self
-        #endif
-    }
-}
-
-/// The product's accounting claim, as an 8 pt dot.
-///
-/// Missing evidence is neutral, never green. Green means the identities the
-/// accepted run was required to report are present and balanced; red names the
-/// failed identity.
-struct BalanceDot: View {
-    let status: MetricEvidenceStatus
-
-    init(status: MetricEvidenceStatus) {
-        self.status = status
-    }
-
-    /// Other product surfaces already have a genuine boolean result. Keep
-    /// their call sites concise without treating an absent instrument sample
-    /// as `true`.
-    init(balanced: Bool, failingIdentity: String? = nil) {
-        status = balanced
-            ? .valid
-            : .failed(failingIdentity ?? "An accounting identity does not hold.")
-    }
-
-    var body: some View {
-        Circle()
-            .fill(color)
-            .frame(width: 8, height: 8)
-            .help(helpText)
-            .accessibilityLabel("byte accounting")
-            .accessibilityValue(accessibilityValue)
-    }
-
-    private var color: Color {
-        MetricEvidencePresentation.tone(for: status).color
-    }
-
-    private var helpText: String {
-        switch status {
-        case .notReported: return "Byte counts pending — they settle at a pass boundary."
-        case .valid: return "The reported byte counts balance."
-        case .failed(let identity): return identity
-        }
-    }
-
-    private var accessibilityValue: String {
-        MetricEvidencePresentation.accessibilityValue(for: status)
-    }
-}
-
-/// One mapping from evidence to product language and tone. Missing evidence is
-/// neutral by construction; only `.valid` can produce the green success tone.
-enum MetricEvidencePresentation {
-    static func tone(for status: MetricEvidenceStatus) -> StatusChip.Tone {
-        switch status {
-        case .notReported: return .neutral
-        case .valid: return .ok
-        case .failed: return .refuse
-        }
-    }
-
-    static func accessibilityValue(for status: MetricEvidenceStatus) -> String {
-        switch status {
-        case .notReported: return "not reported"
-        case .valid: return "balanced"
-        case .failed(let identity): return "not balanced: \(identity)"
-        }
-    }
-}
-
-/// The same tri-state accounting result as `BalanceDot`, but with enough text
-/// to be understood without hover. The full instrument panel uses this form;
-/// the dot remains available only for genuinely space-constrained surfaces.
-struct AccountingStatusChip: View {
-    let status: MetricEvidenceStatus
-
-    var body: some View {
-        StatusChip(text: title, tone: tone, systemImage: systemImage)
-            .help(detail)
-            .accessibilityValue(MetricEvidencePresentation.accessibilityValue(for: status))
-            .accessibilityHint(detail)
-    }
-
-    /// `Accounting waiting` was the ledger talking to itself: it named an
-    /// internal bookkeeping state rather than the thing on screen. What is
-    /// waiting is the byte counts, and they are waiting because they settle at
-    /// a pass boundary — which is what the ⓘ beside this chip now says in full.
-    var title: String {
-        switch status {
-        case .notReported: return "Byte counts pending"
-        case .valid: return "Byte counts balanced"
-        case .failed: return "Byte counts mismatch"
-        }
-    }
-
-    private var tone: StatusChip.Tone {
-        MetricEvidencePresentation.tone(for: status)
-    }
-
-    private var systemImage: String {
-        switch status {
-        case .notReported: return "clock"
-        case .valid: return "checkmark.circle.fill"
-        case .failed: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var detail: String {
-        switch status {
-        case .notReported:
-            return "Byte counts settle at a pass boundary. This run has not completed one yet."
-        case .valid:
-            return "Every byte reported by this run is counted exactly once."
-        case .failed(let identity):
-            return "The reported byte counts do not add up: \(identity)"
-        }
-    }
-}
-
-// MARK: - Digests
-
-/// Mono, truncating in the middle, copyable. Reproducibility is a first-class
-/// user-visible output here, not a debug affordance.
-struct DigestLabel: View {
-    let digest: String
-    var label: String?
-    var showsCopyButton = true
-
-    @State private var copied = false
-
-    var body: some View {
-        HStack(spacing: MRSpace.s2) {
-            if let label {
-                Text(label).mrLabel()
-            }
-            Text(MRFormat.shortDigest(digest))
-                .font(MRType.micro)
-                .foregroundStyle(MRColor.secondary)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            if showsCopyButton {
-                Button {
-                    copy(digest)
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .imageScale(.small)
-                }
-                .buttonStyle(.plain)
-                .mrMinimumTouchTarget()
-                .foregroundStyle(MRColor.tertiary)
-                .help("Copy the full digest")
-                .accessibilityLabel("Copy the full digest")
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(label ?? "digest")
-        .accessibilityValue(spelled(digest))
-    }
-
-    private func copy(_ text: String) {
-        #if canImport(AppKit)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
-        #elseif canImport(UIKit)
-            UIPasteboard.general.string = text
-        #endif
-        copied = true
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            copied = false
-        }
-    }
-
-    /// VoiceOver reads a 64-character hex string as a word salad; the first
-    /// eight characters, spelled, are what a person actually compares.
-    private func spelled(_ hex: String) -> String {
-        "starts \(hex.prefix(8).map(String.init).joined(separator: " ")), "
-            + "\(hex.count) hexadecimal characters"
-    }
-}
-
 // MARK: - Layout
 
-/// A row of chips that wraps instead of cramming.
-///
-/// `HStack` has exactly two answers when its children do not fit: squeeze them
-/// until the words hyphenate mid-syllable, or clip. Both shipped in this app —
-/// "WORK-ING" in the dial's legend was the visible one. A wrapping layout has a
-/// third answer, which is the correct one: put the chip that does not fit on the
-/// next line at its natural size.
+/// A row that wraps instead of cramming: a child that does not fit moves to
+/// the next line at its natural size. The component gallery's swatches use it.
 struct FlowRow: Layout {
     var spacing: CGFloat = MRSpace.s2
     var lineSpacing: CGFloat = MRSpace.s2
@@ -645,118 +67,6 @@ struct FlowRow: Layout {
         }
         if !row.indices.isEmpty { rows.append(row) }
         return rows
-    }
-}
-
-/// Figures that belong to one reading, each its own element.
-///
-/// A row of three numbers used to be one string glued with middle dots, which
-/// left the reader to work out where one figure ended and the next began, and
-/// broke a figure in half when the column was narrow. Each figure is now its
-/// own text at its natural width, separated by space, and the one that does not
-/// fit moves to the next line whole. Font and colour come from the caller.
-struct FigureRow: View {
-    let figures: [String]
-    var spacing: CGFloat = MRSpace.s4
-
-    var body: some View {
-        FlowRow(spacing: spacing, lineSpacing: MRSpace.s0) {
-            ForEach(Array(figures.enumerated()), id: \.offset) { _, figure in
-                Text(figure).lineLimit(1)
-            }
-        }
-    }
-}
-
-// MARK: - Explanations that do not shout
-
-/// An ⓘ that holds a paragraph.
-///
-/// This product has a lot to explain and every sentence of it used to be
-/// printed on the screen, which turned the settings panel into a manual nobody
-/// read. The rule now: a section gets at most one short caption, and everything
-/// else that is worth saying goes behind one of these. The text is still there,
-/// still verbatim, still one tap away — it is simply not in the way.
-struct HelpTip: View {
-    let text: String
-    let accessibilityLabel: String
-    @State private var showing = false
-
-    init(_ text: String, accessibilityLabel: String? = nil) {
-        self.text = text
-        self.accessibilityLabel = accessibilityLabel
-            ?? MRAccessibility.inferredHelpLabel(from: text)
-    }
-
-    var body: some View {
-        Button {
-            showing.toggle()
-        } label: {
-            Image(systemName: "info.circle")
-                .imageScale(.small)
-                .foregroundStyle(MRColor.tertiary)
-        }
-        .buttonStyle(.plain)
-        .mrMinimumTouchTarget()
-        .help(text)
-        .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint(text)
-        .popover(isPresented: $showing, arrowEdge: .bottom) {
-            Text(text)
-                .font(MRType.caption)
-                .foregroundStyle(MRColor.primary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(MRSpace.s4)
-                .frame(width: 300)
-        }
-    }
-}
-
-// MARK: - Section furniture
-
-struct SectionHeader: View {
-    let title: String
-    var trailing: String?
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title).mrLabel(MRColor.secondary)
-            Spacer()
-            if let trailing {
-                Text(trailing)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.tertiary)
-            }
-        }
-        .accessibilityAddTraits(.isHeader)
-    }
-}
-
-/// A card that carries a whole instrument or a whole message. One surface
-/// treatment in this product: a fill and a hairline.
-struct Panel<Content: View>: View {
-    var title: String?
-    var trailing: AnyView?
-    @ViewBuilder var content: Content
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s3) {
-            if title != nil || trailing != nil {
-                HStack(alignment: .firstTextBaseline) {
-                    if let title {
-                        Text(title)
-                            .mrLabel(MRColor.secondary)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    Spacer()
-                    if let trailing { trailing }
-                }
-            }
-            content
-        }
-        .padding(MRSpace.s4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .mrCard()
     }
 }
 
@@ -923,8 +233,9 @@ enum MRAnswerMarkdown {
             .filter { $0.inlinePresentationIntent?.contains(.code) == true }
             .map(\.range)
         for range in codeRanges {
+            // copy-scan: allow monospace (code in a reply, DESIGN.md section 3)
             attributed[range].swiftUI.font = Font.system(.subheadline, design: .monospaced)
-            attributed[range].swiftUI.backgroundColor = MRColor.hairline.opacity(0.55)
+            attributed[range].swiftUI.backgroundColor = MRColor.track
         }
         return attributed
     }
@@ -986,122 +297,1044 @@ enum MRAnswerMarkdown {
     }
 }
 
-/// A model answer, drawn as the Markdown it is written in.
+// =============================================================================
+// MARK: - The interface vocabulary
+// =============================================================================
+//
+// The components of section 2 of `docs/design/ui-audit-2026-12.md`. Each one
+// is a thin layer over a system control or a system style; where the platform
+// draws something itself (a list row, a button, a section header, a toggle),
+// these hand the work to it. `ComponentGallery` shows every one of them.
+
+// MARK: Pasteboard
+
+/// Puts text on the general pasteboard. Copy Details goes through here.
+enum MRPasteboard {
+    static func copy(_ text: String) {
+        #if os(macOS)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        #else
+            UIPasteboard.general.string = text
+        #endif
+    }
+}
+
+// MARK: Status word
+
+/// A state said as one short word: "Ready", "Downloading", "Paused",
+/// "Checking files", "Not connected".
 ///
-/// The bubble used to print the source: `The capital of Austria is **Vienna**`
-/// reached the reader with its asterisks on. Only assistant turns come through
-/// here — a person's own message is shown exactly as they typed it, because
-/// their asterisks are theirs.
-struct AnswerText: View {
-    let source: String
-    /// Drawn immediately after the last block, so a streaming caret sits where
-    /// the next character will land rather than at the end of the first line.
-    var caret: Text?
+/// The word is secondary text. A state that needs a colour shows it on a
+/// symbol in front of the word, never on a box or a banner, so the state also
+/// reads without colour.
+///
+/// State symbols are filled circles drawn monochrome: in hierarchical
+/// rendering the circle fades to a tint and the mark inside loses contrast at
+/// secondary size.
+struct MRStatusWord: View {
+    enum State: Equatable, Sendable, CaseIterable {
+        /// Most states: no symbol, no colour.
+        case neutral
+        /// Finished: a green check mark.
+        case success
+        /// Needs the person: an orange exclamation mark.
+        case attention
+        /// Failed: a red cross.
+        case failure
+
+        var systemImage: String? {
+            switch self {
+            case .neutral: return nil
+            case .success: return "checkmark.circle.fill"
+            case .attention: return "exclamationmark.circle.fill"
+            case .failure: return "xmark.circle.fill"
+            }
+        }
+
+        var color: Color? {
+            switch self {
+            case .neutral: return nil
+            case .success: return MRColor.success
+            case .attention: return MRColor.attention
+            case .failure: return MRColor.failure
+            }
+        }
+    }
+
+    let word: String
+    var state: State = .neutral
+
+    init(_ word: String, state: State = .neutral) {
+        self.word = word
+        self.state = state
+    }
 
     var body: some View {
-        let blocks = MRAnswerMarkdown.blocks(in: source)
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                view(for: block, isLast: index == blocks.count - 1)
+        HStack(alignment: .firstTextBaseline, spacing: MRSpace.s1) {
+            if let systemImage = state.systemImage, let color = state.color {
+                Image(systemName: systemImage)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
             }
-            // A caret with nothing in front of it still has to be visible, or
-            // the first moments of a turn look like a turn that never started.
-            if blocks.isEmpty, let caret {
-                caret.font(MRType.body)
+            Text(word)
+                .foregroundStyle(.secondary)
+        }
+        .font(MRTextStyle.secondary.font)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: Notice
+
+/// A notice: one line of secondary text with a leading symbol and at most one
+/// button, placed where the problem is. Above the composer when it blocks
+/// sending, under a reply when it concerns that reply. One at a time, the
+/// most blocking first.
+///
+/// No coloured bar and no box. The raw detail (an error's description, a
+/// path, byte counts) never appears in the text; it is behind Copy Details in
+/// the context menu and in a VoiceOver action. The text says what happened
+/// and what to do, in at most two short sentences.
+///
+/// Insert it with `.mrNoticeTransition()` inside `MRMotion.layout`: a fade
+/// and an 8 pt rise, a fade under Reduce Motion. It never shakes or pulses.
+struct MRNotice: View {
+    enum Kind: Equatable, Sendable, CaseIterable {
+        /// Needs the person: `exclamationmark.circle.fill` in orange.
+        case attention
+        /// Failed: `exclamationmark.circle.fill` in red.
+        case failure
+        /// A plain secondary footnote with no symbol, such as "Stopped".
+        case plain
+
+        var systemImage: String? {
+            switch self {
+            case .attention, .failure: return "exclamationmark.circle.fill"
+            case .plain: return nil
+            }
+        }
+
+        var color: Color? {
+            switch self {
+            case .attention: return MRColor.attention
+            case .failure: return MRColor.failure
+            case .plain: return nil
+            }
+        }
+    }
+
+    struct Action {
+        let title: String
+        var isEnabled = true
+        let perform: () -> Void
+
+        init(_ title: String, isEnabled: Bool = true, perform: @escaping () -> Void) {
+            self.title = title
+            self.isEnabled = isEnabled
+            self.perform = perform
+        }
+    }
+
+    let text: String
+    var kind: Kind = .attention
+    var action: Action?
+    /// The text behind Copy Details. Nil hides the item.
+    var details: String?
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    init(_ text: String, kind: Kind = .attention, action: Action? = nil, details: String? = nil) {
+        self.text = text
+        self.kind = kind
+        self.action = action
+        self.details = details
+    }
+
+    var body: some View {
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: MRSpace.s1))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: MRSpace.s3))
+        layout {
+            message
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            if let action {
+                button(action)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    @ViewBuilder private func view(for block: MRAnswerMarkdown.Block, isLast: Bool) -> some View {
-        let trailing = isLast ? caret : nil
-        switch block.kind {
-        case .paragraph:
-            inlineText(block.text, trailing: trailing)
-        case .heading:
-            inlineText(block.text, trailing: trailing)
-                .font(MRType.headline)
-        case .bullet:
-            marker("•", block: block, trailing: trailing)
-        case .ordered(let number):
-            marker("\(number).", block: block, trailing: trailing)
-        case .quote:
-            inlineText(block.text, trailing: trailing)
-                .foregroundStyle(MRColor.secondary)
-                .padding(.leading, MRSpace.s3)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(MRColor.hairline).frame(width: 2)
+        .contentShape(Rectangle())
+        .contextMenu {
+            if let details {
+                Button("Copy Details", systemImage: "doc.on.doc") {
+                    MRPasteboard.copy(details)
                 }
-        case .code(let language):
-            VStack(alignment: .leading, spacing: MRSpace.s1) {
-                if let language {
-                    Text(language).mrLabel()
-                }
-                (Text(block.text) + (trailing ?? Text(verbatim: "")))
-                    .font(MRType.path)
-                    .foregroundStyle(MRColor.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(MRSpace.s3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                MRColor.hairline.opacity(0.45),
-                in: RoundedRectangle(cornerRadius: MRRadius.control, style: .continuous))
         }
     }
 
-    private func inlineText(_ text: String, trailing: Text?) -> some View {
-        (Text(MRAnswerMarkdown.inline(text)) + (trailing ?? Text(verbatim: "")))
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func marker(
-        _ symbol: String, block: MRAnswerMarkdown.Block, trailing: Text?
-    ) -> some View {
+    private var message: some View {
         HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
-            Text(symbol)
-                .foregroundStyle(MRColor.secondary)
-                .monospacedDigit()
-            inlineText(block.text, trailing: trailing)
+            if let systemImage = kind.systemImage, let color = kind.color {
+                Image(systemName: systemImage)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+            }
+            Text(text)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.leading, CGFloat(block.indent) * MRSpace.s4)
+        .font(kind == .plain ? MRTextStyle.footnote.font : MRTextStyle.secondary.font)
+        .accessibilityElement(children: .combine)
+        .accessibilityActions {
+            if let details {
+                Button("Copy Details") { MRPasteboard.copy(details) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func button(_ action: Action) -> some View {
+        #if os(macOS)
+            Button(action.title, action: action.perform)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!action.isEnabled)
+        #else
+            Button(action: action.perform) {
+                Text(action.title)
+                    .font(MRTextStyle.secondary.font.weight(.semibold))
+                    .frame(minHeight: MRLayout.minimumTouchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(!action.isEnabled)
+            .hoverEffect(.highlight)
+        #endif
     }
 }
 
-/// A switch drawn the same on both platforms: the App's accent track when on,
-/// the empty-track colour when off, so the two states read apart in either
-/// appearance and in any window state.
-struct MRSwitchToggleStyle: ToggleStyle {
-    /// What a screen reader calls the switch.
-    let name: String
+// MARK: Buttons
+
+/// Where an action button sits, which decides its system style.
+enum MRButtonPlacement: Sendable {
+    /// In a form: `.borderedProminent` and `.bordered`.
+    case form
+    /// In a toolbar or floating over content: `.glassProminent` and `.glass`.
+    case overContent
+}
+
+/// The weight of an action button. One primary action per screen.
+enum MRButtonProminence: Sendable {
+    case primary
+    case secondary
+}
+
+/// An action button drawn by the system.
+///
+/// One primary action per screen. On iPhone and iPad a page's primary action
+/// is large and as wide as the column; on the Mac it keeps its natural width.
+/// Destructive actions are not buttons on a screen: they live in menus and
+/// swipe actions and confirm with a system dialog whose button repeats the
+/// verb ("Delete Chat"). Secondary actions live in a More menu (`ellipsis`).
+struct MRActionButton: View {
+    let title: String
+    var systemImage: String?
+    var prominence: MRButtonProminence = .primary
+    var placement: MRButtonPlacement = .form
+    let action: () -> Void
+
     @Environment(\.isEnabled) private var isEnabled
 
-    func makeBody(configuration: Configuration) -> some View {
-        Button {
-            configuration.isOn.toggle()
-        } label: {
-            HStack(spacing: MRSpace.s2) {
-                configuration.label
-                Spacer(minLength: MRSpace.s2)
-                Capsule()
-                    .fill(configuration.isOn ? MRColor.accent : MRColor.hairline)
-                    .frame(width: 40, height: 24)
-                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
-                        Circle()
-                            .fill(Color.white)
-                            .shadow(color: .black.opacity(0.18), radius: 1, y: 1)
-                            .padding(2)
-                    }
-                    .animation(.easeOut(duration: 0.15), value: configuration.isOn)
+    init(
+        _ title: String, systemImage: String? = nil, prominence: MRButtonProminence = .primary,
+        placement: MRButtonPlacement = .form, action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.prominence = prominence
+        self.placement = placement
+        self.action = action
+    }
+
+    var body: some View {
+        styled(
+            Button(action: action) {
+                label
+                    #if os(iOS)
+                        .frame(maxWidth: .infinity)
+                    #endif
             }
-            .contentShape(Rectangle())
+            .accessibilityLabel(title)
+        )
+        #if os(iOS)
+            .controlSize(.large)
+        #endif
+    }
+
+    @ViewBuilder private var label: some View {
+        if let systemImage {
+            Label(title, systemImage: systemImage)
+        } else {
+            Text(title)
         }
-        .buttonStyle(.plain)
-        .opacity(isEnabled ? 1 : 0.5)
-        .accessibilityLabel(name)
-        .accessibilityValue(configuration.isOn ? "on" : "off")
-        .accessibilityAddTraits(.isToggle)
+    }
+
+    @ViewBuilder
+    private func styled<B: View>(_ button: B) -> some View {
+        switch (prominence, placement) {
+        case (.primary, .form):
+            // White on the accent fill, whatever foreground the button sits
+            // in: a section header's would otherwise reach the label.
+            #if os(iOS)
+                button.buttonStyle(.borderedProminent).tint(MRColor.accentFill)
+                    .foregroundStyle(isEnabled ? AnyShapeStyle(Color.white) : AnyShapeStyle(.tertiary))
+            #else
+                button.buttonStyle(.borderedProminent)
+            #endif
+        case (.secondary, .form):
+            // An enabled secondary button names its action in the accent. In
+            // the label's own colour it read the same as a disabled button.
+            #if os(iOS)
+                button.buttonStyle(.bordered)
+                    .foregroundStyle(isEnabled ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.tertiary))
+            #else
+                button.buttonStyle(.bordered)
+            #endif
+        case (.primary, .overContent): button.buttonStyle(.glassProminent)
+        case (.secondary, .overContent): button.buttonStyle(.glass)
+        }
     }
 }
+
+/// A small borderless symbol button, such as Copy and Regenerate under a
+/// reply. The title is its VoiceOver label and its Mac tooltip. On touch the
+/// hit target is 44 points whatever the symbol's size.
+struct MRSymbolButton: View {
+    let title: String
+    let systemImage: String
+    let action: () -> Void
+
+    init(_ title: String, systemImage: String, action: @escaping () -> Void) {
+        self.title = title
+        self.systemImage = systemImage
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .labelStyle(.iconOnly)
+                .symbolRenderingMode(.hierarchical)
+                #if os(iOS)
+                    .frame(
+                        minWidth: MRLayout.minimumTouchTarget,
+                        minHeight: MRLayout.minimumTouchTarget)
+                    .contentShape(Rectangle())
+                #endif
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .help(title)
+        #if os(iOS)
+            .hoverEffect(.highlight)
+        #endif
+    }
+}
+
+// MARK: Rows and sections
+
+/// A section of a system `List` or `Form` whose header is sentence case.
+///
+/// iOS draws grouped headers in capitals unless told otherwise; this turns
+/// that off. `prominent` gives the headline-sized header Instruments uses.
+/// A footer is rare: a row label never needs a paragraph under it.
+struct MRSection<Content: View, Footer: View>: View {
+    let title: String?
+    var prominent = false
+    @ViewBuilder var content: Content
+    @ViewBuilder var footer: Footer
+
+    var body: some View {
+        Section {
+            content
+        } header: {
+            if let title {
+                Text(title).textCase(nil)
+            }
+        } footer: {
+            footer
+        }
+        .headerProminence(prominent ? .increased : .standard)
+    }
+}
+
+extension MRSection where Footer == EmptyView {
+    init(_ title: String? = nil, prominent: Bool = false, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.prominent = prominent
+        self.content = content()
+        self.footer = EmptyView()
+    }
+}
+
+extension MRSection where Footer == Text {
+    init(
+        _ title: String? = nil, footer: String, prominent: Bool = false,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.prominent = prominent
+        self.content = content()
+        self.footer = Text(footer)
+    }
+}
+
+extension View {
+    /// The grouped form of the platform: inset grouped on iPhone and iPad,
+    /// grouped on the Mac. On the system grouped background.
+    @ViewBuilder
+    func mrGroupedForm() -> some View {
+        #if os(macOS)
+            self.formStyle(.grouped)
+        #else
+            self.listStyle(.insetGrouped)
+        #endif
+    }
+}
+
+/// One fact per row: a label on the leading edge and its value on the
+/// trailing edge, as a system `LabeledContent`. Wrap it in a
+/// `NavigationLink` and the system adds the chevron.
+///
+/// The value takes tabular digits so a changing number does not shift. At
+/// accessibility text sizes the value moves under the label rather than
+/// being truncated.
+struct MRValueRow: View {
+    let label: String
+    let value: String
+    /// What VoiceOver says for the value, when the visible value abbreviates
+    /// ("47.6 gigabytes" for "47.6 GB").
+    var spokenValue: String?
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    init(_ label: String, value: String, spokenValue: String? = nil) {
+        self.label = label
+        self.value = value
+        self.spokenValue = spokenValue
+    }
+
+    var body: some View {
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: MRSpace.s1) {
+                    Text(label)
+                    Text(value)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+            } else {
+                LabeledContent(label) {
+                    Text(value).monospacedDigit()
+                }
+            }
+        }
+        .modifier(MRSpokenValue(value: spokenValue))
+    }
+}
+
+private struct MRSpokenValue: ViewModifier {
+    let value: String?
+
+    func body(content: Content) -> some View {
+        if let value {
+            content.accessibilityValue(value)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: Progress
+
+/// A determinate ring, the App Store's download control and, while the
+/// prompt is read, the chat's Stop button (`MRReplyRing`): a track, an accent
+/// arc from the top, and a symbol in the middle.
+///
+/// - The arc advances with `MRMotion.progress` at each sample. Under Reduce
+///   Motion it steps.
+/// - `isStalled` (one layer has taken longer than `MRMotion.stallThreshold`)
+///   makes the arc's leading end breathe between 60 and 100 percent opacity
+///   every 1.2 s. Not under Reduce Motion.
+/// - A nil `fraction` is the system spinner, the last resort.
+///
+/// The ring sets its spoken value in percent. The control that holds it sets
+/// the label ("Stop", "Download").
+struct MRProgressRing<Center: View>: View {
+    var fraction: Double?
+    var isStalled = false
+    var sampleInterval: TimeInterval = MRMotion.progressCap
+    var diameter: CGFloat = MRLayout.sendButtonSize
+    var lineWidth: CGFloat = 3
+    @ViewBuilder var center: Center
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    init(
+        fraction: Double?, isStalled: Bool = false,
+        sampleInterval: TimeInterval = MRMotion.progressCap,
+        diameter: CGFloat = MRLayout.sendButtonSize, lineWidth: CGFloat = 3,
+        @ViewBuilder center: () -> Center
+    ) {
+        self.fraction = fraction
+        self.isStalled = isStalled
+        self.sampleInterval = sampleInterval
+        self.diameter = diameter
+        self.lineWidth = lineWidth
+        self.center = center()
+    }
+
+    /// The part of the arc that breathes when a layer stalls.
+    private static var leadingEnd: Double { 0.06 }
+
+    var body: some View {
+        ZStack {
+            if let fraction {
+                Circle()
+                    .stroke(trackStyle, lineWidth: lineWidth)
+                arc(clamped(fraction))
+            } else {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .controlSize(.small)
+            }
+            center
+        }
+        .frame(width: diameter, height: diameter)
+        .accessibilityValue(spokenValue)
+    }
+
+    private var trackStyle: AnyShapeStyle {
+        contrast == .increased ? AnyShapeStyle(.tertiary) : AnyShapeStyle(MRColor.track)
+    }
+
+    private var spokenValue: String {
+        guard let fraction else { return "In progress" }
+        return "\(Int((clamped(fraction) * 100).rounded())) percent"
+    }
+
+    private func clamped(_ value: Double) -> Double {
+        value.isFinite ? min(max(value, 0), 1) : 0
+    }
+
+    @ViewBuilder
+    private func arc(_ value: Double) -> some View {
+        let breathes = isStalled && !reduceMotion && value > 0
+        let solidEnd = breathes ? max(0, value - Self.leadingEnd) : value
+        ZStack {
+            segment(from: 0, to: solidEnd)
+            if breathes {
+                PhaseAnimator([MRMotion.breathOpacity.upperBound, MRMotion.breathOpacity.lowerBound])
+                { opacity in
+                    segment(from: solidEnd, to: value).opacity(opacity)
+                } animation: { _ in
+                    .easeInOut(duration: MRMotion.breathPeriod / 2)
+                }
+            }
+        }
+        .mrAnimation(.progress, value: value, sampleInterval: sampleInterval)
+    }
+
+    private func segment(from start: Double, to end: Double) -> some View {
+        Circle()
+            .trim(from: start, to: end)
+            .stroke(.tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+            .rotationEffect(.degrees(-90))
+    }
+}
+
+extension MRProgressRing where Center == EmptyView {
+    init(
+        fraction: Double?, isStalled: Bool = false,
+        sampleInterval: TimeInterval = MRMotion.progressCap,
+        diameter: CGFloat = MRLayout.sendButtonSize, lineWidth: CGFloat = 3
+    ) {
+        self.init(
+            fraction: fraction, isStalled: isStalled,
+            sampleInterval: sampleInterval, diameter: diameter, lineWidth: lineWidth
+        ) { EmptyView() }
+    }
+}
+
+// MARK: The reply's ring
+
+/// What the ring around Stop says about the reply in flight.
+enum ReplyRingStage: Equatable, Sendable {
+    /// The prompt is read in: the share read so far, over all its passes.
+    case reading(Double)
+    /// Tokens are written. There is no share to show, so the ring turns.
+    case writing
+    /// Stop was pressed and the engine is reaching its safe point.
+    case stopping
+}
+
+/// How the ring around Stop moves, as a function of the time alone (owner,
+/// 2026-12-09: "优雅的，和输出速度无关"). The ring holds one and feeds it the
+/// stage and the stall flag as they change; it never sees a token.
+///
+/// - Reading: the share read, never less than the highest shown.
+/// - Writing: an arc that turns once every `MRMotion.orbitPeriod`, at 2
+///   tokens a second as at 8. A stalled layer brings it to rest over
+///   `MRMotion.orbitGlide`, and it breathes there; when the layer ends it
+///   picks up again from where it rests, over the same glide.
+struct ReplyRingMotion: Equatable, Sendable {
+    /// The share of the prompt the ring shows.
+    private(set) var readShare: Double = 0
+    /// The orbit, from the moment writing starts.
+    private(set) var orbit: Orbit?
+
+    struct Orbit: Equatable, Sendable {
+        /// The turns made by `anchor`, and what the orbit does after it.
+        private(set) var anchor: Date
+        private(set) var turnsAtAnchor: Double = 0
+        private(set) var isMoving: Bool
+        /// Whether the motion after `anchor` starts or ends with a glide.
+        private(set) var glides = false
+
+        init(start: Date, isMoving: Bool) {
+            anchor = start
+            self.isMoving = isMoving
+        }
+
+        /// Whole and partial turns made by `date`.
+        func turns(at date: Date) -> Double {
+            let glide = MRMotion.orbitGlide
+            let t = max(0, date.timeIntervalSince(anchor))
+            let distance: Double
+            switch (isMoving, glides) {
+            case (true, false):
+                distance = t
+            case (true, true):
+                // From rest to full pace, evenly, over the glide.
+                distance = t < glide ? t * t / (2 * glide) : glide / 2 + (t - glide)
+            case (false, _):
+                // From full pace to rest, evenly, over the glide.
+                distance = t < glide ? t - t * t / (2 * glide) : glide / 2
+            }
+            return turnsAtAnchor + distance / MRMotion.orbitPeriod
+        }
+
+        mutating func setMoving(_ moving: Bool, at date: Date) {
+            guard moving != isMoving else { return }
+            turnsAtAnchor = turns(at: date)
+            anchor = date
+            isMoving = moving
+            glides = true
+        }
+    }
+
+    mutating func update(_ stage: ReplyRingStage, isStalled: Bool, at date: Date) {
+        switch stage {
+        case .reading(let share):
+            // A reply after one that wrote starts the ring again.
+            if orbit != nil {
+                orbit = nil
+                readShare = 0
+            }
+            if share.isFinite { readShare = max(readShare, min(max(share, 0), 1)) }
+        case .writing:
+            if orbit == nil {
+                readShare = 1
+                orbit = Orbit(start: date, isMoving: !isStalled)
+            } else {
+                orbit?.setMoving(!isStalled, at: date)
+            }
+        case .stopping:
+            break
+        }
+    }
+
+    /// The orbit's turns at `date`; nil before writing starts.
+    func turns(at date: Date) -> Double? { orbit?.turns(at: date) }
+}
+
+/// The ring around Stop while a reply is in flight, and on a chat's row while
+/// it writes. Reading fills a determinate ring as the prompt is read; writing
+/// is an arc with a fading tail that turns at one calm pace
+/// (`ReplyRingMotion`); Stopping is the system spinner. Under Reduce Motion
+/// writing is a still, whole ring, dimmed while a layer stalls.
+struct MRReplyRing: View {
+    let stage: ReplyRingStage
+    var isStalled = false
+    var diameter: CGFloat = MRLayout.sendButtonSize
+    var lineWidth: CGFloat = 2.5
+
+    @State private var motion = ReplyRingMotion()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    /// The orbit's arc, as a share of the circle.
+    static let arcLength = 0.3
+
+    init(
+        stage: ReplyRingStage, isStalled: Bool = false,
+        diameter: CGFloat = MRLayout.sendButtonSize, lineWidth: CGFloat = 2.5
+    ) {
+        self.stage = stage
+        self.isStalled = isStalled
+        self.diameter = diameter
+        self.lineWidth = lineWidth
+        // The first frame already shows the stage it is given.
+        var motion = ReplyRingMotion()
+        motion.update(stage, isStalled: isStalled, at: Date())
+        _motion = State(initialValue: motion)
+    }
+
+    var body: some View {
+        ZStack {
+            switch stage {
+            case .reading:
+                MRProgressRing(
+                    fraction: motion.readShare, isStalled: isStalled, diameter: diameter,
+                    lineWidth: lineWidth
+                )
+                .transition(.opacity)
+            case .writing:
+                orbit.transition(.opacity)
+            case .stopping:
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .controlSize(.small)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: diameter, height: diameter)
+        .animation(MRMotion.animation(.quick, reduceMotion: reduceMotion), value: kind)
+        .onChange(of: stage) { _, new in motion.update(new, isStalled: isStalled, at: Date()) }
+        .onChange(of: isStalled) { _, stalled in
+            motion.update(stage, isStalled: stalled, at: Date())
+        }
+        .accessibilityValue(spokenValue)
+    }
+
+    /// Which of the three the ring is: a change of kind cross-fades, a new
+    /// share does not.
+    private var kind: Int {
+        switch stage {
+        case .reading: 0
+        case .writing: 1
+        case .stopping: 2
+        }
+    }
+
+    private var spokenValue: String {
+        switch stage {
+        case .reading: "\(Int((motion.readShare * 100).rounded())) percent"
+        case .writing: "Writing"
+        case .stopping: "In progress"
+        }
+    }
+
+    private var trackStyle: AnyShapeStyle {
+        contrast == .increased ? AnyShapeStyle(.tertiary) : AnyShapeStyle(MRColor.track)
+    }
+
+    @ViewBuilder private var orbit: some View {
+        if reduceMotion {
+            Circle()
+                .stroke(.tint, lineWidth: lineWidth)
+                .opacity(isStalled ? MRMotion.breathOpacity.lowerBound : 1)
+        } else if isStalled {
+            PhaseAnimator([MRMotion.breathOpacity.upperBound, MRMotion.breathOpacity.lowerBound]) {
+                opacity in
+                turning(arcOpacity: opacity)
+            } animation: { _ in
+                .easeInOut(duration: MRMotion.breathPeriod / 2)
+            }
+        } else {
+            turning(arcOpacity: 1)
+        }
+    }
+
+    /// The track, and the arc at the angle the motion gives for each frame.
+    /// The angle comes from the clock, not from an animation, so nothing
+    /// else in the composer is carried along by it.
+    private func turning(arcOpacity: Double) -> some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60)) { context in
+            let turns = motion.turns(at: context.date) ?? 0
+            ZStack {
+                Circle().stroke(trackStyle, lineWidth: lineWidth)
+                arc
+                    .opacity(arcOpacity)
+                    .rotationEffect(.degrees(turns * 360 - 90))
+            }
+        }
+    }
+
+    /// The arc from its tail to its head, the tail fading out; solid under
+    /// Increase Contrast.
+    private var arc: some View {
+        Circle()
+            .trim(from: 0, to: Self.arcLength)
+            .stroke(.tint, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+            .mask {
+                // Wider than the circle by the stroke: a mask of the
+                // circle's own square cuts the stroke's outer half flat
+                // where the circle touches it, a quarter turn from the
+                // tail and so just behind the head.
+                Group {
+                    if contrast == .increased {
+                        Rectangle()
+                    } else {
+                        AngularGradient(
+                            stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: Self.arcLength),
+                                .init(color: .black, location: Self.arcLength + 0.06),
+                                .init(color: .clear, location: 0.94),
+                            ], center: .center)
+                    }
+                }
+                .padding(-lineWidth)
+            }
+    }
+}
+
+// MARK: The Instruments button
+
+/// How the bar's Instruments button moves (owner, 2026-12-10: it breathes in
+/// colour while a reply is written). A function of the time alone, as the
+/// ring around Stop is (`ReplyRingMotion`): it never sees a token.
+enum InstrumentsButtonMotion {
+    enum Mode: Equatable, Sendable {
+        /// The plain symbol: no reply is written.
+        case still
+        /// Hues turning and a glow breathing, with the clock.
+        case breathing
+        /// Coloured and not moving, under Reduce Motion.
+        case held
+    }
+
+    static func mode(isWriting: Bool, reduceMotion: Bool) -> Mode {
+        guard isWriting else { return .still }
+        return reduceMotion ? .held : .breathing
+    }
+
+    /// One frame: how far the hues have turned (0 up to 1) and the glow's
+    /// opacity.
+    struct Frame: Equatable, Sendable {
+        var turn: Double
+        var glow: Double
+    }
+
+    /// The frame `elapsed` seconds after the reply started. The glow starts
+    /// at its low end, so the button comes in softly.
+    static func frame(at elapsed: TimeInterval) -> Frame {
+        let t = max(0, elapsed)
+        let turn = (t / MRMotion.instrumentsHuePeriod).truncatingRemainder(dividingBy: 1)
+        let phase = (t / MRMotion.instrumentsBreathPeriod).truncatingRemainder(dividingBy: 1)
+        let lift = (1 - cos(2 * .pi * phase)) / 2
+        let glow = MRMotion.instrumentsBreathGlow
+        return Frame(turn: turn, glow: glow.lowerBound + (glow.upperBound - glow.lowerBound) * lift)
+    }
+
+    /// Under Reduce Motion: the hues where they start, the glow halfway.
+    static let heldFrame = Frame(
+        turn: 0,
+        glow: (MRMotion.instrumentsBreathGlow.lowerBound + MRMotion.instrumentsBreathGlow.upperBound)
+            / 2)
+}
+
+/// The symbol of the bar's Instruments button (`gauge.with.needle`). While a
+/// reply is written it takes the hues of `MRColor.instrumentsBreath` and a
+/// soft glow of them breathes behind it.
+///
+/// `isWriting` is the one input that changes, once when a reply starts and
+/// once when it ends. The frames come from a clock inside this view, so the
+/// bar around it and the transcript are not redrawn with them.
+struct MRInstrumentsSymbol: View {
+    let isWriting: Bool
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    /// When the breath began: the reply's start, or this view's first frame.
+    @State private var start = Date()
+
+    /// The glow's circle, before its blur.
+    static let glowDiameter: CGFloat = 24
+    static let glowBlur: CGFloat = 6
+
+    var body: some View {
+        Group {
+            switch InstrumentsButtonMotion.mode(isWriting: isWriting, reduceMotion: reduceMotion) {
+            case .still:
+                symbol
+            case .held:
+                coloured(InstrumentsButtonMotion.heldFrame)
+            case .breathing:
+                TimelineView(
+                    .animation(minimumInterval: MRMotion.instrumentsBreathFrameInterval)
+                ) { context in
+                    coloured(
+                        InstrumentsButtonMotion.frame(
+                            at: context.date.timeIntervalSince(start)))
+                }
+            }
+        }
+        .onChange(of: isWriting) { _, writing in
+            if writing { start = Date() }
+        }
+    }
+
+    private var symbol: some View {
+        Image(systemName: "gauge.with.needle")
+    }
+
+    /// The hues as a gradient around the centre, turned by `turn`.
+    private func hues(_ turn: Double) -> AngularGradient {
+        let colours = MRColor.instrumentsBreath
+        return AngularGradient(
+            colors: colours + colours.prefix(1), center: .center,
+            angle: .degrees(turn * 360))
+    }
+
+    /// Under Increase Contrast the symbol keeps the label colour, and the
+    /// glow alone carries the hues.
+    private func coloured(_ frame: InstrumentsButtonMotion.Frame) -> some View {
+        symbol
+            .foregroundStyle(
+                contrast == .increased ? AnyShapeStyle(.primary) : AnyShapeStyle(hues(frame.turn)))
+            .background {
+                Circle()
+                    .fill(hues(frame.turn))
+                    .frame(width: Self.glowDiameter, height: Self.glowDiameter)
+                    .blur(radius: Self.glowBlur)
+                    .opacity(frame.glow)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+    }
+}
+
+/// A determinate bar: the system linear progress view in the accent,
+/// advancing with `MRMotion.progress` at each sample and stepping under
+/// Reduce Motion. The system speaks its value in percent.
+struct MRLinearProgress: View {
+    let fraction: Double
+    var sampleInterval: TimeInterval = MRMotion.progressCap
+    /// What VoiceOver calls the bar ("Download").
+    var label: String
+
+    init(_ label: String, fraction: Double, sampleInterval: TimeInterval = MRMotion.progressCap) {
+        self.label = label
+        self.fraction = fraction
+        self.sampleInterval = sampleInterval
+    }
+
+    var body: some View {
+        ProgressView(value: fraction.isFinite ? min(max(fraction, 0), 1) : 0)
+            .progressViewStyle(.linear)
+            .mrAnimation(.progress, value: fraction, sampleInterval: sampleInterval)
+            .accessibilityLabel(label)
+    }
+}
+
+// MARK: Figures
+
+/// The one large figure a screen may have: the dial's value, a download's
+/// progress. Display type with tabular digits, and an optional secondary
+/// detail beside it ("of 517 GB").
+///
+/// Between two real samples the figure rolls (`numericText`); inside
+/// Instruments (`rolls: false`) and under Reduce Motion it swaps. It is one
+/// VoiceOver element whose value is the figure in words.
+struct MRDisplayFigure: View {
+    /// What VoiceOver calls the figure ("Memory", "Downloaded").
+    let label: String
+    let value: String
+    /// The number behind `value`, which drives the roll.
+    var numericValue: Double
+    var detail: String?
+    var rolls = true
+    /// Draws the figure in red, for a value out of range. The text that goes
+    /// with it says why.
+    var isOutOfRange = false
+    /// The value in words for VoiceOver, when `value` abbreviates.
+    var spokenValue: String?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    init(
+        label: String, value: String, numericValue: Double, detail: String? = nil,
+        rolls: Bool = true, isOutOfRange: Bool = false, spokenValue: String? = nil
+    ) {
+        self.label = label
+        self.value = value
+        self.numericValue = numericValue
+        self.detail = detail
+        self.rolls = rolls
+        self.isOutOfRange = isOutOfRange
+        self.spokenValue = spokenValue
+    }
+
+    var body: some View {
+        let layout =
+            typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: MRSpace.s0))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: MRSpace.s2))
+        layout {
+            Text(value)
+                .mrTextStyle(.display)
+                .foregroundStyle(isOutOfRange ? AnyShapeStyle(MRColor.failure) : AnyShapeStyle(.primary))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+                .contentTransition(
+                    MRMotion.figureTransition(
+                        value: numericValue, rolls: rolls, reduceMotion: reduceMotion))
+                .animation(rolls ? MRMotion.animation(.quick, reduceMotion: reduceMotion) : nil, value: numericValue)
+            if let detail {
+                Text(detail)
+                    .font(MRTextStyle.body.font.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(spokenValue ?? [value, detail].compactMap { $0 }.joined(separator: " "))
+    }
+}
+
+// MARK: Gauges
+
+/// A trace without axes for an Instruments gauge, drawn with Swift Charts. It extends
+/// by one sample at a time with `MRMotion.progress`.
+struct MRSparkline: View {
+    let samples: [Double]
+    var color: Color = MRColor.seriesLayers
+
+    var body: some View {
+        Chart(Array(samples.enumerated()), id: \.offset) { item in
+            LineMark(x: .value("Sample", item.offset), y: .value("Value", item.element))
+                .interpolationMethod(.monotone)
+                .lineStyle(StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+                .foregroundStyle(color)
+        }
+        .chartXAxis(.hidden)
+        .chartYAxis(.hidden)
+        .chartLegend(.hidden)
+        .chartYScale(domain: .automatic(includesZero: true))
+        .mrAnimation(.progress, value: samples.count)
+        .accessibilityHidden(true)
+    }
+}
+

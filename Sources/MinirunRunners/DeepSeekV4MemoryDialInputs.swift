@@ -33,7 +33,7 @@ public enum DeepSeekV4MemoryDialInputs {
 
     /// The output head's own walk: the whole `[vocabulary, hidden]` BF16
     /// matrix, re-read in `logitChunkRows` windows on every pass
-    /// (`docs/2026-08-14-decode-performance-audit.md` §2 P0-2).
+    /// (`docs/archive/2026-08-14-decode-performance-audit.md` §2 P0-2).
     ///
     /// Since the dial grew a globals rung this is both columns of that rung:
     /// what a pass reads, and what pinning it costs. They are equal, because

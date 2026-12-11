@@ -13,8 +13,8 @@
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="下载 Mac 版" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
   <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone 和 iPad 版 TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="版本 0.7.1" src="https://img.shields.io/badge/version-0.7.1-3b8cf5"></a>
-  <img alt="macOS 15+ 和 iOS 18+" src="https://img.shields.io/badge/platform-macOS%2015%2B%20%E5%92%8C%20iOS%2018%2B-555555?logo=apple&logoColor=white">
+  <a href="CHANGELOG.md"><img alt="版本 0.7.2" src="https://img.shields.io/badge/version-0.7.2-3b8cf5"></a>
+  <img alt="macOS 26+ 和 iOS 26+" src="https://img.shields.io/badge/platform-macOS%2026%2B%20%E5%92%8C%20iOS%2026%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20%E5%92%8C%20MLX-F05138?logo=swift&logoColor=white">
   <a href="LICENSE"><img alt="Apache-2.0 许可" src="https://img.shields.io/badge/license-Apache--2.0-2f8f5b"></a>
@@ -58,9 +58,9 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 
 ## 你需要什么
 
-- **Mac：** Apple silicon，macOS 15 或更新。
-- **iPhone：** iPhone 15 Pro 或更新（需要 USB 3 接口），iOS 18 或更新。
-- **iPad：** 带 USB-C 接口的 iPad，iPadOS 18 或更新。
+- **Mac：** Apple silicon，macOS 26 或更新。
+- **iPhone：** iPhone 15 Pro 或更新（需要 USB 3 接口），iOS 26 或更新。
+- **iPad：** 带 USB-C 接口的 iPad，iPadOS 26 或更新。
 - **一块外接 NVMe SSD**，容量放得下模型：Kimi K3 需要 2 TB，DeepSeek V4 Flash 需要 256 GB。硬盘盒和线比 SSD 本身更决定速度：用 USB4 / 雷电规格的线，直插 Mac，不经 hub；iPhone 上要把硬盘盒接在带供电的底座上（手机接口带不动 NVMe 硬盘盒）。
 
 <p align="center">
@@ -72,7 +72,7 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 
 **Mac。** 下载 [Minirun.dmg](https://downloads.minirun.dev/Minirun.dmg)，把 Minirun 拖进"应用程序"，打开即可。应用已签名并经 Apple 公证，通过 Sparkle 自动检查更新。
 
-**iPhone 和 iPad。** 先从 App Store 安装 [TestFlight](https://apps.apple.com/app/testflight/id899247664)，然后在设备上打开公开链接：[testflight.apple.com/join/QuYTybjV](https://testflight.apple.com/join/QuYTybjV)。需要 iPhone 15 Pro 或更新、iOS 18 或更新，或带 USB-C 接口、iPadOS 18 或更新的 iPad。TestFlight 构建 90 天过期，由 TestFlight 自动更新。
+**iPhone 和 iPad。** 先从 App Store 安装 [TestFlight](https://apps.apple.com/app/testflight/id899247664)，然后在设备上打开公开链接：[testflight.apple.com/join/QuYTybjV](https://testflight.apple.com/join/QuYTybjV)。需要 iPhone 15 Pro 或更新、iOS 26 或更新，或带 USB-C 接口、iPadOS 26 或更新的 iPad。TestFlight 构建 90 天过期，由 TestFlight 自动更新。
 
 <details>
 <summary>或者自己用 Xcode 构建 iPhone 版</summary>
@@ -94,7 +94,7 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 ## 快速开始
 
 1. **添加存储。** *Settings → Storage → Add a folder…*，选外接盘上的一个文件夹（iPhone 上通过"文件"app 选择）。Minirun 会评估这块盘并列出其中找到的容器。
-2. **获取模型。** *Settings → Models → Find Models* 会显示已发布的容器；下载一个，或者指向你已有的副本。选一个文件夹——或者整块盘——作为存放位置：Minirun 会在你选的位置里新建一个以模型命名的文件夹，并在开始前把这个路径显示给你。
+2. **获取模型。** *Settings → Models → Download Models* 会显示已发布的容器；下载一个，或者指向你已有的副本。选一个文件夹——或者整块盘——作为存放位置：Minirun 会在你选的位置里新建一个以模型命名的文件夹，并在开始前把这个路径显示给你。
 3. **验证。** *Verify all files* 会把容器与其发布的文件树逐一核对摘要。iPhone 上验证会在后台继续，完成后发通知。
 4. **对话。** 新建对话，选模型，选预算，发送。（应用界面目前为英文。）
 
@@ -102,7 +102,7 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 
 ## 从源码构建与测试
 
-要求：Apple silicon 的 Mac，macOS 15 或更新，Xcode 26 或更新。
+要求：Apple silicon 的 Mac，macOS 26 或更新，Xcode 26 或更新。
 
 ```sh
 # Mac 应用，不需要签名团队

@@ -4,6 +4,16 @@ import MLX
 import MLXBridge
 import StorageCore
 
+/// Eviction policy for ``Qwen4ExpertSlabPool``'s per-layer slots.
+public enum Qwen4ExpertCachePolicy: String, Codable, Sendable, CaseIterable {
+    /// Plain per-layer least-recently-used eviction.
+    case lru = "per-layer-lru"
+    /// Scan-resistant Segmented LRU: probationary and protected segments per
+    /// layer, degrading cleanly to LRU when the slab width leaves no room for
+    /// a protected segment above one token's routed experts.
+    case slru = "per-layer-slru"
+}
+
 /// Qwen4's routed experts held across tokens: for every layer, `width` slots,
 /// each one expert's three projections, in MLX arrays a gather reads in place.
 ///
@@ -22,14 +32,25 @@ import StorageCore
 /// ## Reads go straight into the arrays
 ///
 /// A layer's slab is nine MLX arrays, the packed values, scales and biases
-/// of each projection, `[width, rows, ...]`, created once (zeros, evaluated)
-/// the first time a pass reaches the layer. A slot is a row of all nine, and
-/// a read `pread`s a tile's three runs into its slot's rows through the
-/// pointers MLX's own storage has (``DeepSeekV41ExpertSlabPool`` explains why
-/// that is safe on this MLX, and the same sentinel check refuses a pointer
-/// that is not the array's storage). A gather names the slots in its
-/// `rhsIndices`, so nothing is copied into a stack and no array is built per
-/// token.
+/// of each projection, `[width, rows, ...]`, created once the first time a
+/// pass reaches the layer. Each array adopts its own zeroed anonymous mapping
+/// without a copy, as the resident dense weights adopt theirs, so its pages
+/// are taken as slots are written and the pool can keep them in memory
+/// (``setLocksSlabs(_:alongsideLockedBytes:)``). A slot is a row of all nine,
+/// and a read writes a tile's three runs into its slot's rows with one
+/// `preadv` through those pointers; the same sentinel check as
+/// ``DeepSeekV41ExpertSlabPool``'s refuses a pointer that is not the array's
+/// storage. A gather names the slots in its `rhsIndices`, so nothing is
+/// copied into a stack and no array is built per token.
+///
+/// ## Kept in memory, or not
+///
+/// When asked, every layer's slab is made at once and each of its nine
+/// mappings is wired (`mlock`), each granted or refused on its own; a slab
+/// made later (a resize) is wired as it is made. A slab the pool lets go (a
+/// resize, ``shutdown()``) is unwired first, and a mapping is unwired again
+/// in its array's finalizer before it is unmapped, so nothing freed stays
+/// wired.
 ///
 /// ## Every read is verified, and a slot is read once
 ///
@@ -65,8 +86,16 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     /// Slots in every layer's slab, in experts.
     public private(set) var width: Int
     public let verifiesTileDigests: Bool
+    /// Whether opened tile descriptors bypass the OS file cache (`F_NOCACHE`).
+    public let bypassesFileCache: Bool
+    /// Eviction policy for each layer's slab (`per-layer-slru` or `per-layer-lru`).
+    public let cachePolicy: Qwen4ExpertCachePolicy
     private let minimumWidth: Int
     private let maximumWidth: Int
+    /// The decoder's layers, the slabs a lock makes at once; the MTP head's
+    /// layer, which follows them, gets its slab when a draft first reaches
+    /// it, as before.
+    private let decoderLayers: Int
     let readAccounting: DeepSeekV4ReadAccounting?
     let readTimings: DeepSeekV41ExpertReadTimings?
 
@@ -85,9 +114,11 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     }
 
     private let geometry: [Int: [Qwen4ExpertProjection: TileGeometry]]
-    /// `[layer][projection]`: the tile file's header, as the container
-    /// parsed it at open, and the reference its reads open.
+    /// `[layer][projection]`: legacy v1 tile file headers and references.
     private let tiles: [Int: [Qwen4ExpertProjection: (layout: QuantizedTileContainer.Layout, reference: String)]]
+    /// `[layer]`: v2 co-located routed-expert bundle headers (`EXPB`) and references.
+    private let bundles: [Int: (layout: ExpertBundleContainer.Layout, reference: String)]
+    private let usesCustomFill: Bool
     private var fill: Fill!
     private let condition = NSCondition()
     private var slabs: [Int: LayerSlab] = [:]
@@ -95,12 +126,23 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     private let queue: DispatchQueue
     private let semaphore: DispatchSemaphore
     private var shuttingDown = false
+    /// Whether slabs are kept in memory, the calls that do it, the first
+    /// refusal and the `RLIMIT_MEMLOCK` the last request saw.
+    private var locksSlabs = false
+    private var lockCalls: Qwen4MemoryLockCalls = .system
+    private var lockError: String?
+    private var lockLimit: UInt64?
+    private var alongsideLockedBytes = 0
 
     /// Tiles read since the pool opened, and tiles a gather found held from
     /// an earlier gather (three an expert), by the phase in force when each
     /// moved. A tile read for the gather that asks for it is a read, not a
     /// hit, so the two sum to the tiles gathers asked for.
     public private(set) var tileReads = 0
+    /// Co-located v2 expert bundles read via single 9-iovec `preadv`.
+    public private(set) var bundleReads = 0
+    /// Whether this pool reads routed experts from v2 co-located bundles.
+    public var usesExpertBundles: Bool { !bundles.isEmpty }
     public private(set) var tileHits = 0
     public private(set) var tileEvictions = 0
     private var phaseCounts = [DeepSeekV41ExpertTileCounts](
@@ -136,6 +178,8 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     private var descriptors: [String: Int32] = [:]
     /// Files opened, once each for the run.
     public private(set) var fileOpens = 0
+    /// Opened descriptors on which `fcntl(F_NOCACHE, 1)` succeeded.
+    var fileCacheBypassedDescriptors = 0
     private let fileAccess: ModelFileAccess
 
     /// - Parameters:
@@ -145,12 +189,15 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     public convenience init(
         container: Qwen4Container, width: Int, queueDepth: Int, verifiesTileDigests: Bool,
         readAccounting: DeepSeekV4ReadAccounting? = nil,
-        readTimings: DeepSeekV41ExpertReadTimings? = nil
+        readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        bypassesFileCache: Bool = false,
+        cachePolicy: Qwen4ExpertCachePolicy = .slru
     ) throws {
         try self.init(
             container: container, width: width, queueDepth: queueDepth,
             verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
-            readTimings: readTimings, fill: nil)
+            readTimings: readTimings, bypassesFileCache: bypassesFileCache,
+            cachePolicy: cachePolicy, fill: nil)
     }
 
     /// The pool with its reads replaced, so the slot logic can be held to
@@ -158,7 +205,10 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     init(
         container: Qwen4Container, width: Int, queueDepth: Int, verifiesTileDigests: Bool,
         readAccounting: DeepSeekV4ReadAccounting? = nil,
-        readTimings: DeepSeekV41ExpertReadTimings? = nil, fill: Fill?
+        readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        bypassesFileCache: Bool = false,
+        cachePolicy: Qwen4ExpertCachePolicy = .slru,
+        fill: Fill?
     ) throws {
         let config = container.config
         guard width >= config.expertsPerToken, width <= config.routedExpertCount, queueDepth >= 1
@@ -169,37 +219,68 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         }
         var geometry = [Int: [Qwen4ExpertProjection: TileGeometry]]()
         var tiles = [Int: [Qwen4ExpertProjection: (layout: QuantizedTileContainer.Layout, reference: String)]]()
-        for layer in 0..<config.numberOfLayers {
-            let unit = Qwen4Manifest.layerUnit(layer)
+        var bundles = [Int: (layout: ExpertBundleContainer.Layout, reference: String)]()
+        for (layer, unit) in container.routedExpertUnits.enumerated() {
             var byProjection = [Qwen4ExpertProjection: TileGeometry]()
-            for projection in Qwen4ExpertProjection.allCases {
-                guard let layout = container.expertLayouts[unit]?[projection] else {
-                    throw Qwen4Error.artifact("\(unit) has no \(projection.rawValue) tiles")
-                }
-                if verifiesTileDigests, layout.tileDigests == nil {
+            if let bundleLayout = container.expertBundles[unit] {
+                if verifiesTileDigests, bundleLayout.expertDigests == nil {
                     throw Qwen4Error.artifact(
-                        "\(unit) \(projection.rawValue) carries no tile digests to verify")
+                        "\(unit) expert bundle carries no per-expert digests to verify")
                 }
-                let g = layout.geometry
-                guard g.packedBytes + 2 * g.scaleBytes == layout.tileStride else {
-                    throw Qwen4Error.artifact(
-                        "\(unit) \(projection.rawValue): a \(layout.tileStride)-byte tile is not "
-                            + "\(g.packedBytes) packed and twice \(g.scaleBytes) scale bytes")
+                guard let bundleFile = container.manifest.bundleFile(unit: unit) else {
+                    throw Qwen4Error.artifact("\(unit) has no expert bundle file in manifest")
                 }
-                byProjection[projection] = g
-                let file = try container.manifest.tileFile(unit: unit, kind: projection.rawValue)
-                tiles[layer, default: [:]][projection] = (layout, container.reference(file.path))
+                let mapping: [(Qwen4ExpertProjection, ExpertBundleContainer.ProjectionLayout)] = [
+                    (.gate, bundleLayout.gate),
+                    (.up, bundleLayout.up),
+                    (.down, bundleLayout.down),
+                ]
+                for (projection, projLayout) in mapping {
+                    let g = projLayout.geometry
+                    guard g.packedBytes + 2 * g.scaleBytes == projLayout.payloadBytes else {
+                        throw Qwen4Error.artifact(
+                            "\(unit) \(projection.rawValue): bundle projection payload "
+                                + "\(projLayout.payloadBytes) B is not \(g.packedBytes) packed "
+                                + "and twice \(g.scaleBytes) scale bytes")
+                    }
+                    byProjection[projection] = g
+                }
+                bundles[layer] = (bundleLayout, container.reference(bundleFile.path))
+            } else {
+                for projection in Qwen4ExpertProjection.allCases {
+                    guard let layout = container.expertLayouts[unit]?[projection] else {
+                        throw Qwen4Error.artifact("\(unit) has no \(projection.rawValue) tiles")
+                    }
+                    if verifiesTileDigests, layout.tileDigests == nil {
+                        throw Qwen4Error.artifact(
+                            "\(unit) \(projection.rawValue) carries no tile digests to verify")
+                    }
+                    let g = layout.geometry
+                    guard g.packedBytes + 2 * g.scaleBytes == layout.tileStride else {
+                        throw Qwen4Error.artifact(
+                            "\(unit) \(projection.rawValue): a \(layout.tileStride)-byte tile is not "
+                                + "\(g.packedBytes) packed and twice \(g.scaleBytes) scale bytes")
+                    }
+                    byProjection[projection] = g
+                    let file = try container.manifest.tileFile(unit: unit, kind: projection.rawValue)
+                    tiles[layer, default: [:]][projection] = (layout, container.reference(file.path))
+                }
             }
             geometry[layer] = byProjection
         }
         self.width = width
         self.verifiesTileDigests = verifiesTileDigests
+        self.bypassesFileCache = bypassesFileCache
+        self.cachePolicy = cachePolicy
         self.minimumWidth = config.expertsPerToken
         self.maximumWidth = config.routedExpertCount
+        self.decoderLayers = config.numberOfLayers
         self.readAccounting = readAccounting
         self.readTimings = readTimings
         self.geometry = geometry
         self.tiles = tiles
+        self.bundles = bundles
+        self.usesCustomFill = fill != nil
         self.fileAccess = container.fileAccess
         self.queue = DispatchQueue(
             label: "minirun.qwen4-expert-slab", qos: .userInitiated, attributes: .concurrent)
@@ -248,6 +329,20 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         return slabs.count
     }
 
+    /// Protected segment capacity for a layer slab of `width` slots.
+    ///
+    /// Under `.slru`, reserves roughly 2/3 of the slab for proven multi-hit
+    /// experts while keeping at least two probationary slots so cold scans do
+    /// not immediately displace hot experts. Degrades to `0` (plain LRU) when
+    /// `policy == .lru` or when `width <= minimumWidth + 1`.
+    public static func protectedCapacity(
+        width: Int, minimumWidth: Int, policy: Qwen4ExpertCachePolicy
+    ) -> Int {
+        guard policy == .slru, width > minimumWidth + 1 else { return 0 }
+        let probationary = Swift.max(2, width / 3)
+        return Swift.max(0, width - probationary)
+    }
+
     // MARK: - Reading ahead
 
     /// Give slots to the experts of `layer` that are neither held nor being
@@ -258,6 +353,8 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     /// protected) is skipped, and the gather that wants it reads it itself.
     public func prefetch(layer: Int, experts: [Int]) throws {
         let slab = try slabFor(layer)
+        let useBundle = !usesCustomFill && bundles[layer] != nil
+        let tasksPerExpert = useBundle ? 1 : Qwen4ExpertProjection.allCases.count
         var queued = [(slot: Int, expert: Int)]()
         condition.lock()
         var protected = Set<Int>()
@@ -273,32 +370,50 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             // `claimVictim` may have let the lock go to complete a fence.
             if slab.slotOfExpert[expert] != nil { continue }
             assign(victim, to: expert, in: slab)
-            slab.slots[victim].filling = Qwen4ExpertProjection.allCases.count
+            slab.slots[victim].filling = tasksPerExpert
             protected.insert(victim)
             queued.append((victim, expert))
         }
         condition.unlock()
         if let readTimings {
-            readTimings.recordBatch(
-                requests: queued.count * Qwen4ExpertProjection.allCases.count, adjacent: 0)
+            readTimings.recordBatch(requests: queued.count * tasksPerExpert, adjacent: 0)
         }
-        for (slot, expert) in queued {
-            for projection in Qwen4ExpertProjection.allCases {
+        if useBundle {
+            for (slot, expert) in queued {
                 let submitted = readTimings == nil ? 0 : MonotonicClock.now()
-                // The slab is captured strongly: a read still writing when the
-                // run shuts down writes into memory that still exists.
                 queue.async { [weak self, slab] in
                     guard let self else { return }
                     self.semaphore.wait()
                     defer { self.semaphore.signal() }
                     self.readTimings?.recordQueueWait(nanoseconds: MonotonicClock.now() &- submitted)
-                    let length = try? self.readTile(
-                        slab: slab, slot: slot, expert: expert, projection: projection,
-                        demand: false)
+                    let length = try? self.readBundle(
+                        slab: slab, slot: slot, expert: expert, demand: false)
                     self.condition.lock()
-                    self.finishRead(slab: slab, slot: slot, expert: expert, length: length)
+                    self.finishBundleRead(slab: slab, slot: slot, expert: expert, length: length)
                     self.condition.broadcast()
                     self.condition.unlock()
+                }
+            }
+        } else {
+            for (slot, expert) in queued {
+                for projection in Qwen4ExpertProjection.allCases {
+                    let submitted = readTimings == nil ? 0 : MonotonicClock.now()
+                    // The slab is captured strongly: a read still writing when the
+                    // run shuts down writes into memory that still exists.
+                    queue.async { [weak self, slab] in
+                        guard let self else { return }
+                        self.semaphore.wait()
+                        defer { self.semaphore.signal() }
+                        self.readTimings?.recordQueueWait(
+                            nanoseconds: MonotonicClock.now() &- submitted)
+                        let length = try? self.readTile(
+                            slab: slab, slot: slot, expert: expert, projection: projection,
+                            demand: false)
+                        self.condition.lock()
+                        self.finishRead(slab: slab, slot: slot, expert: expert, length: length)
+                        self.condition.broadcast()
+                        self.condition.unlock()
+                    }
                 }
             }
         }
@@ -308,7 +423,9 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
 
     /// The slab of `layer` with `experts` in it, each read if it is not held,
     /// and their slots leased until the returned lease completes.
-    public func acquire(layer: Int, experts: [Int]) throws -> Lease {
+    public func acquire(
+        layer: Int, experts: [Int], prefetched: Bool = false
+    ) throws -> Lease {
         guard !experts.isEmpty else {
             throw Qwen4Error.operatorInput("no experts to gather")
         }
@@ -322,7 +439,9 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         // What is missing is queued on the readers first, so a gather that
         // was not read ahead (the next run of an expert-major pass when the
         // pool is too narrow to read it ahead) still reads in parallel.
-        try prefetch(layer: layer, experts: distinct)
+        if !prefetched {
+            try prefetch(layer: layer, experts: distinct)
+        }
         var leased = [Int]()
         var slotOfExpert = [Int: Int]()
         condition.lock()
@@ -364,14 +483,15 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
                     continue
                 }
                 slab.slots[slot].leases += 1
-                clock &+= 1
-                slab.slots[slot].stamp = clock
                 if slab.slots[slot].fresh {
                     slab.slots[slot].fresh = false
                 } else {
                     tileHits += tiles
                     phaseCounts[phase.rawValue].hits += tiles
+                    promote(slot, in: slab)
                 }
+                clock &+= 1
+                slab.slots[slot].stamp = clock
                 return slot
             }
             // Not a slot that holds another expert this gather wants.
@@ -386,20 +506,30 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
                         + "not yet completed; one more expert does not fit")
             }
             if slab.slotOfExpert[expert] != nil { continue }
+            let useBundle = !usesCustomFill && bundles[slab.layer] != nil
             assign(victim, to: expert, in: slab)
-            slab.slots[victim].filling = tiles
+            slab.slots[victim].filling = useBundle ? 1 : tiles
             slab.slots[victim].leases = 1
             condition.unlock()
             var failure: Error?
             var lengths = [Int]()
-            for projection in Qwen4ExpertProjection.allCases where failure == nil {
+            if useBundle {
                 do {
                     lengths.append(
-                        try readTile(
-                            slab: slab, slot: victim, expert: expert, projection: projection,
-                            demand: true))
+                        try readBundle(slab: slab, slot: victim, expert: expert, demand: true))
                 } catch {
                     failure = error
+                }
+            } else {
+                for projection in Qwen4ExpertProjection.allCases where failure == nil {
+                    do {
+                        lengths.append(
+                            try readTile(
+                                slab: slab, slot: victim, expert: expert, projection: projection,
+                                demand: true))
+                    } catch {
+                        failure = error
+                    }
                 }
             }
             condition.lock()
@@ -410,7 +540,11 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
                 condition.broadcast()
                 throw failure
             }
-            for length in lengths { countRead(length) }
+            if useBundle {
+                countBundleRead(lengths[0])
+            } else {
+                for length in lengths { countRead(length) }
+            }
             slab.slots[victim].fresh = false
             condition.broadcast()
             return victim
@@ -432,9 +566,30 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         }
     }
 
+    private func finishBundleRead(slab: LayerSlab, slot: Int, expert: Int, length: Int?) {
+        guard slab.slots[slot].expert == expert, slab.slots[slot].filling > 0 else { return }
+        slab.slots[slot].filling -= 1
+        if let length {
+            countBundleRead(length)
+        } else {
+            slab.slots[slot].failed = true
+        }
+        if slab.slots[slot].filling == 0, slab.slots[slot].failed {
+            evict(slot, in: slab)
+        }
+    }
+
     private func countRead(_ length: Int) {
         tileReads += 1
         phaseCounts[phase.rawValue].reads += 1
+        readAccounting?.recordExpert(UInt64(length), didOverflow: false)
+    }
+
+    private func countBundleRead(_ length: Int) {
+        bundleReads += 1
+        let tilesPerBundle = Qwen4ExpertProjection.allCases.count
+        tileReads += tilesPerBundle
+        phaseCounts[phase.rawValue].reads += tilesPerBundle
         readAccounting?.recordExpert(UInt64(length), didOverflow: false)
     }
 
@@ -510,15 +665,16 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     // MARK: - Slots
 
     /// A slot that may take a new expert, its fences completed, or nil when
-    /// every slot is leased, filling or protected. Empty slots first, then
-    /// the layer's least recently used. Called with the lock held; may let it
+    /// every slot is leased, filling or pinned by the caller. Empty slots
+    /// first, then probationary LRU, then protected LRU (under `.lru` every
+    /// occupied slot is probationary). Called with the lock held; may let it
     /// go to complete a fence.
-    private func claimVictim(in slab: LayerSlab, excluding protected: Set<Int>) -> Int? {
+    private func claimVictim(in slab: LayerSlab, excluding pinned: Set<Int>) -> Int? {
         while true {
             var best: Int?
             for index in slab.slots.indices {
                 let slot = slab.slots[index]
-                guard !protected.contains(index), slot.leases == 0, slot.filling == 0 else {
+                guard !pinned.contains(index), slot.leases == 0, slot.filling == 0 else {
                     continue
                 }
                 guard let current = best else {
@@ -526,9 +682,9 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
                     continue
                 }
                 let incumbent = slab.slots[current]
-                if (slot.expert == nil ? 0 : 1, slot.stamp)
-                    < (incumbent.expert == nil ? 0 : 1, incumbent.stamp)
-                {
+                let slotTier = slot.expert == nil ? 0 : (slot.protected ? 2 : 1)
+                let incumbentTier = incumbent.expert == nil ? 0 : (incumbent.protected ? 2 : 1)
+                if (slotTier, slot.stamp) < (incumbentTier, incumbent.stamp) {
                     best = index
                 }
             }
@@ -536,6 +692,33 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             let pending = slab.slots[victim].fences
             if pending.isEmpty { return victim }
             complete(pending, in: slab)
+        }
+    }
+
+    /// Promote a hit slot to the SLRU protected segment, demoting the oldest
+    /// protected slot back to the MRU end of probationary if over capacity.
+    private func promote(_ slot: Int, in slab: LayerSlab) {
+        let cap = Self.protectedCapacity(
+            width: slab.width, minimumWidth: minimumWidth, policy: cachePolicy)
+        guard cap > 0, !slab.slots[slot].protected else { return }
+        slab.slots[slot].protected = true
+        var protectedCount = 0
+        var oldestProtected: Int?
+        for index in slab.slots.indices where slab.slots[index].protected {
+            protectedCount += 1
+            if index == slot { continue }
+            if let current = oldestProtected {
+                if slab.slots[index].stamp < slab.slots[current].stamp {
+                    oldestProtected = index
+                }
+            } else {
+                oldestProtected = index
+            }
+        }
+        if protectedCount > cap, let demoted = oldestProtected {
+            slab.slots[demoted].protected = false
+            clock &+= 1
+            slab.slots[demoted].stamp = clock
         }
     }
 
@@ -547,6 +730,7 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         slab.slots[slot].expert = expert
         slab.slots[slot].failed = false
         slab.slots[slot].fresh = true
+        slab.slots[slot].protected = false
         slab.slotOfExpert[expert] = slot
         clock &+= 1
         slab.slots[slot].stamp = clock
@@ -558,6 +742,8 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         }
         slab.slots[slot].expert = nil
         slab.slots[slot].failed = false
+        slab.slots[slot].fresh = false
+        slab.slots[slot].protected = false
     }
 
     private func slabFor(_ layer: Int) throws -> LayerSlab {
@@ -575,11 +761,79 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         // Allocated outside the lock: this evaluates MLX arrays, and the
         // readers that need the lock never need MLX.
         let made = try LayerSlab(layer: layer, width: width, geometry: byProjection)
+        lockIfAsked(made)
+        condition.lock()
+        if let existing = slabs[layer] {
+            condition.unlock()
+            made.unlockAll()
+            return existing
+        }
+        slabs[layer] = made
+        condition.unlock()
+        return made
+    }
+
+    // MARK: - Keeping the slabs in memory
+
+    /// Keeps every layer's slab in physical memory (`mlock`), making the
+    /// decoder layers' slabs not yet made first, or lets them go. A refusal is per mapping and
+    /// leaves the pool running on what was granted. `alongsideLockedBytes` is
+    /// what the process already keeps wired by another request (the resident
+    /// weights), for the `RLIMIT_MEMLOCK` the request raises.
+    @discardableResult
+    public func setLocksSlabs(
+        _ locks: Bool, calls: Qwen4MemoryLockCalls = .system, alongsideLockedBytes: Int = 0
+    ) throws -> Qwen4WeightLockOutcome? {
+        condition.lock()
+        locksSlabs = locks
+        lockCalls = calls
+        self.alongsideLockedBytes = alongsideLockedBytes
+        if !locks {
+            lockError = nil
+            lockLimit = nil
+        }
+        let current = Array(slabs.values)
+        condition.unlock()
+        guard locks else {
+            for slab in current { slab.unlockAll() }
+            return nil
+        }
+        // The slabs made now are wired as they are made; the ones that
+        // existed are wired here.
+        for slab in current { lockIfAsked(slab) }
+        for layer in geometry.keys.sorted() where layer < decoderLayers { _ = try slabFor(layer) }
+        return lockOutcome
+    }
+
+    /// What keeping the slabs in memory asked and holds now; nil when the
+    /// pool is not asked to.
+    public var lockOutcome: Qwen4WeightLockOutcome? {
         condition.lock()
         defer { condition.unlock() }
-        if let existing = slabs[layer] { return existing }
-        slabs[layer] = made
-        return made
+        guard locksSlabs else { return nil }
+        let regions = slabs.keys.sorted().flatMap { slabs[$0]!.regions }
+        return Qwen4WeightLockOutcome.state(
+            of: regions, error: lockError, memlockLimitBytes: lockLimit)
+    }
+
+    /// Wires `slab` when the pool is asked to; records the first refusal.
+    private func lockIfAsked(_ slab: LayerSlab) {
+        condition.lock()
+        let asked = locksSlabs
+        let calls = lockCalls
+        let alongside = alongsideLockedBytes
+        let held = slabs.values.reduce(0) { total, other in
+            other === slab
+                ? total : total + other.regions.filter(\.isLocked).reduce(0) { $0 + $1.byteCount }
+        }
+        condition.unlock()
+        guard asked else { return }
+        let outcome = Qwen4WeightLockOutcome.lock(
+            slab.regions, calls: calls, alreadyLockedBytes: alongside + held)
+        condition.lock()
+        if lockError == nil { lockError = outcome.error }
+        lockLimit = outcome.memlockLimitBytes
+        condition.unlock()
     }
 
     /// Resize every layer's slab to `newWidth` between turns, when no lease
@@ -679,19 +933,28 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             condition.unlock()
             throw Qwen4Error.operatorInput("layer \(layer) has no routed experts")
         }
+        let newProtectedCap = Self.protectedCapacity(
+            width: newWidth, minimumWidth: minimumWidth, policy: cachePolicy)
         let kept = oldSlab.slots.enumerated()
             .filter { $0.element.expert != nil && !$0.element.failed && $0.element.filling == 0 }
-            .sorted { $0.element.stamp > $1.element.stamp }
+            .sorted {
+                let lhs = ($0.element.protected ? 1 : 0, $0.element.stamp)
+                let rhs = ($1.element.protected ? 1 : 0, $1.element.stamp)
+                return lhs > rhs
+            }
             .prefix(Swift.min(oldSlab.width, newWidth))
             .map {
                 (
                     oldIndex: $0.offset, expert: $0.element.expert!,
-                    stamp: $0.element.stamp, fresh: $0.element.fresh
+                    stamp: $0.element.stamp, fresh: $0.element.fresh,
+                    protected: $0.element.protected
                 )
             }
         condition.unlock()
 
         let newSlab = try LayerSlab(layer: layer, width: newWidth, geometry: byProjection)
+        lockIfAsked(newSlab)
+        var protectedKept = 0
         for (newIndex, item) in kept.enumerated() {
             for projection in Qwen4ExpertProjection.allCases {
                 let src = oldSlab.destination(slot: item.oldIndex, projection)
@@ -703,11 +966,19 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             newSlab.slots[newIndex].expert = item.expert
             newSlab.slots[newIndex].stamp = item.stamp
             newSlab.slots[newIndex].fresh = item.fresh
+            if item.protected, protectedKept < newProtectedCap {
+                newSlab.slots[newIndex].protected = true
+                protectedKept += 1
+            } else {
+                newSlab.slots[newIndex].protected = false
+            }
             newSlab.slotOfExpert[item.expert] = newIndex
         }
         condition.lock()
         slabs[layer] = newSlab
         condition.unlock()
+        // What the pool lets go is not left wired, whoever still holds it.
+        oldSlab.unlockAll()
     }
 
     /// Drop every slab and close every file. A pool that finished a run must
@@ -716,9 +987,11 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     public func shutdown() {
         condition.lock()
         shuttingDown = true
+        let dropped = Array(slabs.values)
         slabs.removeAll(keepingCapacity: false)
         condition.broadcast()
         condition.unlock()
+        for slab in dropped { slab.unlockAll() }
         descriptorLock.lock()
         for descriptor in descriptors.values { _ = Darwin.close(descriptor) }
         descriptors.removeAll()
@@ -745,6 +1018,16 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         return Set(slab.slots.compactMap { $0.filling == 0 ? $0.expert : nil })
     }
 
+    /// Whether `expert` of `layer` is currently in the SLRU protected segment.
+    func isProtected(layer: Int, expert: Int) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let slab = slabs[layer], let slot = slab.slotOfExpert[expert],
+            slab.slots[slot].filling == 0
+        else { return false }
+        return slab.slots[slot].protected
+    }
+
     // MARK: - Reading
 
     /// One tile into its slot, through ``fill``, timed when a profile asked.
@@ -758,18 +1041,92 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         return length
     }
 
+    /// All three projections (`gate`, `up`, `down`) of one expert read from
+    /// its co-located `EXPB` bundle with a single 9-iovec `preadv` directly
+    /// into the slot's nine slab rows.
+    private func readBundle(
+        slab: LayerSlab, slot: Int, expert: Int, demand: Bool
+    ) throws -> Int {
+        readTimings?.beginRead()
+        var length = 0
+        defer { readTimings?.endRead(bytes: length, demand: demand) }
+        guard let bundle = bundles[slab.layer] else {
+            throw Qwen4Error.artifact("layer \(slab.layer) has no expert bundle")
+        }
+        let layout = bundle.layout
+        guard (0..<layout.expertCount).contains(expert) else {
+            throw Qwen4Error.operatorInput("expert \(expert) is outside 0..<\(layout.expertCount)")
+        }
+        let gateDst = slab.destination(slot: slot, .gate)
+        let upDst = slab.destination(slot: slot, .up)
+        let downDst = slab.destination(slot: slot, .down)
+        let checks: [(ExpertBundleContainer.ProjectionLayout, TileDestination)] = [
+            (layout.gate, gateDst),
+            (layout.up, upDst),
+            (layout.down, downDst),
+        ]
+        for (proj, dst) in checks {
+            guard dst.packed.count == proj.packedBytes,
+                dst.scales.count == proj.scaleBytes,
+                dst.biases.count == proj.biasBytes
+            else {
+                throw Qwen4Error.artifact(
+                    "layer \(slab.layer) \(proj.slot.name): slot destination sizes do not match "
+                        + "EXPB layout")
+            }
+        }
+        let timed = readTimings != nil
+        let started = timed ? MonotonicClock.now() : 0
+        let fd = try descriptor(bundle.reference)
+        let opened = timed ? MonotonicClock.now() : 0
+        let regions: [UnsafeMutableRawBufferPointer] = [
+            gateDst.packed, gateDst.scales, gateDst.biases,
+            upDst.packed, upDst.scales, upDst.biases,
+            downDst.packed, downDst.scales, downDst.biases,
+        ]
+        try Self.readExactly(
+            descriptor: fd, reference: bundle.reference, offset: layout.bundleOffset(expert),
+            into: regions)
+        let readDone = timed ? MonotonicClock.now() : 0
+        if verifiesTileDigests {
+            try ExpertBundleContainer.verifyExpertDigest(
+                segments: regions.map { UnsafeRawBufferPointer($0) },
+                layout: layout,
+                expert: expert)
+        }
+        if let readTimings {
+            readTimings.recordPhases(
+                header: opened &- started, pread: readDone &- opened,
+                digest: verifiesTileDigests ? MonotonicClock.now() &- readDone : 0)
+        }
+        length = layout.bundlePayloadBytes
+        return length
+    }
+
     /// The file's descriptor, opened the first time a read needs it.
     private func descriptor(_ reference: String) throws -> Int32 {
         descriptorLock.lock()
         defer { descriptorLock.unlock() }
         if let open = descriptors[reference] { return open }
         let opened = try fileAccess.open(reference)
+        if bypassesFileCache {
+            if fcntl(opened, F_NOCACHE, 1) == -1 {
+                let code = errno
+                if code != ENOTSUP && code != EINVAL {
+                    _ = Darwin.close(opened)
+                    throw StorageCoreError.posix(
+                        operation: "fcntl(F_NOCACHE)", path: reference, code: code)
+                }
+            } else {
+                fileCacheBypassedDescriptors += 1
+            }
+        }
         descriptors[reference] = opened
         fileOpens += 1
         return opened
     }
 
-    /// The container's read: the tile's three runs `pread` into the slot's
+    /// The container's read: the tile's three runs `preadv` into the slot's
     /// three rows, and their SHA-256, in the tile's order, checked against
     /// the header's digest of that tile when the pool verifies.
     private func readFromContainer(
@@ -796,14 +1153,11 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         let reference = tile.reference
         let descriptor = try descriptor(reference)
         let opened = timed ? MonotonicClock.now() : 0
-        let offset = layout.tileOffset(expert)
-        var position = offset
-        for region in [destination.packed, destination.scales, destination.biases] {
-            try DeepSeekV41ExpertTilePool.readExactly(
-                descriptor: descriptor, reference: reference, offset: position,
-                length: region.count, destination: region.baseAddress!)
-            position += UInt64(region.count)
-        }
+        // The tile's three runs are back to back in the file: one `preadv`
+        // into the three rows.
+        try Self.readExactly(
+            descriptor: descriptor, reference: reference, offset: layout.tileOffset(expert),
+            into: [destination.packed, destination.scales, destination.biases])
         let read = timed ? MonotonicClock.now() : 0
         if verifiesTileDigests {
             try TileDigestCheck.verify(
@@ -821,6 +1175,47 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         return layout.tileStride
     }
 
+    /// `regions`' bytes in order from `offset` on, with `preadv`, resumed
+    /// after a short transfer; an error or the end of the file is refused.
+    static func readExactly(
+        descriptor: Int32, reference: String, offset: UInt64,
+        into regions: [UnsafeMutableRawBufferPointer]
+    ) throws {
+        guard let start = off_t(exactly: offset) else {
+            throw Qwen4Error.artifact("\(reference): an unrepresentable tile offset")
+        }
+        var remaining = regions.filter { $0.count > 0 }
+        let total = remaining.reduce(0) { $0 + $1.count }
+        var completed = 0
+        while !remaining.isEmpty {
+            let vectors = remaining.map { iovec(iov_base: $0.baseAddress, iov_len: $0.count) }
+            let result = vectors.withUnsafeBufferPointer {
+                preadv(descriptor, $0.baseAddress, Int32($0.count), start + off_t(completed))
+            }
+            if result < 0 {
+                if errno == EINTR { continue }
+                throw StorageCoreError.posix(operation: "preadv", path: reference, code: errno)
+            }
+            guard result > 0 else {
+                throw StorageCoreError.shortTransfer(
+                    operation: "preadv", path: reference, offset: offset + UInt64(completed),
+                    expected: total - completed, actual: 0)
+            }
+            completed += result
+            var advanced = result
+            while advanced > 0, let first = remaining.first {
+                if advanced >= first.count {
+                    advanced -= first.count
+                    remaining.removeFirst()
+                } else {
+                    remaining[0] = UnsafeMutableRawBufferPointer(
+                        start: first.baseAddress! + advanced, count: first.count - advanced)
+                    advanced = 0
+                }
+            }
+        }
+    }
+
     // MARK: - The slab
 
     struct Slot {
@@ -830,22 +1225,23 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         var failed = false
         /// Read since a gather last leased it.
         var fresh = false
+        /// In the SLRU protected segment (promoted on a cache hit).
+        var protected = false
         var leases = 0
         var fences: [MLXArray] = []
         var stamp: UInt64 = 0
     }
 
-    /// One layer's nine arrays, the pointers into MLX's storage for them, and
+    /// One layer's nine arrays, the mappings they adopted, and
     /// the slots they are cut into. Mutated only under the pool's lock.
     final class LayerSlab: @unchecked Sendable {
         struct Projection {
             let geometry: TileGeometry
+            /// The mappings' addresses, which live as long as their arrays,
+            /// which ``stacks`` holds.
             let packedBase: UnsafeMutableRawPointer
             let scaleBase: UnsafeMutableRawPointer
             let biasBase: UnsafeMutableRawPointer
-            /// The `Data` views the pointers were taken from, held so the
-            /// pointers never outlive what produced them.
-            let views: [Data]
         }
 
         let layer: Int
@@ -853,14 +1249,22 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         let stacks: Qwen4MoE.ExpertStacks
         let projections: [Qwen4ExpertProjection: Projection]
         let reservedBytes: UInt64
+        /// The nine mappings the arrays adopted, which may be kept in memory.
+        let regions: [Qwen4LockableRegion]
         var slots: [Slot]
         var slotOfExpert: [Int: Int] = [:]
+
+        /// Unwires every mapping (a no-op for one not wired).
+        func unlockAll() {
+            for region in regions { region.unlock() }
+        }
 
         init(layer: Int, width: Int, geometry: [Qwen4ExpertProjection: TileGeometry]) throws {
             self.layer = layer
             self.width = width
             var weights = [Qwen4ExpertProjection: AffineWeights]()
             var projections = [Qwen4ExpertProjection: Projection]()
+            var regions = [Qwen4LockableRegion]()
             var reserved: UInt64 = 0
             for projection in Qwen4ExpertProjection.allCases {
                 guard let g = geometry[projection] else {
@@ -875,32 +1279,40 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
                         "layer \(layer) \(projection.rawValue): a tile of \(g.packedBytes) packed and "
                             + "\(g.scaleBytes) scale bytes over \(g.rows) rows is not a slab row")
                 }
-                let packed = MLXArray.zeros([width, g.rows, packedRow / 4], dtype: .uint32)
-                let scales = MLXArray.zeros([width, g.rows, scaleRow / 2], dtype: .bfloat16)
-                let biases = MLXArray.zeros([width, g.rows, scaleRow / 2], dtype: .bfloat16)
-                MLX.eval(packed, scales, biases)
-                let bases = try [packed, scales, biases].map { array -> (UnsafeMutableRawPointer, Data) in
-                    let data = array.asData(access: .noCopy)
-                    let expected = array.shape.reduce(1, *) * array.dtype.size
-                    let shape = array.shape
-                    let rowMajor = [shape[1] * shape[2], shape[2], 1]
-                    guard data.data.count == expected, data.strides == rowMajor,
-                        let base = data.data.withUnsafeBytes({ $0.baseAddress })
+                func adopted(_ shape: [Int], _ dtype: DType, _ part: String) throws -> (
+                    MLXArray, UnsafeMutableRawPointer, Qwen4LockableRegion
+                ) {
+                    let count = shape.reduce(1, *) * dtype.size
+                    guard let region = Qwen4LockableRegion.anonymous(
+                        byteCount: count, kind: "heldExperts")
                     else {
                         throw Qwen4Error.artifact(
-                            "layer \(layer) \(projection.rawValue): MLX did not allocate a slab as "
-                                + "one contiguous buffer")
+                            "layer \(layer) \(projection.rawValue): the system did not map "
+                                + "\(count) B for a slab")
+                    }
+                    let array = MLXArray(
+                        rawPointer: region.pointer, shape, dtype: dtype,
+                        finalizer: { region.free() })
+                    // MLX copies memory it cannot wrap and frees it at once; a
+                    // slab must be the mapping itself.
+                    guard !region.isFreed else {
+                        throw Qwen4Error.artifact(
+                            "layer \(layer) \(projection.rawValue) \(part): MLX copied the slab "
+                                + "instead of adopting it; refusing to run on a copy")
                     }
                     try Self.checkOwnership(
-                        array, base: UnsafeMutableRawPointer(mutating: base), count: expected,
-                        name: "layer \(layer) \(projection.rawValue)")
-                    return (UnsafeMutableRawPointer(mutating: base), data.data)
+                        array, base: region.pointer, count: count,
+                        name: "layer \(layer) \(projection.rawValue) \(part)")
+                    return (array, region.pointer, region)
                 }
+                let packed = try adopted([width, g.rows, packedRow / 4], .uint32, "packed")
+                let scales = try adopted([width, g.rows, scaleRow / 2], .bfloat16, "scales")
+                let biases = try adopted([width, g.rows, scaleRow / 2], .bfloat16, "biases")
+                regions += [packed.2, scales.2, biases.2]
                 projections[projection] = Projection(
-                    geometry: g, packedBase: bases[0].0, scaleBase: bases[1].0,
-                    biasBase: bases[2].0, views: bases.map(\.1))
+                    geometry: g, packedBase: packed.1, scaleBase: scales.1, biasBase: biases.1)
                 weights[projection] = try AffineWeights(
-                    packed: packed, scales: scales, biases: biases, groupSize: g.groupSize,
+                    packed: packed.0, scales: scales.0, biases: biases.0, groupSize: g.groupSize,
                     bits: g.bits)
                 reserved += Qwen4ExpertSlabPool.reservedBytes(
                     width: width, packedBytes: g.packedBytes, scaleBytes: g.scaleBytes)
@@ -908,6 +1320,7 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             self.stacks = try Qwen4MoE.ExpertStacks(
                 gate: weights[.gate]!, up: weights[.up]!, down: weights[.down]!)
             self.projections = projections
+            self.regions = regions
             self.reservedBytes = reserved
             self.slots = Array(repeating: Slot(), count: width)
         }

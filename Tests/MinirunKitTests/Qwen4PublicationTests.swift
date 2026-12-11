@@ -47,6 +47,87 @@ final class Qwen4PublicationTests: XCTestCase {
         XCTAssertEqual(shipped.source.repo?.revision, Qwen4Publication.promotedRevision)
     }
 
+    /// The publication moved to container v2 (`EXPB` co-located expert bundles)
+    /// on 2026-12-11; both earlier v1 commits (`c129955a` at `b2ba2a33` with
+    /// `format_version: 1`, and `a50c7c30` at `1818a053`) stay earlier
+    /// releases, recognised by the source and container format version their
+    /// manifests state and run at their own commits.
+    func testThePinIsTheThirdPublicationAndTheEarlierV1ReleasesAreRetained() throws {
+        XCTAssertEqual(Qwen4Publication.promotedRevision, "6426c575ca44ebeb1aa7817eb5a8039575a81d88")
+        XCTAssertEqual(Qwen4Publication.candidateRevision, "cbd622da8b04273f18705e51fa79b68bf1cdd6a1")
+        XCTAssertEqual(Qwen4Publication.sourceRevision, "b2ba2a33a33b9885ec2795ad418bcf54735499d1")
+        XCTAssertEqual(Qwen4Publication.containerFormatVersion, 2)
+        let v1Second = HuggingFaceRepoRef(
+            repoID: Qwen4Publication.repository,
+            revision: "c129955a689b02c36e86663124b3d3b7b6d97ffd")
+        let v1First = HuggingFaceRepoRef(
+            repoID: Qwen4Publication.repository,
+            revision: "a50c7c30f3ed592dcc189531705125e75ce455b7")
+        XCTAssertFalse(Qwen4Publication.isPinnedPublication(v1Second))
+        XCTAssertFalse(Qwen4Publication.isPinnedPublication(v1First))
+        XCTAssertTrue(Qwen4Publication.isRunnablePublication(v1Second))
+        XCTAssertTrue(Qwen4Publication.isRunnablePublication(v1First))
+        XCTAssertTrue(Qwen4Publication.isRunnablePublication(try XCTUnwrap(Qwen4Publication.published)))
+        XCTAssertFalse(
+            Qwen4Publication.isRunnablePublication(
+                HuggingFaceRepoRef(
+                    repoID: Qwen4Publication.repository,
+                    revision: Qwen4Publication.candidateRevision)))
+
+        let secondRelease = try XCTUnwrap(Qwen4Publication.earlierRelease(v1Second))
+        XCTAssertEqual(secondRelease.sourceRevision, Qwen4Publication.sourceRevision)
+        XCTAssertEqual(secondRelease.containerFormatVersion, 1)
+        XCTAssertEqual(secondRelease.payloadFileCount + secondRelease.metadataFileCount, 175)
+        XCTAssertEqual(secondRelease.payloadBytes + secondRelease.metadataBytes, 34_390_043_669)
+
+        let firstRelease = try XCTUnwrap(Qwen4Publication.earlierRelease(v1First))
+        XCTAssertEqual(firstRelease.sourceRevision, "1818a053e7a73515b84be7661dd628c4db7e375f")
+        XCTAssertEqual(firstRelease.payloadFileCount + firstRelease.metadataFileCount, 175)
+        XCTAssertEqual(firstRelease.payloadBytes + firstRelease.metadataBytes, 34_390_043_665)
+
+        XCTAssertEqual(Qwen4Publication.retained.count, 2)
+        XCTAssertTrue(Qwen4Publication.retained.allSatisfy(\.isEarlierCommitOfListing))
+        XCTAssertEqual(Qwen4Publication.retained.map(\.pinnedRevision), [v1Second.revision, v1First.revision])
+
+        func index(_ revision: String, formatVersion: Int?) -> ArtifactIndexIdentity {
+            ArtifactIndexIdentity(
+                shape: .singleSourceUnits,
+                repositories: [
+                    ArtifactSourceRepo(repoID: Qwen4Publication.sourceRepository, revision: revision)
+                ],
+                format: "qwen4_moe_container", relationship: "byte-preserving repack",
+                declaredFileCount: 85, declaredBytes: 34_381_373_440, topLevelKeys: [],
+                containerFormatVersion: formatVersion)
+        }
+        let listed = PreparedCatalogEntries.qwen4Template
+        let listing = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live,
+            models: [
+                ModelDescriptor(
+                    id: listed.id, displayName: listed.displayName,
+                    architecture: listed.architecture, layout: listed.layout,
+                    source: .huggingFaceRepo(try XCTUnwrap(Qwen4Publication.published)),
+                    payloadBytes: 1, metadataBytes: 1, payloadFileCount: 1, metadataFileCount: 1,
+                    largestFileBytes: 1, minimumBudgetBytes: nil, runner: listed.runner,
+                    licenseName: listed.licenseName,
+                    licenseAcknowledgementRequired: listed.licenseAcknowledgementRequired,
+                    notes: [])
+            ],
+            retained: RetainedPublications.all + Qwen4Publication.retained)
+        XCTAssertEqual(
+            listing.publication(
+                for: .qwen4_35BA3B, index: index(firstRelease.sourceRevision, formatVersion: 1))?
+                .source.repo, v1First)
+        XCTAssertEqual(
+            listing.publication(
+                for: .qwen4_35BA3B, index: index(secondRelease.sourceRevision, formatVersion: 1))?
+                .source.repo, v1Second)
+        XCTAssertEqual(
+            listing.publication(
+                for: .qwen4_35BA3B, index: index(Qwen4Publication.sourceRevision, formatVersion: 2))?
+                .source.repo, Qwen4Publication.published)
+    }
+
     func testThePublicationIsTheOwnedRepositoryAtAnImmutableCommit() throws {
         let published = try XCTUnwrap(Qwen4Publication.published)
         XCTAssertEqual(published.repoID, "nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun")
@@ -77,6 +158,7 @@ final class Qwen4PublicationTests: XCTestCase {
                 repoID: Qwen4Publication.sourceRepository,
                 revision: Qwen4Publication.sourceRevision)])
         XCTAssertEqual(identity.format, "qwen4_moe_container")
+        XCTAssertEqual(identity.containerFormatVersion, 1)
         XCTAssertEqual(identity.relationship, "byte-preserving repack")
         XCTAssertEqual(identity.declaredFileCount, 4)
         XCTAssertEqual(identity.declaredBytes, 160)
@@ -172,6 +254,183 @@ final class Qwen4PublicationTests: XCTestCase {
         XCTAssertEqual(ArtifactIdentityMatcher(catalog: carrying).match(index), .qwen4_35BA3B)
     }
 
+    // MARK: Container v2 (EXPB co-located expert bundles)
+
+    func testContainerManifestReadsFormatVersionAndRejectsMalformedVersion() throws {
+        let baseData = try Data(contentsOf: container.appendingPathComponent("manifest.json"))
+        let baseObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: baseData) as? [String: Any])
+
+        var v2 = baseObject
+        v2["format_version"] = 2
+        let v2Identity = try XCTUnwrap(
+            ArtifactIndexIdentity.containerManifest(try JSONSerialization.data(withJSONObject: v2)))
+        XCTAssertEqual(v2Identity.containerFormatVersion, 2)
+
+        var omitted = baseObject
+        omitted.removeValue(forKey: "format_version")
+        let omittedIdentity = try XCTUnwrap(
+            ArtifactIndexIdentity.containerManifest(
+                try JSONSerialization.data(withJSONObject: omitted)))
+        XCTAssertNil(omittedIdentity.containerFormatVersion)
+
+        for invalid: Any in [true, false, "2", 0, -1, 1.5] {
+            var bad = baseObject
+            bad["format_version"] = invalid
+            XCTAssertNil(
+                ArtifactIndexIdentity.containerManifest(
+                    try JSONSerialization.data(withJSONObject: bad)),
+                "malformed format_version \(invalid) must fail closed")
+        }
+    }
+
+    func testThePreparedEntryAcceptsV2ExpertBundleTree() throws {
+        let v2Commit = HuggingFaceRepoRef(
+            repoID: Qwen4Publication.repository, revision: String(repeating: "2", count: 40))
+        let files = v2Tree()
+        let entry = try PreparedCatalogEntries.qwen4A(repository: v2Commit, files: files)
+        XCTAssertEqual(entry.id, .qwen4_35BA3B)
+        XCTAssertEqual(entry.payloadFileCount, 4)
+        XCTAssertEqual(entry.payloadBytes, 64 + 96 + 48 + 16)
+        XCTAssertEqual(entry.source.repo, v2Commit)
+
+        let strayBundle = files + [
+            RepoFile(
+                path: "layer00/layer00-other.bundle", sizeBytes: 16,
+                digest: .sha256(hex: String(repeating: "e", count: 64)), isPayload: true)
+        ]
+        XCTAssertThrowsError(
+            try PreparedCatalogEntries.qwen4A(repository: v2Commit, files: strayBundle))
+    }
+
+    func testRetainedPublicationDistinguishesSameSourceV1AndV2Containers() throws {
+        let v1Commit = try XCTUnwrap(Qwen4Publication.published)
+        let v2Commit = HuggingFaceRepoRef(
+            repoID: Qwen4Publication.repository, revision: String(repeating: "2", count: 40))
+        let listedV2 = try PreparedCatalogEntries.qwen4A(repository: v2Commit, files: v2Tree())
+        let retainedV1Release = Qwen4Publication.Release(
+            revision: v1Commit.revision,
+            sourceRevision: Qwen4Publication.sourceRevision,
+            payloadFileCount: 6, payloadBytes: 224, metadataFileCount: 4,
+            metadataBytes: 128, largestFileBytes: 64, containerFormatVersion: 1)
+        let retainedV1 = RetainedPublication(
+            descriptor: try PreparedCatalogEntries.qwen4A(repository: v1Commit, files: v1Tree()),
+            sourceRepository: Qwen4Publication.sourceRepository,
+            sourceRevision: retainedV1Release.sourceRevision,
+            isEarlierCommitOfListing: true,
+            containerFormatVersion: retainedV1Release.containerFormatVersion)
+        let catalog = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live, models: [listedV2],
+            retained: RetainedPublications.all + [retainedV1])
+
+        func identity(formatVersion: Int?) -> ArtifactIndexIdentity {
+            ArtifactIndexIdentity(
+                shape: .singleSourceUnits,
+                repositories: [
+                    ArtifactSourceRepo(
+                        repoID: Qwen4Publication.sourceRepository,
+                        revision: Qwen4Publication.sourceRevision)
+                ],
+                format: "qwen4_moe_container", relationship: "byte-preserving repack",
+                declaredFileCount: 4, declaredBytes: 224, topLevelKeys: [],
+                containerFormatVersion: formatVersion)
+        }
+
+        XCTAssertEqual(
+            catalog.publication(for: .qwen4_35BA3B, index: identity(formatVersion: 1))?.source.repo,
+            v1Commit)
+        XCTAssertEqual(
+            catalog.publication(for: .qwen4_35BA3B, index: identity(formatVersion: 2))?.source.repo,
+            v2Commit)
+        XCTAssertEqual(
+            catalog.publication(for: .qwen4_35BA3B, index: identity(formatVersion: nil))?
+                .source.repo,
+            v2Commit)
+    }
+
+    func testPublicationUpdatePlanFromV1ToV2KeepsUnchangedFilesAndRemovesLegacyTiles() throws {
+        let v1Commit = try XCTUnwrap(Qwen4Publication.published)
+        let v2Commit = HuggingFaceRepoRef(
+            repoID: Qwen4Publication.repository, revision: String(repeating: "2", count: 40))
+        let installed = v1Tree()
+        let target = v2Tree()
+        let sizesOnDisk = Dictionary(
+            uniqueKeysWithValues: installed.map { ($0.path, $0.sizeBytes) })
+
+        let plan = try PublicationUpdatePlan.between(
+            model: .qwen4_35BA3B, from: v1Commit, installed: installed,
+            to: v2Commit, target: target, sizeOnDisk: { sizesOnDisk[$0] })
+
+        XCTAssertEqual(
+            plan.kept.map(\.path),
+            [
+                "LICENSE",
+                "config.json",
+                "global00/global00-head.tile",
+                "layer00/layer00-deterministic.bin",
+                "ple01/ple01-ngram.rowpage",
+                "tiktoken.model",
+            ])
+        XCTAssertEqual(
+            plan.fetch.map(\.path),
+            ["README.md", "layer00/layer00-experts.bundle", "manifest.json"])
+        XCTAssertEqual(
+            plan.removing,
+            [
+                "layer00/layer00-down.tile",
+                "layer00/layer00-gate.tile",
+                "layer00/layer00-up.tile",
+            ])
+        XCTAssertEqual(plan.intent.leading, ["manifest.json"])
+    }
+
+    private func sharedTreeFiles() -> [RepoFile] {
+        func file(_ path: String, _ size: UInt64, _ byte: Character) -> RepoFile {
+            RepoFile(
+                path: path, sizeBytes: size,
+                digest: .sha256(hex: String(repeating: byte, count: 64)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        return [
+            file("LICENSE", 28, "1"),
+            file("config.json", 32, "2"),
+            file("global00/global00-head.tile", 48, "3"),
+            file("layer00/layer00-deterministic.bin", 64, "4"),
+            file("ple01/ple01-ngram.rowpage", 16, "5"),
+            file("tiktoken.model", 16, "6"),
+        ]
+    }
+
+    private func v1Tree() -> [RepoFile] {
+        func file(_ path: String, _ size: UInt64, _ byte: Character) -> RepoFile {
+            RepoFile(
+                path: path, sizeBytes: size,
+                digest: .sha256(hex: String(repeating: byte, count: 64)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        return (sharedTreeFiles() + [
+            file("README.md", 100, "a"),
+            file("manifest.json", 200, "b"),
+            file("layer00/layer00-gate.tile", 32, "c"),
+            file("layer00/layer00-up.tile", 32, "d"),
+            file("layer00/layer00-down.tile", 32, "e"),
+        ]).sorted { $0.path < $1.path }
+    }
+
+    private func v2Tree() -> [RepoFile] {
+        func file(_ path: String, _ size: UInt64, _ byte: Character) -> RepoFile {
+            RepoFile(
+                path: path, sizeBytes: size,
+                digest: .sha256(hex: String(repeating: byte, count: 64)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        return (sharedTreeFiles() + [
+            file("README.md", 120, "f"),
+            file("manifest.json", 220, "0"),
+            file("layer00/layer00-experts.bundle", 96, "9"),
+        ]).sorted { $0.path < $1.path }
+    }
+
     /// The fixture container's files as the Hub lists a published tree.
     private func publishedTree() throws -> [RepoFile] {
         let enumerator = try XCTUnwrap(
@@ -223,6 +482,7 @@ final class Qwen4PublicationTests: XCTestCase {
         }
         let manifest: [String: Any] = [
             "format": "qwen4_moe_container",
+            "format_version": 1,
             "source": [
                 "repo": Qwen4Publication.sourceRepository,
                 "revision": Qwen4Publication.sourceRevision,

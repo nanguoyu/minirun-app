@@ -248,113 +248,212 @@ final class ContractTests: XCTestCase {
     import AppKit
     import SwiftUI
 
-    /// Every token that is ever set as a *foreground* must be readable on every
-    /// surface it can land on, in both appearances.
+    /// The interface's own colours must be readable on the surfaces they land
+    /// on, in both appearances. Everything else is a system colour.
     ///
-    /// This test exists because a whole screen shipped unreadable and the
-    /// arithmetic tests all passed. Contrast is arithmetic too — there is no
-    /// reason to leave it to the eye of whoever last opened the file.
-    ///
-    /// 4.5:1 is the WCAG AA floor for body text. It is applied here to the small
-    /// print as well, because in this product the small print is the argument.
+    /// 4.5:1 is the WCAG AA floor for body text (DESIGN.md, section 11).
     final class MRTokenContrastTests: XCTestCase {
 
         private static let floor = 4.5
 
-        /// The surfaces a foreground can be drawn on.
+        /// The surfaces the accent is drawn on: pages and forms.
         private var surfaces: [(String, Color)] {
-            [("abyss", MRColor.abyss), ("panel", MRColor.panel), ("raised", MRColor.raised)]
+            [("background", MRColor.background), ("groupedBackground", MRColor.groupedBackground)]
         }
 
-        private var foregrounds: [(String, Color)] {
-            [
-                ("primary", MRColor.primary),
-                ("secondary", MRColor.secondary),
-                ("tertiary", MRColor.tertiary),
-                ("ok", MRColor.ok),
-                ("caution", MRColor.caution),
-                ("refuse", MRColor.refuse),
-                ("verify", MRColor.verify),
-                ("streamDet", MRColor.streamDet),
-                ("tierPinned", MRColor.tierPinned),
-                // Added when the dial grew a fifth tier. Staged and pinned were
-                // one blue while the dial had one tier for both, and a legend
-                // swatch is a foreground like any other.
-                ("tierStaged", MRColor.tierStaged),
-                // The product page's accent. It is set as a foreground far
-                // more often than as a fill — every text link on the page is
-                // this colour, and a link nobody can read is a link.
-                ("accent", MRColor.accent),
-            ]
-        }
-
-        func testEveryForegroundTokenIsReadableInBothAppearances() {
-            for isDark in [false, true] {
-                for (fgName, fg) in foregrounds {
-                    for (bgName, bg) in surfaces {
-                        let ratio = Self.contrast(fg, bg, dark: isDark)
-                        XCTAssertGreaterThanOrEqual(
-                            ratio, Self.floor,
-                            "\(fgName) on \(bgName) in \(isDark ? "dark" : "light") is "
-                                + String(format: "%.2f", ratio) + ":1")
-                    }
+        func testTheAccentIsReadableOnEverySurfaceInBothAppearances() throws {
+            let accent = try Self.accent()
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                for (name, surface) in surfaces {
+                    let ratio = Self.contrast(accent, NSColor(surface), in: appearance)
+                    XCTAssertGreaterThanOrEqual(
+                        ratio, Self.floor,
+                        "the accent on \(name) in \(appearance.rawValue) is "
+                            + String(format: "%.2f", ratio) + ":1")
                 }
             }
         }
 
-        /// A token that resolves to the same colour in both appearances is a
-        /// token that was never made adaptive — the failure mode the blank
-        /// sidebar was first blamed for. Surfaces and foregrounds must both
-        /// move when the appearance does.
-        func testEverySurfaceAndForegroundChangesWithTheAppearance() {
-            for (name, color) in surfaces + foregrounds {
-                let light = Self.components(color, dark: false)
-                let dark = Self.components(color, dark: true)
-                XCTAssertNotEqual(
-                    light.0 + light.1 + light.2, dark.0 + dark.1 + dark.2, accuracy: 0.0001,
-                    "\(name) resolves identically in light and dark")
+        /// White text on the accent fill: the primary button and the
+        /// sidebar's selection on iPhone and iPad. The dark accent is made
+        /// for text on black, and white on it was 3.1:1.
+        func testWhiteIsReadableOnTheAccentFillInBothAppearances() {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let ratio = Self.contrast(.white, NSColor(MRColor.accentFill), in: appearance)
+                XCTAssertGreaterThanOrEqual(
+                    ratio, Self.floor,
+                    "white on accentFill in \(appearance.rawValue) is "
+                        + String(format: "%.2f", ratio) + ":1")
             }
         }
 
-        /// Text is never drawn in the colour of the surface it sits on.
-        func testTextIsNeverTheSameColourAsItsSurface() {
-            for isDark in [false, true] {
-                for (fgName, fg) in foregrounds {
-                    for (bgName, bg) in surfaces {
-                        XCTAssertGreaterThan(
-                            Self.contrast(fg, bg, dark: isDark), 1.0001,
-                            "\(fgName) is invisible on \(bgName) in \(isDark ? "dark" : "light")")
-                    }
-                }
-            }
+        func testTheAccentChangesWithTheAppearance() throws {
+            let accent = try Self.accent()
+            XCTAssertNotEqual(
+                Self.components(accent, in: .aqua), Self.components(accent, in: .darkAqua))
         }
 
         // MARK: Resolution
 
-        private static func components(_ color: Color, dark: Bool) -> (Double, Double, Double) {
-            var out = (0.0, 0.0, 0.0)
-            let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
-            appearance.performAsCurrentDrawingAppearance {
-                guard let resolved = NSColor(color).usingColorSpace(.sRGB) else { return }
-                out = (
+        /// The `AccentColor` asset, read from the app that hosts the tests.
+        static func accent() throws -> NSColor {
+            try XCTUnwrap(NSColor(named: "AccentColor"), "the app has no AccentColor asset")
+        }
+
+        static func components(_ color: NSColor, in appearance: NSAppearance.Name) -> [Double] {
+            var out = [0.0, 0.0, 0.0]
+            NSAppearance(named: appearance)!.performAsCurrentDrawingAppearance {
+                guard let resolved = color.usingColorSpace(.sRGB) else { return }
+                out = [
                     Double(resolved.redComponent), Double(resolved.greenComponent),
-                    Double(resolved.blueComponent)
-                )
+                    Double(resolved.blueComponent),
+                ]
             }
             return out
         }
 
-        private static func luminance(_ rgb: (Double, Double, Double)) -> Double {
+        private static func luminance(_ rgb: [Double]) -> Double {
             func channel(_ value: Double) -> Double {
                 value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
             }
-            return 0.2126 * channel(rgb.0) + 0.7152 * channel(rgb.1) + 0.0722 * channel(rgb.2)
+            return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
         }
 
-        private static func contrast(_ a: Color, _ b: Color, dark: Bool) -> Double {
-            let la = luminance(components(a, dark: dark))
-            let lb = luminance(components(b, dark: dark))
+        static func contrast(_ a: NSColor, _ b: NSColor, in appearance: NSAppearance.Name) -> Double {
+            let la = luminance(components(a, in: appearance))
+            let lb = luminance(components(b, in: appearance))
             return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
         }
     }
 #endif
+
+#if canImport(UIKit)
+    import UIKit
+#endif
+
+/// Under Increase Contrast the accent takes its high-contrast variant: darker
+/// in light, lighter in dark, at least 7:1 on the page (WCAG AAA) and more
+/// than the standard accent (DESIGN.md, sections 3 and 11).
+///
+/// A Mac draws a high-contrast appearance only while the setting is on, and
+/// `NSAppearance(named:)` hands back the standard one, so the figures come
+/// from the asset catalog's source. On iPhone and iPad the system's own
+/// resolution is checked as well.
+final class MRAccentIncreasedContrastTests: XCTestCase {
+
+    struct Variant: Hashable {
+        var dark: Bool
+        var increased: Bool
+    }
+
+    /// The page behind the accent: white in light, black on iPhone and iPad
+    /// in dark, the Mac's text background (#1E1E1E) in dark.
+    private static let lightPage = [1.0, 1.0, 1.0]
+    private static let darkPage = [0x1E / 255.0, 0x1E / 255.0, 0x1E / 255.0]
+
+    /// The four entries of `AccentColor.colorset`, as written.
+    static func catalog() throws -> [Variant: [Double]] {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Assets.xcassets/AccentColor.colorset/Contents.json")
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let colors = try XCTUnwrap(json["colors"] as? [[String: Any]])
+        var out: [Variant: [Double]] = [:]
+        for entry in colors {
+            let appearances = entry["appearances"] as? [[String: String]] ?? []
+            let variant = Variant(
+                dark: appearances.contains { $0["appearance"] == "luminosity" && $0["value"] == "dark" },
+                increased: appearances.contains { $0["appearance"] == "contrast" && $0["value"] == "high" })
+            let color = try XCTUnwrap(entry["color"] as? [String: Any])
+            let components = try XCTUnwrap(color["components"] as? [String: String])
+            out[variant] = try ["red", "green", "blue"].map { key in
+                let text = try XCTUnwrap(components[key])
+                return Double(try XCTUnwrap(UInt8(text.dropFirst(2), radix: 16))) / 255
+            }
+        }
+        return out
+    }
+
+    static func luminance(_ rgb: [Double]) -> Double {
+        func channel(_ value: Double) -> Double {
+            value <= 0.03928 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+    }
+
+    static func contrast(_ a: [Double], _ b: [Double]) -> Double {
+        let la = luminance(a)
+        let lb = luminance(b)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+
+    func testEachAppearanceHasItsOwnHighContrastAccent() throws {
+        let catalog = try Self.catalog()
+        for dark in [false, true] {
+            let standard = try XCTUnwrap(catalog[Variant(dark: dark, increased: false)])
+            let increased = try XCTUnwrap(
+                catalog[Variant(dark: dark, increased: true)],
+                "no high-contrast accent for \(dark ? "dark" : "light")")
+            XCTAssertNotEqual(standard, increased)
+        }
+    }
+
+    func testTheHighContrastAccentIsDarkerInLightAndLighterInDark() throws {
+        let catalog = try Self.catalog()
+        let light = try XCTUnwrap(catalog[Variant(dark: false, increased: false)])
+        let lightHigh = try XCTUnwrap(catalog[Variant(dark: false, increased: true)])
+        let dark = try XCTUnwrap(catalog[Variant(dark: true, increased: false)])
+        let darkHigh = try XCTUnwrap(catalog[Variant(dark: true, increased: true)])
+        XCTAssertLessThan(Self.luminance(lightHigh), Self.luminance(light))
+        XCTAssertGreaterThan(Self.luminance(darkHigh), Self.luminance(dark))
+    }
+
+    func testTheHighContrastAccentReachesSevenToOneOnThePage() throws {
+        let catalog = try Self.catalog()
+        for (dark, page) in [(false, Self.lightPage), (true, Self.darkPage)] {
+            let standard = try XCTUnwrap(catalog[Variant(dark: dark, increased: false)])
+            let increased = try XCTUnwrap(catalog[Variant(dark: dark, increased: true)])
+            let ratio = Self.contrast(increased, page)
+            XCTAssertGreaterThanOrEqual(
+                ratio, 7,
+                "\(dark ? "dark" : "light"): " + String(format: "%.2f", ratio) + ":1")
+            XCTAssertGreaterThan(ratio, Self.contrast(standard, page))
+        }
+    }
+
+    /// In light the accent is also a fill under white text (a prominent
+    /// button), and the darker variant keeps that readable.
+    func testWhiteStaysReadableOnTheLightHighContrastAccent() throws {
+        let increased = try XCTUnwrap(try Self.catalog()[Variant(dark: false, increased: true)])
+        XCTAssertGreaterThanOrEqual(Self.contrast([1, 1, 1], increased), 7)
+    }
+
+    #if canImport(UIKit)
+        /// The compiled catalog gives the system the variant under Increase
+        /// Contrast.
+        func testTheSystemDrawsTheVariantUnderIncreaseContrast() throws {
+            let catalog = try Self.catalog()
+            let accent = try XCTUnwrap(UIColor(named: "AccentColor", in: .main, compatibleWith: nil))
+            for dark in [false, true] {
+                for increased in [false, true] {
+                    let traits = UITraitCollection(mutations: {
+                        $0.userInterfaceStyle = dark ? .dark : .light
+                        $0.accessibilityContrast = increased ? .high : .normal
+                    })
+                    let color = accent.resolvedColor(with: traits)
+                    var red: CGFloat = 0
+                    var green: CGFloat = 0
+                    var blue: CGFloat = 0
+                    var alpha: CGFloat = 0
+                    XCTAssertTrue(color.getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+                    let variant = Variant(dark: dark, increased: increased)
+                    let expected = try XCTUnwrap(catalog[variant])
+                    XCTAssertEqual(Double(red), expected[0], accuracy: 0.002, "\(variant)")
+                    XCTAssertEqual(Double(green), expected[1], accuracy: 0.002, "\(variant)")
+                    XCTAssertEqual(Double(blue), expected[2], accuracy: 0.002, "\(variant)")
+                }
+            }
+        }
+    #endif
+}

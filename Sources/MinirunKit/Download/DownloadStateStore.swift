@@ -89,6 +89,11 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
     public let runState: DownloadJobSummary.JobState?
     public let createdAt: Date
     public let updatedAt: Date
+    /// Set when the job updates a copy of an earlier commit in place
+    /// (``PublicationUpdatePlan``): its plan is the files that changed, and
+    /// this says which files on disk it replaces and which it removes. Nil for
+    /// every other job, and in every record written before updates existed.
+    public let update: DownloadUpdateIntent?
 
     public init(
         job: DownloadJobID, plan: DownloadPlan, destinationPath: String,
@@ -96,7 +101,7 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
         artifactRootDevice: UInt64? = nil, artifactRootInode: UInt64? = nil,
         options: DownloadOptions,
         fileStates: [String: FileState], runState: DownloadJobSummary.JobState? = nil,
-        createdAt: Date, updatedAt: Date
+        createdAt: Date, updatedAt: Date, update: DownloadUpdateIntent? = nil
     ) {
         self.job = job
         self.plan = plan
@@ -110,6 +115,7 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
         self.runState = runState
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.update = update
     }
 }
 

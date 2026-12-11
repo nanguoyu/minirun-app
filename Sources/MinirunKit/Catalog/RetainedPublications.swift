@@ -24,14 +24,31 @@ public struct RetainedPublication: Sendable, Equatable {
     /// The upstream the container's `index.json` names, and at which commit.
     public let sourceRepository: String
     public let sourceRevision: String
+    /// An earlier commit of the repository the listing names, rather than
+    /// another repository: Qwen4's publication moved to a new commit when
+    /// its source's MTP head was updated, and a copy of the earlier commit is
+    /// that commit's until it is updated in place
+    /// (``PublicationUpdatePlan``). Such a release is recognised only while
+    /// the listing names the same repository at another commit.
+    public let isEarlierCommitOfListing: Bool
+    /// The container `format_version` this release holds when two commits of
+    /// the same publication repack the same upstream revision into different
+    /// container layouts (for example Qwen4 container v1 separate tiles vs v2
+    /// co-located expert bundles). Nil matches any format version.
+    public let containerFormatVersion: Int?
 
-    public init(descriptor: ModelDescriptor, sourceRepository: String, sourceRevision: String) {
+    public init(
+        descriptor: ModelDescriptor, sourceRepository: String, sourceRevision: String,
+        isEarlierCommitOfListing: Bool = false, containerFormatVersion: Int? = nil
+    ) {
         precondition(
             descriptor.source.repo?.isPinnedCommit == true,
             "a retained publication is pinned to an immutable commit")
         self.descriptor = descriptor
         self.sourceRepository = sourceRepository
         self.sourceRevision = sourceRevision
+        self.isEarlierCommitOfListing = isEarlierCommitOfListing
+        self.containerFormatVersion = containerFormatVersion
     }
 
     public var model: ModelID { descriptor.id }
@@ -39,13 +56,19 @@ public struct RetainedPublication: Sendable, Equatable {
     public var pinnedRevision: String { descriptor.source.repo?.revision ?? "" }
 
     /// Whether `index` is a container of this publication's release: exactly
-    /// one source, this upstream at this full commit.
+    /// one source, this upstream at this full commit, and this release's
+    /// container format version when specified.
     public func holds(_ index: ArtifactIndexIdentity) -> Bool {
         guard index.repositories.count == 1, let source = index.repositories.first else {
             return false
         }
-        return source.repoID.caseInsensitiveCompare(sourceRepository) == .orderedSame
-            && source.revision == sourceRevision
+        guard source.repoID.caseInsensitiveCompare(sourceRepository) == .orderedSame,
+            source.revision == sourceRevision
+        else { return false }
+        if let expected = containerFormatVersion {
+            return index.containerFormatVersion == expected
+        }
+        return true
     }
 
     /// Whether `repoID` names this publication's repository.
@@ -66,7 +89,11 @@ public struct RetainedPublication: Sendable, Equatable {
     /// size, so a verifier derives that commit's descriptor from its own tree
     /// (``descriptor(from:at:)``) rather than reconcile it against these.
     public func descriptor(recordedBy record: ArtifactVerificationRecord?) -> ModelDescriptor {
-        guard let recorded = record?.evidence?.repository,
+        // An earlier commit of the listed repository answers at its own
+        // commit only: a record of a later commit of the same repository is
+        // the listed publication's, not this release's.
+        guard !isEarlierCommitOfListing,
+            let recorded = record?.evidence?.repository,
             isRepository(recorded.repoID), recorded.isPinnedCommit,
             recorded.revision != pinnedRevision
         else { return descriptor }

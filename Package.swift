@@ -36,13 +36,18 @@ let package = Package(
         ),
         .testTarget(
             name: "MinirunKitTests",
-            dependencies: ["MinirunKit", "StorageCore"],
+            dependencies: ["MinirunKit", "StorageCore", "SecurityScopedBookmarkProbe"],
             resources: [.copy("Fixtures/hf")]
         ),
         .target(name: "iOSBench", dependencies: ["StorageCore"]),
         .testTarget(
             name: "iOSBenchTests",
-            dependencies: ["iOSBench", "StorageCore"]
+            dependencies: ["iOSBench", "StorageCore", "SecurityScopedBookmarkProbe"]
+        ),
+        .target(
+            name: "SecurityScopedBookmarkProbe",
+            dependencies: ["iOSBench"],
+            path: "Tests/SecurityScopedBookmarkProbe"
         ),
         .target(
             name: "ModelAdapters",

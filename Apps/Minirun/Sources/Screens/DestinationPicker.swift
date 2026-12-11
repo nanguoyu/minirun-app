@@ -45,6 +45,104 @@ enum DownloadDestinationAuthorization {
         AuthorizedDownloadDestination(
             directory: directory, scope: try storage.scope(for: directory))
     }
+
+    static func authorize(
+        registered key: StorageKey, storage: any StorageManaging
+    ) throws -> AuthorizedDownloadDestination {
+        let scope = try storage.resolve(key)
+        return AuthorizedDownloadDestination(directory: scope.url, scope: scope)
+    }
+}
+
+/// A mounted folder already added in Storage that can accept a download
+/// directly using its persisted security-scoped bookmark.
+struct RegisteredDestinationCandidate: Identifiable, Equatable {
+    let key: StorageKey
+    let path: String
+    let displayName: String
+
+    var id: String { key.rawValue }
+    var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
+
+    @MainActor
+    static func mounted(installed: InstalledModels) -> [RegisteredDestinationCandidate] {
+        let scansByKey = Dictionary(
+            installed.report.locations.compactMap { scan in
+                scan.storageKey.map { ($0, scan) }
+            },
+            uniquingKeysWith: { first, _ in first })
+        return installed.locationKeys.compactMap { key in
+            guard let scan = scansByKey[key], scan.isMounted else { return nil }
+            let path = installed.recordedPath(of: key) ?? scan.rootPath
+            return RegisteredDestinationCandidate(
+                key: key, path: path, displayName: scan.displayName)
+        }
+    }
+}
+
+enum DestinationCandidateSelection {
+    /// The registered folder to select when the sheet opens: the one a stopped
+    /// download used, when it can still take the download, else the first
+    /// that can. None when no folder fits, so Download stays disabled until
+    /// the person picks a place.
+    static func initialCandidate(
+        from candidates: [RegisteredDestinationCandidate],
+        preferredDirectory: URL? = nil,
+        fits: (RegisteredDestinationCandidate) -> Bool
+    ) -> RegisteredDestinationCandidate? {
+        guard !candidates.isEmpty else { return nil }
+        if let preferredDirectory {
+            let targetPath = preferredDirectory.standardizedFileURL.path
+            let parentPath = preferredDirectory.deletingLastPathComponent().standardizedFileURL.path
+            if let matched = candidates.first(where: { candidate in
+                let candidatePath = candidate.url.standardizedFileURL.path
+                return candidatePath == targetPath || candidatePath == parentPath
+            }), fits(matched) {
+                return matched
+            }
+        }
+        return candidates.first(where: fits)
+    }
+
+    @MainActor
+    static func autoSelect(
+        into selection: DownloadDestinationSelection,
+        installed: InstalledModels,
+        preferredDirectory: URL?,
+        storage: any StorageManaging,
+        fits: (RegisteredDestinationCandidate) -> Bool
+    ) throws -> RegisteredDestinationCandidate? {
+        guard selection.destination == nil else { return nil }
+        guard let initial = initialCandidate(
+            from: RegisteredDestinationCandidate.mounted(installed: installed),
+            preferredDirectory: preferredDirectory,
+            fits: fits)
+        else { return nil }
+        let destination = try DownloadDestinationAuthorization.authorize(
+            registered: initial.key, storage: storage)
+        selection.replace(with: destination)
+        return initial
+    }
+
+    static func canStartDownload(
+        destination: AuthorizedDownloadDestination?,
+        layout: DownloadDestinationLayout?,
+        options: DownloadOptions,
+        verdict: SpaceVerdict
+    ) -> Bool {
+        guard destination != nil, layout?.state.allowsWriting == true else { return false }
+        guard (try? options.validated()) != nil else { return false }
+        return verdict.isFit
+    }
+}
+
+/// The options a new download starts with: fixed defaults, with the two a
+/// person may change in Settings, General, Advanced (decision D6), which
+/// `DownloadOptionDefaults` keeps.
+enum DownloadSettings {
+    static func options(_ defaults: UserDefaults = .standard) -> DownloadOptions {
+        DownloadOptionDefaults.options(in: defaults)
+    }
 }
 
 /// The one capacity decision shared by row copy and the Continue button.
@@ -107,14 +205,13 @@ enum FolderLocationPresentation {
 }
 
 #if DEBUG
-    /// Review seams for the Destination sheet, so a UI test can reach the
+    /// Review seams for the destination sheet, so a UI test can reach the
     /// state after a folder is chosen without driving the system picker.
     ///
     /// `-MinirunReviewDestination <path>` takes `<path>` as if it had been
-    /// picked; `-MinirunReviewFreeBytes <n>` decides capacity as if the
-    /// folder were on the device's own storage with `<n>` bytes free, which
-    /// is how the "not enough free space" card is reached on a simulator with
-    /// a roomy disk. Debug only.
+    /// picked; `-MinirunReviewFreeBytes <n>` decides capacity as if the folder
+    /// had `<n>` bytes free, on the device's own storage, or on a drive with
+    /// `-MinirunReviewDestinationIsDrive YES`. Debug only.
     enum DestinationReviewOverride {
         static var destinationPath: String? {
             MinirunLaunchArguments.value(
@@ -126,116 +223,76 @@ enum FolderLocationPresentation {
                 for: "-MinirunReviewFreeBytes", in: ProcessInfo.processInfo.arguments
             ).flatMap { Int64($0) }
         }
+
+        static var isDrive: Bool {
+            MinirunLaunchArguments.value(
+                for: "-MinirunReviewDestinationIsDrive", in: ProcessInfo.processInfo.arguments)
+                == "YES"
+        }
+
+        static var space: FreeSpace? {
+            freeBytes.map { free in
+                FreeSpace(
+                    optimisticBytes: free, dependableBytes: free, totalBytes: nil,
+                    volumeName: nil, isReadOnly: false, isRemovable: isDrive,
+                    isInternal: !isDrive)
+            }
+        }
     }
 #endif
 
-/// Where the bytes go.
+/// Where a model goes, chosen once.
 ///
-/// Every refusal here is named and carries its numbers: a read-only volume says
-/// which volume and why, and a volume that is too small states the deficit to
-/// the byte. There are no disabled rows without a reason.
+/// The model and its size, then the places it can go as radio rows with the
+/// space each has, then Choose Folder…. Download is the one action, in the
+/// bar, enabled only when the selected place can take the download: enough
+/// space counting what is kept free (2 GB on an iPhone's or iPad's own storage,
+/// 8 GiB on a Mac and on any drive), writable, without other files under the
+/// model's folder name, and with a free space it reports. Nothing is written
+/// before Download is pressed.
 struct DestinationPicker: View {
     let modelID: ModelID
     var preferredStartingDirectory: URL? = nil
     /// Called on the main actor once the manager has accepted the job. The
     /// presenter closes the sheet through its own state: `dismiss` from a
     /// task, at the root of a `NavigationStack` inside a sheet, was observed
-    /// to leave the sheet standing until the operator pressed Escape.
+    /// to leave the sheet standing until Escape was pressed.
     var onStarted: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
-    @State private var selected: VolumeDescriptor?
+    @State private var selectedLocationKey: StorageKey?
     @State private var destinationSelection = DownloadDestinationSelection()
     @State private var picking = false
-    /// Between Start and the manager's answer: the plan is validated against
-    /// the folder, the folder is created, the job registered. Seconds on a
-    /// 624-file plan, during which the button must say so rather than go grey.
+    /// Between Download and the manager's answer: the plan is checked against
+    /// the folder, the folder is made, the job registered. The button shows a
+    /// spinner for those seconds.
     @State private var isStarting = false
-    @State private var pickError: String?
-    @State private var options = DownloadOptions()
-    @State private var advancedOptionsExpanded = false
+    @State private var problem: DestinationProblem?
 
-    private var entry: CatalogEntry? { model.entry(modelID) }
-    /// The whole published size — what a fresh copy would need.
-    private var publishedBytes: UInt64 { entry?.descriptor.totalBytes ?? 0 }
-
-    /// What still has to land at `directory`: the published size minus what a
-    /// same-sized file already present there covers, and minus the bytes a
-    /// part file already holds. A resume must be judged against the bytes it
-    /// will write, not against the whole model, or a drive that plainly has
-    /// room for the rest refuses the transfer that would finish it.
-    private func remainingBytes(at directory: URL?) -> UInt64 {
-        guard let directory, let plan = model.downloadPlanForPresentation(modelID) else {
-            return publishedBytes
-        }
-        let kept = KeptFiles.measuring(plan, in: directory)
-        guard case .present = kept.destination else { return publishedBytes }
-        let covered = kept.completeBytes.addingReportingOverflow(kept.partialBytes)
-        let landed = covered.overflow ? UInt64.max : covered.partialValue
-        return landed >= publishedBytes ? 0 : publishedBytes - landed
-    }
-
-    /// Bytes still to write into the artifact folder under the pending
-    /// destination, or the whole model until a destination is chosen.
-    private var requiredBytes: UInt64 { remainingBytes(at: layout?.directory) }
-
-    /// Bytes still to write for a volume row: the artifact folder this
-    /// repository would take inside that volume, if it is already there.
-    private func requiredBytes(on volume: VolumeDescriptor) -> UInt64 {
-        guard let repository,
-            let folder = ArtifactFolderPolicy.resolve(
-                picked: volumeURL(volume), repository: repository, model: modelID)
-        else { return publishedBytes }
-        return remainingBytes(at: folder.directory)
-    }
-
-    /// The repository whose name the artifact folder takes.
-    private var repository: HuggingFaceRepoRef? { entry?.descriptor.source.repo }
-
-    /// The folder name Minirun will create inside whatever the operator picks.
-    /// Known before a folder is chosen, because it comes from the catalog row.
-    private var subfolderName: String? {
-        repository.flatMap(ArtifactFolderPolicy.subfolderName(for:))
-    }
-
-    /// Where the bytes will actually go, once a parent has been confirmed.
-    ///
-    /// Classified against the resolved plan when one exists — that is the same
-    /// authority `DownloadController.start` applies at Continue time — and
-    /// against the repository alone before then.
-    private var layout: DownloadDestinationLayout? {
-        guard let picked = destinationSelection.destination?.directory,
-            let repository
-        else { return nil }
-        if let plan = model.downloadPlanForPresentation(modelID) {
-            return ArtifactFolderPolicy.resolve(picked: picked, plan: plan)
-        }
-        return ArtifactFolderPolicy.resolve(
-            picked: picked, repository: repository, model: modelID)
-    }
+    private var probe: DestinationProbe { DestinationProbe(model: model, modelID: modelID) }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: MRSpace.s4) {
-                    summary
-                    #if os(iOS)
-                        poweredDriveGuidance
-                    #endif
-                    volumeList
-                    folderPicker
-                    if let pendingDestination = destinationSelection.destination {
-                        confirmation(for: pendingDestination)
-                    }
-                    if let pickError { pickErrorCard(pickError) }
-                    optionsPanel
-                }
-                .padding(MRSpace.s4)
+            Form {
+                DestinationPickerPage(
+                    modelID: modelID,
+                    selectedDestination: destinationSelection.destination,
+                    selectedLocationKey: selectedLocationKey,
+                    problem: problem,
+                    onSelectRegistered: { key in selectRegisteredLocation(key) },
+                    onChooseFolder: {
+                        beginFolderSelection(
+                            startingAt: destinationSelection.destination?.directory
+                                ?? preferredStartingDirectory)
+                    })
             }
-            .mrWorkspaceSurface()
-            .mrPhoneNavigationTitle("Destination")
+            .mrGroupedForm()
+            .navigationTitle("Download")
+            #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -246,376 +303,89 @@ struct DestinationPicker: View {
                         startDownload()
                     } label: {
                         if isStarting {
-                            HStack(spacing: MRSpace.s1) {
-                                ProgressView().controlSize(.small)
-                                Text("Starting…")
-                            }
+                            ProgressView().controlSize(.small)
                         } else {
-                            Text("Start download")
+                            Text("Download")
                         }
                     }
+                    .accessibilityLabel("Download")
+                    .accessibilityValue(isStarting ? "Starting" : "")
+                    .accessibilityIdentifier("destination-download")
+                    #if os(iOS)
+                        .buttonStyle(.glassProminent)
+                    #else
+                        .buttonStyle(.borderedProminent)
+                    #endif
                     .disabled(!canStartDownload || isStarting)
                 }
             }
         }
-        #if os(macOS)
-            .frame(minWidth: 560, minHeight: 620)
-        #else
+        #if os(iOS)
+            .fileImporter(
+                isPresented: $picking, allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                handlePick(result)
+            }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+            .presentationSizing(.form)
+        #else
+            .frame(width: 480)
+            .frame(minHeight: 320)
         #endif
         .onAppear {
             model.refreshVolumes()
-            if let preferredStartingDirectory {
-                selected = volume(containing: preferredStartingDirectory)
-            }
             #if DEBUG
                 if let path = DestinationReviewOverride.destinationPath {
                     acceptPickedFolder(URL(fileURLWithPath: path, isDirectory: true))
+                    return
                 }
             #endif
+            autoSelectRegisteredLocation()
         }
         .onDisappear {
             destinationSelection.cancel()
         }
     }
 
-    private var summary: some View {
-        Panel(title: "Download summary") {
-            MetricRow(
-                label: "artifact", value: entry?.descriptor.displayName ?? modelID.rawValue)
-            MetricRow(
-                label: "size", value: MRFormat.publishedBytes(publishedBytes),
-                provenance: .declared, detail: "declared by index, not yet checked")
-            MetricRow(
-                label: "files",
-                value: MRFormat.grouped(
-                    (entry?.descriptor.payloadFileCount ?? 0)
-                        + (entry?.descriptor.metadataFileCount ?? 0)))
-            MetricRow(
-                label: "kept free",
-                value: MRFormat.bytesDecimal(keptFreeBytes, precision: 1))
-            if let entry, !model.hasVerifiedRuntime(for: entry.id) {
-                NamedErrorCard(
-                    headline: "This version cannot use this model in chat.",
-                    message: "You can still download it for storage or another device.",
-                    namedError: "app compatibility: not supported",
-                    tone: .caution)
-            }
-        }
-    }
-
-    private var volumeList: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            SectionHeader(title: "Volumes", trailing: "\(model.volumes.count)")
-            if let volumeError = model.volumeError {
-                Text(volumeError)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.refuse)
-            }
-            ForEach(model.volumes) { volume in
-                Button {
-                    guard volume.writeRefusal == nil else { return }
-                    selected = volume
-                } label: {
-                    VolumeRow(
-                        volume: volume,
-                        requiredBytes: requiredBytes(on: volume),
-                        headroomBytes: options.freeSpaceHeadroomBytes(for: volume.space),
-                        capacityVerdict: capacityVerdict(for: volume),
-                        isSelected: selected?.mountPath == volume.mountPath)
-                }
-                .buttonStyle(.plain)
-                .disabled(volume.writeRefusal != nil)
-            }
-        }
-    }
-
-    /// The system-confirmed security-scoped grant. Volume rows above are only
-    /// shortcuts for pre-positioning this picker; enumerating `/Volumes` is a
-    /// hardware fact, not sandbox write authority.
-    private var folderPicker: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            SectionHeader(title: "Where to keep this model")
-            Button {
-                beginFolderSelection(
-                    startingAt: destinationSelection.destination?.directory
-                        ?? preferredStartingDirectory ?? selected.map(volumeURL))
-            } label: {
-                Label(
-                    destinationSelection.destination == nil
-                        ? "Choose destination folder…" : "Choose a different folder…",
-                    systemImage: "folder.badge.plus")
-            }
-            #if os(iOS)
-                .fileImporter(
-                    isPresented: $picking, allowedContentTypes: [.folder],
-                    allowsMultipleSelection: false
-                ) { result in
-                    handlePick(result)
-                }
-            #endif
-            .frame(minHeight: 44)
-            Text(chooserMessage)
-                .font(MRType.caption)
-                .foregroundStyle(MRColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("Nothing downloads until you press Start download.")
-                .font(MRType.caption)
-                .foregroundStyle(MRColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    /// One sentence, shown in the sheet and put into the system folder chooser,
-    /// so the operator reads the same promise in both places: the folder they
-    /// confirm is the parent, not the artifact.
-    private var chooserMessage: String {
-        guard let subfolderName else {
-            return "Choose where to keep this model. Minirun creates a folder for it inside "
-                + "the one you choose."
-        }
-        return "Choose where to keep this model. Minirun creates a folder named "
-            + "\(subfolderName) inside it."
-    }
-
-    private func pickErrorCard(_ text: String) -> some View {
-        NamedErrorCard(
-            headline: "That folder could not be used.",
-            message: "Nothing was written, and no grant was taken.",
-            namedError: text,
-            tone: .refuse)
-    }
-
-    private var optionsPanel: some View {
-        Panel(title: "Transfer options") {
-            DisclosureGroup("Advanced transfer options", isExpanded: $advancedOptionsExpanded) {
-                VStack(alignment: .leading, spacing: MRSpace.s2) {
-                    Stepper(
-                        "Chunk size \(MRFormat.bytesDecimal(options.chunkBytes))",
-                        onIncrement: {
-                            options.chunkBytes = min(1 << 30, options.chunkBytes * 2)
-                        },
-                        onDecrement: {
-                            options.chunkBytes = max(1 << 20, options.chunkBytes / 2)
-                        })
-                    Stepper(
-                        "Concurrent files \(options.maximumConcurrentFiles)",
-                        value: $options.maximumConcurrentFiles, in: 1...16)
-                    Toggle("Verify after each file", isOn: $options.verifyAfterEachFile)
-                }
-                .padding(.top, MRSpace.s2)
-            }
-            if let refusal = validationRefusal {
-                Text(refusal)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.refuse)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    #if os(iOS)
-        private var poweredDriveGuidance: some View {
-            Panel(title: "External drives") {
-                Label {
-                    Text(
-                        "Some external drives may need their own power. If a drive disconnects "
-                            + "or does not appear, connect it through a powered hub or dock."
-                    )
-                    .font(MRType.caption)
-                    .foregroundStyle(MRColor.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "bolt.horizontal.circle")
-                        .foregroundStyle(MRColor.caution)
-                }
-            }
-        }
-    #endif
-
-    /// Options are refused, never clamped — and the refusal names the knob, the
-    /// value and the allowed range.
-    private var validationRefusal: String? {
-        do {
-            _ = try options.validated()
-            return nil
-        } catch let error as DownloadError {
-            return error.description
-        } catch {
-            return "\(error)"
-        }
-    }
-
     private var canStartDownload: Bool {
-        guard destinationSelection.destination != nil, validationRefusal == nil,
-            let layout, layout.state.allowsWriting
-        else { return false }
-        return pendingDestinationVerdict.isFit
+        guard let destination = destinationSelection.destination else { return false }
+        return DestinationCandidateSelection.canStartDownload(
+            destination: destination,
+            layout: probe.layout(for: destination.directory),
+            options: DownloadSettings.options(),
+            verdict: probe.spaceVerdict(at: destination.directory)
+                ?? .unknown(reason: "no free space reported"))
     }
 
-    /// What the download leaves free where it is going: on the chosen
-    /// folder's volume, else on the selected volume, else on this device's own
-    /// storage. The same figure the verdicts below decide with.
-    private var keptFreeBytes: UInt64 {
-        if let space = pendingDestinationSpace {
-            return options.freeSpaceHeadroomBytes(for: space)
-        }
-        if let selected { return options.freeSpaceHeadroomBytes(for: selected.space) }
-        return options.freeSpaceHeadroomBytes(onDeviceStorage: true)
-    }
-
-    /// The volume behind the chosen folder. Capacity is a fact about the
-    /// volume, and the artifact folder does not exist yet, so it is read at
-    /// the parent.
-    private var pendingDestinationSpace: FreeSpace? {
-        guard let pendingDestination = destinationSelection.destination else { return nil }
-        #if DEBUG
-            if let free = DestinationReviewOverride.freeBytes {
-                return FreeSpace(
-                    optimisticBytes: free, dependableBytes: free, totalBytes: nil,
-                    volumeName: nil, isReadOnly: false, isRemovable: false, isInternal: true)
+    private func autoSelectRegisteredLocation() {
+        do {
+            if let initial = try DestinationCandidateSelection.autoSelect(
+                into: destinationSelection,
+                installed: model.installed,
+                preferredDirectory: preferredStartingDirectory,
+                storage: model.storage,
+                fits: { probe.verdict(at: $0.url)?.canTakeDownload == true })
+            {
+                selectedLocationKey = initial.key
+                problem = nil
             }
-        #endif
-        return model.storage.freeSpace(at: layout?.parent ?? pendingDestination.directory)
-    }
-
-    private var pendingDestinationVerdict: SpaceVerdict {
-        guard let pendingDestination = destinationSelection.destination,
-            let space = pendingDestinationSpace
-        else {
-            return .unknown(reason: "Choose a destination folder first.")
-        }
-        let headroom = options.freeSpaceHeadroomBytes(for: space)
-        #if DEBUG
-            if DestinationReviewOverride.freeBytes != nil {
-                return StorageManager.verdict(
-                    bytes: requiredBytes, headroomBytes: headroom, space: space,
-                    path: pendingDestination.directory.path)
-            }
-        #endif
-        return model.storage.canHold(
-            bytes: requiredBytes,
-            at: layout?.parent ?? pendingDestination.directory,
-            headroomBytes: headroom)
-    }
-
-    private func confirmation(
-        for destination: AuthorizedDownloadDestination
-    ) -> some View {
-        Panel(title: "Ready to start") {
-            MetricRow(
-                label: "chosen folder",
-                value: folderName(destination.directory),
-                detail: location(destination.directory) == folderName(destination.directory)
-                    ? nil : location(destination.directory))
-            if let layout {
-                MetricRow(
-                    label: "model folder", value: layout.subfolderName,
-                    detail: layout.state == .absent
-                        ? "created inside the folder you chose"
-                        : "already there; this transfer reuses it")
-                Text(previewSentence(layout))
-                    .font(MRType.caption)
-                    .foregroundStyle(MRColor.secondary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if subfolderName == nil {
-                NamedErrorCard(
-                    headline: "This model publishes no folder name.",
-                    message: "Minirun will not write a repository into a folder it cannot name.",
-                    namedError: "artifact folder: no canonical repository name",
-                    tone: .refuse)
-            }
-            if let refusal = layout?.state.refusal {
-                NamedErrorCard(
-                    headline: "That folder already holds something else.",
-                    message: "Nothing was written. Choose another folder, or move what is "
-                        + "there out of the way.",
-                    namedError: refusal,
-                    tone: .refuse)
-            }
-            if requiredBytes < publishedBytes {
-                MetricRow(
-                    label: "still to download",
-                    value: MRFormat.bytesDecimal(requiredBytes),
-                    detail: "\(MRFormat.bytesDecimal(publishedBytes - requiredBytes)) of "
-                        + "\(MRFormat.publishedBytes(publishedBytes)) is already in the folder")
-            } else {
-                MetricRow(
-                    label: "download size",
-                    value: MRFormat.publishedBytes(requiredBytes),
-                    provenance: .declared)
-            }
-            switch pendingDestinationVerdict {
-            case .fits(let spare):
-                MetricRow(
-                    label: "space after download",
-                    value: MRFormat.bytesDecimal(spare),
-                    valueColor: MRColor.ok)
-            case .refused(.insufficientFreeSpace(let need, let headroom, let available, _)):
-                NamedErrorCard(
-                    headline: FreeSpaceRefusalCopy.headline,
-                    message: FreeSpaceRefusalCopy.message(
-                        needBytes: need, headroomBytes: headroom, availableBytes: available,
-                        device: MinirunDeviceClass.current.displayName,
-                        onDevice: pendingDestinationSpace?.isOnDeviceStorage ?? true),
-                    namedError: nil,
-                    tone: .refuse)
-            case .refused(let error):
-                NamedErrorCard(
-                    headline: "This folder cannot take the download.",
-                    message: "Choose another folder before starting.",
-                    namedError: error.description,
-                    tone: .refuse)
-            case .unknown(let reason):
-                NamedErrorCard(
-                    headline: "Available space could not be confirmed.",
-                    message: "Minirun will not start without a safe capacity decision.",
-                    namedError: reason,
-                    tone: .caution)
-            }
+        } catch {
+            problem = .folderUnusable(details: Self.details(error))
         }
     }
 
-    /// The name Files shows for the folder (`localizedName`, which carries a
-    /// file provider's own display name), else its last path component.
-    private func folderName(_ url: URL) -> String {
-        if let name = try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName,
-            !name.isEmpty, name != "File Provider Storage"
-        {
-            return name
+    private func selectRegisteredLocation(_ key: StorageKey) {
+        do {
+            let destination = try DownloadDestinationAuthorization.authorize(
+                registered: key, storage: model.storage)
+            destinationSelection.replace(with: destination)
+            selectedLocationKey = key
+            problem = nil
+        } catch {
+            problem = .folderUnusable(details: Self.details(error))
         }
-        if url.lastPathComponent == "File Provider Storage" {
-            return "On My \(MinirunDeviceClass.current.displayName)"
-        }
-        return url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-    }
-
-    /// Where the folder is, as a person would look for it. A Mac's paths are
-    /// already that; an iPhone's container paths are not.
-    private func location(_ url: URL) -> String {
-        #if os(macOS)
-            return url.path
-        #else
-            return FolderLocationPresentation.displayPath(
-                for: url, device: MinirunDeviceClass.current.displayName)
-        #endif
-    }
-
-    private func previewSentence(_ layout: DownloadDestinationLayout) -> String {
-        #if os(macOS)
-            return layout.previewSentence
-        #else
-            return ArtifactFolderPolicy.previewPrefix + location(layout.directory)
-        #endif
-    }
-
-    private func capacityVerdict(for volume: VolumeDescriptor) -> SpaceVerdict {
-        DownloadDestinationCapacity.verdict(
-            for: volume, requiredBytes: requiredBytes(on: volume),
-            headroomBytes: options.freeSpaceHeadroomBytes(for: volume.space),
-            storage: model.storage)
     }
 
     private func handlePick(_ result: Result<[URL], Error>) {
@@ -624,16 +394,14 @@ struct DestinationPicker: View {
             guard let url = urls.first else { return }
             acceptPickedFolder(url)
         case .failure(let error):
-            pickError = (error as NSError).localizedDescription
+            problem = .folderUnusable(details: (error as NSError).localizedDescription)
         }
     }
 
     private func beginFolderSelection(startingAt directory: URL?) {
         #if os(macOS)
             switch FolderChooser.run(
-                startingAt: directory,
-                prompt: "Use this destination",
-                message: chooserMessage
+                startingAt: directory, prompt: "Choose", message: "Choose where to keep this model."
             ) {
             case .chose(let url): acceptPickedFolder(url)
             case .cancelled: break
@@ -649,12 +417,13 @@ struct DestinationPicker: View {
             let destination = try DownloadDestinationAuthorization.authorize(
                 url, storage: model.storage)
             destinationSelection.replace(with: destination)
-            selected = volume(containing: destination.directory)
-            pickError = nil
-        } catch let error as StorageError {
-            pickError = error.description
+            let pickedPath = destination.directory.standardizedFileURL.path
+            selectedLocationKey = probe.candidates.first {
+                $0.url.standardizedFileURL.path == pickedPath
+            }?.key
+            problem = nil
         } catch {
-            pickError = "\(error)"
+            problem = .folderUnusable(details: Self.details(error))
         }
     }
 
@@ -662,53 +431,231 @@ struct DestinationPicker: View {
         guard canStartDownload, let destination = destinationSelection.take() else { return }
         guard let download = model.prepareDownload(for: modelID) else {
             destination.scope.release()
-            pickError = model.downloadStartRefusal(for: modelID)
-                ?? "The selected model is no longer in the current catalog."
+            selectedLocationKey = nil
+            problem = model.entry(modelID) == nil
+                ? .modelGone : .couldNotStart(details: model.downloadStartRefusal(for: modelID))
             return
         }
 
         // Clear the view's reference before crossing the ownership boundary.
-        // From the `start` call onward the manager/controller closes the grant
-        // on every success and failure path; sheet dismissal must not race it.
-        pickError = nil
+        // From the `start` call onward the manager and controller close the
+        // grant on every path; dismissing the sheet must not race it.
+        problem = nil
         isStarting = true
+        let options = DownloadSettings.options()
         Task { @MainActor in
             let started = await download.start(
                 destination: destination.directory, scope: destination.scope,
                 options: options)
             isStarting = false
             if started {
-                // The transfer is running and the model page is about to show
-                // it; the sheet has nothing more to say.
                 if let onStarted { onStarted() } else { dismiss() }
             } else {
-                pickError = download.operationError
-                    ?? "The download could not be started with this destination."
+                selectedLocationKey = nil
+                problem = .couldNotStart(details: download.operationError)
             }
         }
     }
 
-    /// The volume a path lives on: the deepest mount that contains it. Every
-    /// path is inside `/`, so "the first volume that contains it" was always
-    /// the internal disk, and picking a folder on an external drive flipped
-    /// the selection back to Macintosh HD.
-    private func volume(containing directory: URL) -> VolumeDescriptor? {
-        model.volumes
-            .filter { path(directory, isInside: volumeURL($0)) }
-            .max { lhs, rhs in
-                volumeURL(lhs).standardizedFileURL.pathComponents.count
-                    < volumeURL(rhs).standardizedFileURL.pathComponents.count
+    private static func details(_ error: Error) -> String {
+        (error as? StorageError)?.description ?? String(describing: error)
+    }
+}
+
+/// Something the sheet has to say once, under Save to, with what to do.
+enum DestinationProblem: Equatable {
+    case folderUnusable(details: String?)
+    case couldNotStart(details: String?)
+    case modelGone
+    case noFolderName
+
+    var text: String {
+        switch self {
+        case .folderUnusable: return "Minirun can't use that folder. Choose another."
+        case .couldNotStart: return "The download couldn't start. Try another folder."
+        case .modelGone: return "This model is no longer available."
+        case .noFolderName: return "This model can't be downloaded yet."
+        }
+    }
+
+    var details: String? {
+        switch self {
+        case .folderUnusable(let details), .couldNotStart(let details): return details
+        case .modelGone, .noFolderName: return nil
+        }
+    }
+}
+
+/// The checks the sheet makes of a place, in one value so the row's line and
+/// the Download button come from the same verdict.
+@MainActor
+struct DestinationProbe {
+    let model: AppModel
+    let modelID: ModelID
+
+    var entry: CatalogEntry? { model.entry(modelID) }
+    var publishedBytes: UInt64 { entry?.descriptor.totalBytes ?? 0 }
+    var repository: HuggingFaceRepoRef? { entry?.descriptor.source.repo }
+    var hasFolderName: Bool {
+        repository.flatMap(ArtifactFolderPolicy.subfolderName(for:)) != nil
+    }
+
+    var candidates: [RegisteredDestinationCandidate] {
+        RegisteredDestinationCandidate.mounted(installed: model.installed)
+    }
+
+    func layout(for directory: URL?) -> DownloadDestinationLayout? {
+        guard let directory, let repository else { return nil }
+        if let plan = model.downloadPlanForPresentation(modelID) {
+            return ArtifactFolderPolicy.resolve(picked: directory, plan: plan)
+        }
+        return ArtifactFolderPolicy.resolve(
+            picked: directory, repository: repository, model: modelID)
+    }
+
+    /// What still has to land in `directory`: the published size less the
+    /// files already there at their size and the bytes partial files hold.
+    func remainingBytes(at directory: URL?) -> UInt64 {
+        guard let directory, let plan = model.downloadPlanForPresentation(modelID) else {
+            return publishedBytes
+        }
+        let kept = KeptFiles.measuring(plan, in: directory)
+        guard case .present = kept.destination else { return publishedBytes }
+        let landed = kept.bytes
+        return landed >= publishedBytes ? 0 : publishedBytes - landed
+    }
+
+    func space(at directory: URL) -> FreeSpace? {
+        #if DEBUG
+            if let space = DestinationReviewOverride.space { return space }
+        #endif
+        return model.storage.freeSpace(at: layout(for: directory)?.parent ?? directory)
+    }
+
+    func spaceVerdict(at directory: URL) -> SpaceVerdict? {
+        guard let space = space(at: directory) else { return nil }
+        let headroom = DownloadSettings.options().freeSpaceHeadroomBytes(for: space)
+        let needed = remainingBytes(at: layout(for: directory)?.directory)
+        #if DEBUG
+            if DestinationReviewOverride.freeBytes != nil {
+                return StorageManager.verdict(
+                    bytes: needed, headroomBytes: headroom, space: space, path: directory.path)
             }
+        #endif
+        return model.storage.canHold(
+            bytes: needed, at: layout(for: directory)?.parent ?? directory,
+            headroomBytes: headroom)
     }
 
-    private func path(_ candidate: URL, isInside root: URL) -> Bool {
-        let candidateParts = candidate.standardizedFileURL.pathComponents
-        let rootParts = root.standardizedFileURL.pathComponents
-        guard candidateParts.count >= rootParts.count else { return false }
-        return Array(candidateParts.prefix(rootParts.count)) == rootParts
+    func verdict(at directory: URL) -> DestinationVerdict? {
+        guard hasFolderName else { return .unusable }
+        return DestinationVerdict.resolve(
+            spaceVerdict(at: directory), folderRefusal: layout(for: directory)?.state.refusal)
+            ?? .unknownSpace
+    }
+}
+
+/// The sheet's content inside its `Form`, separate so a render test can draw
+/// every state.
+struct DestinationPickerPage: View {
+    let modelID: ModelID
+    let selectedDestination: AuthorizedDownloadDestination?
+    let selectedLocationKey: StorageKey?
+    var problem: DestinationProblem? = nil
+    var onSelectRegistered: (StorageKey) -> Void
+    var onChooseFolder: () -> Void
+
+    @Environment(AppModel.self) private var model
+
+    private var probe: DestinationProbe { DestinationProbe(model: model, modelID: modelID) }
+
+    var body: some View {
+        Section {
+            header
+        }
+        MRSection("Save to") {
+            ForEach(probe.candidates) { candidate in
+                let isSelected = selectedLocationKey == candidate.key && selectedDestination != nil
+                DestinationRow(
+                    name: candidate.displayName,
+                    availableBytes: probe.space(at: candidate.url)?.downloadBytes,
+                    verdict: probe.verdict(at: candidate.url),
+                    isSelected: isSelected,
+                    select: { onSelectRegistered(candidate.key) })
+                .accessibilityIdentifier("destination-place-\(candidate.key.rawValue)")
+            }
+            if let picked = selectedDestination, selectedLocationKey == nil {
+                let verdict = probe.verdict(at: picked.directory)
+                DestinationRow(
+                    name: Self.placeName(picked.directory),
+                    availableBytes: probe.space(at: picked.directory)?.downloadBytes,
+                    verdict: verdict,
+                    isSelected: verdict?.canTakeDownload == true,
+                    select: {})
+                .accessibilityIdentifier("destination-place-chosen")
+            }
+            Button {
+                onChooseFolder()
+            } label: {
+                Label("Choose Folder…", systemImage: "folder")
+            }
+            .accessibilityIdentifier("destination-choose-folder")
+            if let shown = problem ?? (probe.hasFolderName ? nil : .noFolderName) {
+                MRNotice(shown.text, kind: .attention, details: shown.details)
+            }
+        }
     }
 
-    private func volumeURL(_ volume: VolumeDescriptor) -> URL {
-        URL(fileURLWithPath: volume.mountPath, isDirectory: true)
+    private var header: some View {
+        HStack(alignment: .center, spacing: MRSpace.s3) {
+            ModelPublisherMark(
+                identity: .resolve(
+                    modelID: modelID,
+                    displayName: probe.entry?.descriptor.displayName ?? modelID.rawValue,
+                    repositoryID: probe.repository?.repoID),
+                fallbackSystemName: "cube",
+                fallbackColor: .secondary,
+                size: 40)
+            VStack(alignment: .leading, spacing: MRSpace.s0) {
+                Text(probe.entry?.descriptor.displayName ?? modelID.rawValue)
+                    .mrTextStyle(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(sizeLine)
+                    .mrTextStyle(.secondary)
+                    .monospacedDigit()
+                if let entry = probe.entry, !model.hasVerifiedRuntime(for: entry.id) {
+                    Text("This version of Minirun can't chat with \(entry.descriptor.displayName) yet.")
+                        .mrTextStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// The size, or what is left when the selected place already holds part
+    /// of the download.
+    private var sizeLine: String {
+        let published = probe.publishedBytes
+        if let directory = selectedDestination?.directory {
+            let left = probe.remainingBytes(at: probe.layout(for: directory)?.directory)
+            if left < published { return "\(MRFormat.size(left)) left to download" }
+        }
+        return MRFormat.size(published)
+    }
+
+    /// A chosen folder by the name Files and Finder give it, never a container
+    /// path.
+    static func placeName(_ url: URL) -> String {
+        let device = MinirunDeviceClass.current.displayName
+        if url.lastPathComponent == "File Provider Storage" { return "On My \(device)" }
+        if let name = try? url.resourceValues(forKeys: [.localizedNameKey]).localizedName,
+            !name.isEmpty, name != "File Provider Storage"
+        {
+            return name
+        }
+        let shown = FolderLocationPresentation.displayPath(for: url, device: device)
+        return shown.split(separator: "/").last.map(String.init) ?? shown
     }
 }

@@ -77,11 +77,16 @@ public enum Qwen4Publication {
     /// The entry's name, which Find Models also shows for the repository.
     public static let displayName = "Qwen4 35B-A3B"
     /// The candidate branch's commit, read back and download-checked on
-    /// 2026-12-05 (`minirun-upload-9d67296154fdbda8c9e6`).
-    public static let candidateRevision = "0efb7a5e1b85733b731182a8e9fcde388f44e530"
-    /// `main`'s commit, promoted from the candidate on 2026-12-05: the
-    /// publication revision.
-    public static let promotedRevision: String? = "a50c7c30f3ed592dcc189531705125e75ce455b7"
+    /// 2026-12-11 (`minirun-upload-ad2f5579298f48860b90`): A at `b2ba2a33`,
+    /// container v2 (`EXPB` co-located expert bundles).
+    public static let candidateRevision = "cbd622da8b04273f18705e51fa79b68bf1cdd6a1"
+    /// `main`'s commit, promoted from the candidate on 2026-12-11: the
+    /// publication revision (container v2 `EXPB`). Earlier v1 publications
+    /// (`c129955a`, `a50c7c30`) stay in ``earlierReleases``.
+    public static let promotedRevision: String? = "6426c575ca44ebeb1aa7817eb5a8039575a81d88"
+    /// Container `format_version` of the pinned publication (`2` for `EXPB`
+    /// co-located expert bundles).
+    public static let containerFormatVersion = 2
 
     /// The revision the catalogue pins: the promoted commit, or the
     /// candidate until there is one.
@@ -93,7 +98,7 @@ public enum Qwen4Publication {
 
     /// The artifact the container repacks (ADR 0026, artifact A).
     public static let sourceRepository = "mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
-    public static let sourceRevision = "1818a053e7a73515b84be7661dd628c4db7e375f"
+    public static let sourceRevision = "b2ba2a33a33b9885ec2795ad418bcf54735499d1"
     /// The official repository the tokenizer and configuration come from,
     /// byte for byte (design section 1.2).
     public static let officialRepository = "Qwen/Qwen4-35B-A3B"
@@ -119,10 +124,100 @@ public enum Qwen4Publication {
     }
 
     /// Whether `reference` is the publication at the pinned revision: the
-    /// only tree a Qwen4 copy is verified against and the only evidence a
-    /// product run accepts.
+    /// tree a new copy is downloaded and verified against, and the one an
+    /// update moves a copy to.
     public static func isPinnedPublication(_ reference: HuggingFaceRepoRef) -> Bool {
         isQwen4Repository(reference.repoID) && reference.revision == revision
+    }
+
+    /// A promoted commit of the publication, and the source commit it repacks,
+    /// with its tree's counts as the App classifies them.
+    public struct Release: Sendable, Equatable {
+        public let revision: String
+        public let sourceRevision: String
+        public let payloadFileCount: Int
+        public let payloadBytes: UInt64
+        public let metadataFileCount: Int
+        public let metadataBytes: UInt64
+        public let largestFileBytes: UInt64
+        /// Container `format_version` when this release shares `sourceRevision`
+        /// with a later container format (`1` for separate v1 tile files).
+        public let containerFormatVersion: Int?
+
+        public init(
+            revision: String, sourceRevision: String, payloadFileCount: Int, payloadBytes: UInt64,
+            metadataFileCount: Int, metadataBytes: UInt64, largestFileBytes: UInt64,
+            containerFormatVersion: Int? = nil
+        ) {
+            self.revision = revision
+            self.sourceRevision = sourceRevision
+            self.payloadFileCount = payloadFileCount
+            self.payloadBytes = payloadBytes
+            self.metadataFileCount = metadataFileCount
+            self.metadataBytes = metadataBytes
+            self.largestFileBytes = largestFileBytes
+            self.containerFormatVersion = containerFormatVersion
+        }
+
+        public var reference: HuggingFaceRepoRef {
+            HuggingFaceRepoRef(repoID: Qwen4Publication.repository, revision: revision)
+        }
+    }
+
+    /// Earlier promoted commits of the publication, newest first. A copy of
+    /// one is verified against its own commit and chats as it did, with the
+    /// MTP head it holds, until it is updated in place to ``revision``
+    /// (``PublicationUpdatePlan``). Nothing lists or downloads them.
+    public static let earlierReleases: [Release] = [
+        // Promoted 2026-12-07 from A at `b2ba2a33`, container v1 separate
+        // expert tiles; same source commit as v2, disambiguated by
+        // `containerFormatVersion == 1`.
+        Release(
+            revision: "c129955a689b02c36e86663124b3d3b7b6d97ffd",
+            sourceRevision: "b2ba2a33a33b9885ec2795ad418bcf54735499d1",
+            payloadFileCount: 167, payloadBytes: 34_382_716_928, metadataFileCount: 8,
+            metadataBytes: 7_326_741, largestFileBytes: 12_850_503_680,
+            containerFormatVersion: 1),
+        // Promoted 2026-12-05 from A at `1818a053`, the first MTP head; its
+        // tree as the Hub lists it.
+        Release(
+            revision: "a50c7c30f3ed592dcc189531705125e75ce455b7",
+            sourceRevision: "1818a053e7a73515b84be7661dd628c4db7e375f",
+            payloadFileCount: 167, payloadBytes: 34_382_716_928, metadataFileCount: 8,
+            metadataBytes: 7_326_737, largestFileBytes: 12_850_503_680),
+    ]
+
+    /// The earlier release `reference` names, or nil.
+    public static func earlierRelease(_ reference: HuggingFaceRepoRef) -> Release? {
+        guard isQwen4Repository(reference.repoID) else { return nil }
+        return earlierReleases.first { $0.revision == reference.revision }
+    }
+
+    /// Whether a product run may read a copy verified against `reference`:
+    /// the pinned publication, or an earlier release of it.
+    public static func isRunnablePublication(_ reference: HuggingFaceRepoRef) -> Bool {
+        isPinnedPublication(reference) || earlierRelease(reference) != nil
+    }
+
+    /// The earlier releases as the catalogue retains them: recognised by the
+    /// source commit a container's manifest states, checked against their own
+    /// commit's tree.
+    public static var retained: [RetainedPublication] {
+        earlierReleases.map { release in
+            RetainedPublication(
+                descriptor: ModelDescriptor(
+                    id: .qwen4_35BA3B, displayName: displayName, architecture: .qwen4MoE,
+                    layout: .qwen4Container, source: .huggingFaceRepo(release.reference),
+                    payloadBytes: release.payloadBytes, metadataBytes: release.metadataBytes,
+                    payloadFileCount: release.payloadFileCount,
+                    metadataFileCount: release.metadataFileCount,
+                    largestFileBytes: release.largestFileBytes, minimumBudgetBytes: nil,
+                    runner: .decodeRunner, licenseName: "Apache 2.0",
+                    licenseAcknowledgementRequired: true, notes: []),
+                sourceRepository: sourceRepository, sourceRevision: release.sourceRevision,
+                isEarlierCommitOfListing: true,
+                containerFormatVersion: release.containerFormatVersion)
+        }
     }
 }
 
@@ -131,7 +226,8 @@ extension PreparedCatalogEntries {
     /// publication's tree. The counts and sizes come from `files`, the
     /// complete tree at `repository`, as a live catalogue derives them.
     /// Refuses any other repository, a branch, and a tree whose payload is not
-    /// the container's three kinds of file.
+    /// the container's four kinds of file (`-deterministic.bin`, `.tile`,
+    /// `.rowpage`, or v2 `-experts.bundle`).
     public static func qwen4A(
         repository: HuggingFaceRepoRef, files: [RepoFile]
     ) throws -> ModelDescriptor {
@@ -148,7 +244,7 @@ extension PreparedCatalogEntries {
             throw CatalogError.malformedResponse(
                 "\(repository.repoID) at \(repository.revision) lists no payload files")
         }
-        let kinds = ["-deterministic.bin", ".tile", ".rowpage"]
+        let kinds = ["-deterministic.bin", ".tile", ".rowpage", "-experts.bundle"]
         if let stray = payload.first(where: { file in !kinds.contains { file.path.hasSuffix($0) } }) {
             throw CatalogError.malformedResponse(
                 "\(repository.repoID) publishes \(stray.path), which is not a Qwen4 container file")

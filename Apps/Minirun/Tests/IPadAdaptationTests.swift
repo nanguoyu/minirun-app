@@ -241,12 +241,9 @@ final class IPadAdaptationTests: XCTestCase {
     // MARK: - Layout
 
     func testTheInspectorSitsBesideTheTranscriptOnlyInAWideRegularWindow() {
-        // iPad mini (A20 Pro): 756 x 1158 points.
+        // iPad mini (A17 Pro) portrait, 744 points.
         XCTAssertEqual(
-            ConversationPanelPresentation.resolve(horizontalSizeClass: .regular, windowWidth: 1158),
-            .sideBySide)
-        XCTAssertEqual(
-            ConversationPanelPresentation.resolve(horizontalSizeClass: .regular, windowWidth: 756),
+            ConversationPanelPresentation.resolve(horizontalSizeClass: .regular, windowWidth: 744),
             .sheets)
         // iPad mini (A17 Pro) landscape, 1133 points.
         XCTAssertEqual(
@@ -266,9 +263,9 @@ final class IPadAdaptationTests: XCTestCase {
             .sheets)
     }
 
-    func testTheThresholdIsThreeColumnsAtTheirLeast() {
+    func testTheInspectorStartsAtOneThousandPoints() {
         let threshold = IPadWorkspaceLayout.sideBySideMinimumWindowWidth
-        XCTAssertEqual(threshold, 320 + 1 + 380 + 300)
+        XCTAssertEqual(threshold, 1_000)
         XCTAssertEqual(
             ConversationPanelPresentation.resolve(
                 horizontalSizeClass: .regular, windowWidth: threshold),
@@ -302,14 +299,16 @@ final class IPadAdaptationTests: XCTestCase {
             try projectFile("Sources/Screens/ConversationSettingsView.swift")
                 .contains(".navigationTitle("),
             "the panel view fills the inspector column; only the phone's sheet names it")
-        XCTAssertTrue(conversation.contains("if isSideBySide { panelToggle } else { panelMenu }"))
-        XCTAssertTrue(
-            conversation.contains(".frame(maxWidth: IPadWorkspaceLayout.readableColumnWidth)"))
+        // Instruments in the bar on iOS; the inspector toggle beside it only
+        // where there is an inspector to show. The Mac's window toolbar takes
+        // both from `MacChatDetail` alone (ConversationInspectorLayoutTests).
+        XCTAssertTrue(conversation.contains("if isSideBySide { inspectorToggle }"))
+        XCTAssertTrue(conversation.contains("isSideBySide"))
+        XCTAssertTrue(conversation.contains("MRLayout.chatColumnMaxWidth"))
         XCTAssertTrue(root.contains("\\.conversationPanelPresentation"))
         XCTAssertTrue(root.contains(".onGeometryChange(for: CGFloat.self)"))
-        XCTAssertTrue(
-            root.contains("if model.persistsDefaults { restoreOrInitializeSceneMirror() }"))
-        XCTAssertTrue(app.contains(".commands { IPadCommands(model: model) }"))
+        XCTAssertTrue(root.contains("guard model.persistsDefaults, model.launchRefusal == nil"))
+        XCTAssertTrue(app.contains(".commands { MinirunCommands(model: model) }"))
     }
 
     func testDeviceCapabilityProbeCapturesMachineAndMemory() {
@@ -342,15 +341,21 @@ final class IPadAdaptationTests: XCTestCase {
             XCTAssertEqual(model.modelAvailability(for: .kimiK3), .available)
         }
 
-        func testVisualReviewStartOverrideSupportsChatsAndSettings() {
+        func testVisualReviewStartOverrideSupportsChatsModelsAndSettings() {
             let modelsLaunch = AppModel.visualReviewPreview(
                 arguments: ["Minirun", "-MinirunReviewPreview", "YES", "-MinirunStart", "Models"])
-            XCTAssertEqual(modelsLaunch.destination, .settings)
+            XCTAssertTrue(modelsLaunch.isSettingsPresented)
             XCTAssertEqual(modelsLaunch.settingsNavigationPath, [.models])
+
+            let storageLaunch = AppModel.visualReviewPreview(
+                arguments: ["Minirun", "-MinirunReviewPreview", "YES", "-MinirunStart", "Storage"])
+            XCTAssertTrue(storageLaunch.isSettingsPresented)
+            XCTAssertEqual(storageLaunch.settingsNavigationPath, [.storage])
 
             let chatsLaunch = AppModel.visualReviewPreview(
                 arguments: ["Minirun", "-MinirunReviewPreview", "YES", "-MinirunStart", "Chats"])
             XCTAssertEqual(chatsLaunch.destination, .chats)
+            XCTAssertFalse(chatsLaunch.isSettingsPresented)
         }
     #endif
 
@@ -361,12 +366,12 @@ final class IPadAdaptationTests: XCTestCase {
             maximumNewTokens: 64, tokensCompleted: 0, passLayers: (10, 61))
         XCTAssertEqual(prefill.totalUnits, 64 * 61)
         XCTAssertEqual(prefill.completedUnits, 10)
-        XCTAssertEqual(prefill.subtitle, "Reading your message")
+        XCTAssertEqual(prefill.subtitle, "Reading")
 
         let decoding = ReplyContinuationProgress(
             maximumNewTokens: 64, tokensCompleted: 3, passLayers: (5, 61))
         XCTAssertEqual(decoding.completedUnits, 3 * 61 + 5)
-        XCTAssertEqual(decoding.subtitle, "3 of 64 tokens")
+        XCTAssertEqual(decoding.subtitle, "Writing")
 
         let done = ReplyContinuationProgress(
             maximumNewTokens: 2, tokensCompleted: 2, passLayers: (61, 61))

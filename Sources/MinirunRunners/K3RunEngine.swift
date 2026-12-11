@@ -749,6 +749,7 @@ final class K3RunEngine {
             footprintBytes: harness.footprintBytes,
             peakFootprintBytes: runPeak,
             residentBytes: harness.residentBytes,
+            compressedBytes: harness.compressedBytes,
             availableBytes: harness.availableBytes,
             mlxActiveBytes: UInt64(max(0, MLX.GPU.activeMemory)),
             mlxCacheBytes: UInt64(max(0, MLX.GPU.cacheMemory)),

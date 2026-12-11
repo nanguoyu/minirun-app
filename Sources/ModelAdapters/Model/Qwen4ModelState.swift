@@ -51,6 +51,16 @@ public struct Qwen4ModelState {
     /// ascending; fewer at the start of a sequence.
     public internal(set) var checkpoints: [Checkpoint] = []
 
+    /// Positions every QSA cache can truncate: the deepest rollback of a
+    /// verify pass's rejected rows the state takes (``Qwen4Model/rollback(_:keeping:after:)``).
+    public var attentionRollbackWindow: Int {
+        var window = Int.max
+        for layer in layers {
+            if case .sparseAttention(let cache) = layer { window = Swift.min(window, cache.rollbackWindow) }
+        }
+        return window == Int.max ? 0 : window
+    }
+
     /// The earliest position ``truncated(to:)`` accepts.
     public var earliestTruncation: Int {
         checkpoints.first?.position ?? position

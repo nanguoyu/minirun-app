@@ -70,12 +70,24 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
 
     private func runner(
         _ chat: Qwen4ChatContext? = nil,
-        holdsRoutedExperts: Bool = Qwen4ExpertPoolSetting.isEnabled()
+        holdsRoutedExperts: Bool = false,
+        locksResidentWeights: Bool = false,
+        locksHeldExperts: Bool = false,
+        heldExpertsByHand: Int? = nil,
+        heldExpertDevice: Qwen4HeldExpertRule.Device? = nil,
+        memoryLockCalls: Qwen4MemoryLockCalls = .system,
+        draftsWithMTP: Bool = false,
+        mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
+            Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
+        }
     ) -> Qwen4DecodeRunner {
         Qwen4DecodeRunner(
             chat: chat, residencyCeilingBytes: nil, policy: policy, source: source,
             publication: Qwen4AuthorityFixture.publication(of: authority), stopTokenIDs: stops,
-            holdsRoutedExperts: holdsRoutedExperts)
+            holdsRoutedExperts: holdsRoutedExperts, draftsWithMTP: draftsWithMTP,
+            locksResidentWeights: locksResidentWeights, locksHeldExperts: locksHeldExperts,
+            heldExpertsByHand: heldExpertsByHand, heldExpertDevice: heldExpertDevice,
+            memoryLockCalls: memoryLockCalls, mtpEvidence: mtpEvidence)
     }
 
     private func request(
@@ -242,6 +254,52 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertGreaterThan(last.instrumentation?.budgetSentry?.checks ?? 0, 0)
         // A run with no conversation holds nothing.
         XCTAssertNil(Qwen4HeldConversations.heldConversationID)
+    }
+
+    /// The runner asks for the MTP evidence of the container's head and of
+    /// whether the turn thinks, which the chat's reasoning effort says
+    /// (``Qwen4MTPPlanTests/testTheDepthFollowsTheHeadAndTheThinking`` holds
+    /// the depth each answer gives). The fixture carries no head the plan
+    /// drafts with, so the ids are drafting off's either way.
+    func testTheRunnerAsksForTheEvidenceOfTheChatsThinking() async throws {
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values = [(String, Bool)]()
+            func note(_ value: (String, Bool)) { lock.withLock { values.append(value) } }
+            var all: [(String, Bool)] { lock.withLock { values } }
+        }
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let expected = try expected(rung: .everything, turns: [(prompt, 6)], passTokens: nil)[0]
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let revision = try Qwen4Container(directory: container).manifest.sourceRevision
+        for effort in [Qwen4ReasoningEffort.off, .low, .high, .xhigh] {
+            Qwen4HeldConversations.releaseAll()
+            let asked = Asked()
+            let chat = Qwen4ChatContext(
+                conversationID: "chat-\(effort.rawValue)", historyKeyBeforeUser: start,
+                historyKeyThroughUser: Qwen4ChatHistory.adding(role: "user", text: "q", to: start),
+                continuationTokenIDs: [], decodeAnswer: { $0.map(String.init).joined(separator: " ") },
+                reasoningEffort: effort)
+            XCTAssertEqual(chat.thinks, effort != .off)
+            let outcome = await collect(
+                try runner(
+                    chat, draftsWithMTP: true,
+                    mtpEvidence: { revision, thinking in
+                        asked.note((revision, thinking))
+                        return .forHead(sourceRevision: revision, thinking: thinking)
+                    }
+                ).start(request(prompt, maxNewTokens: 6)))
+            XCTAssertNil(outcome.error)
+            XCTAssertEqual(asked.all.map(\.0), [revision])
+            XCTAssertEqual(asked.all.map(\.1), [effort != .off], effort.rawValue)
+            XCTAssertEqual(outcome.tokens, expected, "reasoning effort \(effort.rawValue)")
+        }
+        // A runner told nothing of the chat plans a turn that does not think.
+        XCTAssertFalse(
+            Qwen4ChatContext(
+                conversationID: "c", historyKeyBeforeUser: start, historyKeyThroughUser: start,
+                continuationTokenIDs: [], decodeAnswer: { _ in "" }
+            ).thinks)
     }
 
     /// A budget below every rung's plan at the conversation's length is
@@ -479,6 +537,53 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertTrue(split.contains(RunPhaseTermName.expertStackCopy), "\(split)")
     }
 
+    /// With MTP drafting, a cycle's one main pass is its verify pass over the
+    /// pending id and the drafts: the grid is told that pass's layers as the
+    /// decode loop tells a step's, so every cycle reaches `block L/L` under
+    /// the name of the first id it emits. The draft head's one layer is not a
+    /// pass of the model's layers and tells the grid nothing. Before this a
+    /// cycle published only its "reading layers", so with MTP on the grid lit
+    /// its first cell and no more.
+    func testWithMTPEveryCyclesVerifyPassTellsTheGridEveryLayer() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let layers = try Qwen4Container(directory: container).config.numberOfLayers
+        let off = await collect(try runner().start(request(prompt, maxNewTokens: 8)))
+        XCTAssertNil(off.error)
+        Qwen4HeldConversations.releaseAll()
+
+        var drafting = runner(draftsWithMTP: true)
+        drafting.mtpHeadForTesting = Qwen4MTPHeadForTesting(depth: 2) {
+            try Qwen4MTPFixture.install(on: $0)
+        }
+        let on = await collect(try drafting.start(request(prompt, maxNewTokens: 8)))
+        XCTAssertNil(on.error)
+        XCTAssertEqual(on.tokens, off.tokens, "MTP emits the decode loop's ids")
+        let cycles = on.passSummaries.filter { $0.draftedTokens != nil }
+        XCTAssertGreaterThan(cycles.count, 0, "the turn ran MTP cycles")
+        XCTAssertGreaterThan(
+            cycles.compactMap(\.draftedTokens).reduce(0, +), 0, "the cycles drafted")
+
+        // The decode phases, one group a cycle, each opened by its "reading layers".
+        var passes = [[RunPhase]]()
+        for phase in on.allPhases where phase.generationStage == .decode {
+            if phase.detail == "reading layers" || passes.isEmpty {
+                passes.append([phase])
+            } else {
+                passes[passes.count - 1].append(phase)
+            }
+        }
+        XCTAssertEqual(passes.count, cycles.count, "one main pass a cycle")
+        let blocks = (1...layers).map { "block \($0)/\(layers)" }
+        let fractions = (1...layers).map { Double($0) / Double(layers) }
+        for pass in passes {
+            let name = pass[0].name
+            XCTAssertEqual(pass[0].detail, "reading layers", name)
+            XCTAssertEqual(pass.dropFirst().map(\.detail), blocks, name)
+            XCTAssertEqual(pass.dropFirst().map(\.fraction), fractions, name)
+            XCTAssertEqual(Set(pass.map(\.name)), [name], name)
+        }
+    }
+
     /// One turn of four ids at `budget`; returns the names of every term the
     /// passes published.
     @discardableResult
@@ -620,25 +725,461 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
 
     // MARK: Elastic held expert pool and A/B switch
 
-    func testExpertPoolSettingDefaultsPerPlatformWhenUnsetAndHonorsExplicitOverrides() throws {
+    /// The pool, the lock of the resident weights and the pool's own lock are
+    /// on by default on an iPhone and an iPad and off on a Mac; the held
+    /// width is the rule's everywhere; a set value is what they read.
+    func testTheDevelopmentSettingsStandAtThePlatformsDefaultUntilSet() throws {
         let suite = "minirun-qwen4-ep-setting-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         XCTAssertEqual(
             Qwen4ExpertPoolSetting.defaultsKey,
             "minirun.development.holdQwen4Experts")
-        #if os(macOS)
-            XCTAssertFalse(Qwen4ExpertPoolSetting.defaultValue)
-        #else
-            XCTAssertTrue(Qwen4ExpertPoolSetting.defaultValue)
-        #endif
         XCTAssertEqual(
-            Qwen4ExpertPoolSetting.isEnabled(in: defaults),
-            Qwen4ExpertPoolSetting.defaultValue)
-        defaults.set(false, forKey: Qwen4ExpertPoolSetting.defaultsKey)
-        XCTAssertFalse(Qwen4ExpertPoolSetting.isEnabled(in: defaults))
-        defaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
-        XCTAssertTrue(Qwen4ExpertPoolSetting.isEnabled(in: defaults))
+            Qwen4WeightLockSetting.defaultsKey,
+            "minirun.development.lockQwen4Weights")
+        XCTAssertEqual(
+            Qwen4HeldExpertLockSetting.defaultsKey,
+            "minirun.development.lockQwen4HeldExperts")
+        XCTAssertEqual(
+            Qwen4HeldWidthSetting.defaultsKey,
+            "minirun.development.qwen4HeldExpertsPerLayer")
+        #if os(iOS)
+            let platformDefault = true
+        #else
+            let platformDefault = false
+        #endif
+        XCTAssertEqual(Qwen4ExpertPoolSetting.defaultValue, platformDefault)
+        XCTAssertEqual(Qwen4WeightLockSetting.defaultValue, platformDefault)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.defaultValue, platformDefault)
+        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), platformDefault)
+        XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), platformDefault)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), platformDefault)
+        XCTAssertNil(Qwen4HeldWidthSetting.width(in: defaults))
+        for value in [true, false] {
+            defaults.set(value, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+            defaults.set(value, forKey: Qwen4WeightLockSetting.defaultsKey)
+            defaults.set(value, forKey: Qwen4HeldExpertLockSetting.defaultsKey)
+            XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), value)
+            XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), value)
+            XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), value)
+        }
+        Qwen4HeldWidthSetting.set(33, in: defaults)
+        XCTAssertEqual(Qwen4HeldWidthSetting.width(in: defaults), 33)
+        Qwen4HeldWidthSetting.set(0, in: defaults)
+        XCTAssertNil(Qwen4HeldWidthSetting.width(in: defaults))
+        XCTAssertNil(defaults.object(forKey: Qwen4HeldWidthSetting.defaultsKey))
+    }
+
+    // MARK: Keeping the resident weights in memory
+
+    /// Counts the lock calls and answers them as `answer` says: the system's
+    /// own call, or a refusal.
+    private final class LockCalls: @unchecked Sendable {
+        let lockedBytes = ManagedAtomicCount()
+        let lockCount = ManagedAtomicCount()
+        let unlockCount = ManagedAtomicCount()
+
+        func calls(refusing code: Int32? = nil, from call: Int = 1) -> Qwen4MemoryLockCalls {
+            Qwen4MemoryLockCalls(
+                lock: { [self] address, count in
+                    lockCount.add(1)
+                    if let code, lockCount.value >= call { return code }
+                    let result = Qwen4MemoryLockCalls.system.lock(address, count)
+                    if result == 0 { lockedBytes.add(count) }
+                    return result
+                },
+                unlock: { [self] address, count in
+                    unlockCount.add(1)
+                    return Qwen4MemoryLockCalls.system.unlock(address, count)
+                },
+                memlockLimit: Qwen4MemoryLockCalls.system.memlockLimit,
+                raiseMemlockLimit: Qwen4MemoryLockCalls.system.raiseMemlockLimit)
+        }
+    }
+
+    private final class ManagedAtomicCount: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func add(_ value: Int) { lock.withLock { count += value } }
+        var value: Int { lock.withLock { count } }
+    }
+
+    /// The budget that buys `layer-dense-and-head` and nothing above it for a
+    /// three-token turn of `prompt`.
+    private func denseAndHeadBudget(_ prompt: [Int]) throws -> UInt64 {
+        let qwen4 = try Qwen4Container(directory: container)
+        let ladder = Qwen4DialLadder(
+            census: try Qwen4ByteCensus(manifest: qwen4.manifest, config: qwen4.config),
+            config: qwen4.config, policy: policy, residencyCeilingBytes: nil)
+        return ladder.plan(
+            .everything, positions: prompt.count + 3 - 1, blockTokens: prompt.count
+        ).requiredBytes - 1
+    }
+
+    /// With the switch on, the run asks the system to keep its resident
+    /// dense weights, final mixer and head in memory, and the record's
+    /// `accepted` line states what it asked and what was granted; the ids
+    /// and the logits digest are the unlocked run's.
+    func testLockingTheResidentWeightsIsRecordedAndChangesNoValue() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try denseAndHeadBudget(prompt)
+        let off = await collect(try runner().start(request(prompt, budget: budget)))
+        XCTAssertNil(off.error)
+        let offResidency = try XCTUnwrap(off.accepted.first?.residency)
+        XCTAssertEqual(offResidency.plan, "layer-dense-and-head")
+        XCTAssertNil(offResidency.weightLock)
+        XCTAssertFalse(try XCTUnwrap(off.summary).lines.contains { $0.hasPrefix("lock:") })
+
+        let recorder = LockCalls()
+        let on = await collect(
+            try runner(locksResidentWeights: true, memoryLockCalls: recorder.calls())
+                .start(request(prompt, budget: budget)))
+        XCTAssertNil(on.error)
+        XCTAssertEqual(on.tokens, off.tokens)
+        let onSummary = try XCTUnwrap(on.summary)
+        XCTAssertEqual(onSummary.logitsDigest, try XCTUnwrap(off.summary).logitsDigest)
+        let residency = try XCTUnwrap(on.accepted.first?.residency)
+        XCTAssertEqual(residency.plan, "layer-dense-and-head")
+        XCTAssertEqual(residency.residentBytes, offResidency.residentBytes)
+        let lock = try XCTUnwrap(residency.weightLock)
+        XCTAssertEqual(lock.call, "mlock")
+        XCTAssertEqual(lock.result, "locked")
+        XCTAssertNil(lock.error)
+        XCTAssertEqual(lock.kinds, ["layerDense", "finalMixer", "head"])
+        XCTAssertEqual(lock.lockedBytes, lock.requestedBytes)
+        XCTAssertEqual(lock.lockedRegions, lock.requestedRegions)
+        XCTAssertEqual(recorder.lockCount.value, lock.requestedRegions)
+        XCTAssertEqual(UInt64(recorder.lockedBytes.value), lock.lockedBytes)
+        // The allocations' whole 16 KiB regions: never less than what the
+        // arrays hold, and nothing above the plan.
+        XCTAssertGreaterThanOrEqual(lock.requestedBytes, residency.totalResidentBytes)
+        XCTAssertEqual(residency.requiredBytes, offResidency.requiredBytes)
+        XCTAssertTrue(
+            onSummary.lines.contains { $0.hasPrefix("lock: mlock kept \(lock.lockedBytes) B") },
+            "\(onSummary.lines)")
+    }
+
+    /// A refused lock does not stop the run: it goes on unlocked, gives the
+    /// same ids, and its record and log say what was refused.
+    func testARefusedLockLeavesTheRunGoingAndSaysSo() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try denseAndHeadBudget(prompt)
+        let off = await collect(try runner().start(request(prompt, budget: budget)))
+        let refusing = LockCalls()
+        let refused = await collect(
+            try runner(locksResidentWeights: true, memoryLockCalls: refusing.calls(refusing: ENOMEM))
+                .start(request(prompt, budget: budget)))
+        XCTAssertNil(refused.error)
+        XCTAssertFalse(refused.cancelled)
+        XCTAssertEqual(refused.tokens, off.tokens)
+        let lock = try XCTUnwrap(refused.accepted.first?.residency?.weightLock)
+        XCTAssertEqual(lock.result, "refused")
+        XCTAssertEqual(lock.lockedBytes, 0)
+        XCTAssertEqual(lock.lockedRegions, 0)
+        XCTAssertGreaterThan(lock.requestedBytes, 0)
+        XCTAssertTrue(lock.error?.hasPrefix("ENOMEM (\(ENOMEM))") == true, "\(String(describing: lock.error))")
+        XCTAssertEqual(refusing.unlockCount.value, 0)
+        let lines = try XCTUnwrap(refused.summary).lines
+        XCTAssertTrue(
+            lines.contains { $0.hasPrefix("lock: mlock kept 0 of") && $0.hasSuffix("the run goes on without it") },
+            "\(lines)")
+    }
+
+    /// The switch is read each turn: a held model loaded unlocked is locked
+    /// for the next turn without being read again, and let go again after.
+    func testAHeldModelTakesTheLockSwitchOfTheNextTurn() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try denseAndHeadBudget(prompt)
+        let continuation = [17, 401, 9]
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+        let recorder = LockCalls()
+        let first = await collect(
+            try runner(
+                context(before: start, through: throughFirst, continuation: []),
+                memoryLockCalls: recorder.calls()
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(first.error)
+        XCTAssertNil(first.accepted.first?.residency?.weightLock)
+
+        let answer = first.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let rendering = prompt + first.tokens + [stops[0]] + continuation
+        // The second turn's own dense-and-head plan, so it stays at the held
+        // model's rung.
+        let qwen4 = try Qwen4Container(directory: container)
+        let ladder = Qwen4DialLadder(
+            census: try Qwen4ByteCensus(manifest: qwen4.manifest, config: qwen4.config),
+            config: qwen4.config, policy: policy, residencyCeilingBytes: nil)
+        let last = try XCTUnwrap(first.tokens.last)
+        let fed = (last == stops[0] ? [last] : [last, stops[0]]) + continuation
+        let positions = prompt.count + first.tokens.count - 1 + fed.count + 3 - 1
+        let secondBudget = ladder.plan(
+            .layerDenseAndHead, positions: positions, blockTokens: fed.count).requiredBytes
+        let second = await collect(
+            try runner(
+                context(before: beforeSecond, through: throughSecond, continuation: continuation),
+                locksResidentWeights: true, memoryLockCalls: recorder.calls()
+            ).start(request(rendering, budget: secondBudget)))
+        XCTAssertNil(second.error)
+        let summary = try XCTUnwrap(second.summary)
+        XCTAssertTrue(
+            summary.lines.contains { $0.contains("continued from the held state") },
+            "\(summary.lines)")
+        let lock = try XCTUnwrap(second.accepted.first?.residency?.weightLock)
+        XCTAssertEqual(lock.result, "locked")
+        XCTAssertEqual(recorder.lockCount.value, lock.requestedRegions)
+        let expected = try expected(
+            rung: .layerDenseAndHead, turns: [(prompt, 3), (continuation, 3)], passTokens: nil)
+        XCTAssertEqual(second.tokens, expected[1])
+    }
+
+    // MARK: Keeping the held pool in memory, and the rule's record
+
+    /// The budget that buys `layer-dense-and-head` with the widest pool the
+    /// budget funds for a three-token turn of `prompt`.
+    private func pooledBudget(_ prompt: [Int]) throws -> UInt64 {
+        try denseAndHeadBudget(prompt)
+    }
+
+    /// With the pool locked too, the run keeps its resident weights and every
+    /// layer's slab in memory, the record's `accepted` line names both kinds
+    /// with their bytes, and the ids and the logits digest are the unlocked
+    /// pooled run's and the streaming run's.
+    func testLockingTheHeldPoolIsRecordedAndChangesNoValue() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try pooledBudget(prompt)
+        let streaming = await collect(try runner().start(request(prompt, budget: budget)))
+        XCTAssertNil(streaming.error)
+        let unlocked = await collect(
+            try runner(holdsRoutedExperts: true).start(request(prompt, budget: budget)))
+        XCTAssertNil(unlocked.error)
+        let width = try XCTUnwrap(unlocked.accepted.first?.residency?.heldExpertsPerLayer)
+        XCTAssertGreaterThan(width, 0)
+        XCTAssertNil(unlocked.accepted.first?.residency?.weightLock)
+
+        let recorder = LockCalls()
+        let locked = await collect(
+            try runner(
+                holdsRoutedExperts: true, locksResidentWeights: true, locksHeldExperts: true,
+                memoryLockCalls: recorder.calls()
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(locked.error)
+        XCTAssertEqual(locked.tokens, unlocked.tokens)
+        XCTAssertEqual(locked.tokens, streaming.tokens)
+        let summary = try XCTUnwrap(locked.summary)
+        XCTAssertEqual(summary.logitsDigest, try XCTUnwrap(unlocked.summary).logitsDigest)
+        XCTAssertEqual(summary.logitsDigest, try XCTUnwrap(streaming.summary).logitsDigest)
+        let residency = try XCTUnwrap(locked.accepted.first?.residency)
+        XCTAssertEqual(residency.heldExpertsPerLayer, width)
+        let lock = try XCTUnwrap(residency.weightLock)
+        XCTAssertEqual(lock.result, "locked")
+        XCTAssertEqual(lock.kinds, ["layerDense", "finalMixer", "head", "heldExperts"])
+        let byKind = try XCTUnwrap(lock.lockedBytesByKind)
+        XCTAssertGreaterThanOrEqual(byKind["heldExperts"] ?? 0, residency.heldExpertBytes ?? 0)
+        XCTAssertEqual(byKind.values.reduce(0, +), lock.lockedBytes)
+        XCTAssertEqual(recorder.lockCount.value, lock.requestedRegions)
+        XCTAssertEqual(UInt64(recorder.lockedBytes.value), lock.lockedBytes)
+        XCTAssertTrue(
+            summary.lines.contains { $0.hasPrefix("lock: mlock kept \(byKind["heldExperts"]!) B of held experts") },
+            "\(summary.lines)")
+    }
+
+    /// A refusal part-way through the pool's slabs does not stop the run: the
+    /// resident weights are kept, the pool partly, the record says `partial`
+    /// with the first error, and the ids are the unlocked run's.
+    func testARefusalPartWayThroughThePoolLeavesTheRunGoing() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try pooledBudget(prompt)
+        let whole = LockCalls()
+        let first = await collect(
+            try runner(
+                holdsRoutedExperts: true, locksResidentWeights: true, locksHeldExperts: true,
+                memoryLockCalls: whole.calls()
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(first.error)
+        let all = try XCTUnwrap(first.accepted.first?.residency?.weightLock)
+        let config = try Qwen4Container(directory: container).config
+        let poolRegions = 9 * config.numberOfLayers
+        let denseRegions = all.requestedRegions - poolRegions
+        XCTAssertGreaterThan(denseRegions, 0)
+
+        Qwen4HeldConversations.releaseAll()
+        let refusing = LockCalls()
+        let refused = await collect(
+            try runner(
+                holdsRoutedExperts: true, locksResidentWeights: true, locksHeldExperts: true,
+                memoryLockCalls: refusing.calls(refusing: ENOMEM, from: denseRegions + 6)
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(refused.error)
+        XCTAssertFalse(refused.cancelled)
+        XCTAssertEqual(refused.tokens, first.tokens)
+        XCTAssertEqual(refused.summary?.logitsDigest, first.summary?.logitsDigest)
+        let lock = try XCTUnwrap(refused.accepted.first?.residency?.weightLock)
+        XCTAssertEqual(lock.result, "partial")
+        XCTAssertEqual(lock.lockedRegions, denseRegions + 5)
+        XCTAssertEqual(lock.requestedRegions, all.requestedRegions)
+        XCTAssertTrue(lock.error?.hasPrefix("ENOMEM") == true, "\(String(describing: lock.error))")
+        let lines = try XCTUnwrap(refused.summary).lines
+        XCTAssertTrue(
+            lines.contains { $0.hasSuffix("the pool goes on without it") }, "\(lines)")
+    }
+
+    /// A conversation whose pool is locked and resized between turns keeps
+    /// only the new slabs locked, continues from its state, and gives the
+    /// unpooled conversation's ids.
+    func testALockedPoolResizedBetweenTurnsStaysWholeAndChangesNoValue() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuation = [17, 401, 9]
+        let qwen4 = try Qwen4Container(directory: container)
+        let config = qwen4.config
+        let ladder = Qwen4DialLadder(
+            census: try Qwen4ByteCensus(manifest: qwen4.manifest, config: config),
+            config: config, policy: policy, residencyCeilingBytes: nil)
+        let budget = try pooledBudget(prompt)
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+        let recorder = LockCalls()
+        let first = await collect(
+            try runner(
+                context(before: start, through: throughFirst, continuation: []),
+                holdsRoutedExperts: true, locksHeldExperts: true, memoryLockCalls: recorder.calls()
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(first.error)
+        let firstWidth = try XCTUnwrap(first.accepted.first?.residency?.heldExpertsPerLayer)
+        XCTAssertGreaterThan(firstWidth, config.expertsPerToken)
+        XCTAssertEqual(first.accepted.first?.residency?.weightLock?.kinds, ["heldExperts"])
+
+        // The second turn's budget holds one token's experts a layer.
+        let answer = first.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let last = try XCTUnwrap(first.tokens.last)
+        let fed = (last == stops[0] ? [last] : [last, stops[0]]) + continuation
+        let positions = prompt.count + first.tokens.count - 1 + fed.count + 3 - 1
+        let narrow = ladder.plan(
+            .layerDenseAndHead, positions: positions, budgetBytes: 0, blockTokens: fed.count,
+            sizesHeldExpertsByBudget: false)
+        let narrowBudget = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: ladder.census, config: config,
+            policy: policy.withContext(positions), budgetBytes: 0, blockTokens: fed.count,
+            heldExpertsPerLayer: config.expertsPerToken,
+            previousHeldExpertsPerLayer: firstWidth
+        ).requiredBytes
+        XCTAssertGreaterThan(narrowBudget, narrow.requiredBytes)
+        let rendering = prompt + first.tokens + [stops[0]] + continuation
+        let second = await collect(
+            try runner(
+                context(before: beforeSecond, through: throughSecond, continuation: continuation),
+                holdsRoutedExperts: true, locksHeldExperts: true, memoryLockCalls: recorder.calls()
+            ).start(request(rendering, budget: narrowBudget)))
+        XCTAssertNil(second.error)
+        let summary = try XCTUnwrap(second.summary)
+        XCTAssertTrue(
+            summary.lines.contains { $0.contains("continued from the held state") }, "\(summary.lines)")
+        XCTAssertTrue(summary.lines.contains { $0.contains("resized held pool") }, "\(summary.lines)")
+        let residency = try XCTUnwrap(second.accepted.first?.residency)
+        XCTAssertEqual(residency.heldExpertsPerLayer, config.expertsPerToken)
+        let lock = try XCTUnwrap(residency.weightLock)
+        XCTAssertEqual(lock.result, "locked")
+        XCTAssertEqual(lock.requestedRegions, 9 * config.numberOfLayers, "only the new slabs")
+        // Every slab the first turn locked was let go when it was replaced.
+        XCTAssertEqual(
+            recorder.unlockCount.value, 9 * config.numberOfLayers,
+            "the resized pool's old slabs were unwired once each")
+        let expected = try expected(
+            rung: .layerDenseAndHead, turns: [(prompt, 3), (continuation, 3)], passTokens: nil)
+        XCTAssertEqual(first.tokens, expected[0])
+        XCTAssertEqual(second.tokens, expected[1])
+    }
+
+    /// The `accepted` line says how the held width was chosen: the rule's
+    /// terms from the device and the turn, the width each bound allowed and
+    /// the bound that set it; a device with no room left holds none, by the
+    /// margin; a width set by hand is taken, within the budget.
+    func testTheRecordSaysHowTheHeldWidthWasChosen() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try pooledBudget(prompt)
+        let config = try Qwen4Container(directory: container).config
+        let roomy = Qwen4HeldExpertRule.Device(
+            physicalMemoryBytes: 64 * Self.gib, processLimitBytes: nil)
+        let free = await collect(
+            try runner(holdsRoutedExperts: true, heldExpertDevice: roomy)
+                .start(request(prompt, budget: budget)))
+        XCTAssertNil(free.error)
+        let freeResidency = try XCTUnwrap(free.accepted.first?.residency)
+        let freeRule = try XCTUnwrap(freeResidency.heldExpertRule)
+        XCTAssertEqual(freeRule.physicalMemoryBytes, 64 * Self.gib)
+        XCTAssertNil(freeRule.processLimitBytes)
+        XCTAssertEqual(freeRule.marginBytes, 16 * Self.gib)
+        // How the margin was made: a quarter of the device's memory, here
+        // physical memory, since a Mac enforces no limit.
+        XCTAssertEqual(freeRule.deviceMemoryBytes, 64 * Self.gib)
+        XCTAssertEqual(freeRule.marginDivisor, 4)
+        XCTAssertGreaterThan(freeRule.entryFootprintBytes, 0)
+        XCTAssertEqual(freeRule.ceilingBytes, 48 * Self.gib - freeRule.entryFootprintBytes)
+        XCTAssertEqual(freeRule.width, freeResidency.heldExpertsPerLayer)
+        XCTAssertEqual(freeRule.width, freeRule.budgetWidth)
+        XCTAssertTrue(["budget", "device", "everyExpert"].contains(freeRule.bound), freeRule.bound)
+        XCTAssertTrue(
+            try XCTUnwrap(free.summary).lines.contains {
+                $0.hasPrefix("experts: \(freeRule.width)/\(config.routedExpertCount) a layer, set by")
+            })
+
+        // A device the process already fills: the margin allows none.
+        let full = Qwen4HeldExpertRule.Device(physicalMemoryBytes: 1 << 20, processLimitBytes: nil)
+        let crowded = await collect(
+            try runner(holdsRoutedExperts: true, heldExpertDevice: full)
+                .start(request(prompt, budget: budget)))
+        XCTAssertNil(crowded.error)
+        XCTAssertEqual(crowded.tokens, free.tokens)
+        let crowdedResidency = try XCTUnwrap(crowded.accepted.first?.residency)
+        XCTAssertEqual(crowdedResidency.heldExpertsPerLayer, 0)
+        let crowdedRule = try XCTUnwrap(crowdedResidency.heldExpertRule)
+        XCTAssertEqual(crowdedRule.bound, "margin")
+        XCTAssertEqual(crowdedRule.marginWidth, 0)
+        XCTAssertEqual(crowdedRule.ceilingBytes, 0)
+        XCTAssertEqual(crowdedRule.budgetWidth, freeRule.budgetWidth)
+        XCTAssertEqual(crowded.summary?.logitsDigest, free.summary?.logitsDigest)
+
+        // By hand: one token's experts, within the budget.
+        let byHand = await collect(
+            try runner(
+                holdsRoutedExperts: true, heldExpertsByHand: config.expertsPerToken,
+                heldExpertDevice: full
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(byHand.error)
+        XCTAssertEqual(byHand.tokens, free.tokens)
+        let handRule = try XCTUnwrap(byHand.accepted.first?.residency?.heldExpertRule)
+        XCTAssertEqual(handRule.bound, "stated")
+        XCTAssertEqual(handRule.statedWidth, config.expertsPerToken)
+        XCTAssertEqual(handRule.width, config.expertsPerToken)
+        XCTAssertEqual(byHand.accepted.first?.residency?.heldExpertsPerLayer, config.expertsPerToken)
+        XCTAssertEqual(handRule.marginDivisor, 4)
+
+        // A phone-shaped device, its limit under its memory: the margin is a
+        // quarter of the limit, and the record names both.
+        let phone = Qwen4HeldExpertRule.Device(
+            physicalMemoryBytes: 64 * Self.gib, processLimitBytes: 48 * Self.gib)
+        let limited = await collect(
+            try runner(holdsRoutedExperts: true, heldExpertDevice: phone)
+                .start(request(prompt, budget: budget)))
+        XCTAssertNil(limited.error)
+        let limitedRule = try XCTUnwrap(limited.accepted.first?.residency?.heldExpertRule)
+        XCTAssertEqual(limitedRule.processLimitBytes, 48 * Self.gib)
+        XCTAssertEqual(limitedRule.deviceMemoryBytes, 48 * Self.gib)
+        XCTAssertEqual(limitedRule.marginBytes, 12 * Self.gib)
+        XCTAssertEqual(limitedRule.ceilingBytes, 36 * Self.gib - limitedRule.entryFootprintBytes)
+        XCTAssertEqual(limitedRule.width, limited.accepted.first?.residency?.heldExpertsPerLayer)
+
+        // With the pool off nothing is sized, and the record has no rule.
+        let off = await collect(
+            try runner(holdsRoutedExperts: false, heldExpertDevice: roomy)
+                .start(request(prompt, budget: budget)))
+        XCTAssertNil(off.accepted.first?.residency?.heldExpertRule)
+        XCTAssertEqual(off.tokens, free.tokens)
     }
 
     func testStatedRunParsesBudgetBytesAndPlansElastically() throws {
@@ -695,7 +1236,7 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertNil(firstResidency.residentBytes["experts"])
         let firstSummary = try XCTUnwrap(first.summary)
         let firstExpert = try XCTUnwrap(firstSummary.finalTelemetry.instrumentation?.expert)
-        XCTAssertEqual(firstExpert.cachePolicy, "per-layer-lru")
+        XCTAssertEqual(firstExpert.cachePolicy, "per-layer-slru")
         XCTAssertEqual(
             firstExpert.pinnedExpertCount,
             expectedPlan1.heldExpertsPerLayer * config.numberOfLayers)
@@ -745,5 +1286,54 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertEqual(off.tokens, first.tokens)
         XCTAssertEqual(off.accepted.first?.residency?.heldExpertsPerLayer, 0)
         XCTAssertEqual(off.summary?.finalTelemetry.instrumentation?.expert?.cachePolicy, "no-cache")
+    }
+}
+
+/// A new chat's entry is taken once the footprint has stopped falling:
+/// right after a release it still counts GPU memory that leaves within a
+/// tenth of a second.
+final class Qwen4EntryFootprintTests: XCTestCase {
+    /// `values` sampled one a step of a clock that `sleep` moves.
+    private func settle(_ values: [UInt64]) -> (bytes: UInt64, seconds: Double)? {
+        var clock = 0.0
+        var index = 0
+        let result = Qwen4EntryFootprint.settled(
+            sample: {
+                let value = values[min(index, values.count - 1)]
+                index += 1
+                return ProcessFootprint(
+                    footprintBytes: value, peakFootprintBytes: value, availableBytes: nil)
+            },
+            now: { clock }, sleep: { clock += $0 })
+        return result.map { ($0.footprint.footprintBytes, $0.seconds) }
+    }
+
+    func testAFallAfterAPauseIsWaitedFor() throws {
+        // 553 MB for 60 ms, then 159 MB: the M1 Max's release, read at once.
+        let values = [UInt64](repeating: 553 << 20, count: 6) + [159 << 20]
+        let settled = try XCTUnwrap(settle(values))
+        XCTAssertEqual(settled.bytes, 159 << 20)
+        XCTAssertEqual(settled.seconds, 0.06 + Qwen4EntryFootprint.quietSeconds, accuracy: 0.011)
+    }
+
+    func testAQuietProcessWaitsOnlyTheQuietTime() throws {
+        let settled = try XCTUnwrap(settle([60 << 20]))
+        XCTAssertEqual(settled.bytes, 60 << 20)
+        XCTAssertEqual(settled.seconds, Qwen4EntryFootprint.quietSeconds, accuracy: 0.011)
+    }
+
+    func testAFootprintThatKeepsFallingIsTakenAtTheLimit() throws {
+        let values = (0..<1000).map { UInt64(2000 - $0) << 20 }
+        let settled = try XCTUnwrap(settle(values))
+        XCTAssertEqual(settled.seconds, Qwen4EntryFootprint.limitSeconds, accuracy: 0.011)
+        XCTAssertLessThan(settled.bytes, 2000 << 20)
+    }
+
+    func testARiseIsNotTakenAndNoiseIsNotAFall() throws {
+        // A sample that rises is not the entry; one 0.5 MB lower is noise.
+        let values: [UInt64] = [100 << 20, 120 << 20, (100 << 20) - (1 << 19)]
+        let settled = try XCTUnwrap(settle(values))
+        XCTAssertEqual(settled.bytes, (100 << 20) - (1 << 19))
+        XCTAssertEqual(settled.seconds, Qwen4EntryFootprint.quietSeconds, accuracy: 0.011)
     }
 }

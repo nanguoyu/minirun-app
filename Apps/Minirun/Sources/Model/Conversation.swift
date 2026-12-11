@@ -36,7 +36,13 @@ struct Conversation: Codable, Equatable, Sendable, Identifiable {
         self.messages = messages
     }
 
-    static let untitled = "New chat"
+    static let untitled = "New Chat"
+
+    /// Whether `title` is the one a chat has before its first message, in this
+    /// version's spelling or the earlier "New chat" that saved chats still carry.
+    static func isUntitled(_ title: String) -> Bool {
+        title == untitled || title == "New chat"
+    }
 
     // MARK: Title
 
@@ -122,7 +128,7 @@ struct Conversation: Codable, Equatable, Sendable, Identifiable {
                 text: "",
                 createdAt: date,
                 namedError:
-                    "interrupted — the previous app session ended before this reply "
+                    "interrupted: the previous app session ended before this reply "
                     + "reached a terminal result",
                 failure: .interrupted))
         return true
@@ -150,14 +156,23 @@ struct Message: Codable, Equatable, Sendable, Identifiable {
     /// diagnosis, but a future launch never has to parse prose to decide which
     /// action is safe.
     var failure: MessageFailure?
+    /// The drive that disconnected under this reply, when that is why it
+    /// failed. Kept so the reply's notice can name it after a relaunch.
+    var failureDrive: String?
     /// The token ids the runner actually produced, kept because this build has
     /// no vocabulary and the ids are the honest output.
     var tokenIDs: [Int]
+    /// Assistant turns only: true when the reply was written at a level that
+    /// thinks, so a reply that never closed its reasoning reads as reasoning.
+    /// Nil for a reply that did not think, and for every reply stored before
+    /// replies recorded it.
+    var thought: Bool?
 
     init(
         id: UUID = UUID(), role: Role, text: String, createdAt: Date = Date(),
         telemetry: MessageTelemetry? = nil, namedError: String? = nil,
-        failure: MessageFailure? = nil, tokenIDs: [Int] = []
+        failure: MessageFailure? = nil, failureDrive: String? = nil, tokenIDs: [Int] = [],
+        thought: Bool? = nil
     ) {
         self.id = id
         self.role = role
@@ -166,7 +181,45 @@ struct Message: Codable, Equatable, Sendable, Identifiable {
         self.telemetry = telemetry
         self.namedError = namedError
         self.failure = failure
+        self.failureDrive = failureDrive
         self.tokenIDs = tokenIDs
+        self.thought = thought
+    }
+
+    /// The notice under this reply, or nil when it finished as it should.
+    ///
+    /// `modelName` is the model that wrote it, `device` this device's word
+    /// ("iPhone", "iPad", "Mac"). The recorded error is the detail behind Copy
+    /// Details. A chat saved before failures were recorded by kind is read
+    /// from its error text, the only place that kind survives.
+    func notice(modelName: String, device: String) -> UserNotice? {
+        guard role == .assistant else { return nil }
+        if let failure {
+            return failure.notice(
+                modelName: modelName, device: device, drive: failureDrive,
+                telemetry: telemetry
+            ).with(details: namedError)
+        }
+        if let namedError {
+            let lowercased = namedError.lowercased()
+            if lowercased.contains("layer census") {
+                return UserNotice(
+                    "\(modelName)'s files have changed.", action: .checkFiles,
+                    details: namedError)
+            }
+            if lowercased.contains("cancelled") || lowercased.contains("stopped") {
+                return MessageFailure.stopped.notice(
+                    modelName: modelName, device: device, drive: nil, telemetry: nil
+                ).with(details: namedError)
+            }
+            return UserNotice(
+                "The reply couldn't be completed.", kind: .failure, action: .tryAgain,
+                details: namedError)
+        }
+        if let telemetry, !telemetry.budgetRespected {
+            return MessageFailure.overLimitNotice(telemetry)
+        }
+        return nil
     }
 }
 
@@ -186,25 +239,81 @@ enum MessageFailure: String, Codable, Equatable, Sendable {
     case informational
     case unknown
 
+    /// The notice text without a model or drive name, for a place that has
+    /// neither. ``notice(modelName:device:drive:telemetry:)`` is the full form.
     var summary: String {
         switch self {
         case .stopped:
-            return "Generation stopped."
+            return "Stopped"
         case .interrupted:
-            return "The previous reply was interrupted."
+            return "This reply was interrupted."
         case .retryAfterStorageReturns:
-            return "The model's storage became unavailable."
+            return "The drive was disconnected. Reconnect it and try again."
         case .verifyModelFiles:
-            return "The local model files need to be checked."
-        case .reviewModel:
-            return "This model could not start the reply."
+            return "The model's files are damaged or incomplete."
+        case .reviewModel, .informational:
+            return "The reply couldn't be completed."
         case .adjustChatSettings:
-            return "This chat's settings could not be used."
-        case .informational:
-            return "The run finished with a warning."
+            return "The reply couldn't start with these settings."
         case .unknown:
-            return "Minirun could not complete this reply."
+            return "Minirun couldn't read the model."
         }
+    }
+
+    /// The notice under a reply that ended this way.
+    ///
+    /// `informational` covers a reply that went over its memory limit and one
+    /// the device's heat ended; the reply's own telemetry says which.
+    func notice(
+        modelName: String, device: String, drive: String?, telemetry: MessageTelemetry?
+    ) -> UserNotice {
+        switch self {
+        case .stopped:
+            return UserNotice("Stopped", kind: .plain)
+        case .interrupted:
+            return UserNotice("This reply was interrupted.", action: .tryAgain)
+        case .retryAfterStorageReturns:
+            let name = drive ?? "The drive"
+            return UserNotice(
+                "\(name) was disconnected. Reconnect it and try again.", action: .tryAgain)
+        case .verifyModelFiles:
+            return UserNotice(
+                "\(modelName)'s files are damaged or incomplete.", kind: .failure,
+                action: .checkFiles)
+        case .reviewModel:
+            return UserNotice(
+                "The reply couldn't be completed.", kind: .failure, action: .tryAgain)
+        case .adjustChatSettings:
+            return UserNotice(
+                "The reply couldn't start with these settings.", action: .chatSettings)
+        case .informational:
+            if let telemetry, !telemetry.budgetRespected {
+                return Self.overLimitNotice(telemetry)
+            }
+            if let state = telemetry?.thermalState,
+                state == ThermalStateName.serious.rawValue
+                    || state == ThermalStateName.critical.rawValue
+            {
+                return UserNotice(
+                    "This \(device) got too hot. Let it cool, then try again.",
+                    action: .tryAgain)
+            }
+            return UserNotice(
+                "The reply couldn't be completed.", kind: .failure, action: .tryAgain)
+        case .unknown:
+            return UserNotice(
+                "Minirun couldn't read the model.", kind: .failure, action: .tryAgain)
+        }
+    }
+
+    /// A reply kept after it went over its memory limit.
+    static func overLimitNotice(_ telemetry: MessageTelemetry) -> UserNotice {
+        let over =
+            telemetry.peakFootprintBytes > telemetry.declaredBudgetBytes
+            ? telemetry.peakFootprintBytes - telemetry.declaredBudgetBytes : 0
+        return UserNotice(
+            "This reply used \(MRFormat.size(over)) more memory than its limit.",
+            action: .showInInstruments)
     }
 
     var allowsRetry: Bool {
@@ -261,25 +370,6 @@ struct MessageTelemetry: Codable, Equatable, Sendable {
         telemetry.decodeBytesPerToken(
             decodeTokens: telemetry.decodeTokensCompleted ?? max(0, generatedTokens - 1))
     }
-
-    /// The footer's figures, in the order a reader asks the questions: how
-    /// long, how fast, how many bytes it cost, and whether the budget held.
-    var figures: [String] {
-        var parts = [MRFormat.clock(wallSeconds)]
-        if let tokensPerSecond { parts.append(MRFormat.tokenRate(tokensPerSecond)) }
-        if let bytesPerToken { parts.append("\(MRFormat.bytesDecimal(bytesPerToken))/token") }
-        parts.append(
-            "peak \(MRFormat.bytesDecimal(peakFootprintBytes)) of "
-                + "\(MRFormat.bytesDecimal(declaredBudgetBytes))")
-        return parts
-    }
-
-    var spokenLine: String {
-        "took \(MRFormat.clock(wallSeconds)), peak footprint "
-            + "\(MRFormat.bytesDecimal(peakFootprintBytes)) against a stated "
-            + "\(MRFormat.bytesDecimal(declaredBudgetBytes)), budget "
-            + (budgetRespected ? "respected" : "exceeded")
-    }
 }
 
 // MARK: - Per-conversation settings
@@ -309,6 +399,13 @@ struct ConversationSettings: Codable, Equatable, Sendable {
     /// one (Qwen4's `reasoning_effort`), by its raw value. Nil is the model's
     /// default (``Qwen4ThinkingDefault``).
     var reasoningEffort: String?
+    /// Whether a model with a draft head drafts tokens ahead and checks them
+    /// in one pass (Qwen4's MTP head; Draft ahead in Chat Settings). Set when
+    /// the chat is made (``DraftAheadDefault``). Nil only in a chat stored
+    /// before the chat kept it, which the Development page's switch decided
+    /// then; the load carries that switch's value into the chat
+    /// (``AppModel/migrateDraftAhead(_:legacySwitch:)``).
+    var draftsAhead: Bool?
 
     init(
         model: ModelID, memoryBudgetBytes: UInt64, maximumNewTokens: Int = 1,
@@ -335,6 +432,11 @@ struct ConversationSettings: Codable, Equatable, Sendable {
         return knobs
     }
 
+    /// Whether this chat's turns draft ahead: its own choice, or for a chat
+    /// stored before it kept one, the Development switch it ran under
+    /// (`legacySwitch`, ``Qwen4MTPSetting``).
+    func resolvedDraftsAhead(legacySwitch: Bool) -> Bool { draftsAhead ?? legacySwitch }
+
     /// Whether the run will prefetch. An unset knob prefetches — that is the
     /// runner's default since spec v0.6.19 — so this is not `?? 0`.
     var readAheadIsOn: Bool {
@@ -343,35 +445,101 @@ struct ConversationSettings: Codable, Equatable, Sendable {
     }
 }
 
-/// Whether the live instruments panel opens automatically for a new run.
+/// Whether Instruments opens by itself when a reply of the chat has finished
+/// or was stopped (`InstrumentsAutoOpen`).
 ///
-/// The raw values remain stable for conversations written by older versions.
+/// The raw values remain stable for conversations written by older versions,
+/// in which `cockpit` opened it when a reply started (decision D8).
 enum TelemetryDensity: String, Codable, Sendable, CaseIterable, Identifiable {
-    /// Keep the transcript in place until the user opens Instruments.
+    /// Instruments opens only when the person opens it.
     case strip
-    /// Open Instruments when generation begins.
+    /// Instruments opens by itself when a reply ends.
     case cockpit
 
     var id: String { rawValue }
 
-    var label: String {
-        switch self {
-        case .strip: return "Manual"
-        case .cockpit: return "Automatic"
+    /// The one toggle in General: on is `cockpit`.
+    static let toggleTitle = "Show Instruments when a reply finishes"
+}
+
+/// When Instruments opens with no tap, for the chat on screen: the one rule
+/// the Mac, the iPad and the iPhone share. The chat's view supplies what it
+/// sees (`Context`) and does what this answers.
+enum InstrumentsAutoOpen {
+    /// How a reply ended.
+    enum Ending: Equatable, Sendable {
+        case finished
+        /// Stopped after the model accepted it.
+        case stopped
+        /// Stopped while it was being prepared, before the model accepted
+        /// it: there is no reply to show.
+        case stoppedBeforeStart
+        /// Refused or halted. The notice under the reply says what happened.
+        case failed
+
+        init(_ state: RunSnapshot.State, wasAccepted: Bool) {
+            switch state {
+            case .finished: self = .finished
+            case .cancelled: self = wasAccepted ? .stopped : .stoppedBeforeStart
+            case .halted, .refused, .idle, .validating, .running: self = .failed
+            }
         }
     }
 
-    var explanation: String {
-        switch self {
-        case .strip:
-            return "Open live performance metrics when you want to inspect them."
-        case .cockpit:
-            return "Open live performance metrics when generation begins."
-        }
+    enum Moment: Equatable, Sendable {
+        case replyStarted
+        case replyEnded(Ending)
+    }
+
+    /// Where Instruments appears in this window: beside the chat (the Mac's
+    /// inspector, a wide iPad's), or as a sheet over it (an iPhone, a narrow
+    /// iPad).
+    enum Presentation: Equatable, Sendable {
+        case beside
+        case sheet
+    }
+
+    struct Context: Equatable, Sendable {
+        /// The chat's setting (`TelemetryDensity.cockpit`).
+        var isOn: Bool
+        var presentation: Presentation
+        /// Instruments was on screen at some moment of this reply: open when
+        /// it started, or opened while it was written.
+        var wasShownDuringReply = false
+        /// The keyboard is up in the composer, or another sheet or alert is
+        /// over the chat.
+        var isBusy = false
+    }
+
+    /// Whether Instruments opens by itself at `moment` (owner, 2026-12-10,
+    /// replacing decision D8): when a reply has finished or was stopped,
+    /// beside the chat or as a sheet, and never when one starts.
+    ///
+    /// - A reply that failed keeps the transcript in view: its notice says
+    ///   what happened and offers the fix, and a sheet over it would hide
+    ///   both. A Stop before the model began leaves nothing to show.
+    /// - If Instruments was on screen during the reply, the person has seen
+    ///   it, and opened or closed it as they wanted; the end leaves it so.
+    /// - A sheet does not take the keyboard from someone typing, or come up
+    ///   over another sheet or an alert.
+    static func opens(at moment: Moment, in context: Context) -> Bool {
+        guard context.isOn, case .replyEnded(let ending) = moment else { return false }
+        guard ending == .finished || ending == .stopped else { return false }
+        guard !context.wasShownDuringReply else { return false }
+        return context.presentation == .beside || !context.isBusy
     }
 }
 
 // MARK: - Defaults for new conversations
+
+/// Whether a new chat drafts ahead with its model's draft head: on, on every
+/// device (owner, 2026-12-10, `DECISIONS.md`). It is what the Development
+/// switch gave before the chat kept its own. On the 8 GB iPhone 16 Pro a
+/// reply took as long with it as without
+/// (`docs/experiments/2026-12-08-iphone-held-width-and-mtp.md`, section 2).
+enum DraftAheadDefault {
+    static func isOn(on device: MinirunDeviceClass) -> Bool { true }
+}
 
 /// The only run-shaped values global settings is allowed to hold, and they are
 /// held as *defaults*: copied onto a conversation when it is created and never
@@ -395,11 +563,21 @@ struct NewChatDefaults: Codable, Equatable, Sendable {
     /// that is exactly its seeded floor, so the default is derived again from
     /// the device's own ceiling (Balanced where it reaches a pinning rung).
     static let currentBudgetSchemaVersion = 7
-    static let currentInstrumentPanelSchemaVersion = 1
+    /// 1 turned Show Instruments on everywhere; 2 turned it off on an iPhone
+    /// (decision D8); 3 turns it on on an iPhone once, with the chats stored
+    /// there, when it opens after a reply (owner, 2026-12-10).
+    /// `AppModel.instrumentDensity(stored:storedSchema:on:)` says what each
+    /// step does.
+    static let currentInstrumentPanelSchemaVersion = 3
 
     var model: ModelID
     /// Per model, because the floor of one model is a refusal for another.
     var budgetBytes: [String: UInt64]
+    /// The thinking level last chosen in a chat of each model, by model id,
+    /// as the model's encoder names it. A new chat of that model starts there;
+    /// a model with no entry starts at the level that answers at once.
+    /// Missing in defaults written before the composer's control.
+    var thinkingLevels: [String: String]?
     var telemetryDensity: TelemetryDensity
     var deterministicReadAheadLayers: Int?
     /// Missing in defaults written before product chat accounted for the K3
@@ -440,14 +618,18 @@ struct NewChatDefaults: Codable, Equatable, Sendable {
 
     /// The settings a new conversation starts life with. This is the whole of
     /// the inheritance: after this call the conversation owns its values.
-    func settings(for id: ModelID, fallbackBudget: UInt64, maximumNewTokens: Int)
-        -> ConversationSettings
-    {
-        ConversationSettings(
+    /// `draftsAhead` is this device's default (``DraftAheadDefault``).
+    func settings(
+        for id: ModelID, fallbackBudget: UInt64, maximumNewTokens: Int, draftsAhead: Bool
+    ) -> ConversationSettings {
+        var settings = ConversationSettings(
             model: id,
             memoryBudgetBytes: budget(for: id) ?? fallbackBudget,
             maximumNewTokens: maximumNewTokens,
             deterministicReadAheadLayers: deterministicReadAheadLayers,
             telemetryDensity: telemetryDensity)
+        settings.reasoningEffort = thinkingLevels?[id.rawValue]
+        settings.draftsAhead = draftsAhead
+        return settings
     }
 }

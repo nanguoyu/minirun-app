@@ -20,739 +20,696 @@ enum InstrumentPanelPresentation: Equatable {
     }
 }
 
-enum InstrumentHelpCopy {
-    static let byteFlow =
-        "Shows successful model-weight reads completed into Minirun in fixed half-second "
-        + "windows. Model layers are shared weights; experts are routed weights. Cached "
-        + "reads count too, so this is comparable process data flow, not drive or network speed."
+/// The one reply the panel shows: the one being written or just finished,
+/// from the live snapshot, or an earlier one from its saved record.
+struct InstrumentReply: Equatable, Identifiable {
+    enum Source: Equatable {
+        case live
+        case saved(Message)
+    }
 
-    static let overlap =
-        "Shows the share of the routed-expert phase that was not blocked waiting for model "
-        + "data. It includes compute and other work, so it is not a disk-utilization measure. "
-        + "When read-ahead evidence exists, the second line reports how much staged read time "
-        + "finished before demand and the largest staging buffer."
+    let id: String
+    /// One-based, among the chat's replies.
+    let number: Int
+    let date: Date?
+    let source: Source
 
-    /// The one heading both storage charts now sit under, so the section can
-    /// explain the pair rather than each chart explaining itself beside the
-    /// other.
-    static let storageSection =
-        "Two views of what this run is getting out of storage. Data flow is successful "
-        + "model-weight reads completed into Minirun in fixed half-second windows — model "
-        + "layers are shared weights, experts are routed weights, and cached reads count, so "
-        + "it is process data flow rather than drive or network speed. Overlap is the share "
-        + "of the routed-expert phase that was not blocked waiting for that data; it includes "
-        + "compute, so it is not a disk-utilization measure. When read-ahead evidence exists, "
-        + "the last line reports how much staged read time finished before demand and the "
-        + "largest staging buffer."
+    var title: String { "Reply \(number)" }
 
-    /// The chip that used to read `Accounting waiting`.
-    static let byteCounts =
-        "Minirun checks that the model-layer bytes and the expert bytes a run reports add up "
-        + "to exactly the total it reports. That total settles at a pass boundary, so until "
-        + "this run finishes its first pass there is nothing to check yet and the chip reads "
-        + "pending. Balanced means every reported byte was counted once; mismatch names the "
-        + "identity that failed."
-
-    static let phaseSplit =
-        "Splits each completed pass's wall time into the parts the model measured while it "
-        + "ran — waiting for weights, computing, checking and reclaiming. Prefill is the "
-        + "prompt; decode is the mean of the passes that followed it. The last slice is the "
-        + "time no measurement claimed, and it is shown at its real size rather than hidden."
-
-    static let expertReuse =
-        "Shows whether routed expert weights were reused from memory or loaded from storage. "
-        + "When reuse is disabled for the current run, it says Off and reports storage loads "
-        + "instead of a misleading zero-percent hit rate."
+    /// What the panel shows. A reply chosen from its own Instruments button
+    /// in the transcript, while it is in the chat and has its figures; the
+    /// live reply otherwise, which once it ends is the chat's last reply;
+    /// with no live reply (after a relaunch), the last saved one.
+    ///
+    /// One reply, never a list: a chat of hundreds of replies costs the
+    /// panel one lookup.
+    static func shown(chosen: UUID?, snapshot: RunSnapshot, saved: [Message]) -> InstrumentReply? {
+        let live = InstrumentPanelPresentation(snapshot: snapshot) != .idle
+        let lastReply = saved.last(where: { $0.role == .assistant })
+        if let chosen, let index = saved.firstIndex(where: { $0.id == chosen }),
+            saved[index].role == .assistant, saved[index].telemetry != nil
+        {
+            let message = saved[index]
+            let number = saved[...index].filter { $0.role == .assistant }.count
+            // The live reply that just ended is the chat's last one, with
+            // more figures than its saved record keeps.
+            if live, !snapshot.state.isRunning, message.id == lastReply?.id {
+                return InstrumentReply(
+                    id: "live", number: number, date: message.createdAt, source: .live)
+            }
+            return InstrumentReply(
+                id: message.id.uuidString, number: number, date: message.createdAt,
+                source: .saved(message))
+        }
+        let count = saved.filter { $0.role == .assistant }.count
+        if live {
+            if snapshot.state.isRunning {
+                return InstrumentReply(
+                    id: "live", number: count + 1, date: snapshot.startedAt, source: .live)
+            }
+            return InstrumentReply(
+                id: "live", number: max(1, count), date: lastReply?.createdAt ?? snapshot.startedAt,
+                source: .live)
+        }
+        guard let lastReply else { return nil }
+        return InstrumentReply(
+            id: lastReply.id.uuidString, number: count, date: lastReply.createdAt,
+            source: .saved(lastReply))
+    }
 }
 
-/// It renders one immutable `RunSnapshot` and reaches into nothing. Geometry
-/// interpolates; digits never do — an animated number misrepresents when it was
-/// measured.
+/// Instruments: one reply's figures, live while it is written and as its
+/// record after. It renders an immutable `RunSnapshot` (or a saved reply)
+/// and reaches into nothing that runs.
+///
+/// One system list on one surface. The summary comes first and keeps one
+/// height in every state; sections under it have sentence-case headers;
+/// values use tabular digits; colour marks a series. Values swap at their
+/// sample tick, charts extend by one sample, and nothing else moves.
 struct InstrumentPanelView: View {
     let snapshot: RunSnapshot
-    /// The conversation's latest run trace, when one is on disk and its turn
-    /// is not running. It does not have to be this snapshot's run: after a
-    /// relaunch the panel is empty and the record of the last run is not.
-    var runRecord: RunRecordFile? = nil
+    /// The chat's messages. Nil reads them from the open chat.
+    var messages: [Message]? = nil
+    /// The earlier reply to show, chosen from its button in the transcript.
+    /// Nil reads the choice from the app; `.some(nil)` is the live reply.
+    var chosenReply: UUID?? = nil
+    /// Past replies of this chat's model, for All Runs. Nil reads them from
+    /// the app.
+    var allRuns: [RunRecord]? = nil
+    /// The chat's memory plan, for Memory plan. Nil reads it from the open
+    /// chat.
+    var memoryPlan: BudgetPlan? = nil
+
+    @Environment(AppModel.self) private var appModel: AppModel?
+    @State private var showingAllRuns = false
 
     var body: some View {
-        ScrollView {
-            sections
-                .padding(MRSpace.s4)
+        List {
+            content
         }
-        // Same rule as the chat-settings panel: a panel takes the platform's
-        // panel background, not a colour of ours that only matches it by luck.
-        .scrollContentBackground(.hidden)
-        .mrWorkspaceSurface()
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("instrument panel")
+        #if os(macOS)
+            .listStyle(.inset)
+        #else
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(.compact)
+            .environment(\.defaultMinListRowHeight, 0)
+            // The summary starts under the title bar, not a header's height
+            // below it.
+            .contentMargins(.top, MRSpace.s2, for: .scrollContent)
+        #endif
+        .sheet(isPresented: $showingAllRuns) {
+            AllRunsView(records: runs)
+        }
+        .accessibilityIdentifier("instruments")
     }
 
-    /// The panel's contents, outside its scroller.
-    ///
-    /// Split out because this project verifies a screen by looking at it, and
-    /// `ScrollView` plus an `ignoresSafeArea` background renders empty through
-    /// `ImageRenderer` — the offscreen review of the section list would
-    /// otherwise be a picture of the background colour.
-    @ViewBuilder var sections: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s3) {
-            switch InstrumentPanelPresentation(snapshot: snapshot) {
-            case .idle:
-                // On the phone this is the whole of a full-height sheet.
-                // Left-aligned in the top corner of an otherwise empty
-                // screen it read as content that had failed to load; the
-                // Mac inspector is a narrow column where leading alignment
-                // is right.
-                #if os(iOS)
-                    EmptyStateView(
-                        systemImage: "waveform.path.ecg",
-                        headline: "No measurements yet",
-                        message: "Send a message to measure decode rate, model data flow, memory use, storage overlap, and expert reuse.")
-                        .frame(minHeight: 420)
-                #else
-                    emptyState(
-                        title: "No measurements yet",
-                        message: "Send a message to measure decode rate, model data flow, memory use, storage overlap, and expert reuse.",
-                        systemImage: "waveform.path.ecg")
-                #endif
-            case .preparing:
-                chips
-                currentStage
-                emptyState(
-                    title: "Preparing measurements…",
-                    message: "Metrics will appear after the model accepts this run.",
-                    systemImage: "hourglass")
-            case .measurements:
-                chips
-                currentStage
-                rateAndBytes
-                budgetGauge
-                phaseSplit
-                storage
-                cache
-                thermalTrail
-            case .unavailable:
-                chips
-                emptyState(
-                    title: "No run measurements",
-                    message: "The model did not accept this run, so no runtime measurements were recorded.",
-                    systemImage: "waveform.slash")
+    // MARK: Sources
+
+    private var savedMessages: [Message] {
+        messages ?? appModel?.selectedConversation?.messages ?? []
+    }
+
+    private var runs: [RunRecord] {
+        if let allRuns { return allRuns }
+        guard let appModel, let conversation = appModel.selectedConversation else { return [] }
+        return appModel.history(for: conversation.settings.model)
+    }
+
+    /// The plan the live reply was accepted with: the chat's plan, while its
+    /// limit and model are the reply's.
+    private var acceptedPlan: BudgetPlan? {
+        let plan =
+            memoryPlan
+            ?? appModel.flatMap { model in
+                model.selectedConversation.flatMap { model.budgetPlan(for: $0) }
             }
-            if let runRecord, !snapshot.state.isRunning {
-                shareRunRecord(runRecord)
-                    // Under the phone's centred empty state, centred with it.
-                    #if os(iOS)
-                        .frame(
-                            maxWidth: .infinity,
-                            alignment: InstrumentPanelPresentation(snapshot: snapshot) == .idle
-                                ? .center : .leading)
-                    #endif
-            }
-        }
+        return Self.plan(plan, describes: snapshot)
     }
 
-    /// The run's trace as a file, through the system share sheet: AirDrop,
-    /// Files, Mail and Messages. A TestFlight build's container cannot be read
-    /// from a Mac, so this is how a phone hands a run over.
-    private func shareRunRecord(_ record: RunRecordFile) -> some View {
-        ShareLink(item: record.url) {
-            Label(record.shareTitle, systemImage: "square.and.arrow.up")
-                .font(MRType.caption)
-        }
-        .buttonStyle(.bordered)
-        .mrMinimumTouchTarget()
-        .padding(.top, MRSpace.s2)
-        .accessibilityIdentifier("instruments.share-run-record")
-    }
-
-    // MARK: - The compact form
-    //
-    // On the phone the three readouts that matter live INLINE, pinned above the
-    // prompt bar, and the sheet carries only the expanded cockpit.
-    //
-    // The specification asks for a bottom sheet with a 120 pt detent that never
-    // collapses to nothing. A sheet cannot do that and leave the prompt bar and
-    // the tab bar reachable — it is anchored to the bottom of the screen and
-    // covers both. Inlining the compact form keeps the promise the detent was
-    // making (three readouts always on screen, never zero) and keeps Run
-    // tappable, which the detent version did not. See DESIGN.md.
-    struct CompactStrip: View {
-        let snapshot: RunSnapshot
-        var onExpand: () -> Void
-
-        var body: some View {
-            Button(action: onExpand) {
-                HStack(alignment: .center, spacing: MRSpace.s4) {
-                    readout("decode", MRFormat.tokenRate(rate))
-                    readout("data/token", bytesPerToken)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("footprint").mrLabel()
-                        gauge
-                    }
-                    Spacer(minLength: 0)
-                    BalanceDot(status: snapshot.accountingStatus)
-                    Image(systemName: "chevron.up")
-                        .imageScale(.small)
-                        .foregroundStyle(MRColor.tertiary)
-                }
-                .padding(.horizontal, MRSpace.s4)
-                .padding(.vertical, MRSpace.s2)
-                .frame(maxWidth: .infinity)
-                .background(MRColor.panel)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(MRColor.hairline).frame(height: 1)
-                }
-            }
-            .buttonStyle(.plain)
-            .mrMinimumTouchTarget()
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("instrument panel, compact")
-            .accessibilityValue(
-                "decode \(MRFormat.tokenRateSpoken(rate)), \(bytesPerToken) per decode token, "
-                    + footprintSpoken + ", "
-                    + MetricEvidencePresentation.accessibilityValue(
-                        for: snapshot.accountingStatus))
-            .accessibilityHint("opens the full cockpit")
-        }
-
-        private func readout(_ label: String, _ value: String) -> some View {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).mrLabel()
-                Text(value)
-                    .font(MRType.metric)
-                    .foregroundStyle(MRColor.primary)
-                    .animation(nil, value: value)
-            }
-        }
-
-        private var rate: Double? {
-            snapshot.tokensPerSecond
-        }
-
-        private var bytesPerToken: String {
-            snapshot.bytesPerToken.map { MRFormat.bytesDecimal($0) } ?? "—"
-        }
-
-        @ViewBuilder private var gauge: some View {
-            if let telemetry = snapshot.telemetry {
-                GeometryReader { geometry in
-                    // The budget's own basis, as in the full row: an absolute
-                    // figure over an added-basis ceiling filled this 72-point
-                    // bar solid on a run that was inside its budget.
-                    let fraction = min(
-                        1.2,
-                        Double(telemetry.budgetedFootprintBytes)
-                            / Double(max(1, telemetry.declaredBudgetBytes)))
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(MRColor.hairline)
-                        Rectangle()
-                            .fill(snapshot.budgetBreached ? MRColor.refuse : MRColor.tierPinned)
-                            .frame(width: geometry.size.width * CGFloat(min(1, fraction)))
-                    }
-                }
-                .frame(width: 72, height: 10)
-                .clipShape(RoundedRectangle(cornerRadius: 2, style: .continuous))
-            } else {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(MRColor.hairline)
-                    .frame(width: 72, height: 10)
-            }
-        }
-
-        private var footprintSpoken: String {
-            guard let telemetry = snapshot.telemetry else { return "not reported" }
-            let subject = telemetry.budgetsWhatTheRunAdds ? "footprint added" : "footprint"
-            return "\(subject) \(MRFormat.bytesDecimal(telemetry.budgetedFootprintBytes)) of "
-                + "\(MRFormat.bytesDecimal(telemetry.declaredBudgetBytes)) stated"
-        }
-    }
-
-    // MARK: H, status chips
-
-    private var chips: some View {
-        HStack(spacing: MRSpace.s2) {
-            if let telemetry = snapshot.telemetry {
-                StatusChip(
-                    text: telemetry.thermalState.rawValue,
-                    tone: thermalTone(telemetry.thermalState),
-                    systemImage: "thermometer.medium")
-                    .accessibilityLabel("thermal state")
-                    .accessibilityValue(
-                        "\(telemetry.thermalState.rawValue), reported by this run")
-                if telemetry.lowPowerMode {
-                    StatusChip(text: "low power", tone: .caution, systemImage: "battery.25")
-                }
-            } else {
-                StatusChip(text: stateWord, tone: .neutral)
-            }
-            Spacer()
-            AccountingStatusChip(status: snapshot.accountingStatus)
-            HelpTip(
-                InstrumentHelpCopy.byteCounts,
-                accessibilityLabel: MRAccessibility.helpLabel(subject: "byte counts"))
-        }
-    }
-
-    private var stateWord: String {
-        switch snapshot.state {
-        case .idle: return "idle"
-        case .validating: return "validating"
-        case .running: return "running"
-        case .finished: return "finished"
-        case .cancelled: return "stopped"
-        case .halted: return "halted"
-        case .refused: return "refused"
-        }
-    }
-
-    private func thermalTone(_ state: ThermalStateName) -> StatusChip.Tone {
-        switch state {
-        case .nominal: return .ok
-        case .fair: return .caution
-        case .serious, .critical: return .refuse
-        case .unknown: return .neutral
-        }
-    }
-
-    // MARK: Current stage
-
-    /// Stage and layer progress are one instrument. Keeping the grid here
-    /// avoids presenting the same progress twice in a narrow inspector.
-    @ViewBuilder private var currentStage: some View {
-        if snapshot.state.isRunning || snapshot.phase != nil {
-            VStack(alignment: .leading, spacing: MRSpace.s2) {
-                // One row when it fits. A replay's detail is a whole sentence,
-                // and at phone width it was squeezed into three lines between
-                // the title and the layer count; there it takes a row of its
-                // own instead.
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(stageTitle).mrLabel()
-                        if let detail = stageDetail {
-                            stageDetailText(detail).lineLimit(1).fixedSize()
-                        }
-                        Spacer(minLength: MRSpace.s2)
-                        layerProgressText.lineLimit(1).fixedSize()
-                    }
-                    VStack(alignment: .leading, spacing: MRSpace.s1) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(stageTitle).mrLabel()
-                            Spacer(minLength: MRSpace.s2)
-                            layerProgressText
-                        }
-                        if let detail = stageDetail {
-                            stageDetailText(detail)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                if !snapshot.ladder.isEmpty {
-                    #if os(iOS)
-                        LayerLadder(cells: snapshot.ladder, wraps: true)
-                    #else
-                        LayerLadder(cells: snapshot.ladder, cellHeight: 18)
-                    #endif
-                }
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("current stage")
-            .accessibilityIdentifier("instruments-current-stage")
-            .accessibilityValue(
-                [stageTitle, stageDetail, layerProgress].compactMap { $0 }.joined(separator: ", "))
-        }
-    }
-
-    private func stageDetailText(_ detail: String) -> some View {
-        Text(detail)
-            .font(MRType.micro)
-            .foregroundStyle(MRColor.secondary)
-    }
-
-    private var layerProgressText: some View {
-        Text(layerProgress)
-            .font(MRType.micro)
-            .foregroundStyle(MRColor.secondary)
-            .animation(nil, value: layerProgress)
-    }
-
-    private var generationStage: RunGenerationStage? { snapshot.generationStage }
-
-    var stageTitle: String {
-        switch generationStage {
-        case .prefill: return "Prefill"
-        case .decode: return "Decode"
-        case .terminal:
-            switch snapshot.state {
-            case .finished: return "Complete"
-            case .cancelled: return "Stopped"
-            case .halted: return "Halted"
-            default: return "Complete"
-            }
-        case .preparing: return "Preparing"
-        case nil:
-            guard let name = snapshot.phase?.name else { return "Preparing" }
-            if name == "prefill" { return "Prefill" }
-            if name.hasPrefix("decode ") { return "Decode" }
-            return "Preparing"
-        }
-    }
-
-    var stageDetail: String? {
-        guard let phase = snapshot.phase else { return nil }
-        switch generationStage {
-        case .prefill:
-            return snapshot.readingSentence
-                ?? RunSnapshot.readingSentence(snapshot.phase?.promptPass)
-        case .decode:
-            let components = phase.name.split(separator: " ")
-            return components.last.flatMap { Int($0) }.map { "Token \($0)" } ?? "Generating"
-        case .preparing, nil:
-            return phase.detail.isEmpty ? nil : phase.detail
-        case .terminal: return nil
-        }
-    }
-
-    // MARK: A, rate, and B, bytes per token
-
-    /// Two readouts, and which two depends on the stage.
-    ///
-    /// Prompt ingestion takes minutes on a flagship artifact, and the decode
-    /// pair has nothing to say for any of it: no decode token has completed, so
-    /// both read "—" for the whole prefill. During prefill the same two slots
-    /// therefore report what the run has actually published — read throughput,
-    /// and how far through the layers this pass is — and they change back the
-    /// moment the first decode pass begins.
-    private var rateAndBytes: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            // Side by side where both fit on their lines, one above the other
-            // where they do not: in the iPad's inspector column the pair split
-            // `0:23 / token` and its provenance across lines.
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: MRSpace.s4) { readouts }
-                VStack(alignment: .leading, spacing: MRSpace.s3) { readouts }
-            }
-            if let split = byteSplit {
-                Text(split)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.secondary)
-                    .animation(nil, value: split)
-            }
-            // During prefill the read-rate provenance already prints this same
-            // total beside the elapsed clock it was divided by; printing it
-            // twice is one fact wearing two labels.
-            // Only once the pass has read something: a runner that samples
-            // at token boundaries alone (Qwen4) would print "0 MB read so far"
-            // for every pass in flight.
-            if let current = currentTokenBytes, current > 0, generationStage != .prefill {
-                Text("\(MRFormat.bytesDecimal(current)) read so far for \(currentPassLabel)")
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.tertiary)
-                    .animation(nil, value: current)
-            }
-        }
-    }
-
-    /// The two readouts of `rateAndBytes`, laid out by its caller.
-    @ViewBuilder private var readouts: some View {
-        if generationStage == .prefill {
-            MetricReadout(
-                label: "Prefill read rate",
-                value: prefillRateText,
-                provenance: prefillRateProvenance,
-                spokenValue: prefillRateSpoken)
-            MetricReadout(
-                label: "Prefill progress",
-                value: prefillProgressText,
-                provenance: prefillRemainingText,
-                spokenValue: prefillProgressSpoken)
-        } else {
-            MetricReadout(
-                label: "Decode rate",
-                value: MRFormat.tokenRate(rate),
-                provenance: rateProvenance,
-                spokenValue: MRFormat.tokenRateSpoken(rate))
-            MetricReadout(
-                label: "Decode data / token",
-                value: bytesPerTokenText,
-                spokenValue: bytesPerTokenSpoken)
-        }
-    }
-
-    private var rate: Double? {
-        snapshot.tokensPerSecond
-    }
-
-    /// The two numbers the rate was divided from. The count is decode passes
-    /// that have **completed**, which is deliberately not the token index in
-    /// the stage header: when `Token 15` is in flight, 13 decode tokens are
-    /// finished behind it and the fourteenth is the one prefill sampled. Both
-    /// numbers say which they are.
-    var rateProvenance: String? {
-        guard let seconds = snapshot.telemetry?.decodeSeconds,
-            seconds.isFinite, seconds >= 0
+    /// Whether a plan is the one a reply ran with.
+    static func plan(_ plan: BudgetPlan?, describes snapshot: RunSnapshot) -> BudgetPlan? {
+        guard let plan, let acceptance = snapshot.acceptance,
+            plan.model == acceptance.model, plan.budgetBytes == acceptance.declaredBudgetBytes,
+            !MemoryPlanText.parts(plan).isEmpty
         else { return nil }
-        let count = snapshot.decodeTokensCompleted
-        return "\(count) token\(count == 1 ? "" : "s") done in \(MRFormat.clock(seconds)) of decode"
+        return plan
     }
 
-    private var bytesPerTokenText: String {
-        snapshot.bytesPerToken.map { MRFormat.bytesDecimal($0) } ?? "—"
+    /// The reply on screen.
+    var shownReply: InstrumentReply? {
+        let chosen = chosenReply ?? appModel?.instrumentsReplyID
+        return InstrumentReply.shown(chosen: chosen, snapshot: snapshot, saved: savedMessages)
     }
 
-    private var bytesPerTokenSpoken: String {
-        "\(bytesPerTokenText) per decode token"
+    // MARK: Run record
+
+    /// Share Run Record is live for a finished reply whose record is on disk;
+    /// while a reply is written its record is still being written.
+    static func offersRunRecord(_ snapshot: RunSnapshot, _ record: RunRecordFile?) -> Bool {
+        record != nil && !snapshot.state.isRunning
     }
 
-    private var byteSplit: String? {
-        guard let split = snapshot.byteSplitPerToken else { return nil }
-        return "model layers \(MRFormat.bytesDecimal(split.deterministic)), experts "
-            + "\(MRFormat.bytesDecimal(split.expert))"
-    }
-
-    // MARK: The prefill pair
-
-    private var prefillRateText: String {
-        snapshot.readBytesPerSecond.map { MRFormat.throughput($0) } ?? "—"
-    }
-
-    /// The two numbers the rate was divided from, named. A throughput with no
-    /// visible numerator or denominator is a claim; this is arithmetic the
-    /// reader can check.
-    private var prefillRateProvenance: String? {
-        guard let telemetry = snapshot.telemetry, telemetry.reportsByteAccounting else {
+    /// The run record Share offers for the reply on screen: the live reply's
+    /// once it has ended, an earlier reply's while its file is still on the
+    /// device.
+    static func recordToShare(
+        for reply: InstrumentReply?, snapshot: RunSnapshot, liveRecord: RunRecordFile?,
+        savedRecord: (Message) -> RunRecordFile?
+    ) -> RunRecordFile? {
+        switch reply?.source {
+        case .live:
+            return offersRunRecord(snapshot, liveRecord) ? liveRecord : nil
+        case .saved(let message):
+            return savedRecord(message)
+        case nil:
             return nil
         }
-        return "\(MRFormat.bytesDecimal(telemetry.bytes.totalBytesRead)) read in "
-            + MRFormat.clock(telemetry.elapsed)
     }
 
-    private var prefillRateSpoken: String {
-        guard let rate = snapshot.readBytesPerSecond else { return "not reported" }
-        return "\(MRFormat.throughput(rate)) of model data read"
+    /// "Share Run Record…", and "Share Run Record with Token IDs…" when the
+    /// Development switch put the ids in the record: the button's help.
+    static func shareTitle(_ record: RunRecordFile) -> String {
+        record.containsTokenIDs ? "Share Run Record with Token IDs…" : "Share Run Record…"
     }
 
-    private var prefillProgressText: String {
-        guard let progress = snapshot.passLayerProgress else { return "—" }
-        return "\(progress.completed) / \(progress.total)"
-    }
-
-    /// The estimate is labelled as one, every time it is shown. When it cannot
-    /// be derived yet the line says what the numerator is instead of hiding.
-    private var prefillRemainingText: String? {
-        if let seconds = snapshot.prefillRemainingSecondsEstimate {
-            return "≈ \(MRFormat.clock(seconds)) left, estimated"
+    /// What Share in the panel's bar does for the reply on screen
+    /// (`InstrumentShareBarButton`, which the panel's presenter puts in its
+    /// bar).
+    static func share(
+        for reply: InstrumentReply?, snapshot: RunSnapshot, liveRecord: RunRecordFile?,
+        savedRecord: (Message) -> RunRecordFile?
+    ) -> InstrumentShare {
+        guard let reply else { return .noReply }
+        if case .live = reply.source, snapshot.state.isRunning { return .writing }
+        if let record = recordToShare(
+            for: reply, snapshot: snapshot, liveRecord: liveRecord, savedRecord: savedRecord)
+        {
+            return .record(record)
         }
-        return snapshot.passLayerProgress == nil ? nil : "layers read this pass"
+        return .notOnDevice
     }
 
-    private var prefillProgressSpoken: String {
-        guard let progress = snapshot.passLayerProgress else { return "not reported" }
-        var spoken = "\(progress.completed) of \(progress.total) layers read this pass"
-        if let seconds = snapshot.prefillRemainingSecondsEstimate {
-            spoken += ", an estimated \(MRFormat.clock(seconds)) remaining"
-        }
-        return spoken
-    }
+    // MARK: Content
 
-    private var currentTokenBytes: UInt64? {
-        snapshot.currentTokenBytes?.totalBytesRead
-    }
-
-    private var currentPassLabel: String {
-        generationStage == .prefill ? "this prefill" : "this token"
-    }
-
-    // MARK: C, budget gauge
-
-    @ViewBuilder private var budgetGauge: some View {
-        if let telemetry = snapshot.telemetry {
-            // One mapping from sample to row, so the suite reads the same
-            // arithmetic the panel draws.
-            BudgetGauge(telemetry: telemetry, latchedBreach: snapshot.budgetBreached)
-        } else {
-            VStack(alignment: .leading, spacing: MRSpace.s2) {
-                Text("Footprint").mrLabel()
-                Text("—")
-                    .font(MRType.metric)
-                    .foregroundStyle(MRColor.primary)
-                Text(footprintPendingText)
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.tertiary)
+    @ViewBuilder private var content: some View {
+        let reply = shownReply
+        let footer = RecordFooter(
+            showsAllRuns: !runs.isEmpty, onAllRuns: { showingAllRuns = true })
+        switch reply?.source {
+        case .saved(let message):
+            // An earlier reply says which it is; the chat's last one needs no
+            // name.
+            let replies = savedMessages.lazy.filter { $0.role == .assistant }.count
+            SavedReplySections(
+                message: message, title: (reply?.number ?? replies) < replies ? reply?.title : nil,
+                footer: footer)
+        case .live:
+            liveContent(footer: footer)
+        case nil:
+            Section {
+                ContentUnavailableView(
+                    "No Replies Yet", systemImage: "gauge.with.needle",
+                    description: Text("Send a message to see it here."))
+                    .listRowBackground(Color.clear)
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("footprint against stated budget")
-            .accessibilityValue("not reported")
         }
     }
 
-    private var footprintPendingText: String {
-        guard let declared = snapshot.acceptance?.declaredBudgetBytes else {
-            return "Not reported"
-        }
-        return "Budget \(MRFormat.bytesDecimal(declared))"
-    }
-
-    var layerProgress: String {
-        LayerLadderAccessibility.visibleSummary(for: snapshot.ladder)
-    }
-
-    // MARK: Where the time went
-
-    /// One bar per pass kind, from the decomposition the engine published at
-    /// each pass boundary. It appears only once a pass has been attributed:
-    /// during the first prefill there is nothing to split yet, and a bar drawn
-    /// from a pass in flight would be a picture of an unfinished measurement.
-    @ViewBuilder private var phaseSplit: some View {
-        let bars = snapshot.phaseBars
-        if Self.showsPhaseSplit(snapshot) {
-            VStack(alignment: .leading, spacing: MRSpace.s3) {
-                HStack(spacing: MRSpace.s1) {
-                    Text("Where the time went").mrLabel(MRColor.secondary)
-                        .accessibilityAddTraits(.isHeader)
-                    HelpTip(
-                        InstrumentHelpCopy.phaseSplit,
-                        accessibilityLabel: MRAccessibility.helpLabel(
-                            subject: "where the time went"))
-                    Spacer(minLength: 0)
-                }
-                ForEach(bars, id: \.passKind) { bar in
-                    PhaseSplitBar(summary: bar)
-                }
+    @ViewBuilder private func liveContent(footer: RecordFooter) -> some View {
+        switch InstrumentPanelPresentation(snapshot: snapshot) {
+        case .idle:
+            Section {
+                ContentUnavailableView(
+                    "No Replies Yet", systemImage: "gauge.with.needle",
+                    description: Text("Send a message to see it here."))
+                    .listRowBackground(Color.clear)
             }
-            .padding(MRSpace.s3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .mrCard()
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("where the time went")
+        case .unavailable:
+            Section {
+                ContentUnavailableView(
+                    "This reply didn't start", systemImage: "exclamationmark.circle")
+                    .listRowBackground(Color.clear)
+            }
+        case .preparing:
+            Section {
+                InstrumentSummary(snapshot: snapshot)
+            }
+        case .measurements:
+            LiveSections(snapshot: snapshot, plan: acceptedPlan, footer: footer)
         }
     }
 
-    /// Whether the panel draws "Where the time went": only for a run that
-    /// published a split. A card with no bar is a box with nothing in it.
-    static func showsPhaseSplit(_ snapshot: RunSnapshot) -> Bool {
+    // MARK: Which sections show
+
+    /// Time shows once a pass has been split.
+    static func showsTime(_ snapshot: RunSnapshot) -> Bool {
         !snapshot.phaseBars.isEmpty
     }
 
-    /// Whether the panel draws the Storage card: once a data-flow window or
-    /// an overlap measurement exists, or while the run may still publish one.
-    /// A run that ended without either has nothing for the card to hold.
-    static func showsStorage(_ snapshot: RunSnapshot) -> Bool {
-        !snapshot.flow.isEmpty || snapshot.stalls?.overlapFraction != nil
-            || snapshot.state.isRunning
+    /// Disk shows once a window, a wait or a read-ahead measurement exists,
+    /// or while a reply whose engine reports its reads is written.
+    static func showsDisk(_ snapshot: RunSnapshot) -> Bool {
+        !snapshot.flow.isEmpty || !DiskRows.rows(stalls: snapshot.stalls, readAhead: snapshot.readAhead).isEmpty
+            || (snapshot.state.isRunning && snapshot.telemetry?.reportsByteAccounting != false)
+    }
+}
+
+// MARK: - Share Run Record
+
+/// What Share Run Record does for the reply Instruments shows.
+enum InstrumentShare: Equatable {
+    /// The reply's record is on the device: Share opens the share sheet.
+    case record(RunRecordFile)
+    /// The reply is being written, and its record with it.
+    case writing
+    /// The reply's record is no longer on the device (the recorder keeps the
+    /// latest `RunTraceRecorder.Retention.keep`), or it never had one.
+    case notOnDevice
+    /// The chat has no reply yet.
+    case noReply
+
+    var record: RunRecordFile? {
+        if case .record(let record) = self { return record }
+        return nil
     }
 
-    // MARK: E and F, storage — one section, two measurements
-
-    /// Data flow and overlap are two views of one subject: what the run is
-    /// getting out of storage. Presented as two independent charts with two
-    /// headings and two vocabularies they read as competing instruments, which
-    /// is exactly how the review received them. They are one section now — the
-    /// ribbon over the overlap bar, one ⓘ, and one legend naming the two
-    /// streams — and both measurements are unchanged.
-    @ViewBuilder private var storage: some View {
-        if Self.showsStorage(snapshot) { storageCard }
+    /// The button's name: "Share Run Record", "…with Token IDs" when the
+    /// Development switch put the ids in the record.
+    var title: String {
+        record?.containsTokenIDs == true ? "Share Run Record with Token IDs" : "Share Run Record"
     }
 
-    private var storageCard: some View {
-        VStack(alignment: .leading, spacing: MRSpace.s3) {
-            HStack(spacing: MRSpace.s1) {
-                Text("Storage").mrLabel(MRColor.secondary)
-                    .accessibilityAddTraits(.isHeader)
-                HelpTip(
-                    InstrumentHelpCopy.storageSection,
-                    accessibilityLabel: MRAccessibility.helpLabel(subject: "storage"))
-                Spacer(minLength: 0)
-            }
-            if snapshot.flow.isEmpty {
-                pendingInstrument(
-                    "Data flow", "Waiting for the first half-second window",
-                    help: InstrumentHelpCopy.byteFlow)
+    /// Why the button is dimmed, for VoiceOver. Nothing on the screen says
+    /// it.
+    var dimmedHint: String? {
+        switch self {
+        case .record: nil
+        case .writing: "Available when the reply is finished."
+        case .notOnDevice: "This reply's run record is no longer on this device."
+        case .noReply: "Available after the first reply."
+        }
+    }
+}
+
+/// Share Run Record in Instruments' bar: the system's share symbol, at the
+/// bar's leading side. Live for a reply whose record is on the device;
+/// dimmed, in the same place, while the reply is written or once its record
+/// is gone, so the bar keeps its shape.
+struct InstrumentShareButton: View {
+    let share: InstrumentShare
+
+    var body: some View {
+        Group {
+            if let record = share.record {
+                ShareLink(item: record.url) { label }
+                    .accessibilityLabel(share.title)
+                    .help(InstrumentPanelView.shareTitle(record))
             } else {
-                // The legend sits directly under the lanes it names, and there
-                // is only this one: the overlap bar below measures time, not
-                // streams, and gets its own sentence instead.
-                ByteFlowRibbon(samples: snapshot.flow, title: "Data flow", showsHelp: false)
-            }
-            if snapshot.stalls?.overlapFraction != nil {
-                OverlapMeter(
-                    stalls: snapshot.stalls, readAhead: snapshot.readAhead,
-                    title: "Overlap", showsHelp: false)
+                Button {} label: { label }
+                    .accessibilityLabel(share.title)
+                    .disabled(true)
+                    .accessibilityHint(share.dimmedHint ?? "")
             }
         }
-        .padding(MRSpace.s3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .mrCard()
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("storage")
+        .accessibilityIdentifier("instruments.share-run-record")
     }
 
-    // MARK: G, cache strip
+    private var label: some View {
+        Label(share.title, systemImage: "square.and.arrow.up")
+            .labelStyle(.iconOnly)
+            #if os(iOS)
+                .frame(
+                    minWidth: MRLayout.minimumTouchTarget,
+                    minHeight: MRLayout.minimumTouchTarget)
+                .contentShape(Rectangle())
+            #endif
+    }
+}
 
-    @ViewBuilder private var cache: some View {
-        if snapshot.cache != nil {
-            VStack(alignment: .leading, spacing: MRSpace.s1) {
-                HStack(spacing: MRSpace.s1) {
-                    Text("Expert reuse").mrLabel()
-                    HelpTip(
-                        InstrumentHelpCopy.expertReuse,
-                        accessibilityLabel: MRAccessibility.helpLabel(
-                            subject: "expert reuse"))
+/// Share for the reply Instruments shows in one chat, read from the app:
+/// the reply being written or the last one, or the earlier reply opened
+/// from its own button.
+struct InstrumentShareBarButton: View {
+    let conversationID: UUID
+
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let snapshot = model.runSnapshot(for: conversationID)
+        let reply = InstrumentReply.shown(
+            chosen: model.instrumentsReplyID, snapshot: snapshot,
+            saved: model.conversation(conversationID)?.messages ?? [])
+        InstrumentShareButton(
+            share: InstrumentPanelView.share(
+                for: reply, snapshot: snapshot,
+                liveRecord: model.latestRunRecord(for: conversationID),
+                savedRecord: { model.runRecord(forReply: $0.id, in: conversationID) }))
+    }
+}
+
+// MARK: - The live reply
+
+/// Every section of a reply that the engine accepted, in reading order.
+private struct LiveSections: View {
+    let snapshot: RunSnapshot
+    let plan: BudgetPlan?
+    let footer: RecordFooter
+
+    private var memory: InstrumentMemory? {
+        snapshot.telemetry.map {
+            InstrumentMemory(telemetry: $0, latchedBreach: snapshot.budgetBreached)
+        }
+    }
+
+    /// The byte-accounting state, or nil for an engine that does not count
+    /// its reads.
+    private var accounting: MetricEvidenceStatus? {
+        guard snapshot.telemetry?.reportsByteAccounting != false else {
+            if case .failed = snapshot.accountingStatus { return snapshot.accountingStatus }
+            return nil
+        }
+        return snapshot.accountingStatus
+    }
+
+    var body: some View {
+        Section {
+            InstrumentSummary(snapshot: snapshot)
+        }
+        notices
+        if InstrumentPanelView.showsTime(snapshot) {
+            InstrumentSection("Time") {
+                ForEach(snapshot.phaseBars, id: \.passKind) { bar in
+                    PhaseSplitBar(summary: bar)
                 }
-                CacheStripView(cache: snapshot.cache)
+            }
+        }
+        if InstrumentPanelView.showsDisk(snapshot) {
+            InstrumentSection("Disk") {
+                DiskChart(samples: snapshot.flow)
+                    .padding(.vertical, MRSpace.s1)
+                ForEach(DiskRows.rows(stalls: snapshot.stalls, readAhead: snapshot.readAhead)) { row in
+                    InstrumentValueRow(row.label, value: row.value, spokenValue: row.spokenValue)
+                        .instrumentValueRow()
+                }
+            }
+        }
+        if let cache = snapshot.cache, ExpertCacheFigures.shows(cache) {
+            InstrumentSection("Expert cache") {
+                InstrumentFigures(figures: ExpertCacheFigures.figures(cache))
+                    .padding(.vertical, MRSpace.s1)
+            }
+        }
+        let history = TemperatureHistory.lines(snapshot.thermalTrail)
+        if !history.isEmpty {
+            InstrumentSection("Temperature history") {
+                ForEach(history, id: \.self) { line in
+                    Text(line).monospacedDigit()
+                        .instrumentValueRow()
+                }
+            }
+        }
+        let record = snapshot.reproducibility
+        if record != nil || accounting != nil || footer.shows {
+            InstrumentSection("Record") {
+                if let record {
+                    InstrumentValueRow("Sampler", value: record.samplingMode.capitalizedFirst)
+                        .instrumentValueRow()
+                    InstrumentValueRow("Last token", value: String(record.tokenID))
+                        .instrumentValueRow()
+                    if let gap = record.top1Top2Gap, gap.isFinite {
+                        InstrumentValueRow("Top-1 margin", value: String(format: "%.4f", gap))
+                            .instrumentValueRow()
+                    }
+                }
+                footer.digest(record?.logitsDigest)
+                if let accounting {
+                    ByteAccountingRow(status: accounting)
+                        .instrumentValueRow()
+                }
+                footer.allRuns
+            }
+        }
+        if let plan {
+            InstrumentSection(MemoryPlanText.title) {
+                MemoryPlanView(plan: plan)
+                    .padding(.vertical, MRSpace.s1)
+                if let memory { MemoryDetailRows(memory: memory) }
+            }
+        } else if let memory, !memory.details.isEmpty {
+            InstrumentSection("Memory") {
+                MemoryDetailRows(memory: memory)
             }
         }
     }
 
-    private func pendingInstrument(_ title: String, _ message: String, help: String) -> some View {
-        VStack(alignment: .leading, spacing: MRSpace.s1) {
-            HStack(spacing: MRSpace.s1) {
-                Text(title).mrLabel()
-                HelpTip(
-                    help,
-                    accessibilityLabel: MRAccessibility.helpLabel(subject: title))
+    /// A mismatch and an overshoot are states of the reply, shown under the
+    /// summary, before every section.
+    @ViewBuilder private var notices: some View {
+        let mismatch: MetricEvidenceStatus? = {
+            if case .failed = snapshot.accountingStatus { return snapshot.accountingStatus }
+            return nil
+        }()
+        let over = memory?.overText
+        if mismatch != nil || over != nil {
+            Section {
+                if let over {
+                    MRNotice(over, kind: .failure)
+                        .accessibilityIdentifier("instruments-over-limit")
+                }
+                if let mismatch {
+                    ByteAccountingRow(status: mismatch)
+                        .accessibilityIdentifier("instruments-mismatch")
+                }
             }
-            Text(message)
-                .font(MRType.micro)
-                .foregroundStyle(MRColor.tertiary)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(title)
-        .accessibilityValue("pending: \(message)")
+    }
+}
+
+/// Memory figures the summary does not show: the peak while a reply is
+/// written, what the app held before it, and a large compressed share.
+private struct MemoryDetailRows: View {
+    let memory: InstrumentMemory
+
+    var body: some View {
+        ForEach(memory.details) { row in
+            InstrumentValueRow(
+                row.label, value: row.value, spokenValue: row.spokenValue, isFailure: row.isFailure)
+                .instrumentValueRow()
+        }
+    }
+}
+
+/// The end of the Record section: the digest with Copy beside it, and All
+/// Runs. Share is the panel's, in its bar (`InstrumentShareButton`).
+struct RecordFooter {
+    let showsAllRuns: Bool
+    let onAllRuns: () -> Void
+
+    /// Whether the section has something of this footer's to show.
+    var shows: Bool { showsAllRuns }
+
+    @ViewBuilder func digest(_ digest: String?) -> some View {
+        if let digest {
+            DigestRow(digest: digest)
+                .instrumentValueRow()
+        }
     }
 
-    private func emptyState(title: String, message: String, systemImage: String) -> some View {
-        VStack(alignment: .leading, spacing: MRSpace.s3) {
-            Image(systemName: systemImage)
-                .font(.system(size: 24, weight: .regular))
-                .foregroundStyle(MRColor.tertiary)
-                .accessibilityHidden(true)
+    @ViewBuilder var allRuns: some View {
+        if showsAllRuns {
+            Button(action: onAllRuns) {
+                HStack {
+                    Text("All Runs")
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: MRSpace.s2)
+                    Image(systemName: "chevron.forward")
+                        .font(MRTextStyle.footnote.font.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .instrumentValueRow()
+            .accessibilityIdentifier("instruments-all-runs")
+        }
+    }
+}
+
+// MARK: - A saved reply
+
+/// An earlier reply, from what its message kept: its stage, speed, memory,
+/// where its time went and its digest.
+private struct SavedReplySections: View {
+    let message: Message
+    let title: String?
+    let footer: RecordFooter
+
+    var body: some View {
+        Section {
+            InstrumentSummary(message: message)
+        } header: {
+            if let title {
+                Text("\(title), \(MRFormat.relativeDate(message.createdAt))")
+                    .font(MRTextStyle.footnote.font)
+                    .foregroundStyle(.secondary)
+                    .textCase(nil)
+                    .accessibilityIdentifier("instruments-reply-title")
+            }
+        }
+        if let telemetry = message.telemetry {
+            let memory = InstrumentMemory(message: telemetry)
+            if let over = memory.overText {
+                Section { MRNotice(over, kind: .failure) }
+            }
+            let bars = [telemetry.prefillPhase, telemetry.decodePhaseAggregate].compactMap { $0 }
+            if !bars.isEmpty {
+                InstrumentSection("Time") {
+                    ForEach(bars, id: \.passKind) { PhaseSplitBar(summary: $0) }
+                }
+            }
+        }
+        if message.telemetry?.logitsDigest != nil || footer.shows {
+            InstrumentSection("Record") {
+                footer.digest(message.telemetry?.logitsDigest)
+                footer.allRuns
+            }
+        }
+    }
+}
+
+// MARK: - All Runs
+
+/// Past replies of this model: date, memory, speed, peak, temperature and
+/// digest. A sortable table where there is room, a list on iPhone.
+struct AllRunsView: View {
+    let records: [RunRecord]
+
+    @Environment(\.dismiss) private var dismiss
+    #if os(iOS)
+        @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    @State private var order = [KeyPathComparator(\RunRecord.at, order: .reverse)]
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                #if os(iOS)
+                    if sizeClass == .compact { list } else { table }
+                #else
+                    table
+                #endif
+            }
+            .navigationTitle("All Runs")
+            #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        #if os(macOS)
+            .frame(minWidth: 640, minHeight: 360)
+        #endif
+    }
+
+    private var sorted: [RunRecord] { records.sorted(using: order) }
+
+    private var table: some View {
+        Table(sorted, sortOrder: $order) {
+            TableColumn("Date", value: \.at) { Text(MRFormat.relativeDate($0.at)) }
+            TableColumn("Memory", value: \.declaredBudgetBytes) {
+                Text(MRFormat.size($0.declaredBudgetBytes)).monospacedDigit()
+            }
+            TableColumn("Speed", value: \.sortableRate) {
+                Text(Self.speed($0)).monospacedDigit()
+            }
+            TableColumn("Peak", value: \.peakFootprintBytes) {
+                Text(MRFormat.size($0.peakFootprintBytes)).monospacedDigit()
+                    .foregroundStyle($0.budgetRespected ? AnyShapeStyle(.primary) : AnyShapeStyle(MRColor.failure))
+            }
+            TableColumn("Temperature", value: \.thermalState.rawValue) { Text(InstrumentWords.temperature($0.thermalState) ?? "") }
+            TableColumn("Digest", value: \.logitsDigest) {
+                Text(MRFormat.shortDigest($0.logitsDigest))
+                    .font(MRTextStyle.monospacedFootnote.font)
+            }
+        }
+    }
+
+    #if os(iOS)
+        private var list: some View {
+            List(sorted) { record in
+                VStack(alignment: .leading, spacing: MRSpace.s1) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(MRFormat.relativeDate(record.at))
+                        Spacer()
+                        Text(Self.speed(record)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Peak \(MRFormat.size(record.peakFootprintBytes)) of \(MRFormat.size(record.declaredBudgetBytes))")
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                record.budgetRespected ? AnyShapeStyle(.secondary) : AnyShapeStyle(MRColor.failure))
+                        Spacer()
+                        Text(MRFormat.shortDigest(record.logitsDigest))
+                            .font(MRTextStyle.monospacedFootnote.font)
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(MRTextStyle.secondary.font)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    #endif
+
+    /// The rate in the status line's own form: "1.8 tok/s", "12 s/token".
+    static func speed(_ record: RunRecord) -> String {
+        MRFormat.statusRate(record.tokensPerSecond) ?? ""
+    }
+}
+
+// MARK: - Helpers
+
+/// A section of the panel: a sentence-case header in headline type.
+struct InstrumentSection<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        Section {
+            content
+        } header: {
             Text(title)
-                .font(MRType.headline)
-                .foregroundStyle(MRColor.primary)
+                .font(MRTextStyle.headline.font)
+                .foregroundStyle(.primary)
+                .textCase(nil)
                 .accessibilityAddTraits(.isHeader)
-            Text(message)
-                .font(MRType.caption)
-                .foregroundStyle(MRColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, MRSpace.s3)
-        .accessibilityElement(children: .combine)
     }
+}
 
-    @ViewBuilder private var thermalTrail: some View {
-        if !snapshot.thermalTrail.isEmpty {
-            VStack(alignment: .leading, spacing: MRSpace.s1) {
-                Text("Thermal trail").mrLabel()
-                ForEach(Array(snapshot.thermalTrail.enumerated()), id: \.offset) { _, item in
-                    Text(
-                        "\(item.state.rawValue) at \(MRFormat.clock(item.atSeconds)) "
-                            + "during \(item.phase)"
-                    )
-                    .font(MRType.micro)
-                    .foregroundStyle(MRColor.secondary)
-                }
-            }
-        }
+extension View {
+    /// A row of one label and one value, as tight as Time's legend rows.
+    @ViewBuilder
+    func instrumentValueRow() -> some View {
+        #if os(iOS)
+            self.listRowInsets(.vertical, MRSpace.s2)
+        #else
+            self
+        #endif
+    }
+}
+
+extension String {
+    /// "Greedy" for "greedy".
+    fileprivate var capitalizedFirst: String {
+        prefix(1).uppercased() + dropFirst()
     }
 }

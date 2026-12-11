@@ -74,16 +74,21 @@ public struct DownloadVerificationProof: Sendable, Equatable {
     /// When the closing pass finished. The ledger records this rather than the
     /// moment the hand-off happened: it is when the bytes were last checked.
     public let checkedAt: Date
+    /// The closing pass's files that were recorded without a document ID, and
+    /// why (``ArtifactDocumentIDs``). Nil when there are none.
+    public let documentIDNotes: [String: String]?
 
     public init(
         model: ModelID, repository: HuggingFaceRepoRef, rootPath: String,
-        files: [ArtifactVerifiedFile], checkedAt: Date
+        files: [ArtifactVerifiedFile], checkedAt: Date,
+        documentIDNotes: [String: String]? = nil
     ) {
         self.model = model
         self.repository = repository
         self.rootPath = rootPath
         self.files = files.sorted { $0.path < $1.path }
         self.checkedAt = checkedAt
+        self.documentIDNotes = documentIDNotes?.isEmpty == false ? documentIDNotes : nil
     }
 
     /// Read a finished job's own summary as a proof, or say why it is not one.
@@ -131,7 +136,8 @@ public struct DownloadVerificationProof: Sendable, Equatable {
         self.init(
             model: plan.model, repository: plan.repo,
             rootPath: summary.destinationPath, files: files,
-            checkedAt: summary.verification.checkedAt)
+            checkedAt: summary.verification.checkedAt,
+            documentIDNotes: summary.verification.documentIDNotes)
     }
 
     /// The sentence the ledger files and the model page shows. It says what was
@@ -140,5 +146,6 @@ public struct DownloadVerificationProof: Sendable, Equatable {
     var ledgerSentence: String {
         "every published file matched the digests \(model) publishes, "
             + "read by the transfer that fetched them."
+            + (VerificationReport.documentIDSentence(documentIDNotes).map { " " + $0 } ?? "")
     }
 }

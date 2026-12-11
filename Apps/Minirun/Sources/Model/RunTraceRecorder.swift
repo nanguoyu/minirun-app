@@ -79,16 +79,10 @@ final class RunTraceRecorder: @unchecked Sendable {
 
     /// The development setting that records token ids in run records.
     ///
-    /// Off by default: a `UserDefaults` key, read
-    /// when each run starts. On iPhone and iPad it is the switch **Record
-    /// token ids in run records** under Minirun in the Settings app (the
-    /// App's `Settings.bundle`), so a TestFlight build can turn it on for a
-    /// gate run; on a Mac it is set from outside,
-    ///
-    /// ```sh
-    /// defaults write wang.wangdongdong.minirun \
-    ///     minirun.development.recordTokenIDsInRunRecords -bool YES
-    /// ```
+    /// Off by default: a `UserDefaults` key, read when each run starts, set by
+    /// the switch **Record token ids in run records** on the App's
+    /// Development page (``DevelopmentSwitches/recordTokenIDs``), so a
+    /// TestFlight build can turn it on for a gate run.
     enum TokenIDsSetting {
         static let defaultsKey = "minirun.development.recordTokenIDsInRunRecords"
 
@@ -349,8 +343,15 @@ final class RunTraceRecorder: @unchecked Sendable {
         /// Terms reported beside the pass (work that overlapped it), absent
         /// when there are none.
         var beside: [String: Double]? = nil
+        /// A speculative pass's drafts and the leading drafts it accepted
+        /// (Qwen4's MTP cycle); absent for a pass that verified none.
+        /// Written since 2026-12-07.
+        var drafted: Int? = nil
+        var accepted: Int? = nil
 
         init(_ summary: RunPhaseSummary) {
+            drafted = summary.draftedTokens
+            accepted = summary.acceptedDrafts
             index = summary.passIndex
             prefill = summary.passKind == .prefill
             seconds = summary.passSeconds
@@ -411,6 +412,13 @@ final class RunTraceRecorder: @unchecked Sendable {
         var decodeExpertCacheHits: Int? = nil
         var decodeExpertCacheMisses: Int? = nil
         var expertBytesPerToken: UInt64? = nil
+        /// Decode ids over the main model's decode passes, where the run
+        /// drafted (Qwen4's MTP); absent for a run that decoded one id a
+        /// pass. With the drafts and the accepted ones over the run.
+        /// Written since 2026-12-07.
+        var tokensPerMainPass: Double? = nil
+        var draftedTokens: Int? = nil
+        var acceptedDrafts: Int? = nil
     }
 
     // MARK: Location
@@ -463,6 +471,40 @@ final class RunTraceRecorder: @unchecked Sendable {
         }
         return names
             .filter { $0.hasPrefix(prefix) && $0.hasSuffix(".ndjson") }
+            .max()
+            .map { directory.appendingPathComponent($0, isDirectory: false) }
+    }
+
+    /// The trace of the run that wrote one reply of a conversation, or nil
+    /// when it is no longer in `directory`.
+    static func trace(
+        forReply replyID: UUID, in messages: [Message], directory: URL, conversationID: UUID,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        guard let index = messages.firstIndex(where: { $0.id == replyID }),
+            messages[index].role == .assistant,
+            let names = try? fileManager.contentsOfDirectory(atPath: directory.path)
+        else { return nil }
+        let reply = messages[index]
+        // A run starts after the message that asked for it and before its
+        // reply is saved. Names keep whole seconds, hence the second of slack.
+        let asked = messages[..<index].last(where: { $0.role == .user })?.createdAt
+        let earliest = (asked ?? .distantPast).timeIntervalSince1970.rounded(.down) - 1
+        let latest = reply.createdAt.timeIntervalSince1970 + 1
+        let prefix = conversationID.uuidString + "-"
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withYear, .withMonth, .withDay, .withTime, .withTimeZone]
+        // A reply written again is the newer run.
+        return names
+            .filter { name in
+                guard name.hasPrefix(prefix), name.hasSuffix(".ndjson"),
+                    let start = formatter.date(
+                        from: String(name.dropFirst(prefix.count).dropLast(".ndjson".count)))
+                else { return false }
+                let seconds = start.timeIntervalSince1970
+                return seconds >= earliest && seconds <= latest
+            }
             .max()
             .map { directory.appendingPathComponent($0, isDirectory: false) }
     }
@@ -996,6 +1038,6 @@ struct RunRecordFile: Equatable {
     let containsTokenIDs: Bool
 
     var shareTitle: String {
-        containsTokenIDs ? "Share run record with token ids" : "Share run record"
+        containsTokenIDs ? "Share Run Record with Token IDs…" : "Share Run Record…"
     }
 }

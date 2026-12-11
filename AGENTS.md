@@ -5,10 +5,8 @@ nontrivial change.
 
 - Correctness precedes optimization.
 - Memory use is a stated budget, never an emergent full-model fallback.
-- Keep the dependency direction:
-  `StorageCore <- ModelAdapters <- BenchScenarios <- MinirunRunners` and
-  `StorageCore <- MinirunKit <- Apps/Minirun`.
-- `StorageCore` links Foundation and Darwin only. MLX enters from above it.
+- Keep the dependency direction in `docs/ARCHITECTURE.md`. `StorageCore` links
+  Foundation and Darwin only; `MinirunKit` links no MLX. MLX enters from above.
 - Add tests with behavioral changes. Add reproducible benchmarks and record the
   tradeoff for I/O, memory, scheduling, or kernel changes.
 - Do not commit model weights, credentials, signing configuration, captured

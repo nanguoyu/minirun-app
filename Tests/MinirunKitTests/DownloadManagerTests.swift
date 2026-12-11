@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SecurityScopedBookmarkProbe
 import StorageCore
 import XCTest
 import iOSBench
@@ -292,6 +293,23 @@ private final class DiscardFailureTransport: HTTPTransport, @unchecked Sendable 
     }
 }
 
+/// A transport whose first body request waits on a gate, so a test can act on
+/// a job that is certainly still running.
+private final class HoldingTransport: HTTPTransport, @unchecked Sendable {
+    let gate = TransportGate()
+
+    func data(for request: HTTPRequest) async throws -> HTTPResponse {
+        throw HTTPTransportError.notHTTP(url: request.url.absoluteString)
+    }
+
+    func download(_ request: HTTPRequest, into sink: HTTPDownloadSink) async throws
+        -> HTTPResponse
+    {
+        await gate.enterAndWait()
+        throw HTTPTransportError.notHTTP(url: request.url.absoluteString)
+    }
+}
+
 private final class TransportGate: @unchecked Sendable {
     private let lock = NSLock()
     private var entered = false
@@ -361,9 +379,24 @@ final class DownloadManagerTests: XCTestCase {
     ) -> DownloadManager {
         DownloadManager(
             transport: URLSessionTransport(),
-            storage: storage ?? StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+            storage: storage ?? systemStorage(),
             stateStore: stateStore,
             catalogEndpoint: origin.baseURL)
+    }
+
+    /// The storage of a test that scripts none: Foundation's real
+    /// security-scoped bookmarks wherever this process can make them, as on a
+    /// developer's Mac. A process with no login session cannot
+    /// (``SecurityScopedBookmarkProbe``), and there the same test runs against
+    /// ``ScriptedURLCoding`` instead of being skipped: what these tests check
+    /// is the transfer, the verification and the repair, and a job's bookmark
+    /// is only how they reach the folder. The repair's refusal of a replaced
+    /// root still holds there, through the root's registered device and inode.
+    private func systemStorage() -> StorageManager {
+        guard SecurityScopedBookmarkProbe.outcome.canBookmark else {
+            return scriptedStorage(ScriptedURLCoding())
+        }
+        return StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
     }
 
     private func scriptedStorage(_ coding: ScriptedURLCoding) -> StorageManager {
@@ -1243,7 +1276,7 @@ final class DownloadManagerTests: XCTestCase {
         let transport = PersistenceRaceTransport(store: store, files: files)
         let manager = DownloadManager(
             transport: transport,
-            storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+            storage: systemStorage(),
             stateStore: store, catalogEndpoint: origin.baseURL)
         // Registration succeeds. a.bin then lands and fails its progress save;
         // b.bin returns only after that failure and ignores task cancellation.
@@ -1283,7 +1316,7 @@ final class DownloadManagerTests: XCTestCase {
                 bytes: bytes, statusCode: statusCode, partURL: partURL)
             let manager = DownloadManager(
                 transport: transport,
-                storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+                storage: systemStorage(),
                 stateStore: InMemoryDownloadStateStore(), catalogEndpoint: origin.baseURL)
 
             let job = try await manager.start(
@@ -1327,7 +1360,7 @@ final class DownloadManagerTests: XCTestCase {
         ])
         let manager = DownloadManager(
             transport: URLSessionTransport(),
-            storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+            storage: systemStorage(),
             stateStore: InMemoryDownloadStateStore(), catalogEndpoint: server.baseURL)
 
         let job = try await manager.start(
@@ -1376,7 +1409,7 @@ final class DownloadManagerTests: XCTestCase {
                 bytes: bytes, expectedRevision: revision, violation: item.violation)
             let manager = DownloadManager(
                 transport: transport,
-                storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+                storage: systemStorage(),
                 stateStore: InMemoryDownloadStateStore(), catalogEndpoint: origin.baseURL)
 
             let job = try await manager.start(
@@ -1443,7 +1476,7 @@ final class DownloadManagerTests: XCTestCase {
         let transport = DiscardFailureTransport(bytes: bytes, revision: revision)
         let manager = DownloadManager(
             transport: transport,
-            storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+            storage: systemStorage(),
             stateStore: InMemoryDownloadStateStore(), catalogEndpoint: origin.baseURL)
         let plan = publicPlan([
             RepoFile(
@@ -1488,7 +1521,7 @@ final class DownloadManagerTests: XCTestCase {
             bytes: bytes, revision: revision, gate: gate)
         let manager = DownloadManager(
             transport: transport,
-            storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+            storage: systemStorage(),
             stateStore: InMemoryDownloadStateStore(), catalogEndpoint: origin.baseURL)
         let plan = publicPlan([
             RepoFile(
@@ -2109,6 +2142,190 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertTrue(events.fileFailures.contains { $0.0 == doomed })
     }
 
+    // MARK: - Removing a stopped job's files
+
+    /// A paused download's complete and partial files go; a file the plan does
+    /// not name, in the same folder, stays, and so does the folder that holds
+    /// it. The record goes with the files.
+    func testRemoveFilesDeletesExactlyThePlannedFilesOfAStoppedJob() async throws {
+        let store = SwitchableDownloadStateStore()
+        let coding = ScriptedURLCoding()
+        let plan = try await makeManager().plan(for: descriptor())
+        let finalPath = "global/global-embed.bin"
+        let finalBytes = try XCTUnwrap(origin.bytes(of: finalPath))
+        let final = destination.appendingPathComponent(finalPath)
+        try FileManager.default.createDirectory(
+            at: final.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try finalBytes.write(to: final)
+        let partialPath = FixtureArtifact.largeFilePath
+        let partialBytes = Data(try XCTUnwrap(origin.bytes(of: partialPath)).prefix(1 << 20))
+        let part = destination.appendingPathComponent(partialPath + DownloadManager.partSuffix)
+        try FileManager.default.createDirectory(
+            at: part.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try partialBytes.write(to: part)
+        let foreign = destination.appendingPathComponent("notes.txt")
+        try Data("kept".utf8).write(to: foreign)
+        let foreignInPlanFolder = final.deletingLastPathComponent()
+            .appendingPathComponent("readme.md")
+        try Data("kept too".utf8).write(to: foreignInPlanFolder)
+
+        let saved = try persistedState(plan: plan, coding: coding)
+        try store.save(saved)
+        let manager = makeManager(stateStore: store, storage: scriptedStorage(coding))
+        _ = try await manager.restorePersistedJobs()
+
+        let receipt = try await manager.removeFiles(of: saved.job)
+
+        XCTAssertEqual(receipt.job, saved.job)
+        XCTAssertEqual(receipt.removedFileCount, 2)
+        XCTAssertEqual(receipt.removedBytes, UInt64(finalBytes.count + partialBytes.count))
+        XCTAssertFalse(receipt.removedDirectory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: final.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+        XCTAssertEqual(try Data(contentsOf: foreign), Data("kept".utf8))
+        XCTAssertEqual(try Data(contentsOf: foreignInPlanFolder), Data("kept too".utf8))
+        // The emptied plan folder went; the one still holding a file stayed.
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: part.deletingLastPathComponent().path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertNil(try store.load(saved.job))
+        let remaining = await manager.jobs()
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertEqual(coding.balance, 0)
+    }
+
+    /// With nothing but its own files in it, the job's folder goes too.
+    func testRemoveFilesRemovesTheJobsEmptiedFolder() async throws {
+        let store = SwitchableDownloadStateStore()
+        let coding = ScriptedURLCoding()
+        let plan = try await makeManager().plan(for: descriptor())
+        let partialPath = FixtureArtifact.largeFilePath
+        let part = destination.appendingPathComponent(partialPath + DownloadManager.partSuffix)
+        try FileManager.default.createDirectory(
+            at: part.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 7, count: 4096).write(to: part)
+        let saved = try persistedState(plan: plan, coding: coding)
+        try store.save(saved)
+        let manager = makeManager(stateStore: store, storage: scriptedStorage(coding))
+        _ = try await manager.restorePersistedJobs()
+
+        let receipt = try await manager.removeFiles(of: saved.job)
+
+        XCTAssertEqual(receipt.removedFileCount, 1)
+        XCTAssertEqual(receipt.removedBytes, 4096)
+        XCTAssertTrue(receipt.removedDirectory)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        XCTAssertNil(try store.load(saved.job))
+    }
+
+    /// A planned folder replaced by a link to somewhere else is not followed:
+    /// the removal stops, the linked folder's file survives, and the record
+    /// stays so the removal can be tried again.
+    func testRemoveFilesNeverFollowsALinkOutOfTheJobsFolder() async throws {
+        let store = SwitchableDownloadStateStore()
+        let coding = ScriptedURLCoding()
+        let plan = try await makeManager().plan(for: descriptor())
+        let outside = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("minirun-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let partialPath = FixtureArtifact.largeFilePath
+        let folder = partialPath.split(separator: "/").dropLast().joined(separator: "/")
+        let leaf = String(partialPath.split(separator: "/").last!)
+        let victim = outside.appendingPathComponent(leaf + DownloadManager.partSuffix)
+        try Data("someone else's".utf8).write(to: victim)
+        try FileManager.default.createSymbolicLink(
+            at: destination.appendingPathComponent(folder), withDestinationURL: outside)
+
+        let saved = try persistedState(plan: plan, coding: coding)
+        try store.save(saved)
+        let manager = makeManager(stateStore: store, storage: scriptedStorage(coding))
+        _ = try await manager.restorePersistedJobs()
+
+        do {
+            _ = try await manager.removeFiles(of: saved.job)
+            XCTFail("removal followed a link out of the job's folder")
+        } catch {
+            XCTAssertNotNil(error as? DownloadError, "\(error)")
+        }
+        XCTAssertEqual(try Data(contentsOf: victim), Data("someone else's".utf8))
+        XCTAssertNotNil(try store.load(saved.job))
+        XCTAssertEqual(coding.balance, 0)
+    }
+
+    /// A folder put in place of the registered one is not the job's folder.
+    /// Nothing in either is deleted.
+    func testRemoveFilesRefusesAReplacedRoot() async throws {
+        let store = SwitchableDownloadStateStore()
+        let coding = ScriptedURLCoding()
+        let plan = try await makeManager().plan(for: descriptor())
+        let saved = try persistedState(plan: plan, coding: coding)
+        try store.save(saved)
+        let manager = makeManager(stateStore: store, storage: scriptedStorage(coding))
+        _ = try await manager.restorePersistedJobs()
+
+        let moved = destination.deletingLastPathComponent()
+            .appendingPathComponent("minirun-moved-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.moveItem(at: destination, to: moved)
+        defer { try? FileManager.default.removeItem(at: moved) }
+        let finalPath = "global/global-embed.bin"
+        let impostor = destination.appendingPathComponent(finalPath)
+        try FileManager.default.createDirectory(
+            at: impostor.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let finalBytes = try XCTUnwrap(origin.bytes(of: finalPath))
+        try finalBytes.write(to: impostor)
+
+        do {
+            _ = try await manager.removeFiles(of: saved.job)
+            XCTFail("removal accepted a folder that is not the job's")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: impostor), finalBytes)
+        XCTAssertNotNil(try store.load(saved.job))
+    }
+
+    /// While a job runs, its files are being written, and removal says so.
+    func testRemoveFilesIsRefusedWhileTheJobRuns() async throws {
+        let transport = HoldingTransport()
+        let manager = DownloadManager(
+            transport: transport, storage: systemStorage(),
+            stateStore: InMemoryDownloadStateStore(), catalogEndpoint: origin.baseURL)
+        let bytes = Data(repeating: 3, count: 4096)
+        let plan = publicPlan([
+            RepoFile(
+                path: "weights.bin", sizeBytes: UInt64(bytes.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: bytes)),
+                isPayload: RepoFileClassification.isPayload(path: "weights.bin"))
+        ])
+        let job = try await manager.start(
+            plan, into: DownloadDestination(directory: destination),
+            options: testOptions(concurrentFiles: 1, attempts: 1))
+        while !transport.gate.hasEntered { await Task.yield() }
+
+        do {
+            _ = try await manager.removeFiles(of: job)
+            XCTFail("removal accepted a running job")
+        } catch {
+            XCTAssertEqual(error as? DownloadError, .jobAlreadyRunning(job))
+        }
+
+        transport.gate.release()
+        _ = await drainEvents(of: manager, job: job)
+        let receipt = try await manager.removeFiles(of: job)
+        XCTAssertEqual(receipt.job, job)
+        let remaining = await manager.jobs()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    func testRemoveFilesOfAnUnknownJobIsRefused() async throws {
+        let job = DownloadJobID()
+        do {
+            _ = try await makeManager().removeFiles(of: job)
+            XCTFail("an unknown job was removed")
+        } catch {
+            XCTAssertEqual(error as? DownloadError, .unknownJob(job))
+        }
+    }
+
     // MARK: - Cancellation
 
     func testCancellingAPlannedJobDropsItsPartialsWhenAsked() async throws {
@@ -2150,7 +2367,7 @@ final class DownloadManagerTests: XCTestCase {
         let probe = BlockingDigestProbe()
         let manager = DownloadManager(
             transport: URLSessionTransport(),
-            storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+            storage: systemStorage(),
             stateStore: InMemoryDownloadStateStore(), catalogEndpoint: origin.baseURL,
             digestOperation: { descriptor, algorithm, cancellationRequested in
                 try probe.digest(

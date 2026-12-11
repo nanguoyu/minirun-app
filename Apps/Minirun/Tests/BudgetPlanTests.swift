@@ -68,19 +68,21 @@ final class BudgetPlanTests: XCTestCase {
                 + profile.workingSetReserveBytes)
     }
 
-    /// The product card stays short while retaining every value the operator
-    /// needs to understand and fix the refusal. Planner operand identities are
-    /// tested above rather than repeated as engineering prose in Settings.
-    func testRefusalNamesFinalRequiredStatedAndDeficit() throws {
+    /// The notice says the one value that fixes the refusal, and its button
+    /// states it. Planner operand identities are tested above rather than
+    /// repeated on the screen.
+    func testRefusalNamesTheMinimumAndUsesIt() throws {
         let candidate = plan(budget: 4_000_000_000)
         let refusal = try XCTUnwrap(candidate.refusal)
-        let copy = RefusalCard.bodyLines(plan: candidate, refusal: refusal).joined(separator: " ")
+        let notice = refusal.dialNotice(device: "Mac")
+        let copy = notice.text
 
-        XCTAssertTrue(copy.contains(MRFormat.bytesDecimal(profile.refusalThresholdBytes)))
-        XCTAssertTrue(copy.contains(MRFormat.bytesDecimal(candidate.budgetBytes)))
-        XCTAssertTrue(copy.contains(MRFormat.bytesDecimal(refusal.deficitBytes)))
+        XCTAssertEqual(
+            copy, "This model needs at least \(MRFormat.size(profile.refusalThresholdBytes)).")
+        XCTAssertEqual(notice.action, .useMemory(profile.refusalThresholdBytes))
         XCTAssertFalse(copy.localizedCaseInsensitiveContains("float32"))
         XCTAssertFalse(copy.localizedCaseInsensitiveContains("expert pool"))
+        XCTAssertFalse(copy.localizedCaseInsensitiveContains("refus"))
     }
 
     /// 5.8 GB remains the historical one-token record. Product chat uses a
@@ -288,7 +290,7 @@ final class BudgetPlanTests: XCTestCase {
         let balanced = candidate.with(budgetBytes: candidate.budget(for: .balanced))
         XCTAssertEqual(balanced.pinnedLayerCount, 43)
         XCTAssertTrue(balanced.pinsOutputHead)
-        XCTAssertEqual(balanced.residentUnitsLabel, "43 of 43 + output head")
+        XCTAssertEqual(balanced.residentUnitsLabel, "All 43 layers")
         XCTAssertEqual(
             balanced.pinnedBytes, 43 * v4LayerResidentBytes + v4OutputHeadBytes)
         // What a token still reads at the top of the ladder is one embedding
@@ -296,11 +298,7 @@ final class BudgetPlanTests: XCTestCase {
         // never a rung.
         XCTAssertEqual(balanced.bytesReadPerToken, 8_192)
         XCTAssertEqual(balanced.freeBytes, 0, "the last snap point spends the whole ladder")
-        XCTAssertEqual(
-            candidate.explanation(for: .balanced),
-            "All 43 layers + output head resident — about 6.93 GB fewer bytes per token.")
-        XCTAssertFalse(
-            candidate.explanation(for: .balanced).contains("moderate hard ceiling"))
+        XCTAssertEqual(MRFormat.bytesDecimal(balanced.bytesSavedPerToken), "6.93 GB")
     }
 
     /// One rung below Balanced: every layer is held and the head is not, and
@@ -314,12 +312,12 @@ final class BudgetPlanTests: XCTestCase {
 
         XCTAssertEqual(candidate.pinnedLayerCount, 43)
         XCTAssertFalse(candidate.pinsOutputHead)
-        XCTAssertEqual(candidate.residentUnitsLabel, "43 of 43")
+        XCTAssertEqual(candidate.residentUnitsLabel, "All 43 layers")
         XCTAssertEqual(candidate.pinnedBytes, 43 * v4LayerResidentBytes)
         // The whole head walk and the embedding row are still read.
         XCTAssertEqual(candidate.bytesReadPerToken, 1_059_061_760 + 8_192)
         XCTAssertEqual(
-            candidate.nextPinSentence, "+1.06 GB pins the output head.")
+            candidate.nextPinSentence, "1.06 GB more keeps the output head")
         XCTAssertTrue(candidate.tiersAccountForBudget)
 
         // One byte short of the head is the same plan; the head's own budget
@@ -342,8 +340,8 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(balanced, v4LadderFloor + 6 * v4LayerResidentBytes)
         XCTAssertEqual(candidate.with(budgetBytes: balanced).pinnedLayerCount, 6)
         XCTAssertEqual(
-            candidate.explanation(for: .balanced),
-            "6 of 43 layers resident — about 819 MB fewer bytes per token.")
+            MRFormat.bytesDecimal(candidate.with(budgetBytes: balanced).bytesSavedPerToken),
+            "819 MB")
         XCTAssertNil(candidate.presetDeficit(.balanced))
     }
 
@@ -360,16 +358,13 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(candidate.presetDeficit(.balanced)), balanced - 2_700_000_000)
     }
 
-    /// The sentence says "this model" rather than "V4" because two models draw
-    /// it, and the one it used to name is not always the one running.
-    func testV4FloorPinsNothingAndSaysSo() {
+    /// The floor keeps no layer in memory, and the dial's row says so.
+    func testV4FloorPinsNothing() {
         let candidate = v4Plan(budget: 2_000_000_000, ceiling: 34_400_000_000)
         XCTAssertEqual(candidate.pinnedLayerCount, 0)
-        XCTAssertEqual(
-            candidate.explanation(for: .floor),
-            "The minimum envelope this model is admitted at. Nothing is held resident: every "
-                + "layer streams, every token.")
-        XCTAssertFalse(candidate.explanation(for: .floor).contains("V4"))
+        let floor = candidate.with(budgetBytes: candidate.budget(for: .floor))
+        XCTAssertEqual(floor.pinnedLayerCount, 0)
+        XCTAssertEqual(floor.residentUnitsLabel, "Nothing")
     }
 
     func testRefusedV4BudgetAllocatesNoDisplayedTier() {
@@ -520,7 +515,7 @@ final class BudgetPlanTests: XCTestCase {
         let balanced = candidate.with(budgetBytes: candidate.budget(for: .balanced))
         XCTAssertEqual(balanced.pinnedLayerCount, 40)
         XCTAssertTrue(balanced.pinsOutputHead)
-        XCTAssertEqual(balanced.residentUnitsLabel, "40 of 40 + output head")
+        XCTAssertEqual(balanced.residentUnitsLabel, "All 40 layers")
         XCTAssertEqual(
             balanced.pinnedBytes, v41EveryBlockResidentBytes + v41OutputHeadBytes)
         XCTAssertEqual(
@@ -534,16 +529,14 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(balanced.freeBytes, 0, "a snap point spends its whole budget")
         XCTAssertEqual(
             balanced.bytesSavedPerToken, v41EveryBlockReadBytes + v41OutputHeadBytes)
-        XCTAssertEqual(
-            candidate.explanation(for: .balanced),
-            "All 40 layers + output head resident — about 8.53 GB fewer bytes per token.")
+        XCTAssertEqual(MRFormat.bytesDecimal(balanced.bytesSavedPerToken), "8.53 GB")
         // The expert rungs are still the dial's next stops.
         XCTAssertEqual(
             balanced.nextPinSentence,
-            "+2.41 GB pins every routed expert of layer 0, projection 1 of 3.")
+            "2.41 GB more keeps part 1 of 3 of layer 0's experts")
         let twoParts = candidate.with(budgetBytes: v41FullResidencyBudget + 2 * v41ExpertPartBytes)
         XCTAssertTrue(candidate.snapPoints.contains(twoParts.budgetBytes))
-        XCTAssertEqual(twoParts.residentUnitsLabel, "40 of 40 + output head + experts 2/120")
+        XCTAssertEqual(twoParts.residentUnitsLabel, "All 40 layers and 2 percent of experts")
         XCTAssertEqual(twoParts.hotSetBytes, 2 * v41ExpertPartBytes)
         XCTAssertEqual(
             twoParts.bytesReadPerToken,
@@ -577,14 +570,10 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertTrue(candidate.isRunnable)
         XCTAssertNil(candidate.pinPlan, "3.41 GB is below the dial floor and pins nothing")
         XCTAssertEqual(candidate.pinnedLayerCount, 0)
-        XCTAssertEqual(candidate.residentUnitsLabel, "None")
+        XCTAssertEqual(candidate.residentUnitsLabel, "Nothing")
         XCTAssertEqual(
             candidate.bytesReadPerToken,
             v41EveryBlockReadBytes + v41OutputHeadBytes + v41ExpertReadBytes + 10_240)
-        XCTAssertEqual(
-            candidate.explanation(for: .floor),
-            "The minimum envelope this model is admitted at. Nothing is held resident: every "
-                + "layer streams, every token.")
         XCTAssertTrue(candidate.tiersAccountForBudget)
     }
 
@@ -608,10 +597,10 @@ final class BudgetPlanTests: XCTestCase {
 
         XCTAssertEqual(candidate.pinnedLayerCount, 40)
         XCTAssertFalse(candidate.pinsOutputHead)
-        XCTAssertEqual(candidate.residentUnitsLabel, "40 of 40")
+        XCTAssertEqual(candidate.residentUnitsLabel, "All 40 layers")
         XCTAssertEqual(
             candidate.bytesReadPerToken, v41OutputHeadBytes + v41ExpertReadBytes + 10_240)
-        XCTAssertEqual(candidate.nextPinSentence, "+1.32 GB pins the output head.")
+        XCTAssertEqual(candidate.nextPinSentence, "1.32 GB more keeps the output head")
     }
 
     /// Dragging a V4.1 budget up buys resident blocks, not empty space.
@@ -760,7 +749,7 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(candidate.pinnedLayerCount, 17)
     }
 
-    func testPinnedTierNamesFirstFillAndTheConversationReuseHorizon() throws {
+    func testPinnedTierCarriesFirstFillAndTheReuseHorizon() throws {
         let budget: UInt64 = (24 << 30) + 2_452_295_680
         let complete = plan(
             budget: budget, ceiling: 32 << 30, readAhead: 1,
@@ -772,17 +761,14 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(
             complete.pinnedLayerBytesServedAtTokenLimit,
             try XCTUnwrap(complete.pinPlan?.projectedPinnedLayerBytesServedAtTokenLimit))
-        let completeCopy = try XCTUnwrap(complete.pinReuseSentence)
-        XCTAssertTrue(completeCopy.contains("The first token fills"), completeCopy)
-        XCTAssertTrue(completeCopy.contains("tokens 2–64"), completeCopy)
+        XCTAssertGreaterThan(complete.firstPassPinnedLayerFillBytes, 0)
+        XCTAssertGreaterThan(complete.pinnedLayerBytesServedAtTokenLimit, 0)
 
         let one = plan(
             budget: budget, ceiling: 32 << 30, readAhead: 1,
             maximumNewTokens: 1)
         XCTAssertEqual(one.maximumNewTokens, 1)
         XCTAssertEqual(one.pinnedLayerBytesServedAtTokenLimit, 0)
-        let oneTokenCopy = try XCTUnwrap(one.pinReuseSentence)
-        XCTAssertTrue(oneTokenCopy.contains("cannot reuse"), oneTokenCopy)
     }
 
     func testChangingBudgetOrReadAheadKeepsTheResponseHorizon() {
@@ -1261,7 +1247,9 @@ final class BudgetPlanTests: XCTestCase {
         let refusal = try XCTUnwrap(candidate.readAheadRefusal)
 
         XCTAssertEqual(refusal.requestedDepth, 2)
-        XCTAssertTrue(refusal.message.contains("Auto (one layer) or Off"))
+        XCTAssertEqual(
+            refusal.notice.text, "This chat's read-ahead setting is no longer available.")
+        XCTAssertEqual(refusal.notice.action, .useAutomaticReadAhead)
         XCTAssertTrue(refusal.namedError.contains("0...1"))
         XCTAssertNil(candidate.pinPlan)
         XCTAssertFalse(candidate.isRunnable)

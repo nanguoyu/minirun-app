@@ -3,28 +3,6 @@ import XCTest
 @testable import MinirunApp
 
 final class IOSAccessibilitySemanticsTests: XCTestCase {
-    func testHelpLabelsNameTheirSubject() {
-        XCTAssertEqual(
-            MRAccessibility.helpLabel(subject: " storage overlap "),
-            "About storage overlap")
-        XCTAssertEqual(MRAccessibility.helpLabel(subject: "  "), "More information")
-    }
-
-    func testLegacyHelpLabelUsesTheFirstPlainLanguageClause() {
-        XCTAssertEqual(
-            MRAccessibility.inferredHelpLabel(
-                from: "Shows model data read from storage. This is not network traffic."),
-            "More information: Shows model data read from storage")
-    }
-
-    func testIOSTouchTargetHasAFortyFourPointFloorWithoutChangingMacSizing() {
-        XCTAssertEqual(
-            MRAccessibility.interactiveDimension(22, onIOS: true),
-            MRAccessibility.minimumIOSTouchTarget)
-        XCTAssertEqual(MRAccessibility.interactiveDimension(60, onIOS: true), 60)
-        XCTAssertEqual(MRAccessibility.interactiveDimension(22, onIOS: false), 22)
-    }
-
     func testLayerProgressUsesOneBasedProductIndices() {
         let cells = [
             cell(index: 0, status: .done),
@@ -33,18 +11,12 @@ final class IOSAccessibilitySemanticsTests: XCTestCase {
         ]
 
         XCTAssertEqual(LayerLadderAccessibility.completedCount(in: cells), 1)
-        // The visible summary names layers because the header it sits on also
-        // carries a token index and sits above a pace line counting completed
-        // decode passes. A bare leading count took its subject from whichever
-        // number was nearest.
-        XCTAssertEqual(
-            LayerLadderAccessibility.visibleSummary(for: cells),
-            "layer 2 of 3, 1 done")
-        XCTAssertEqual(
-            LayerLadderAccessibility.spokenValue(for: cells),
-            "1 of 3 layers complete, layer 2 of 3 is computing")
-        XCTAssertTrue(LayerLadderAccessibility.tooltip(for: cells[1]).hasPrefix("layer 2, "))
-        XCTAssertFalse(LayerLadderAccessibility.spokenValue(for: cells).contains("layer 1 of 3"))
+        // The caption names the layer being computed, one-based, and the bar
+        // speaks how many are done, with the word "layers" in both.
+        XCTAssertEqual(LayerLadderAccessibility.caption(for: cells), "Layer 2 of 3")
+        XCTAssertEqual(LayerLadderAccessibility.spokenValue(for: cells), "1 of 3 layers")
+        XCTAssertTrue(LayerLadderAccessibility.tooltip(for: cells[1]).hasPrefix("Layer 2, "))
+        XCTAssertFalse(LayerLadderAccessibility.caption(for: cells)?.contains("Layer 1 of 3") ?? true)
     }
 
     func testLayerProgressNamesAStagedLayerWhenNoLayerIsComputing() {
@@ -54,38 +26,8 @@ final class IOSAccessibilitySemanticsTests: XCTestCase {
             cell(index: 2, status: .pending),
         ]
 
-        XCTAssertEqual(
-            LayerLadderAccessibility.spokenValue(for: cells),
-            "1 of 3 layers complete, layer 2 of 3 is staged")
-    }
-
-    func testReduceMotionSelectsImmediateGeometryAndStaticRibbon() {
-        let policy = MRAccessibleMotionPolicy(reduceMotion: true)
-
-        XCTAssertEqual(policy, .reduced)
-        XCTAssertFalse(policy.animatesGeometry)
-        XCTAssertTrue(policy.usesStaticRibbon)
-        XCTAssertNil(policy.tierAnimation)
-    }
-
-    func testStandardMotionKeepsTheDesignedGeometryTransition() {
-        let policy = MRAccessibleMotionPolicy(reduceMotion: false)
-
-        XCTAssertEqual(policy, .standard)
-        XCTAssertTrue(policy.animatesGeometry)
-        XCTAssertFalse(policy.usesStaticRibbon)
-        XCTAssertNotNil(policy.tierAnimation)
-    }
-
-    func testMissingEvidenceIsNeutralAndSpokenAsMissing() {
-        XCTAssertEqual(MetricEvidencePresentation.tone(for: .notReported), .neutral)
-        XCTAssertEqual(
-            MetricEvidencePresentation.accessibilityValue(for: .notReported),
-            "not reported")
-        XCTAssertEqual(MetricEvidencePresentation.tone(for: .valid), .ok)
-        XCTAssertEqual(
-            MetricEvidencePresentation.tone(for: .failed("bytes do not balance")),
-            .refuse)
+        XCTAssertNil(LayerLadderAccessibility.caption(for: cells))
+        XCTAssertEqual(LayerLadderAccessibility.spokenValue(for: cells), "1 of 3 layers")
     }
 
     func testSharedMemoryPresetsDoNotLayerASelectionOutlineOverANativeButton() throws {
@@ -98,14 +40,17 @@ final class IOSAccessibilitySemanticsTests: XCTestCase {
 
         let presetSection = try XCTUnwrap(
             source.range(
-                from: "private var presetButtons: some View",
-                through: "@ViewBuilder private var presetDeficits"))
+                from: "private func presetButton(",
+                through: "// MARK: Notice"))
         let presetSource = String(source[presetSection])
 
-        XCTAssertTrue(presetSource.contains(".buttonStyle(.plain)"))
-        XCTAssertTrue(presetSource.contains("Image(systemName: \"checkmark\")"))
+        // Text buttons: the selection is the accent, the weight and the
+        // selected trait, never a box or a check mark.
+        XCTAssertTrue(presetSource.contains(".buttonStyle(.borderless)"))
+        XCTAssertTrue(presetSource.contains(".accessibilityAddTraits(isSelected ? .isSelected : [])"))
+        XCTAssertFalse(presetSource.contains("Image(systemName: \"checkmark\")"))
         XCTAssertFalse(presetSource.contains(".buttonStyle(.bordered)"))
-        XCTAssertFalse(presetSource.contains("isSelected ? MRColor.tierPinned : Color.clear"))
+        XCTAssertFalse(presetSource.contains(".background("))
     }
 
     private func cell(index: Int, status: LayerCell.Status) -> LayerCell {

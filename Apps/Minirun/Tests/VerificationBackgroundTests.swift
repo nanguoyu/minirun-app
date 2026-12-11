@@ -371,8 +371,7 @@ final class VerificationBackgroundTests: XCTestCase {
         XCTAssertEqual(paused.request, .full)
         XCTAssertNil(installed.verificationInFlight)
         XCTAssertEqual(
-            installed.verificationOutcome[artifact.rootPath],
-            "Paused where it stopped; open Minirun to continue from there.")
+            installed.verificationOutcome[artifact.rootPath], "Open Minirun to continue.")
         XCTAssertEqual(
             backgroundWork.endedSuccessfully, [false],
             "an expired pass is not reported as a success")
@@ -402,7 +401,7 @@ final class VerificationBackgroundTests: XCTestCase {
         XCTAssertNil(
             installed.pausedVerification,
             "the operator stopping the pass is not a pause the app resumes by itself")
-        XCTAssertEqual(installed.verificationOutcome[artifact.rootPath], "Cancelled")
+        XCTAssertEqual(installed.verificationOutcome[artifact.rootPath], "Stopped")
     }
 
     // MARK: - Leaving the foreground
@@ -536,12 +535,11 @@ final class VerificationBackgroundTests: XCTestCase {
         let announcement = try XCTUnwrap(announcer.announcements.last)
         XCTAssertEqual(announcer.announcements.count, 1)
         XCTAssertEqual(announcement.rootPath, artifact.rootPath)
-        XCTAssertEqual(announcement.title, "\(artifact.displayName) verified")
+        XCTAssertEqual(announcement.title, "\(artifact.displayName) is ready")
         XCTAssertFalse(announcement.isFailure)
-        XCTAssertTrue(
-            announcement.body.contains("1 files") || announcement.body.contains("1 file"),
-            "the body carries the size and the file count: \(announcement.body)")
-        XCTAssertTrue(announcement.body.contains(","), announcement.body)
+        XCTAssertFalse(announcement.body.isEmpty, "the body is the model's size")
+        XCTAssertFalse(announcement.body.contains("file"), announcement.body)
+        XCTAssertNil(installed.verificationNotices[artifact.rootPath])
     }
 
     func testAFailedCheckAndARefusalBothNameTheirReason() async throws {
@@ -553,16 +551,24 @@ final class VerificationBackgroundTests: XCTestCase {
         await installed.verify(artifact, .full)
         let failure = try XCTUnwrap(announcer.announcements.last)
         XCTAssertTrue(failure.isFailure)
-        XCTAssertEqual(failure.title, "\(artifact.displayName) did not verify")
-        XCTAssertTrue(
-            failure.body.contains("wrong digest"),
-            "the notification says what was wrong: \(failure.body)")
+        XCTAssertEqual(failure.title, "\(artifact.displayName) has damaged files")
+        XCTAssertEqual(failure.body, "Open Minirun to download them again.")
+        let damaged = try XCTUnwrap(installed.verificationNotices[artifact.rootPath])
+        XCTAssertTrue(damaged.text.hasSuffix("didn't download correctly."), damaged.text)
+        XCTAssertEqual(damaged.action, .downloadAgain)
+        XCTAssertEqual(
+            damaged.details?.contains("wrong digest"), true,
+            "Copy Details says what was wrong: \(damaged.details ?? "")")
 
         driver.outcome = .refused("the drive was unplugged mid-pass")
         await installed.verify(artifact, .full)
         let refusal = try XCTUnwrap(announcer.announcements.last)
         XCTAssertTrue(refusal.isFailure)
-        XCTAssertEqual(refusal.body, "the drive was unplugged mid-pass")
+        XCTAssertEqual(refusal.title, "\(artifact.displayName)'s file check didn't finish")
+        XCTAssertEqual(refusal.body, "The file check couldn't finish. Try again.")
+        XCTAssertEqual(
+            installed.verificationNotices[artifact.rootPath]?.details,
+            "the drive was unplugged mid-pass")
     }
 
     func testAPausedVerificationAnnouncesNothingBecauseItHasNotEnded() async throws {
@@ -620,8 +626,8 @@ final class VerificationBackgroundTests: XCTestCase {
             "the row says why a terabyte finished in seconds: \(outcome)")
         let announcement = try XCTUnwrap(announcer.announcements.last)
         XCTAssertFalse(announcement.isFailure)
-        XCTAssertEqual(
-            announcement.body, "3 re-read, 627 carried forward",
-            "and the notification does not claim a terabyte was read")
+        XCTAssertFalse(
+            announcement.body.contains("carried"),
+            "the notification is the model's size, not the pass's bookkeeping")
     }
 }

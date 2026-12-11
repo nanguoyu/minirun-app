@@ -71,23 +71,36 @@ enum DownloadState: Equatable, Sendable {
         }
     }
 
-    /// One phrase, for a place that has room for a value and not for a card.
-    /// Never a bare word: "not downloaded" and "incomplete" are different
-    /// answers to "can this run", and a row that blurred them would be lying by
-    /// omission.
+    /// The state as one word group, for a place that has room for a value.
+    /// A stopped download with files kept is Paused, whatever stopped it; the
+    /// reason is its ``InterruptionReason/notice(drive:device:)``.
     var phrase: String {
         switch self {
-        case .notStarted: return "not downloaded"
+        case .notStarted, .awaitingDestination: return "Not downloaded"
+        case .resolvingIndex: return "Starting"
+        case .active: return "Downloading"
+        case .paused, .interrupted, .cancelled: return "Paused"
+        case .verifying: return "Checking files"
+        case .ready: return "Ready"
+        case .incomplete: return "Incomplete"
+        case .failed: return "Download failed"
+        }
+    }
+
+    /// The state with its reason, for logs, run records and Copy Details.
+    var diagnostic: String {
+        switch self {
+        case .notStarted: return "not started"
         case .resolvingIndex: return "resolving the index"
-        case .awaitingDestination: return "waiting for a destination"
-        case .active: return "downloading"
+        case .awaitingDestination: return "awaiting a destination"
+        case .active: return "active"
         case .paused: return "paused"
-        case .interrupted(_, let reason): return "interrupted — \(reason.sentence)"
-        case .verifying: return "verifying"
+        case .interrupted(_, let reason): return "interrupted: \(reason.diagnostic)"
+        case .verifying: return "checking files"
         case .cancelled: return "cancelled"
         case .ready: return "ready"
-        case .incomplete(let files, _): return "incomplete — \(files) files missing"
-        case .failed(let error): return "failed — \(error.description)"
+        case .incomplete(let files, _): return "incomplete: \(files) files missing"
+        case .failed(let error): return "failed: \(error.description)"
         }
     }
 
@@ -104,33 +117,43 @@ enum DownloadState: Equatable, Sendable {
         }
     }
 
-    /// Compact, user-facing status for catalog and global download rows. The
-    /// full card still carries the named reason and exact byte accounting.
+    /// The status on a model's row. Nil when the row needs none: nothing
+    /// downloaded yet, or downloaded and ready.
     var compactTransferStatus: String? {
-        func percent(_ progress: ProgressSnapshot) -> String {
-            "\(Int((progress.fraction * 100).rounded(.down)))%"
-        }
         switch self {
-        case .notStarted, .awaitingDestination:
+        case .notStarted, .awaitingDestination, .ready:
             return nil
         case .resolvingIndex:
-            return "Preparing download"
+            return "Starting…"
         case .active(let progress):
-            return "Downloading, \(percent(progress))"
-        case .paused(let progress):
-            return "Paused at \(percent(progress))"
-        case .interrupted(let progress, _):
-            return "Interrupted, \(percent(progress)) kept"
+            return "Downloading, \(Int((progress.fraction * 100).rounded(.down))) percent"
+        case .paused, .interrupted, .cancelled:
+            return "Paused"
         case .verifying:
-            return "Checking downloaded files"
-        case .cancelled(let progress):
-            return "Cancelled, \(percent(progress)) kept"
-        case .ready:
-            return "Payload checked"
-        case .incomplete(let files, _):
-            return "Needs \(files) file\(files == 1 ? "" : "s")"
+            return "Checking files…"
+        case .incomplete:
+            return "Incomplete"
         case .failed:
             return "Download failed"
+        }
+    }
+
+    /// The notice under a download's figure, or nil when its state needs
+    /// none. `model` names the model, `drive` the drive it is going to and
+    /// `device` this device's word.
+    func notice(model: String, drive: String?, device: String) -> UserNotice? {
+        switch self {
+        case .interrupted(_, let reason):
+            return reason.notice(drive: drive, device: device)
+        case .incomplete:
+            return UserNotice("Some files are missing.")
+        case .failed(let error):
+            return UserNotice(
+                "Download failed.", kind: .failure, action: .tryAgain,
+                details: error.description)
+        case .notStarted, .resolvingIndex, .awaitingDestination, .active, .paused,
+            .verifying, .cancelled, .ready:
+            return nil
         }
     }
 }
@@ -145,33 +168,76 @@ enum InterruptionReason: Equatable, Sendable {
     case spaceExhausted(deficit: UInt64)
     case thermal
 
-    var sentence: String {
+    /// The notice for a download that stopped for this reason. Resume
+    /// continues from the files already fetched; for a disconnected drive
+    /// the view enables it when the drive is back.
+    ///
+    /// `drive` names the drive the download is going to, when known, and
+    /// `device` is this device's word ("iPhone", "iPad", "Mac").
+    func notice(drive: String?, device: String) -> UserNotice {
         switch self {
         case .volumeDisappeared(let name):
-            return "\(name) disconnected."
+            // The download's own drive name when known: the reason carries
+            // the last component of the path that went away.
+            return UserNotice(
+                "\(drive ?? name) was disconnected. Reconnect it to continue.",
+                action: .resume, details: diagnostic)
         case .network:
-            return "The network went away."
+            return UserNotice("No internet connection.", action: .resume)
         case .transfer(let reason):
-            return reason
+            return UserNotice("The download stopped.", action: .resume, details: reason)
         case .spaceExhausted(let deficit):
-            return "The volume ran out of room — short by \(MRFormat.bytesDecimal(deficit))."
+            let name = drive ?? "The drive"
+            return UserNotice(
+                "\(name) is full. Free up \(MRFormat.size(deficit)) to continue.",
+                action: .resume)
         case .thermal:
-            return "The device is too hot to keep transferring."
+            return UserNotice(
+                "This \(device) is too hot. Let it cool, then resume.", action: .resume)
         }
     }
 
+    /// What happened, without a device or drive name. Prefer
+    /// ``notice(drive:device:)``.
+    var sentence: String {
+        switch self {
+        case .volumeDisappeared(let name):
+            return "\(name) was disconnected."
+        case .network:
+            return "No internet connection."
+        case .transfer:
+            return "The download stopped."
+        case .spaceExhausted:
+            return "The drive is full."
+        case .thermal:
+            return "This device is too hot."
+        }
+    }
+
+    /// What to do. Resume says the rest.
     var recoverySentence: String {
         switch self {
         case .volumeDisappeared:
-            return "Reconnect the drive, then continue using the verified and partial files kept on disk."
+            return "Reconnect it to continue."
         case .network:
-            return "When the network returns, continue using the verified and partial files kept on disk."
+            return "Resume when you're online."
         case .transfer:
-            return "After resolving the reported condition, continue using the files kept on disk."
-        case .spaceExhausted:
-            return "Free space, or choose another volume."
+            return "Resume to try again."
+        case .spaceExhausted(let deficit):
+            return "Free up \(MRFormat.size(deficit)) to continue."
         case .thermal:
-            return "When the device has cooled, continue using the verified and partial files kept on disk."
+            return "Let it cool, then resume."
+        }
+    }
+
+    /// The reason with its detail, for logs and Copy Details.
+    var diagnostic: String {
+        switch self {
+        case .volumeDisappeared(let name): return "\(name) disconnected"
+        case .network: return "network unavailable"
+        case .transfer(let reason): return reason
+        case .spaceExhausted(let deficit): return "out of space, short by \(deficit) bytes"
+        case .thermal: return "thermal state too high"
         }
     }
 }
@@ -186,9 +252,9 @@ enum VerificationPhase: Equatable, Sendable {
     var sentence: String {
         switch self {
         case .fileDigests:
-            return "Checking file digests against the exact repository version…"
+            return "Checking files…"
         case .checking(let checked, let total, _, _):
-            return "Checked \(MRFormat.grouped(checked)) of \(MRFormat.grouped(total)) files against the published digests"
+            return "Checking files, \(MRFormat.grouped(checked)) of \(MRFormat.grouped(total))"
         }
     }
 
@@ -203,10 +269,10 @@ enum VerificationPhase: Equatable, Sendable {
         return bytes
     }
 
-    var filesLine: String? {
-        guard case .checking(let checked, let total, _, _) = self else { return nil }
-        return "file \(MRFormat.grouped(min(checked + 1, total))) of \(MRFormat.grouped(total))"
-    }
+    /// Nothing: the file a check is on belongs in Show Files, and
+    /// ``sentence`` already counts the files.
+    @available(*, deprecated, message: "The count is in sentence")
+    var filesLine: String? { nil }
 }
 
 /// What the download card renders. A projection of `DownloadProgress` plus the
@@ -258,17 +324,6 @@ struct ProgressSnapshot: Equatable, Sendable {
         return (
             firstOverflow || secondOverflow ? UInt64.max : second,
             firstOverflow || secondOverflow)
-    }
-
-    /// `file 388 of 470, 1.07 GB of this file so far`, or
-    /// `file 388 of 470, starting` when the current file has no bytes yet.
-    /// The old "resuming at offset N" named a resume the operator never
-    /// performed; mid-file, the offset is just how far this file has come.
-    var resumeSentence: String? {
-        guard currentFilePath != nil else { return nil }
-        let position = "file \(filesDone + 1) of \(filesTotal)"
-        guard currentFileOffset > 0 else { return position + ", starting" }
-        return position + ", " + MRFormat.bytesDecimal(currentFileOffset) + " of this file so far"
     }
 
     static func empty(totalBytes: UInt64, filesTotal: Int) -> ProgressSnapshot {

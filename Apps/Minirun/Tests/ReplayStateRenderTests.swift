@@ -23,11 +23,10 @@ final class ReplayStateTests: XCTestCase {
             phase: RunPhase(
                 name: "prefill", generationStage: .prefill, fraction: 0.4,
                 detail: "block 16/40", replay: RunReplayProgress(token: 12, of: 37)))
-        XCTAssertEqual(replay.replaySentence, "Restoring the conversation, token 12 of 37")
-        XCTAssertEqual(
-            InstrumentPanelView(snapshot: replay).stageDetail,
-            "Restoring the conversation, token 12 of 37")
-        XCTAssertEqual(InstrumentPanelView(snapshot: replay).stageTitle, "Prefill")
+        XCTAssertEqual(replay.replaySentence, "Restoring this chat")
+        XCTAssertEqual(replay.readingStatus, "Restoring this chat")
+        XCTAssertEqual(InstrumentStatus(snapshot: replay).trailing, "Token 12 of 37")
+        XCTAssertEqual(InstrumentStatus(snapshot: replay).word, "Reading")
         XCTAssertNil(
             replay.prefillRemainingSecondsEstimate,
             "a pass's layers say nothing about how many passes a replay has left")
@@ -37,8 +36,9 @@ final class ReplayStateTests: XCTestCase {
                 name: "prefill", generationStage: .prefill, fraction: 0.4,
                 detail: "block 16/40"))
         XCTAssertNil(prefill.replaySentence)
-        XCTAssertEqual(prefill.readingSentence, "Reading your message")
-        XCTAssertEqual(InstrumentPanelView(snapshot: prefill).stageDetail, "Reading your message")
+        XCTAssertEqual(prefill.readingSentence, "Reading")
+        XCTAssertEqual(InstrumentStatus(snapshot: prefill).word, "Reading")
+        XCTAssertNil(InstrumentStatus(snapshot: prefill).trailing)
 
         var finished = replay
         finished.state = .finished
@@ -54,21 +54,22 @@ final class ReplayStateTests: XCTestCase {
             phase: RunPhase(
                 name: "prefill", generationStage: .prefill, fraction: 0.4,
                 detail: "block 16/40", promptPass: RunPromptPassProgress(pass: 1, of: 1)))
-        XCTAssertEqual(onePass.readingSentence, "Reading your message")
-        XCTAssertEqual(InstrumentPanelView(snapshot: onePass).stageDetail, "Reading your message")
+        XCTAssertEqual(onePass.readingSentence, "Reading")
+        XCTAssertNil(InstrumentStatus(snapshot: onePass).trailing)
 
         let parts = running(
             phase: RunPhase(
                 name: "prefill", generationStage: .prefill, fraction: 0.4,
                 detail: "block 16/40", promptPass: RunPromptPassProgress(pass: 2, of: 3)))
-        XCTAssertEqual(parts.readingSentence, "Reading your message, part 2 of 3")
+        XCTAssertEqual(parts.readingSentence, "Reading")
+        XCTAssertEqual(parts.readingStatus, "Reading 2 of 3")
         XCTAssertNil(
             parts.prefillRemainingSecondsEstimate,
             "a pass's layers say nothing about the parts still to come")
 
         // A runner that states no stage and names its phase prefill.
         let unstaged = running(phase: RunPhase(name: "prefill", detail: "layer 3/61"))
-        XCTAssertEqual(unstaged.readingSentence, "Reading your message")
+        XCTAssertEqual(unstaged.readingSentence, "Reading")
 
         // Before the prompt (preparation) and during the reply there is no
         // reading sentence.
@@ -162,7 +163,7 @@ final class ReplayStateTests: XCTestCase {
                 content: content
                     .padding(MRSpace.s4)
                     .frame(width: width)
-                    .background(MRColor.abyss)
+                    .background(MRColor.background)
                     .environment(\.colorScheme, scheme))
             renderer.scale = 2
             return try XCTUnwrap(renderer.nsImage)
@@ -228,13 +229,13 @@ final class ReplayStateTests: XCTestCase {
                 let later = reading(
                     sample, acceptance: live.acceptance,
                     pass: RunPromptPassProgress(pass: 1, of: 1))
-                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "iphone")] {
-                    let image = try render(
-                        InstrumentPanelView(snapshot: later).sections, width: width, scheme: scheme)
-                    let url = try write(
-                        image, named: "reading-panel-later-turn-\(device)-\(scheme)",
-                        in: "minirun-reading-states")
-                    XCTAssertGreaterThan(image.size.height, 300, url.path)
+                for (width, device) in [(CGFloat(360), "mac"), (CGFloat(402), "iphone")] {
+                    let picture = try await InstrumentRender.draw(
+                        InstrumentPanelView(snapshot: later, messages: [], allRuns: []),
+                        width: width, dark: scheme == .dark)
+                    let url = try InstrumentRender.keep(
+                        picture, named: "reading-panel-later-turn-\(device)-\(scheme)", in: self)
+                    XCTAssertGreaterThan(picture.size.height, 300, url.path)
                     drawn += 1
                 }
             }
@@ -247,12 +248,13 @@ final class ReplayStateTests: XCTestCase {
             let snapshot = replaying(sample, acceptance: live.acceptance)
             var drawn = 0
             for scheme in [ColorScheme.light, ColorScheme.dark] {
-                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "phone")] {
-                    let image = try render(
-                        InstrumentPanelView(snapshot: snapshot).sections,
-                        width: width, scheme: scheme)
-                    let url = try write(image, named: "replay-panel-\(device)-\(scheme)")
-                    XCTAssertGreaterThan(image.size.height, 300, url.path)
+                for (width, device) in [(CGFloat(360), "mac"), (CGFloat(402), "phone")] {
+                    let picture = try await InstrumentRender.draw(
+                        InstrumentPanelView(snapshot: snapshot, messages: [], allRuns: []),
+                        width: width, dark: scheme == .dark)
+                    let url = try InstrumentRender.keep(
+                        picture, named: "replay-panel-\(device)-\(scheme)", in: self)
+                    XCTAssertGreaterThan(picture.size.height, 300, url.path)
                     drawn += 1
                 }
                 for (width, device) in [(CGFloat(620), "mac"), (CGFloat(390), "phone")] {

@@ -730,8 +730,27 @@ struct Qwen4ReviewRun: Sendable {
     var entryFootprintBytes: UInt64 = 86_968_256
     var peakAddedBytes: UInt64 = 2_666_923_952
     /// Wall seconds per simulated second; the review does not need to wait
-    /// the phone's whole pace.
+    /// the phone's whole pace. Zero does not sleep at all.
     var wallScale = 0.5
+    /// Where a review run stops moving: after `tokens` tokens, at the end of
+    /// layer `layer` of the next pass, until it is stopped. Nil runs to the
+    /// end. The screenshot walk uses it to show a reply in progress at a
+    /// known point instead of wherever the clock happened to be.
+    var hold: Qwen4ReviewHold?
+    /// The reply is `PreviewReplies.thought`, as a turn at a level that
+    /// thinks writes it.
+    var thinks = false
+}
+
+/// A point inside a review run where it waits, and the device's thermal
+/// state it reports while it waits.
+struct Qwen4ReviewHold: Sendable, Equatable {
+    var tokens: Int
+    var layer: Int
+    var thermal: ThermalStateName = .nominal
+}
+
+extension Qwen4ReviewRun {
 
     static let prefillShares: [(String, Double)] = [
         (RunPhaseTermName.expertIOWait, 0.52), (RunPhaseTermName.expertStackCopy, 0.09),
@@ -790,8 +809,9 @@ extension MockDecodeRunner {
         let budget = request.memoryBudgetBytes
         let peakAdded = min(shape.peakAddedBytes, budget / 100 * 77)
         let replyCount = max(1, min(request.maximumNewTokens, shape.decodeTokens + 1))
-        let reply = PreviewReplies.tokens(
-            model: request.model, turnIndex: turnIndex, count: replyCount)
+        let reply = shape.thinks
+            ? Array(PreviewReplies.thought.prefix(replyCount))
+            : PreviewReplies.tokens(model: request.model, turnIndex: turnIndex, count: replyCount)
 
         var elapsed = 0.0
         var dense: UInt64 = 0
@@ -810,6 +830,7 @@ extension MockDecodeRunner {
         var stage = RunGenerationStage.prefill
         var prompt: RunPromptPassProgress? = RunPromptPassProgress(pass: 1, of: 1)
         var thermalTrail = [ThermalTransition]()
+        var thermal = ThermalStateName.nominal
 
         func accounting() -> ByteAccounting {
             ByteAccounting(
@@ -837,7 +858,7 @@ extension MockDecodeRunner {
                 peakFootprintBytes: peak, entryFootprintBytes: shape.entryFootprintBytes,
                 residentBytes: shape.entryFootprintBytes + added / 12, availableBytes: nil,
                 mlxActiveBytes: added / 10 * 9, mlxCacheBytes: 150_000_000,
-                mlxPeakBytes: peak / 10 * 9, thermalState: .nominal, lowPowerMode: false,
+                mlxPeakBytes: peak / 10 * 9, thermalState: thermal, lowPowerMode: false,
                 batteryLevel: nil,
                 instrumentation: RunInstrumentationTelemetry(
                     budgetSentry: RunBudgetSentryTelemetry(
@@ -856,7 +877,9 @@ extension MockDecodeRunner {
         func layer(_ index: Int, seconds: Double, dense layerDense: UInt64, experts layerExperts: UInt64)
             async -> Bool
         {
-            try? await Task.sleep(for: .seconds(seconds * shape.wallScale))
+            if shape.wallScale > 0 {
+                try? await Task.sleep(for: .seconds(seconds * shape.wallScale))
+            }
             if Task.isCancelled || isQwen4Cancelled(handle) { return false }
             elapsed += seconds
             dense += layerDense
@@ -876,7 +899,22 @@ extension MockDecodeRunner {
                 windowExperts = 0
                 windowSeconds = 0
             }
-            phase(Double(index + 1) / Double(layers), "block \(index + 1)/\(layers)")
+            // Without a clock each layer's event would be drawn on its own,
+            // about six hundred of them, and a simulator took seconds over
+            // them: a pass reports its end alone.
+            if shape.wallScale > 0 || index + 1 == layers {
+                phase(Double(index + 1) / Double(layers), "block \(index + 1)/\(layers)")
+            }
+            if let hold = shape.hold, tokens.count == hold.tokens, index + 1 == hold.layer {
+                // The review's fixed point: the state stays as it is until
+                // the run is stopped, which then ends it as a stop does.
+                thermal = hold.thermal
+                continuation.yield(.telemetry(telemetry(stage == .prefill ? "prefill" : "decode")))
+                while !(Task.isCancelled || isQwen4Cancelled(handle)) {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                return false
+            }
             return true
         }
         func stop() {
@@ -898,7 +936,7 @@ extension MockDecodeRunner {
         continuation.yield(
             .phase(
                 RunPhase(name: "preparing", generationStage: .preparing, detail: "opening the container")))
-        try? await Task.sleep(for: .milliseconds(300))
+        if shape.wallScale > 0 { try? await Task.sleep(for: .milliseconds(300)) }
         continuation.yield(
             .accepted(
                 RunAcceptance(

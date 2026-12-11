@@ -46,7 +46,7 @@ import ModelAdapters
 // bundled/live `ModelCatalogSnapshot` defines that open set; these fixtures
 // only supplement App-only memory/workload geometry for known preview models.
 // Unknown descriptors keep honest unknown/zero geometry rather than being
-// dropped. See DESIGN.md.
+// dropped.
 
 /// The nine scalar fields a published `index.json` carries. No per-file digests
 /// live here — the complete digest table is the repo tree, not the index.
@@ -611,29 +611,28 @@ enum CatalogFixtures {
             RunRecord(
                 model: .kimiK3, at: now.addingTimeInterval(-3600 * 30),
                 declaredBudgetBytes: k3OnRecordMinimumBudget,
-                peakFootprintBytes: 5_261_334_118, secondsPerToken: 357.4,
+                peakFootprintBytes: 5_261_334_118, tokensPerSecond: 1 / 357.4,
                 thermalState: .nominal, readAheadDepth: 0, tokenID: 3372,
                 tokenText: "北京", logitsDigest: deviceLogitsDigest,
                 budgetRespected: true),
             RunRecord(
                 model: .kimiK3, at: now.addingTimeInterval(-3600 * 29),
                 declaredBudgetBytes: k3OnRecordMinimumBudget,
-                peakFootprintBytes: 5_261_334_118, secondsPerToken: 356.9,
+                peakFootprintBytes: 5_261_334_118, tokensPerSecond: 1 / 356.9,
                 thermalState: .nominal, readAheadDepth: 0, tokenID: 3372,
                 tokenText: "北京", logitsDigest: deviceLogitsDigest,
                 budgetRespected: true),
             RunRecord(
                 model: .kimiK3, at: now.addingTimeInterval(-3600 * 6),
                 declaredBudgetBytes: 7_100_000_000,
-                peakFootprintBytes: 6_402_811_904, secondsPerToken: 301.2,
+                peakFootprintBytes: 6_402_811_904, tokensPerSecond: 1 / 301.2,
                 thermalState: .fair, readAheadDepth: 1, tokenID: 3372,
                 tokenText: "北京", logitsDigest: deviceLogitsDigest,
                 budgetRespected: true),
         ]
     }
 
-    /// One volume arrives calibrated and one does not, so both states of the
-    /// projection strip are reachable without editing code.
+    /// One volume arrives calibrated and one does not.
     static func seededCalibrations(now: Date) -> [VolumeCalibration] {
         [
             VolumeCalibration(
@@ -647,15 +646,17 @@ enum CatalogFixtures {
     }
 }
 
-/// One row of the model detail History table. The digest column repeating down
-/// the rows is the reproducibility claim rendered as a table.
+/// One row of All Runs in Instruments. The digest column repeating down the
+/// rows is the reproducibility claim rendered as a table.
 struct RunRecord: Equatable, Sendable, Identifiable {
     let id: UUID
     let model: ModelID
     let at: Date
     let declaredBudgetBytes: UInt64
     let peakFootprintBytes: UInt64
-    let secondsPerToken: Double
+    /// The reply's writing rate, the figure the chat's status line shows. Nil
+    /// when the run measured none.
+    let tokensPerSecond: Double?
     let thermalState: ThermalStateName
     let readAheadDepth: Int
     let tokenID: Int
@@ -665,7 +666,7 @@ struct RunRecord: Equatable, Sendable, Identifiable {
 
     init(
         id: UUID = UUID(), model: ModelID, at: Date, declaredBudgetBytes: UInt64,
-        peakFootprintBytes: UInt64, secondsPerToken: Double, thermalState: ThermalStateName,
+        peakFootprintBytes: UInt64, tokensPerSecond: Double?, thermalState: ThermalStateName,
         readAheadDepth: Int, tokenID: Int, tokenText: String?, logitsDigest: String,
         budgetRespected: Bool
     ) {
@@ -674,7 +675,7 @@ struct RunRecord: Equatable, Sendable, Identifiable {
         self.at = at
         self.declaredBudgetBytes = declaredBudgetBytes
         self.peakFootprintBytes = peakFootprintBytes
-        self.secondsPerToken = secondsPerToken
+        self.tokensPerSecond = tokensPerSecond
         self.thermalState = thermalState
         self.readAheadDepth = readAheadDepth
         self.tokenID = tokenID
@@ -682,6 +683,9 @@ struct RunRecord: Equatable, Sendable, Identifiable {
         self.logitsDigest = logitsDigest
         self.budgetRespected = budgetRespected
     }
+
+    /// The rate as a sortable number: a run that measured none sorts first.
+    var sortableRate: Double { tokensPerSecond ?? 0 }
 }
 
 #if DEBUG

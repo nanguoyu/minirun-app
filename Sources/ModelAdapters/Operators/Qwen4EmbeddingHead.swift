@@ -147,6 +147,34 @@ public enum Qwen4Head {
         return try greedy(logits.asType(.float32).asArray(Float.self), rows: logits.shape[0])
     }
 
+    /// Greedy ids computed on the device without copying the vocabulary row to
+    /// the host: `argMax` breaks ties to the lower index and `all(isFinite)`
+    /// rejects any non-finite logit.
+    ///
+    /// When `keepLogits` is true, `logits` is evaluated in the same barrier as
+    /// `ids`, `finite`, and `alongside` so deferred host materialization
+    /// retains no unevaluated parent graph. When false (e.g. MTP drafting),
+    /// only `ids` and `finite` are materialized.
+    public static func greedyGPU(
+        _ logits: MLXArray, alongside: [MLXArray] = [], keepLogits: Bool = false,
+        stream: StreamOrDevice = .default
+    ) throws -> [Int] {
+        guard logits.ndim == 2, logits.shape[1] > 0 else {
+            throw Qwen4Error.operatorInput("greedy: logits \(logits.shape)")
+        }
+        let ids = argMax(logits, axis: -1, stream: stream)
+        let finite = all(isFinite(logits, stream: stream), stream: stream)
+        var toEval: [MLXArray] = keepLogits ? [logits, ids, finite] : [ids, finite]
+        if !alongside.isEmpty {
+            toEval += alongside
+        }
+        eval(toEval)
+        guard finite.item(Bool.self) else {
+            throw Qwen4Error.operatorInput("logit is not finite; refusing to choose a token")
+        }
+        return ids.asArray(UInt32.self).map(Int.init)
+    }
+
     /// The same rule over logits already on the host, float32, row-major
     /// `[rows, vocabulary]`.
     public static func greedy(_ values: [Float], rows: Int) throws -> [Int] {

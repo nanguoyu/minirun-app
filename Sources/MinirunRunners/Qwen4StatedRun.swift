@@ -103,9 +103,18 @@ public enum Qwen4StatedRun {
         public var sizesHeldExpertsByBudget: Bool
         /// Turns after the first, in order.
         public var followingTurns: [FollowingTurn]
+        /// How MLX's Metal `MTLResidencySet` wired limit is set during the run.
+        public enum WiredLimitSetting: Equatable, Sendable {
+            case automatic
+            case disabled
+            case bytes(UInt64)
+        }
+
         /// Drop the container's pages from the file cache before the run
         /// (``FileCacheEviction``).
         public var evictsFileCache = false
+        /// How MLX's Metal wired limit is configured for the run.
+        public var wiredLimit: WiredLimitSetting = .disabled
 
         public init(
             containerDirectory: URL, promptTokenIDs: [Int], newTokens: Int,
@@ -169,6 +178,9 @@ public enum Qwen4StatedRun {
         /// | `MINIRUN_QWEN4_READ_AHEAD` | the deepest read-ahead of streamed weights allowed, in steps of the largest streamed item; default the deepest the plan's budget holds; `0` reads each on the pass's thread |
         /// | `MINIRUN_QWEN4_READS_IN_FLIGHT` | reads the stream reader keeps in flight; default the plan's (at most its depth) |
         /// | `MINIRUN_QWEN4_STREAM_NOCACHE` | `1` reads streamed items with the file cache off (`F_NOCACHE`), `0` with it; default the plan's |
+        /// | `MINIRUN_QWEN4_EXPERT_NOCACHE` | `1` opens expert tile descriptors with `F_NOCACHE`, `0` without; default the policy's (`true` on iOS, `false` on Mac) |
+        /// | `MINIRUN_QWEN4_WIRED_LIMIT` | `0` (default) leaves MLX's Metal wired limit off, `1` opts in to sizing it for held-expert runs, or a positive byte limit clamped to the device ceiling |
+        /// | `MINIRUN_QWEN4_MMAP_RESIDENT` | `1` (default) uses clean read-only file-backed `mmap` for pinned whole-page stream tensors on internal non-removable storage, `0` reads them with `pread` |
         /// | `MINIRUN_QWEN4_EVICT_FILE_CACHE` | `1` drops the container's pages from the file cache before the run (`msync(MS_INVALIDATE)` over a read-only mapping of each file) and records how many were resident before and after |
         /// | `MINIRUN_QWEN4_HEAD_WINDOW` | the widest head window allowed, in tiles; default the widest the plan holds; `1` is one tile an evaluation |
         /// | `MINIRUN_QWEN4_EXPECTED_IDS` | ids the run is held to, comma-separated |
@@ -177,6 +189,8 @@ public enum Qwen4StatedRun {
         /// | `MINIRUN_QWEN4_EXPERT_SLOTS` | pool slots in tiles, default `3 x num_experts_per_tok` |
         /// | `MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH` | the pool's reader threads, default 4 |
         /// | `MINIRUN_QWEN4_HELD_EXPERTS` | routed experts each layer holds across tokens (``Qwen4ExpertSlabPool``), at `layer-dense-and-head` only: `0` (default) streams them; `num_experts_per_tok` to every routed expert holds that many |
+        /// | `MINIRUN_QWEN4_EXPERT_CACHE_POLICY` | held slab eviction policy: `slru` / `per-layer-slru` (default) or `lru` / `per-layer-lru` |
+        /// | `MINIRUN_QWEN4_INTERLAYER_ASYNC` | `1` (default) pipelines pinned-layer passes with inter-layer `asyncEval` when experts are held or resident (`profile == nil`), `0` keeps synchronous per-layer `eval` |
         /// | `MINIRUN_QWEN4_BUDGET_BYTES` | optional byte budget; at `layer-dense-and-head` with `MINIRUN_QWEN4_HELD_EXPERTS` unset, sizes held experts elastically per turn |
         /// | `MINIRUN_QWEN4_PROFILE` | `off` (default), `timed` or `forced`: profile each decode token (``Qwen4DecodeProfile``) |
         /// | `MINIRUN_QWEN4_ROUTING` | `1` keeps every pass's routed experts in the record (`routing`); `0` or unset does not |
@@ -307,6 +321,54 @@ public enum Qwen4StatedRun {
                 policy.statedHeadWindowTiles = tiles
             }
             var options = Qwen4ModelOptions()
+            switch environment["MINIRUN_QWEN4_EXPERT_NOCACHE"] {
+            case nil, "":
+                options.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache
+            case "1":
+                policy.expertsBypassFileCache = true
+                options.expertsBypassFileCache = true
+            case "0":
+                policy.expertsBypassFileCache = false
+                options.expertsBypassFileCache = false
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_EXPERT_NOCACHE '\(other)'")
+            }
+            switch environment["MINIRUN_QWEN4_MMAP_RESIDENT"] {
+            case nil, "", "1":
+                options.mapsCleanResidentTensors = true
+            case "0":
+                options.mapsCleanResidentTensors = false
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_MMAP_RESIDENT '\(other)'")
+            }
+            switch environment["MINIRUN_QWEN4_EXPERT_CACHE_POLICY"] {
+            case nil, "", "slru", "per-layer-slru":
+                options.expertCachePolicy = .slru
+            case "lru", "per-layer-lru":
+                options.expertCachePolicy = .lru
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_EXPERT_CACHE_POLICY '\(other)'")
+            }
+            switch environment["MINIRUN_QWEN4_INTERLAYER_ASYNC"] {
+            case nil, "", "1":
+                options.interLayerAsyncEval = true
+            case "0":
+                options.interLayerAsyncEval = false
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_INTERLAYER_ASYNC '\(other)'")
+            }
+            let wiredLimit: WiredLimitSetting
+            switch environment["MINIRUN_QWEN4_WIRED_LIMIT"] {
+            case nil, "", "0":
+                wiredLimit = .disabled
+            case "1":
+                wiredLimit = .automatic
+            case let other?:
+                guard let bytes = UInt64(other), bytes > 0 else {
+                    throw Qwen4Error.configuration("MINIRUN_QWEN4_WIRED_LIMIT '\(other)'")
+                }
+                wiredLimit = .bytes(bytes)
+            }
             switch environment["MINIRUN_QWEN4_TILE_DIGESTS"] ?? "1" {
             case "1": options.verifiesTileDigests = true
             case "0": options.verifiesTileDigests = false
@@ -379,6 +441,7 @@ public enum Qwen4StatedRun {
                 budgetBytes: budgetBytes, sizesHeldExpertsByBudget: sizesHeldByBudget,
                 followingTurns: following)
             configuration.evictsFileCache = evicts
+            configuration.wiredLimit = wiredLimit
             return configuration
         }
     }
@@ -513,6 +576,17 @@ public enum Qwen4StatedRun {
         /// What `MINIRUN_QWEN4_EVICT_FILE_CACHE=1` dropped from the file
         /// cache before the run, and what was resident before and after.
         public var fileCacheEviction: FileCacheEviction? = nil
+        /// Whether expert tile descriptors bypassed the OS file cache (`F_NOCACHE`).
+        public var expertsBypassFileCache: Bool? = nil
+        /// Bytes of pinned resident tensors backed by clean read-only file `mmap`.
+        public var mappedResidentBytes: Int? = nil
+        /// MLX Metal `MTLResidencySet` wired limit applied for the run, in bytes.
+        public var wiredLimitBytes: UInt64? = nil
+        /// Eviction policy of the expert store (`per-layer-slru`, `per-layer-lru`,
+        /// `no-cache`, or `resident`).
+        public var expertCachePolicy: String? = nil
+        /// Whether inter-layer `asyncEval` pipelining was enabled in model options.
+        public var interLayerAsyncEval: Bool? = nil
     }
 
     /// Run on the configuration's device: every MLX operation of the run is
@@ -635,6 +709,34 @@ public enum Qwen4StatedRun {
         let model = try Qwen4Model(container: container, options: options)
         let openSeconds = MonotonicClock.seconds(since: opened)
 
+        let residencyCeiling =
+            configuration.policy.residencyCeilingBytes
+            ?? GPUResidencyLimits.current().residencyCeilingBytes
+        let isGPU = configuration.device == .gpu
+        let wiredLimitTarget: UInt64
+        switch configuration.wiredLimit {
+        case .disabled:
+            wiredLimitTarget = 0
+        case .automatic:
+            wiredLimitTarget = Qwen4WiredMemory.recommendedLimitBytes(
+                pinnedBytes: plan.pinnedBytes,
+                heldExpertBytes: plan.heldExpertBytes,
+                mlxCacheBytes: plan.mlxCacheBytes,
+                holdsRoutedExperts: plan.heldExpertsPerLayer > 0,
+                residencyCeilingBytes: residencyCeiling,
+                budgetBytes: configuration.budgetBytes,
+                isGPU: isGPU,
+                optIn: true)
+        case .bytes(let requested):
+            wiredLimitTarget = Qwen4WiredMemory.clampedLimitBytes(
+                requestedBytes: requested,
+                residencyCeilingBytes: residencyCeiling,
+                budgetBytes: configuration.budgetBytes,
+                isGPU: isGPU)
+        }
+        let wiredLease = Qwen4WiredMemoryLease.acquire(bytes: wiredLimitTarget)
+        defer { wiredLease?.release() }
+
         let conversation = try Qwen4Conversation(
             model: model, passTokens: plan.passTokens, stopTokenIDs: configuration.stopTokenIDs)
         var turnStarted = MonotonicClock.now()
@@ -725,7 +827,13 @@ public enum Qwen4StatedRun {
             turnWallSeconds: turnWallSeconds,
             decodeProfile: model.profileSummary, streamReadAhead: model.streamReadAhead,
             routing: options.recordsRouting ? model.routingLog : nil,
-            fileCacheEviction: eviction)
+            fileCacheEviction: eviction,
+            expertsBypassFileCache: model.experts.expertsBypassFileCache,
+            mappedResidentBytes: model.mappedResidentBytes,
+            wiredLimitBytes: wiredLease?.appliedBytes ?? 0,
+            expertCachePolicy: model.experts.heldCachePolicy?.rawValue
+                ?? (model.experts.isResident ? "resident" : "no-cache"),
+            interLayerAsyncEval: options.interLayerAsyncEval)
         if let directory = configuration.outputDirectory {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let encoder = JSONEncoder()

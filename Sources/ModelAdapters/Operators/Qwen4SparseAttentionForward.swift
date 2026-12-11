@@ -246,6 +246,11 @@ public enum Qwen4SparseAttention {
 
     // MARK: - The one-row path
 
+    /// Largest batch width MLX's quantized matmul still runs with the one-row
+    /// vector kernel (`qmv`), so a batched projection of `1 ... qmvRowLimit`
+    /// rows is bit-identical to `n` one-row decode projections.
+    private static let qmvRowLimit = 5
+
     private static func rowInvariant(
         _ hidden: MLXArray,
         _ g: Qwen4SparseAttentionGeometry,
@@ -258,18 +263,43 @@ public enum Qwen4SparseAttention {
         let start = cache.length
         let rotary = Qwen4SparseAttentionRotary(geometry: g)
 
-        // Phase 1, per position: the projections on its own row and its group
-        // key if it completes one. Then the cache takes the positions, and
-        // each selecting position is scored against the groups complete
-        // through it, as a decode at that position scores them.
-        var projections = [Projected]()
+        // Phase 1: project in chunks of at most `qmvRowLimit` (so every row
+        // runs MLX's vector kernel identically to decode), then form any
+        // completed group keys in position order and commit to the cache.
+        var allQueries = [MLXArray]()
+        var allGates = [MLXArray]()
+        var allKeys = [MLXArray]()
+        var allValues = [MLXArray]()
+        var allIndexQueries = [MLXArray]()
+        var allRawKeys = [MLXArray]()
+        var first = 0
+        while first < n {
+            let count = Swift.min(Self.qmvRowLimit, n - first)
+            let chunkPositions = Array((start + first)..<(start + first + count))
+            let xChunk = (first == 0 && count == n) ? hidden : hidden[first..<(first + count)]
+            let p = project(xChunk, positions: chunkPositions, g, weights, rotary)
+            allQueries.append(p.queries)
+            allGates.append(p.gate)
+            allKeys.append(p.keys)
+            allValues.append(p.values)
+            allIndexQueries.append(p.indexQueries)
+            allRawKeys.append(p.rawKeys)
+            first += count
+        }
+        let queries = allQueries.count == 1 ? allQueries[0] : concatenated(allQueries, axis: 0)
+        let gates = allGates.count == 1 ? allGates[0] : concatenated(allGates, axis: 0)
+        let keys = allKeys.count == 1 ? allKeys[0] : concatenated(allKeys, axis: 0)
+        let values = allValues.count == 1 ? allValues[0] : concatenated(allValues, axis: 0)
+        let indexQueries =
+            allIndexQueries.count == 1
+            ? allIndexQueries[0] : concatenated(allIndexQueries, axis: 0)
+        let rawKeys = allRawKeys.count == 1 ? allRawKeys[0] : concatenated(allRawKeys, axis: 0)
+
         var newGroupKeys = [MLXArray]()
         var open = cache.rawIndexKeys(from: start / c * c)
         for j in 0..<n {
             let position = start + j
-            let p = project(hidden[j..<(j + 1)], positions: [position], g, weights, rotary)
-            projections.append(p)
-            open = Qwen4SparseAttentionCache.joined(open, p.rawKeys)
+            open = Qwen4SparseAttentionCache.joined(open, rawKeys[j..<(j + 1)])
             if (position + 1).isMultiple(of: c) {
                 newGroupKeys.append(
                     groupKeyRows(open!, firstGroup: (position + 1) / c - 1, g, weights, rotary))
@@ -277,16 +307,16 @@ public enum Qwen4SparseAttention {
             }
         }
         cache.commit(
-            keys: concatenated(projections.map(\.keys), axis: 0),
-            values: concatenated(projections.map(\.values), axis: 0),
+            keys: keys,
+            values: values,
             groupKeys: newGroupKeys.isEmpty ? nil : concatenated(newGroupKeys, axis: 0),
-            rawIndexKeys: concatenated(projections.map(\.rawKeys), axis: 0))
+            rawIndexKeys: rawKeys)
 
         var pendingScores = [(index: Int, scores: MLXArray)]()
         for j in 0..<n where g.selects(at: start + j) {
             let position = start + j
             let query = indexQuery(
-                projections[j].indexQueries, positions: [position], g, weights, rotary)
+                indexQueries[j..<(j + 1)], positions: [position], g, weights, rotary)
             let groups = cache.float32GroupKeys(0..<g.completeGroups(through: position))
             pendingScores.append((j, scoreMatrix(query, groupKeys: groups, g)))
         }
@@ -300,33 +330,112 @@ public enum Qwen4SparseAttention {
             }
         }
 
-        // Phase 2, per position: attention over its own prefix or selection,
-        // the gate and the output projection.
+        // Phase 2: attention over each position's own prefix or selection,
+        // hoisting the float32 KV widening once when multiple rows attend
+        // densely, then gating and projecting `o_proj` in `qmvRowLimit` chunks.
         let perKV = g.heads / g.keyValueHeads
-        var outputs = [MLXArray]()
-        for j in 0..<n {
-            let position = start + j
-            let attendedKeys: MLXArray
-            let attendedValues: MLXArray
-            if let selected = rows[j].selectedGroups {
-                let attended = Qwen4SparseAttentionSelection.attendedPositions(
-                    position: position, selectedGroups: selected, compressRatio: c)
-                attendedKeys = cache.float32Keys(at: attended)
-                attendedValues = cache.float32Values(at: attended)
+        let denseRows = rows.filter { $0.selectedGroups == nil }
+        let useFastSDPA =
+            Qwen4MetalKernels.usesMetal(.default)
+            && (g.headDimension == 64 || g.headDimension == 96
+                || g.headDimension == 128 || g.headDimension == 256)
+            && perKV <= 32
+
+        var attentionOutputs = [MLXArray]()
+        attentionOutputs.reserveCapacity(n)
+        if useFastSDPA {
+            let sharedDenseKeys: MLXArray?
+            let sharedDenseValues: MLXArray?
+            if denseRows.count > 1, let maxDense = denseRows.map(\.position).max() {
+                sharedDenseKeys = expandedDimensions(
+                    cache.float32Keys(0..<(maxDense + 1)).transposed(1, 0, 2), axis: 0)
+                sharedDenseValues = expandedDimensions(
+                    cache.float32Values(0..<(maxDense + 1)).transposed(1, 0, 2), axis: 0)
             } else {
-                attendedKeys = cache.float32Keys(0..<(position + 1))
-                attendedValues = cache.float32Values(0..<(position + 1))
+                sharedDenseKeys = nil
+                sharedDenseValues = nil
             }
-            let q = projections[j].queries.asType(.float32)
-                .reshaped([g.keyValueHeads, perKV, g.headDimension])
-            let scores = matmul(q, attendedKeys.transposed(1, 2, 0)) * g.softmaxScale
-            let probabilities = softmax(scores, axis: -1, precise: true)
-            let o = matmul(probabilities, attendedValues.transposed(1, 0, 2))
-                .reshaped([1, g.heads * g.headDimension])
-                .asType(hidden.dtype)
-            outputs.append(affineMM(o * sigmoid(projections[j].gate), weights.output))
+            for j in 0..<n {
+                let position = start + j
+                let k: MLXArray
+                let v: MLXArray
+                if let selected = rows[j].selectedGroups {
+                    let attended = Qwen4SparseAttentionSelection.attendedPositions(
+                        position: position, selectedGroups: selected, compressRatio: c)
+                    k = expandedDimensions(
+                        cache.float32Keys(at: attended).transposed(1, 0, 2), axis: 0)
+                    v = expandedDimensions(
+                        cache.float32Values(at: attended).transposed(1, 0, 2), axis: 0)
+                } else if let sharedDenseKeys, let sharedDenseValues {
+                    k = sharedDenseKeys[0..., 0..., 0..<(position + 1), 0...]
+                    v = sharedDenseValues[0..., 0..., 0..<(position + 1), 0...]
+                } else {
+                    k = expandedDimensions(
+                        cache.float32Keys(0..<(position + 1)).transposed(1, 0, 2), axis: 0)
+                    v = expandedDimensions(
+                        cache.float32Values(0..<(position + 1)).transposed(1, 0, 2), axis: 0)
+                }
+                let q = queries[j..<(j + 1)].asType(.float32)
+                    .reshaped([1, g.heads, 1, g.headDimension])
+                let o = MLXFast.scaledDotProductAttention(
+                    queries: q, keys: k, values: v, scale: g.softmaxScale, mask: .none
+                ).reshaped([1, g.heads * g.headDimension]).asType(hidden.dtype)
+                attentionOutputs.append(o)
+            }
+        } else {
+            let sharedDenseKeysT: MLXArray?
+            let sharedDenseValuesT: MLXArray?
+            if denseRows.count > 1, let maxDense = denseRows.map(\.position).max() {
+                sharedDenseKeysT = cache.float32Keys(0..<(maxDense + 1)).transposed(1, 2, 0)
+                sharedDenseValuesT = cache.float32Values(0..<(maxDense + 1)).transposed(1, 0, 2)
+            } else {
+                sharedDenseKeysT = nil
+                sharedDenseValuesT = nil
+            }
+            for j in 0..<n {
+                let position = start + j
+                let keysT: MLXArray
+                let valuesT: MLXArray
+                if let selected = rows[j].selectedGroups {
+                    let attended = Qwen4SparseAttentionSelection.attendedPositions(
+                        position: position, selectedGroups: selected, compressRatio: c)
+                    keysT = cache.float32Keys(at: attended).transposed(1, 2, 0)
+                    valuesT = cache.float32Values(at: attended).transposed(1, 0, 2)
+                } else if let sharedDenseKeysT, let sharedDenseValuesT {
+                    keysT = sharedDenseKeysT[0..., 0..., 0..<(position + 1)]
+                    valuesT = sharedDenseValuesT[0..., 0..<(position + 1), 0...]
+                } else {
+                    keysT = cache.float32Keys(0..<(position + 1)).transposed(1, 2, 0)
+                    valuesT = cache.float32Values(0..<(position + 1)).transposed(1, 0, 2)
+                }
+                let q = queries[j..<(j + 1)].asType(.float32)
+                    .reshaped([g.keyValueHeads, perKV, g.headDimension])
+                let scores = matmul(q, keysT) * g.softmaxScale
+                let probabilities = softmax(scores, axis: -1, precise: true)
+                let o = matmul(probabilities, valuesT)
+                    .reshaped([1, g.heads * g.headDimension])
+                    .asType(hidden.dtype)
+                attentionOutputs.append(o)
+            }
         }
-        return Result(output: concatenated(outputs, axis: 0), rows: rows)
+        let attention =
+            attentionOutputs.count == 1
+            ? attentionOutputs[0] : concatenated(attentionOutputs, axis: 0)
+        let gated = attention * sigmoid(gates)
+        let output: MLXArray
+        if n <= Self.qmvRowLimit {
+            output = affineMM(gated, weights.output)
+        } else {
+            var chunks = [MLXArray]()
+            var outFirst = 0
+            while outFirst < n {
+                let count = Swift.min(Self.qmvRowLimit, n - outFirst)
+                chunks.append(affineMM(gated[outFirst..<(outFirst + count)], weights.output))
+                outFirst += count
+            }
+            output = concatenated(chunks, axis: 0)
+        }
+        return Result(output: output, rows: rows)
     }
 
     // MARK: - Pieces
@@ -353,18 +462,36 @@ public enum Qwen4SparseAttention {
     ) -> Projected {
         let n = x.shape[0]
         let d = g.headDimension
-        let qg = affineMM(x, w.queryAndGate).reshaped([n, g.heads, 2 * d])
+        let qgRaw: MLXArray
+        let kRaw: MLXArray
+        let vRaw: MLXArray
+        let index: MLXArray
+        if let merged = w.mergedInputProjection {
+            let all = affineMM(x, merged)
+            let qgDim = g.heads * 2 * d
+            let kvDim = g.keyValueHeads * d
+            qgRaw = all[0..., 0..<qgDim]
+            kRaw = all[0..., qgDim..<(qgDim + kvDim)]
+            vRaw = all[0..., (qgDim + kvDim)..<(qgDim + 2 * kvDim)]
+            index = all[0..., (qgDim + 2 * kvDim)...]
+        } else {
+            qgRaw = affineMM(x, w.queryAndGate)
+            kRaw = affineMM(x, w.key)
+            vRaw = affineMM(x, w.value)
+            index = affineMM(x, w.indexerProjection)
+        }
+        let (cosines, sines) = rotary.trigArrays(positions, extraMiddleDims: 1)
+        let qg = qgRaw.reshaped([n, g.heads, 2 * d])
         let queries = rotary.apply(
             Qwen4SparseAttentionNorm.apply(qg[0..., 0..., 0..<d], weight: w.queryNorm, geometry: g),
-            positions: positions)
+            cosines: cosines, sines: sines)
         let gate = qg[0..., 0..., d...].reshaped([n, g.heads * d])
         let keys = rotary.apply(
             Qwen4SparseAttentionNorm.apply(
-                affineMM(x, w.key).reshaped([n, g.keyValueHeads, d]), weight: w.keyNorm,
+                kRaw.reshaped([n, g.keyValueHeads, d]), weight: w.keyNorm,
                 geometry: g),
-            positions: positions)
-        let values = affineMM(x, w.value).reshaped([n, g.keyValueHeads, d])
-        let index = affineMM(x, w.indexerProjection)
+            cosines: cosines, sines: sines)
+        let values = vRaw.reshaped([n, g.keyValueHeads, d])
         let split = g.indexerHeads * g.indexerHeadDimension
         return Projected(
             queries: queries, gate: gate, keys: keys, values: values,

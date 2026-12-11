@@ -44,7 +44,7 @@ final class PreparedCatalogEntriesTests: XCTestCase {
             repository.revision, Self.unpromotedRevision,
             "model-catalog.json still names no publication for DeepSeek V4.1 Flash 1017: fill "
                 + "in the commit step 8b printed as `[publish] candidate ... -> main <commit>` "
-                + "(docs/v41-flash-1017-steps.md, step 11)")
+                + "(docs/archive/v41-flash-1017-steps.md, step 11)")
         XCTAssertTrue(
             repository.isPinnedCommit,
             "\(repository.revision) is not a 40-hex commit")

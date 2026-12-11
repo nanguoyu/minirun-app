@@ -226,13 +226,14 @@ struct RunSnapshot: Equatable, Sendable {
         return phase?.replay
     }
 
-    /// The sentence shown in place of the prefill line while a replay runs.
+    /// The words shown in place of the reply while a replay runs. The
+    /// token count stays in Instruments.
     var replaySentence: String? {
         replayProgress.map(Self.replaySentence)
     }
 
     static func replaySentence(_ progress: RunReplayProgress) -> String {
-        "Restoring the conversation, token \(progress.token) of \(progress.of)"
+        "Restoring this chat"
     }
 
     // MARK: Reading the message in
@@ -242,6 +243,7 @@ struct RunSnapshot: Equatable, Sendable {
     private var isReadingPrompt: Bool {
         guard state.isRunning else { return false }
         if let stage = generationStage { return stage == .prefill }
+        // copy-scan: allow engineering-term (a runner's phase name, compared and never shown)
         return phase?.name == "prefill"
     }
 
@@ -255,9 +257,34 @@ struct RunSnapshot: Equatable, Sendable {
         return replaySentence ?? Self.readingSentence(phase?.promptPass)
     }
 
+    /// One word in the transcript, whatever part the message is on: the
+    /// Stop ring shows the progress.
     static func readingSentence(_ pass: RunPromptPassProgress?) -> String {
-        guard let pass, pass.of > 1 else { return "Reading your message" }
-        return "Reading your message, part \(min(pass.pass, pass.of)) of \(pass.of)"
+        "Reading"
+    }
+
+    /// The status line's phase while the prompt is read in: "Reading", or
+    /// "Reading 2 of 5" when the message is read in several parts, and
+    /// "Restoring this chat" during a replay. Nil outside that stage.
+    var readingStatus: String? {
+        guard isReadingPrompt else { return nil }
+        return replaySentence ?? Self.readingStatus(phase?.promptPass)
+    }
+
+    static func readingStatus(_ pass: RunPromptPassProgress?) -> String {
+        guard let pass, pass.of > 1 else { return "Reading" }
+        return "Reading \(min(pass.pass, pass.of)) of \(pass.of)"
+    }
+
+    /// The notice while a reply is written on a hot device. The reply's work
+    /// is not changed; the person may stop it.
+    func runningNotice(device: String) -> UserNotice? {
+        guard state.isRunning, let thermal = telemetry?.thermalState,
+            thermal == .serious || thermal == .critical
+        else { return nil }
+        return UserNotice(
+            "This \(device) is hot, so the reply is slower.", action: .stop,
+            details: "thermalState(\(thermal.rawValue))")
     }
 
     // MARK: The prefill pass
@@ -392,7 +419,7 @@ struct RunSnapshot: Equatable, Sendable {
     }
 
     /// Every layer done: the grid of a run that finished, whose last pass
-    /// computed all of them. DESIGN.md 5.2 A: the grid owns the layer
+    /// computed all of them. The layer bar owns the layer
     /// fraction, and a finished run's fraction is whole, so it never reads
     /// as the first layer of a pass that never started.
     mutating func completeLadder() {
@@ -441,17 +468,6 @@ struct LayerCell: Equatable, Sendable, Identifiable {
     var wasStaged: Bool
 
     var id: Int { index }
-
-    var tooltip: String {
-        var parts = [
-            "layer \(index)",
-            "stored \(MRFormat.bytesDecimal(storedBytes))",
-            "widened \(MRFormat.bytesDecimal(widenedBytes))",
-        ]
-        if let seconds = wallSeconds { parts.append(String(format: "%.3f s", seconds)) }
-        parts.append(wasStaged ? "staged" : "serial")
-        return parts.joined(separator: ", ")
-    }
 }
 
 /// One runner-owned fixed-window sample of model payload flow.
@@ -492,25 +508,6 @@ struct StallAccounting: Equatable, Sendable {
         return min(1, computeWaitedOnIOSeconds / wallSeconds)
     }
     var overlapFraction: Double? { ioWaitFraction.map { max(0, 1 - $0) } }
-
-    /// The verdict in plain words, chosen by comparing what was achieved to the
-    /// measured ceiling — not by a threshold on the wait fraction alone.
-    func verdict(linkCeilingBytesPerSecond: Double?) -> String {
-        guard overlapFraction != nil else { return "Not reported" }
-        guard let ceiling = linkCeilingBytesPerSecond,
-            ceiling.isFinite, ceiling > 0
-        else {
-            return "Link ceiling not measured"
-        }
-        let achieved = achievedBytesPerSecond
-        guard achieved.isFinite, achieved >= 0 else { return "Throughput not reported" }
-        if achieved >= ceiling * 0.85 {
-            return "storage-bound: \(MRFormat.throughput(achieved)) against a "
-                + "\(MRFormat.throughput(ceiling)) port"
-        }
-        return "pipeline-bound: \(MRFormat.throughput(achieved)) of requests against a "
-            + "\(MRFormat.throughput(ceiling)) port"
-    }
 }
 
 struct CacheStrip: Equatable, Sendable {
@@ -540,55 +537,6 @@ struct CacheStrip: Equatable, Sendable {
         let total = hits.addingReportingOverflow(misses)
         guard !total.overflow, total.partialValue > 0 else { return nil }
         return Double(hits) / Double(total.partialValue)
-    }
-
-    /// What the strip prints: one sentence while there is nothing to count,
-    /// and otherwise one figure per counter, each its own element.
-    var figures: [String] {
-        if isDisabled {
-            guard let misses, misses >= 0 else { return ["Off"] }
-            if misses == 0 { return ["Off, no storage loads yet"] }
-            return ["Off, \(count(misses)) loaded from storage"]
-        }
-        if let hits, let misses, hits == 0, misses == 0 {
-            return ["No expert requests yet"]
-        }
-        let rate = hitRate.map { MRFormat.percent($0) } ?? "—"
-        return [
-            "\(rate) hit rate",
-            "\(count(hits)) reused",
-            "\(count(misses)) loaded",
-            "\(count(evictions)) evicted",
-            "\(count(rejectedAdmissions)) not cached",
-            "\(count(pinnedExpertCount)) held",
-        ]
-    }
-
-    var accessibilityLine: String {
-        if isDisabled {
-            guard let misses, misses >= 0 else { return "off" }
-            return misses == 0
-                ? "off, no storage loads yet"
-                : "off, \(misses) loaded from storage"
-        }
-        if let hits, let misses, hits == 0, misses == 0 {
-            return "no expert requests yet"
-        }
-        let rate = hitRate.map { MRFormat.percent($0) } ?? "not reported"
-        return "reuse rate \(rate), \(spoken(hits)) reused, "
-            + "\(spoken(misses)) loaded, \(spoken(evictions)) evicted, "
-            + "\(spoken(rejectedAdmissions)) not cached, "
-            + "\(spoken(pinnedExpertCount)) held in memory"
-    }
-
-    private func count(_ value: Int?) -> String {
-        guard let value, value >= 0 else { return "—" }
-        return MRFormat.grouped(value)
-    }
-
-    private func spoken(_ value: Int?) -> String {
-        guard let value, value >= 0 else { return "not reported" }
-        return String(value)
     }
 }
 
@@ -645,9 +593,9 @@ struct ReproducibilityFooter: Equatable, Sendable {
     }
 }
 
-/// A named failure with the numbers its card needs. Every error card in this
-/// product has three parts: a plain sentence, the exact numbers, and the named
-/// error string.
+/// A failure, with the numbers its record needs. The person sees its
+/// ``notice(modelName:device:)``; the numbers and the named error are the
+/// detail behind Copy Details and in the run record.
 struct RunFault: Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         /// The exact fields StorageCore reported. A removable-volume failure is
@@ -669,63 +617,64 @@ struct RunFault: Equatable, Sendable {
     let bytesReadSoFar: UInt64?
     let tokensCompleted: Int
 
-    var headline: String {
-        switch kind {
-        case .storagePOSIX(let operation, _, _, let layer):
-            if let volume = unavailableExternalVolume {
-                return "\(volume) became unavailable at layer \(layer)."
-            }
-            return "\(operation) failed at layer \(layer)."
-        case .shortRead(_, _, _, let expected, let actual):
-            return "Short read — \(actual) of \(expected) bytes."
-        case .storageInvalidArgument:
-            return "The storage request was invalid."
-        case .storageEnvironmentUnavailable:
-            return "Storage information became unavailable."
-        case .budgetExceeded(let peak, let declared):
-            let over = peak > declared ? peak - declared : 0
-            return "Peak footprint exceeded the stated budget by \(MRFormat.bytesDecimal(over))."
-        case .thermal(let state):
-            return "Thermal state \(state.rawValue)."
-        case .runnerRefused(let error):
-            return "The runner refused this run: \(error.description)"
-        }
-    }
-
-    var body: String {
+    /// The notice under the reply this fault ended. The detail is the named
+    /// error with the bytes read and the tokens completed.
+    func notice(modelName: String, device: String) -> UserNotice {
+        let notice: UserNotice
         switch kind {
         case .storagePOSIX:
-            if unavailableExternalVolume != nil {
-                let byteCopy = bytesReadSoFar.map {
-                    "\(MRFormat.bytesDecimal($0)) read"
-                } ?? "Byte count not reported"
-                return "\(byteCopy), \(tokensCompleted) token\(tokensCompleted == 1 ? "" : "s") "
-                    + "completed. Reconnect the drive and try the turn again — the budget "
-                    + "you stated is kept."
+            if let drive = unavailableExternalVolume {
+                notice = UserNotice(
+                    "\(drive) was disconnected. Reconnect it and try again.", action: .tryAgain)
+            } else {
+                notice = UserNotice(
+                    "Minirun couldn't read the model.", kind: .failure, action: .tryAgain)
             }
-            return "The storage operation failed. Partial telemetry is kept; the exact POSIX "
-                + "operation, path and errno are shown below."
         case .shortRead:
-            return "The requested bytes were not all available. Verify the full local model "
-                + "copy before trying again; this run cannot safely resume where it stopped."
-        case .storageInvalidArgument:
-            return "Nothing is inferred or retried with different parameters. The storage "
-                + "layer's exact refusal is shown below."
-        case .storageEnvironmentUnavailable:
-            return "The storage layer could not establish a required environment fact. "
-                + "Partial telemetry is kept and the exact error is shown below."
-        case .budgetExceeded:
-            return "The run completed; the budget did not hold. The number is written to "
-                + "history — reporting a breach honestly beats hiding it."
+            notice = UserNotice(
+                "\(modelName)'s files are damaged or incomplete.", kind: .failure,
+                action: .checkFiles)
+        case .storageInvalidArgument, .storageEnvironmentUnavailable:
+            notice = UserNotice(
+                "The reply couldn't be completed.", kind: .failure, action: .tryAgain)
+        case .budgetExceeded(let peak, let declared):
+            let over = peak > declared ? peak - declared : 0
+            notice = UserNotice(
+                "This reply used \(MRFormat.size(over)) more memory than its limit.",
+                action: .showInInstruments)
         case .thermal:
-            return "Minirun is not throttling the run — the device is. Reducing work here "
-                + "would make the stated budget a lie about the run."
-        case .runnerRefused:
-            return "Nothing was read. The configuration was refused before the run started."
+            notice = UserNotice(
+                "This \(device) got too hot. Let it cool, then try again.", action: .tryAgain)
+        case .runnerRefused(let error):
+            notice = error.notice(modelName: modelName, device: device)
         }
+        return notice.with(details: diagnosticDetails)
     }
 
-    /// The named error string, shown verbatim under a disclosure.
+    /// The named error and the numbers, for Copy Details.
+    var diagnosticDetails: String {
+        var lines = [namedError]
+        if let bytesReadSoFar {
+            lines.append("bytes read: \(MRFormat.exactBytes(bytesReadSoFar))")
+        }
+        lines.append("tokens completed: \(tokensCompleted)")
+        return lines.joined(separator: "\n")
+    }
+
+    /// The drive that disconnected, when that is what this fault is.
+    var disconnectedDrive: String? { unavailableExternalVolume }
+
+    /// The notice text without a model or device name. Prefer
+    /// ``notice(modelName:device:)``.
+    var headline: String {
+        notice(modelName: "The model", device: "device").text
+    }
+
+    /// Empty: the whole notice is ``headline``, and the numbers are detail.
+    @available(*, deprecated, message: "Draw notice(modelName:device:) with MRNotice")
+    var body: String { "" }
+
+    /// The named error string, shown only behind Copy Details.
     var namedError: String {
         switch kind {
         case .storagePOSIX(let operation, let path, let code, _):
@@ -796,6 +745,23 @@ struct RunFault: Equatable, Sendable {
 }
 
 extension RunError {
+    /// The notice under a reply the engine did not run, or stopped. The
+    /// description is the detail.
+    func notice(modelName: String, device: String) -> UserNotice {
+        let notice: UserNotice
+        switch self {
+        case .budgetExceeded(let peak, let declared):
+            let over = peak > declared ? peak - declared : 0
+            notice = UserNotice(
+                "This reply used \(MRFormat.size(over)) more memory than its limit.",
+                action: .showInInstruments)
+        default:
+            notice = messageFailure.notice(
+                modelName: modelName, device: device, drive: nil, telemetry: nil)
+        }
+        return notice.with(details: description)
+    }
+
     /// Product recovery for a named runner refusal. This switch intentionally
     /// follows enum cases, never `description` text.
     var messageFailure: MessageFailure {

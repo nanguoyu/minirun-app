@@ -74,6 +74,19 @@ public final class Qwen4Conversation {
     public private(set) var pendingTokenID: Int?
     /// Turns taken.
     public private(set) var turnCount = 0
+    /// Drafts an MTP cycle makes at most in a free turn that states none; 0
+    /// is the decode loop (``Qwen4MTPDecoding``).
+    public var mtpDepth = 0
+    /// The MTP head's state, while the turns that drafted cover every
+    /// consumed position; nil otherwise.
+    public private(set) var mtpState: Qwen4MTPState?
+    /// Positions the head has been given: the state's when it is current.
+    private var mtpGiven = 0
+    /// The verify pass's form; the row-by-row form is the reference the
+    /// batched one is held to.
+    var mtpVerifyMode = Qwen4VerifyMode.batched
+    /// Replaces the head's drafts before each verify pass, for tests.
+    var mtpDraftOverride: ((_ drafts: [Int], _ position: Int) -> [Int])?
 
     public init(
         model: Qwen4Model, passTokens: Int? = nil,
@@ -136,6 +149,10 @@ public final class Qwen4Conversation {
         /// each decode pass: wall seconds busy, bytes, the pass's wait. Nil
         /// without read-ahead.
         public var streamReaderPasses: [Qwen4StreamReaderPass]? = nil
+        /// The MTP cycles, when the turn drafted; nil for the decode loop.
+        /// ``decodeSeconds`` then holds each emitted id's share of its
+        /// cycle's seconds, so their mean is the seconds an emitted id.
+        public var mtp: Qwen4MTPTurn? = nil
 
         /// State the ids the turn is held to; nil leaves it unstated.
         public mutating func hold(to expected: [Int]?) {
@@ -178,10 +195,14 @@ public final class Qwen4Conversation {
     ///   - passTokens: this turn's pass, in place of the conversation's.
     ///   - heldExpertsPerLayer: held-expert pool width for this turn, resized
     ///     before prefill when provided and routed experts are not resident.
+    ///   - mtpDepth: drafts an MTP cycle makes at most; nil is
+    ///     ``mtpDepth``. A forced turn drafts nothing. With a depth, the
+    ///     turn runs ``Qwen4MTPDecoding``'s cycle in place of the decode
+    ///     loop and emits the same ids with the same step scores.
     public func respond(
         to inputTokenIDs: [Int], maxNewTokens: Int, stop: Qwen4StopRule = .endOfTurn,
         forcedTokenIDs forced: [Int]? = nil, passTokens turnPass: Int? = nil,
-        heldExpertsPerLayer: Int? = nil
+        heldExpertsPerLayer: Int? = nil, mtpDepth turnDepth: Int? = nil
     ) throws -> Turn {
         guard !inputTokenIDs.isEmpty else {
             throw Qwen4Error.configuration("a turn needs at least one input id")
@@ -203,6 +224,18 @@ public final class Qwen4Conversation {
         }
         let rule: Qwen4StopRule = forced == nil ? stop : .forced
         let pass = turnPass ?? passTokens
+        let depth = Qwen4MTPDecoding.depth(
+            forced == nil ? (turnDepth ?? mtpDepth) : 0, model: model, state: state)
+        if depth > 0 {
+            if mtpState == nil || mtpGiven != state.position
+                || mtpState!.depthCapacity < depth
+            {
+                mtpState = try model.makeMTPState(depth: depth)
+                mtpGiven = state.position
+            }
+        } else {
+            mtpState = nil
+        }
 
         var carried = [Int]()
         var closing = [Int]()
@@ -222,11 +255,23 @@ public final class Qwen4Conversation {
         let reads = model.container.reads
         let beforePrefill = reads.snapshot
         let expertsBeforePrefill = model.experts.readAccounting.snapshot.expertBytesRead
+        let preMixer: ((MLXArray, [Int]) throws -> Void)? =
+            depth == 0
+            ? nil
+            : { [self] streams, tokens in
+                model.mtpRecord(&mtpState!, streams: streams, consumed: tokens)
+                try model.mtpCatchUp(&mtpState!, seeding: false)
+            }
         let first = try model.prefill(
-            fed, state: &state, passTokens: pass, lastTokenAlone: turnIndex > 0)
+            fed, state: &state, passTokens: pass, lastTokenAlone: turnIndex > 0,
+            preMixer: preMixer)
         // The state now holds the fed ids: the previous answer is closed.
         pendingTokenID = nil
         consumedTokenIDs += fed
+        if depth > 0 {
+            model.mtpResolve(&mtpState!, next: first.greedyTokenID)
+            mtpGiven = state.position
+        }
         let afterPrefill = reads.snapshot
         let expertsAfterPrefill = model.experts.readAccounting.snapshot.expertBytesRead
 
@@ -237,8 +282,51 @@ public final class Qwen4Conversation {
         var decodeSeconds = [Double]()
         var readerPasses = first.streamReader.map { [$0] }
         var finishReason = forced == nil ? "length" : "forced"
+        var cycles = [Qwen4MTPCycle]()
         var step = first
-        while true {
+        while depth > 0 {
+            var token = first.greedyTokenID
+            steps.append(
+                try Qwen4StepScore.score(
+                    index: 0, logits: first.logits, dtype: dtype, greedy: token, fed: token,
+                    forced: nil))
+            generated.append(token)
+            var stopped = rule == .endOfTurn && stopTokenIDs.contains(token)
+            if stopped { finishReason = "eos" }
+            while !stopped, steps.count < stepCount {
+                let k = Swift.min(depth, stepCount - steps.count - 1)
+                let proposal = try Qwen4MTPDecoding.propose(
+                    model: model, state: &state, head: &mtpState!, pending: token, depth: k,
+                    mode: mtpVerifyMode, override: mtpDraftOverride)
+                var kept = 0
+                for (index, candidate) in proposal.candidates.enumerated() {
+                    steps.append(
+                        try Qwen4StepScore.score(
+                            index: steps.count, logits: proposal.logits(index), dtype: dtype,
+                            greedy: candidate, fed: candidate, forced: nil))
+                    generated.append(candidate)
+                    kept = index + 1
+                    if rule == .endOfTurn, stopTokenIDs.contains(candidate) {
+                        finishReason = "eos"
+                        stopped = true
+                        break
+                    }
+                    if steps.count >= stepCount { break }
+                }
+                let rollback = try Qwen4MTPDecoding.commit(
+                    model: model, state: &state, head: &mtpState!, proposal: proposal,
+                    keeping: kept)
+                consumedTokenIDs += proposal.fed.prefix(kept)
+                mtpGiven = state.position
+                let cycle = Qwen4MTPDecoding.cycle(proposal, emitted: kept, rollbackSeconds: rollback)
+                cycles.append(cycle)
+                decodeSeconds += Array(repeating: cycle.seconds / Double(kept), count: kept)
+                if let reader = proposal.step.streamReader { readerPasses?.append(reader) }
+                token = proposal.candidates[kept - 1]
+            }
+            break
+        }
+        while depth == 0 {
             let index = steps.count
             let token = forced?[index] ?? step.greedyTokenID
             steps.append(
@@ -278,6 +366,7 @@ public final class Qwen4Conversation {
                 afterDecode.since(afterPrefill), experts: expertsAfterDecode - expertsAfterPrefill
             ).divided(by: decodeSeconds.count),
             heldExpertsPerLayer: model.experts.held?.width ?? 0,
-            endPosition: state.position, streamReaderPasses: readerPasses)
+            endPosition: state.position, streamReaderPasses: readerPasses,
+            mtp: depth > 0 ? Qwen4MTPTurn(depth: depth, cycles: cycles) : nil)
     }
 }

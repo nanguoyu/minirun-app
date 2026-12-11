@@ -325,7 +325,7 @@ final class ConversationPresentationTests: XCTestCase {
                 telemetry(reported: nil, decodeTokens: 17), generatedTokens: 18),
             peakFootprintBytes: 4_544_563_936, declaredBudgetBytes: 6_733_862_242,
             budgetRespected: true)
-        XCTAssertTrue(message.figures.contains("8.93 GB/token"), "\(message.figures)")
+        XCTAssertEqual(message.bytesPerToken, 8_929_268_416)
 
         // A reply of one id has no decode token: no figure, not the prompt's.
         XCTAssertNil(
@@ -341,39 +341,111 @@ final class ConversationPresentationTests: XCTestCase {
             XCTAssertFalse(copy.contains("runner"))
             XCTAssertFalse(copy.contains("usb4"))
         }
-        XCTAssertTrue(ReadAheadSetting.explicit(2).explanation.contains("Choose Auto or Off"))
+        XCTAssertTrue(ReadAheadSetting.explicit(2).explanation.contains("no longer available"))
     }
 
-    func testInstrumentPreferenceExplainsWhetherThePanelOpens() {
-        XCTAssertEqual(TelemetryDensity.strip.label, "Manual")
-        XCTAssertEqual(TelemetryDensity.cockpit.label, "Automatic")
-        XCTAssertTrue(TelemetryDensity.cockpit.explanation.contains("generation begins"))
+    /// A failed reply says what happened and what to do in one line; the raw
+    /// error is the notice's Copy Details and never its text.
+    /// A failed reply shows the model layer's one notice under it; the raw
+    /// error is its Copy Details and never its text.
+    func testAFailedReplyHasOneNoticeAndKeepsTheRawErrorAsDetails() {
+        let raw = "posix(pread, /Volumes/K3NVME/kimi-k3/layer17/w1.tile, EIO)"
+        let reply = Message(
+            role: .assistant, text: "Charles VI had no surviving sons", namedError: raw,
+            failure: .retryAfterStorageReturns, failureDrive: "K3NVME")
+        let notice = ConversationNotices.reply(
+            reply, modelName: "Kimi K3", device: "iPhone", isLatest: true)
+        XCTAssertEqual(notice?.text, "K3NVME was disconnected. Reconnect it and try again.")
+        XCTAssertEqual(notice?.action, .tryAgain)
+        XCTAssertEqual(notice?.details, raw)
+        XCTAssertFalse(notice?.text.contains("/Volumes") ?? true)
     }
 
-    func testLayerCensusFailureUsesProductCopyAndKeepsTechnicalDetailSeparate() {
-        let raw =
-            "the memory plan's layer census old does not match the opened artifact's layer census new"
-        let summary = ConversationErrorCopy.summary(for: raw)
+    /// Try Again writes the latest reply again, so only the latest reply
+    /// offers it; an older one keeps its words and loses the button.
+    func testOnlyTheLatestReplyOffersTryAgain() {
+        let reply = Message(
+            role: .assistant, text: "", namedError: "interrupted", failure: .interrupted)
+        let latest = ConversationNotices.reply(
+            reply, modelName: "Kimi K3", device: "Mac", isLatest: true)
+        let older = ConversationNotices.reply(
+            reply, modelName: "Kimi K3", device: "Mac", isLatest: false)
+        XCTAssertEqual(latest?.action, .tryAgain)
+        XCTAssertNil(older?.action)
+        XCTAssertEqual(older?.text, latest?.text)
 
+        // A button that is not Try Again stays on an older reply.
+        let check = Message(
+            role: .assistant, text: "", namedError: "short", failure: .verifyModelFiles)
         XCTAssertEqual(
-            summary, "The model files changed and this reply could not start.")
-        XCTAssertFalse(summary.contains("census"))
-        XCTAssertFalse(summary.contains("old"))
+            ConversationNotices.reply(check, modelName: "Kimi K3", device: "Mac", isLatest: false)?
+                .action,
+            .checkFiles)
     }
 
-    func testStoppedGenerationHasADirectChatMessage() {
-        XCTAssertEqual(
-            ConversationErrorCopy.summary(for: "cancelled — stopped at a layer boundary"),
-            "Generation stopped.")
+    func testAStoppedReplySaysStoppedAndNothingElse() {
+        let reply = Message(
+            role: .assistant, text: "Vienna", namedError: "cancelled", failure: .stopped)
+        let notice = ConversationNotices.reply(
+            reply, modelName: "Kimi K3", device: "iPhone", isLatest: true)
+        XCTAssertEqual(notice?.text, "Stopped")
+        XCTAssertEqual(notice?.kind, .plain)
+        XCTAssertNil(notice?.action)
+        XCTAssertNil(
+            ConversationNotices.reply(
+                Message(role: .assistant, text: "Vienna."), modelName: "Kimi K3",
+                device: "iPhone", isLatest: true),
+            "a reply that finished as it should has no notice")
     }
 
-    func testStructuredRecoveryNeverParsesTheNamedErrorForItsAction() {
-        let misleading = "cancelled layer census storage vanished"
+    /// One notice above the composer, the most blocking first.
+    func testBlockingNoticesComeOneAtATimeMostBlockingFirst() {
+        typealias Input = ConversationNotices.BlockingInput
+        XCTAssertNil(ConversationNotices.blocking(Input(modelName: "Qwen4")))
+
+        let loading = ConversationNotices.blocking(
+            Input(awaitingCatalog: true, availability: .notFoundByScan, modelName: "Qwen4"))
+        XCTAssertEqual(loading, .loadingModels)
+
+        let away = ConversationNotices.blocking(
+            Input(availability: .storageUnavailable, modelName: "Qwen4", driveName: "K3NVME"))
+        XCTAssertEqual(away?.text, "Connect K3NVME to continue.")
+
+        let below = ConversationNotices.blocking(
+            Input(
+                modelName: "Qwen4",
+                budgetRefusal: .belowRequiredMinimum(minimum: 3_410_000_000, stated: 2_900_000_000)))
+        XCTAssertEqual(below?.text, "This chat needs at least 3.41 GB of memory.")
+        XCTAssertEqual(below?.action, .useMemory(3_410_000_000))
+
+        let above = ConversationNotices.blocking(
+            Input(
+                modelName: "Qwen4",
+                budgetRefusal: .aboveDeviceCeiling(ceiling: 5_800_000_000, stated: 7_000_000_000),
+                device: "iPhone"))
+        XCTAssertEqual(above?.text, "This iPhone has 5.80 GB available.")
+
+        let busy = UserNotice("\u{201C}Plans\u{201D} is still writing a reply.", action: .show)
+        let preparation = UserNotice("The reply couldn't start.", kind: .failure, action: .tryAgain)
         XCTAssertEqual(
-            ConversationErrorCopy.summary(for: misleading, failure: .verifyModelFiles),
-            "The local model files need to be checked.")
-        XCTAssertFalse(MessageFailure.verifyModelFiles.allowsRetry)
-        XCTAssertTrue(MessageFailure.retryAfterStorageReturns.allowsRetry)
+            ConversationNotices.blocking(Input(modelName: "Qwen4", busy: busy, preparation: preparation)),
+            busy, "another chat writing outranks why this one could not start")
+        XCTAssertEqual(
+            ConversationNotices.blocking(Input(modelName: "Qwen4", preparation: preparation)),
+            preparation)
+
+        let saving = ConversationNotices.blocking(
+            Input(modelName: "Qwen4", writeError: "EACCES", storageError: "EROFS"))
+        XCTAssertEqual(saving?.text, "This chat couldn't be saved.")
+        XCTAssertEqual(saving?.details, "EACCES")
+
+        // Availability outranks everything after it.
+        let both = ConversationNotices.blocking(
+            Input(
+                availability: .unverifiedArtifact, modelName: "Qwen4",
+                budgetRefusal: .belowRequiredMinimum(minimum: 1, stated: 0),
+                preparation: preparation))
+        XCTAssertEqual(both?.action, .checkFiles)
     }
 
     // MARK: An answer is Markdown
@@ -501,16 +573,34 @@ final class ConversationPresentationTests: XCTestCase {
 @MainActor
 final class ConversationSettingsInheritanceTests: XCTestCase {
 
-    func testSettingsReturnsToTheConversationThatOpenedIt() throws {
+    func testSettingsIsASheetOverThePlaceThatOpenedIt() throws {
         let model = AppModel.freshForTests()
         let first = try XCTUnwrap(model.newConversation())
         _ = try XCTUnwrap(model.newConversation())
         model.destination = .conversation(first)
 
-        model.openSettings(.models)
-        model.backToApp()
-
+        model.openSettings(.storage)
+        XCTAssertTrue(model.isSettingsPresented)
         XCTAssertEqual(model.destination, .conversation(first))
+        model.closeSettings()
+
+        XCTAssertFalse(model.isSettingsPresented)
+        XCTAssertEqual(model.destination, .conversation(first))
+    }
+
+    /// A notice's Open Models, the download notification and every other
+    /// route that names Models open Settings at Models, over the chat.
+    func testARouteToModelsOpensSettingsAtModels() throws {
+        let model = AppModel.freshForTests()
+        let id = try XCTUnwrap(model.newConversation())
+        model.activatePendingConversationNavigation()
+
+        model.openSettings(.models)
+        XCTAssertTrue(model.isSettingsPresented, "Open Models does not open Settings")
+        XCTAssertEqual(model.settingsNavigationPath, [.models])
+        XCTAssertEqual(model.settingsSection, .models)
+        XCTAssertEqual(model.destination, .conversation(id), "the chat stays behind Settings")
+        XCTAssertTrue(SettingsSections.shown.contains(.models), "Settings lists no Models")
     }
 
     func testAppModelOwnsSettingsAndConversationNavigationPaths() throws {
@@ -518,17 +608,16 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         let id = try XCTUnwrap(model.newConversation())
 
         model.openSettingsRoot()
-        XCTAssertEqual(model.destination, .settings)
+        XCTAssertTrue(model.isSettingsPresented)
         XCTAssertTrue(model.settingsNavigationPath.isEmpty)
 
-        model.setSettingsNavigationPath([.models])
-        XCTAssertEqual(model.settingsSection, .models)
-        XCTAssertEqual(model.settingsNavigationPath, [.models])
+        model.setSettingsNavigationPath([.storage])
+        XCTAssertEqual(model.settingsSection, .storage)
+        XCTAssertEqual(model.settingsNavigationPath, [.storage])
 
-        model.backToApp()
+        model.closeSettings()
+        XCTAssertTrue(model.settingsNavigationPath.isEmpty)
         XCTAssertEqual(model.destination, .conversation(id))
-        // Leaving Settings is a programmatic route like any other, so the Chats
-        // stack acknowledges it before an empty path means Back again.
         model.activatePendingConversationNavigation()
 
         model.setConversationNavigationPath([])
@@ -537,29 +626,60 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertEqual(model.destination, .conversation(id))
 
         let conversationMirror = model.sceneNavigationMirror
+        XCTAssertEqual(conversationMirror.place, .conversation)
         model.setConversationNavigationPath([])
         model.restoreNavigation(from: conversationMirror)
         XCTAssertEqual(model.destination, .conversation(id))
 
         model.restoreNavigation(
-            from: AppModel.SceneNavigationMirror(
-                place: .conversation, conversationID: UUID(), settingsSection: nil))
+            from: AppModel.SceneNavigationMirror(place: .conversation, conversationID: UUID()))
         XCTAssertEqual(
             model.destination, .chats,
             "a scene record cannot resurrect a conversation that is no longer durable")
     }
 
-    func testFirstSettingsStackInitializationCannotEraseAHomeShortcut() {
+    /// 0.7 stored "settings" as the place of a scene left on its Settings
+    /// tab, and the redesign's builds stored "models": a launch from either
+    /// opens the chat that scene had open, or the list, with Settings closed.
+    func testAStoredTabFromAnEarlierBuildOpensTheChats() throws {
+        let model = AppModel.freshForTests()
+        let id = try XCTUnwrap(model.newConversation())
+        model.activatePendingConversationNavigation()
+
+        for place in ["settings", "models"] {
+            model.setConversationNavigationPath([])
+            model.openSettings(.storage)
+            let withChat = try XCTUnwrap(
+                AppModel.SceneNavigationMirror(
+                    storedPlace: place, storedConversation: id.uuidString), place)
+            model.restoreNavigation(from: withChat)
+            model.activatePendingConversationNavigation()
+            XCTAssertEqual(model.destination, .conversation(id), place)
+            XCTAssertFalse(model.isSettingsPresented, place)
+            XCTAssertEqual(model.sceneNavigationMirror.place, .conversation, place)
+
+            let withoutChat = try XCTUnwrap(
+                AppModel.SceneNavigationMirror(storedPlace: place, storedConversation: ""), place)
+            model.restoreNavigation(from: withoutChat)
+            XCTAssertEqual(model.destination, .chats, place)
+            XCTAssertEqual(model.sceneNavigationMirror.place, .chats, place)
+        }
+        XCTAssertNil(
+            AppModel.SceneNavigationMirror(storedPlace: "elsewhere", storedConversation: ""),
+            "an unknown place is not restored")
+    }
+
+    func testFirstSettingsStackInitializationCannotEraseADirectRoute() {
         let model = AppModel.freshForTests()
 
-        model.openSettings(.models)
-        XCTAssertEqual(model.settingsNavigationPath, [.models])
+        model.openSettings(.storage)
+        XCTAssertEqual(model.settingsNavigationPath, [.storage])
 
         // A lazily created NavigationStack writes its empty initial value back
-        // before the destination view appears. This is not a user pressing Back.
+        // before the destination view appears. This is not a person pressing
+        // Back.
         model.setSettingsNavigationPath([])
-        XCTAssertEqual(model.settingsNavigationPath, [.models])
-        XCTAssertEqual(model.sceneNavigationMirror.settingsSection, .models)
+        XCTAssertEqual(model.settingsNavigationPath, [.storage])
 
         model.activatePendingSettingsNavigation()
         model.setSettingsNavigationPath([])
@@ -568,16 +688,41 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             "after activation, an ordinary Back gesture must still pop to Settings")
     }
 
-    func testFirstStorageShortcutSurvivesLazyRegularWidthSelection() {
+    func testFirstStorageShortcutSurvivesLazyStackInitialization() {
         let model = AppModel.freshForTests()
 
         model.openSettings(.storage)
         model.setSettingsNavigationPath([])
         model.activatePendingSettingsNavigation()
 
-        XCTAssertEqual(model.destination, .settings)
+        XCTAssertTrue(model.isSettingsPresented)
         XCTAssertEqual(model.settingsNavigationPath, [.storage])
         XCTAssertEqual(model.settingsSection, .storage)
+    }
+
+    func testSettingsListsItsPagesWithDevelopmentLast() {
+        XCTAssertEqual(SettingsSections.shown.last, .development)
+        XCTAssertTrue(SettingsSections.shown.contains(.models))
+    }
+
+    func testDatedSidebarGroups() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Vienna"))
+        let now = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 18)))
+        func chat(daysAgo: Int) -> Conversation {
+            var conversation = Conversation(settings: AppModel.freshForTests().defaults.settings(
+                for: .kimiK3, fallbackBudget: 1, maximumNewTokens: 1, draftsAhead: false))
+            conversation.updatedAt = calendar.date(byAdding: .day, value: -daysAgo, to: now)!
+            return conversation
+        }
+        let chats = [chat(daysAgo: 0), chat(daysAgo: 1), chat(daysAgo: 3), chat(daysAgo: 20),
+            chat(daysAgo: 400)]
+        let groups = ConversationDateGroup.groups(chats, now: now, calendar: calendar)
+        XCTAssertEqual(groups.map(\.conversationIDs.count), [1, 1, 1, 1, 1])
+        XCTAssertEqual(Array(groups.map(\.title).prefix(3)), ["Today", "Yesterday", "Previous 7 Days"])
+        XCTAssertFalse(groups[3].title.contains("2026"), "this year's months carry no year")
+        XCTAssertTrue(groups[4].title.contains("2025"), "an earlier year's month names its year")
     }
 
     /// Reported from an iPhone 16 Pro: **New chat** on the model page created
@@ -587,16 +732,18 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
     func testANewChatRouteSurvivesTheLazyChatsStackInitialization() throws {
         let model = AppModel.freshForTests()
         model.openSettings(.models)
-        model.activatePendingSettingsNavigation()
+        XCTAssertTrue(model.isSettingsPresented)
 
         let activationBefore = model.conversationNavigationActivationID
         let id = try XCTUnwrap(model.newConversation())
         XCTAssertEqual(model.destination, .conversation(id))
+        XCTAssertFalse(
+            model.isSettingsPresented, "New Chat on a model page closes Settings over the chat")
         XCTAssertNotEqual(
             model.conversationNavigationActivationID, activationBefore,
-            "a retained Chats tab needs a new task identity to acknowledge this route")
+            "a retained Chats stack needs a new task identity to acknowledge this route")
 
-        // Crossing to the Chats tab builds its NavigationStack, and SwiftUI
+        // Closing Settings can build the Chats NavigationStack, and SwiftUI
         // introduces that stack by writing its empty initial path back.
         model.setConversationNavigationPath([])
         XCTAssertEqual(
@@ -738,7 +885,7 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertTrue(model.conversations.isEmpty)
 
         model.openSettings()
-        model.backToApp()
+        model.closeSettings()
 
         XCTAssertEqual(model.destination, .chats)
         XCTAssertTrue(model.conversations.isEmpty)
@@ -790,13 +937,8 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             .needsVerification(model: .kimiK3))
     }
 
-    func testInstrumentsOpenAutomaticallyByDefaultForNewChats() {
-        let model = AppModel.freshForTests()
-
-        XCTAssertEqual(model.defaults.telemetryDensity, .cockpit)
-        let id = model.newConversation()!
-        XCTAssertEqual(model.conversation(id)?.settings.telemetryDensity, .cockpit)
-    }
+    // The default of Show Instruments and its stored steps are tested in
+    // `InstrumentsAfterReplyTests`.
 
     /// The invariant this whole milestone rests on: changing a default cannot
     /// change what an existing conversation runs at.
@@ -1093,7 +1235,9 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             forKey: "minirun.newChatDefaults")
 
         let migrated = AppModel.freshForTests(userDefaults: defaults)
-        XCTAssertEqual(migrated.defaults.telemetryDensity, .cockpit)
+        let deviceDefault: TelemetryDensity =
+            AppModel.showsInstrumentsByDefault(on: MinirunDeviceClass.current) ? .cockpit : .strip
+        XCTAssertEqual(migrated.defaults.telemetryDensity, deviceDefault)
         XCTAssertEqual(
             migrated.defaults.instrumentPanelSchemaVersion,
             NewChatDefaults.currentInstrumentPanelSchemaVersion)
@@ -1106,32 +1250,51 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             NewChatDefaults.currentInstrumentPanelSchemaVersion)
     }
 
-    func testAppearanceDefaultsToSystemAndPersistsAnExplicitChoice() throws {
-        let suite = "minirun.appearance-tests.\(UUID().uuidString)"
+    /// General's switch answers for every chat, the ones made before it was
+    /// changed too: a chat's own stored value has no control on any screen.
+    func testGeneralsSwitchStopsInstrumentsInChatsThatExist() throws {
+        let suite = "minirun.instrument-switch-tests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let first = AppModel.freshForTests(userDefaults: defaults)
-        XCTAssertEqual(first.appearance, .system)
+        let model = AppModel.freshForTests(userDefaults: defaults)
+        XCTAssertTrue(model.showsInstrumentsAfterReply)
+        model.defaults.telemetryDensity = .strip
+        XCTAssertFalse(model.showsInstrumentsAfterReply)
+        XCTAssertFalse(
+            AppModel.freshForTests(userDefaults: defaults).showsInstrumentsAfterReply)
+        model.defaults.telemetryDensity = .cockpit
+        XCTAssertTrue(model.showsInstrumentsAfterReply)
+    }
 
-        first.appearance = .dark
-        XCTAssertEqual(defaults.string(forKey: "minirun.appearance"), "Dark")
+    /// Decision D7: the app follows the system appearance. A Theme value an
+    /// earlier build stored is removed at launch and changes nothing.
+    func testAStoredThemeIsIgnoredAndRemoved() throws {
+        let suite = "minirun.appearance-tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("Dark", forKey: AppModel.retiredAppearanceKey)
+        XCTAssertEqual(AppModel.retiredAppearanceKey, "minirun.appearance")
 
-        let relaunched = AppModel.freshForTests(userDefaults: defaults)
-        XCTAssertEqual(relaunched.appearance, .dark)
+        let model = AppModel.freshForTests(userDefaults: defaults)
+        XCTAssertEqual(model.appearance, .system)
+        XCTAssertNil(defaults.object(forKey: AppModel.retiredAppearanceKey))
+        // The rest of the stored defaults still load.
+        let id = try XCTUnwrap(model.newConversation())
+        XCTAssertNotNil(model.conversation(id))
     }
 
     #if DEBUG
-        func testReviewAppearanceCannotReadOrRewriteProductDefaults() throws {
+        /// A review build reads nothing and removes nothing.
+        func testReviewBuildLeavesAStoredThemeAlone() throws {
             let suite = "minirun.appearance-review-tests.\(UUID().uuidString)"
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
-            defaults.set("Dark", forKey: "minirun.appearance")
+            defaults.set("Dark", forKey: AppModel.retiredAppearanceKey)
 
             let review = AppModel.preview(userDefaults: defaults)
             XCTAssertEqual(review.appearance, .system)
-            review.appearance = .light
-            XCTAssertEqual(defaults.string(forKey: "minirun.appearance"), "Dark")
+            XCTAssertEqual(defaults.string(forKey: AppModel.retiredAppearanceKey), "Dark")
         }
     #endif
 
@@ -1149,10 +1312,13 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         // The prompt's own floor is arithmetic over the census and does not
         // move; what the chat states is the platform's product boundary, which
         // is 8.00 GB on the Mac and the bounded tier's 5.80 GB on a phone.
+        XCTAssertEqual(reason, "This message needs 8.23 GB of memory.")
+        let notice = try XCTUnwrap(model.runPreparationNotice(for: id))
+        XCTAssertEqual(notice.action, .useMemory(8_229_307_136))
+        XCTAssertEqual(notice.action?.title, "Use 8.23 GB")
         XCTAssertEqual(
-            reason,
-            "This prompt needs 8.23 GB; this chat states "
-                + "\(MRFormat.bytesDecimal(K3ProductMemoryBudget.minimumBudgetBytes)).")
+            notice.details?.contains(
+                MRFormat.exactBytes(K3ProductMemoryBudget.minimumBudgetBytes)), true)
         XCTAssertEqual(model.runPreparationBudgetTarget(for: id), 8_229_307_136)
         let saved = try XCTUnwrap(model.conversation(id))
         let preparedPlan = try XCTUnwrap(model.budgetPlan(for: saved))
@@ -1192,7 +1358,7 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertTrue(model.conversationStore.load().conversations.contains { $0.id == id } == false)
     }
 
-    func testConversationDeletionConfirmationNamesTheChatAndPermanentEffect() throws {
+    func testConversationDeletionConfirmationIsOneSentence() throws {
         let model = AppModel.freshForTests()
         let id = try XCTUnwrap(model.newConversation())
         model.rename(id, to: "A careful title")
@@ -1201,22 +1367,20 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         let request = ConversationDeletionRequest(conversation, isRunning: false)
 
         XCTAssertEqual(request.id, id)
-        XCTAssertTrue(request.message.contains("A careful title"))
-        XCTAssertTrue(request.message.localizedCaseInsensitiveContains("permanently"))
-        XCTAssertTrue(request.message.localizedCaseInsensitiveContains("cannot be undone"))
-        XCTAssertTrue(request.message.contains("Model files and other conversations"))
-        XCTAssertFalse(request.message.contains("current response"))
+        XCTAssertEqual(request.dialogTitle, "Delete \u{201C}A careful title\u{201D}?")
+        XCTAssertEqual(request.message, "This can't be undone.")
+        XCTAssertEqual(ConversationDeletionRequest.actionTitle, "Delete Chat")
     }
 
-    func testRunningConversationDeletionExplainsThatTheResponseStopsSafely() throws {
+    func testRunningConversationDeletionSaysTheReplyStops() throws {
         let model = AppModel.freshForTests()
         let id = try XCTUnwrap(model.newConversation())
         let conversation = try XCTUnwrap(model.conversation(id))
 
         let request = ConversationDeletionRequest(conversation, isRunning: true)
 
-        XCTAssertTrue(request.message.contains("current response"))
-        XCTAssertTrue(request.message.contains("stopped safely before deletion"))
+        XCTAssertEqual(request.dialogTitle, "Delete \u{201C}New Chat\u{201D}?")
+        XCTAssertEqual(request.message, "This can't be undone. This also stops the reply.")
     }
 
     /// Only the knobs somebody actually stated are sent. An unset knob is a
@@ -1344,7 +1508,8 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
         XCTAssertFalse(model.isRunning(second))
         XCTAssertEqual(model.runSnapshot(for: first).state, .running)
         XCTAssertEqual(model.runSnapshot(for: second), RunSnapshot())
-        XCTAssertEqual(model.runBusyReason(for: second), "A turn is already running in “owner chat”.")
+        XCTAssertEqual(model.runBusyReason(for: second), "“owner chat” is still writing a reply.")
+        XCTAssertEqual(model.runBusyNotice(for: second)?.action, .show)
 
         model.drafts[second] = "keep this draft"
         model.send("must not append", in: second)
@@ -1393,13 +1558,6 @@ final class ConversationSettingsInheritanceTests: XCTestCase {
             model.modelPickerChoices(current: .deepseekV4Flash).contains {
                 $0.modelID == .deepseekV4Flash
             })
-    }
-
-    func testDownloadsNavigationDoesNotAdvertiseAnEmptyOperationalSurface() {
-        let model = AppModel.freshForTests()
-
-        XCTAssertTrue(model.transfersForPresentation.isEmpty)
-        XCTAssertFalse(model.showsDownloadsSection)
     }
 
     func testARequestUsesTheArtifactRootTheScanActuallyFound() throws {
@@ -1510,7 +1668,7 @@ final class ProductRuntimeTruthGateTests: XCTestCase {
             // its artifact-published tokenizer and its real runner are one
             // binding; V4.1 joined when `DeepSeekV41ProductRuntime` supplied
             // both (`docs/experiments/2026-09-11-v41-phase3-runner.md`), and
-            // Qwen4 when its publication was promoted (design revision I.52).
+            // Qwen4 when its publication was promoted (I.52 in docs/design/history).
             XCTAssertEqual(
                 ModelRuntimeRegistry.product.registeredModelIDs,
                 [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .qwen4_35BA3B])
@@ -1678,8 +1836,7 @@ final class ProductRuntimeTruthGateTests: XCTestCase {
         XCTAssertEqual(
             oldCopy.modelAvailability(for: .kimiK3), .runtimeFilesUnavailable)
         XCTAssertEqual(
-            oldCopy.modelAvailability(for: .kimiK3).productReason,
-            "Update this model copy, then verify it again")
+            oldCopy.modelAvailability(for: .kimiK3).productReason, "Needs an update")
 
         let updatedCopy = makeProductK3Model(index: withTokenizerFromAnotherSourceCommit)
         XCTAssertEqual(updatedCopy.modelAvailability(for: .kimiK3), .available)
@@ -1936,6 +2093,317 @@ final class PromptAssemblerTests: XCTestCase {
             PreviewReplies.tokens(model: .kimiK3, turnIndex: 1, count: 1).map { $0.tokenID },
             [3372])
     }
+
+    /// A sample reply longer than the ladder goes round it with a space
+    /// after the full stop.
+    func testTheSampleReplyKeepsItsSpaceWhenItGoesRoundAgain() {
+        let text = PreviewReplies.tokens(model: .qwen4_35BA3B, turnIndex: 0, count: 20)
+            .map(\.text).joined()
+        XCTAssertTrue(text.hasPrefix("The weights"), text)
+        XCTAssertTrue(text.contains("resident. The weights"), text)
+        XCTAssertFalse(text.contains(".The"), text)
+    }
+}
+
+// MARK: - Instruments after a reply
+
+/// Instruments opens by itself when a reply has finished or was stopped, on
+/// every platform and on by default, and its button breathes in colour while
+/// a reply is written (owner, 2026-12-10, `DECISIONS.md`).
+@MainActor
+final class InstrumentsAfterReplyTests: XCTestCase {
+
+    private typealias Rule = InstrumentsAutoOpen
+
+    // MARK: When it opens
+
+    /// Beside the chat and as a sheet alike: at the end of a reply that
+    /// finished or was stopped, never at its start, never after a failure.
+    func testItOpensWhenAReplyHasFinishedOrWasStoppedAndNotWhenItStarts() {
+        for presentation in [Rule.Presentation.beside, .sheet] {
+            let on = Rule.Context(isOn: true, presentation: presentation)
+            let name = "\(presentation)"
+            XCTAssertFalse(Rule.opens(at: .replyStarted, in: on), name)
+            XCTAssertTrue(Rule.opens(at: .replyEnded(.finished), in: on), name)
+            XCTAssertTrue(Rule.opens(at: .replyEnded(.stopped), in: on), name)
+            XCTAssertFalse(Rule.opens(at: .replyEnded(.failed), in: on), name)
+            XCTAssertFalse(Rule.opens(at: .replyEnded(.stoppedBeforeStart), in: on), name)
+
+            let off = Rule.Context(isOn: false, presentation: presentation)
+            for moment in [Rule.Moment.replyStarted, .replyEnded(.finished), .replyEnded(.stopped)] {
+                XCTAssertFalse(Rule.opens(at: moment, in: off), "\(name) \(moment)")
+            }
+        }
+    }
+
+    /// A panel the person had on screen during the reply, and closed or left
+    /// open, is theirs: the end of the reply does not open it again.
+    func testAPanelShownDuringTheReplyIsLeftAsThePersonLeftIt() {
+        for presentation in [Rule.Presentation.beside, .sheet] {
+            let shown = Rule.Context(
+                isOn: true, presentation: presentation, wasShownDuringReply: true)
+            XCTAssertFalse(Rule.opens(at: .replyEnded(.finished), in: shown))
+            XCTAssertFalse(Rule.opens(at: .replyEnded(.stopped), in: shown))
+        }
+    }
+
+    /// A sheet does not open over the keyboard or over another sheet; beside
+    /// the chat it covers nothing, so it opens.
+    func testASheetWaitsForNobodyButDoesNotCoverWhatThePersonIsDoing() {
+        let busySheet = Rule.Context(isOn: true, presentation: .sheet, isBusy: true)
+        XCTAssertFalse(Rule.opens(at: .replyEnded(.finished), in: busySheet))
+        let busyBeside = Rule.Context(isOn: true, presentation: .beside, isBusy: true)
+        XCTAssertTrue(Rule.opens(at: .replyEnded(.finished), in: busyBeside))
+    }
+
+    func testHowAReplyEnded() {
+        XCTAssertEqual(Rule.Ending(.finished, wasAccepted: true), .finished)
+        XCTAssertEqual(Rule.Ending(.cancelled, wasAccepted: true), .stopped)
+        XCTAssertEqual(Rule.Ending(.cancelled, wasAccepted: false), .stoppedBeforeStart)
+        let fault = RunFault(
+            kind: .thermal(.critical), at: Date(), bytesReadSoFar: nil, tokensCompleted: 3)
+        XCTAssertEqual(Rule.Ending(.halted(fault), wasAccepted: true), .failed)
+    }
+
+    /// The end of a turn names its chat and how it ended, once a turn, after
+    /// the reply is in the transcript.
+    func testTheEndOfATurnNamesItsChat() async throws {
+        let model = AppModel.freshForTests(runFault: .shortRead(atLayer: 0))
+        let id = try XCTUnwrap(model.newConversation())
+        XCTAssertNil(model.endedReply)
+        model.send("first turn", in: id)
+        for _ in 0..<400 where model.hasActiveRun {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let ended = try XCTUnwrap(model.endedReply)
+        XCTAssertEqual(ended.conversationID, id)
+        XCTAssertEqual(ended.ending, .failed)
+        XCTAssertEqual(model.conversation(id)?.messages.last?.role, .assistant)
+    }
+
+    // MARK: The setting
+
+    func testTheSettingReadsForWhatItDoes() {
+        XCTAssertEqual(TelemetryDensity.toggleTitle, "Show Instruments when a reply finishes")
+        XCTAssertEqual(GeneralSettingsCopy.showInstruments, TelemetryDensity.toggleTitle)
+    }
+
+    /// On by default on every device, and a new chat copies it.
+    func testItIsOnByDefaultOnEveryDevice() throws {
+        for device in [MinirunDeviceClass.phone, .pad, .mac] {
+            XCTAssertTrue(AppModel.showsInstrumentsByDefault(on: device), "\(device)")
+            let model = AppModel.freshForTests(installedModels: [.kimiK3], deviceClass: device)
+            XCTAssertEqual(model.defaults.telemetryDensity, .cockpit, "\(device)")
+            let id = try XCTUnwrap(model.newConversation())
+            XCTAssertEqual(model.conversation(id)?.settings.telemetryDensity, .cockpit)
+        }
+    }
+
+    /// Schema 3 turns an iPhone on once, whatever its earlier schema left;
+    /// an iPad's and a Mac's stored value is a choice and stays; after
+    /// schema 3 every stored value is a choice.
+    func testEachStoredSettingMovesOnceToOn() {
+        XCTAssertEqual(NewChatDefaults.currentInstrumentPanelSchemaVersion, 3)
+        for device in [MinirunDeviceClass.phone, .pad, .mac] {
+            XCTAssertEqual(
+                AppModel.instrumentDensity(stored: nil, storedSchema: 3, on: device), .cockpit)
+            for stored in TelemetryDensity.allCases {
+                let name = "\(device) \(stored)"
+                XCTAssertEqual(
+                    AppModel.instrumentDensity(stored: stored, storedSchema: 0, on: device),
+                    .cockpit, name)
+                for schema in [1, 2] {
+                    XCTAssertEqual(
+                        AppModel.instrumentDensity(stored: stored, storedSchema: schema, on: device),
+                        device == .phone ? .cockpit : stored, "\(name) schema \(schema)")
+                }
+                XCTAssertEqual(
+                    AppModel.instrumentDensity(stored: stored, storedSchema: 3, on: device),
+                    stored, name)
+            }
+        }
+    }
+
+    /// New-chat defaults as build 2026121001 (`0ca9a37a`) wrote them on an
+    /// iPhone: `JSONEncoder()` over its `NewChatDefaults`, the setting off as
+    /// D8's default left it, at instrument schema 2.
+    static let defaultsOfBuild2026121001 = """
+        {"model":"qwen4-35b-a3b","budgetBytes":{},"thinkingLevels":{"qwen4-35b-a3b":"high"},\
+        "telemetryDensity":"strip","budgetSchemaVersion":7,"instrumentPanelSchemaVersion":2}
+        """
+
+    /// A chat document as build 2026121001 wrote it: `ConversationStore`'s
+    /// encoder (sorted keys, ISO 8601 dates) over that build's
+    /// `ConversationSettings`, which had no `draftsAhead`.
+    static func chatOfBuild2026121001(id: UUID, density: TelemetryDensity) -> String {
+        """
+        {
+          "createdAt" : "2026-12-10T08:12:05Z",
+          "id" : "\(id.uuidString)",
+          "messages" : [
+            {
+              "createdAt" : "2026-12-10T08:12:09Z",
+              "id" : "\(UUID().uuidString)",
+              "role" : "user",
+              "text" : "What is the capital of Austria?",
+              "tokenIDs" : [
+
+              ]
+            },
+            {
+              "createdAt" : "2026-12-10T08:12:20Z",
+              "id" : "\(UUID().uuidString)",
+              "role" : "assistant",
+              "text" : "Vienna.",
+              "tokenIDs" : [
+                53,
+                1119
+              ]
+            }
+          ],
+          "settings" : {
+            "maximumNewTokens" : 4096,
+            "memoryBudgetBytes" : 4670000000,
+            "model" : "qwen4-35b-a3b",
+            "reasoningEffort" : "high",
+            "telemetryDensity" : "\(density.rawValue)"
+          },
+          "title" : "What is the capital of Austria?",
+          "titleIsCustom" : false,
+          "updatedAt" : "2026-12-10T08:12:20Z"
+        }
+        """
+    }
+
+    private struct StoredState {
+        let defaults: UserDefaults
+        let store: ConversationStore
+        let directory: URL
+        let chat: UUID
+    }
+
+    /// The state build 2026121001 leaves: one chat, and new-chat defaults
+    /// unless `storesDefaults` is false (a phone on which nothing in General
+    /// was ever changed stored none).
+    private func stateOfBuild2026121001(
+        storesDefaults: Bool = true, chatDensity: TelemetryDensity = .strip
+    ) throws -> StoredState {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("InstrumentsAfterReply-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let chat = UUID()
+        try Data(Self.chatOfBuild2026121001(id: chat, density: chatDensity).utf8).write(
+            to: directory.appendingPathComponent("\(chat.uuidString).json"))
+        let suite = "minirun.instruments-after-reply.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        if storesDefaults {
+            defaults.set(Data(Self.defaultsOfBuild2026121001.utf8), forKey: "minirun.newChatDefaults")
+        }
+        return StoredState(
+            defaults: defaults, store: ConversationStore(directory: directory),
+            directory: directory, chat: chat)
+    }
+
+    private func launch(_ state: StoredState, on device: MinirunDeviceClass) -> AppModel {
+        AppModel.freshForTests(
+            installedModels: [.kimiK3], userDefaults: state.defaults, store: state.store,
+            deviceClass: device)
+    }
+
+    private func storedDensity(_ state: StoredState) throws -> TelemetryDensity {
+        try XCTUnwrap(state.store.load().conversations.first { $0.id == state.chat })
+            .settings.telemetryDensity
+    }
+
+    /// An iPhone on build 2026121001 has the setting off and its chats off.
+    /// The first launch of this build turns both on, on disk too; a choice in
+    /// General after that stays on the next launch, and the chats keep what
+    /// they hold.
+    func testAnIPhoneThatTheEarlierDefaultLeftOffIsTurnedOnOnceWithItsChats() throws {
+        let state = try stateOfBuild2026121001()
+
+        let first = launch(state, on: .phone)
+        XCTAssertEqual(first.defaults.telemetryDensity, .cockpit)
+        XCTAssertEqual(
+            first.defaults.instrumentPanelSchemaVersion,
+            NewChatDefaults.currentInstrumentPanelSchemaVersion)
+        XCTAssertEqual(first.conversation(state.chat)?.settings.telemetryDensity, .cockpit)
+        XCTAssertEqual(first.conversation(state.chat)?.messages.count, 2)
+        XCTAssertEqual(try storedDensity(state), .cockpit)
+
+        // The person turns it off in General, and a new chat copies that.
+        first.defaults.telemetryDensity = .strip
+        let later = try XCTUnwrap(first.newConversation())
+        XCTAssertEqual(first.conversation(later)?.settings.telemetryDensity, .strip)
+
+        let second = launch(state, on: .phone)
+        XCTAssertEqual(second.defaults.telemetryDensity, .strip)
+        XCTAssertEqual(second.conversation(state.chat)?.settings.telemetryDensity, .cockpit)
+    }
+
+    /// An iPhone on which General was never changed stored no defaults; its
+    /// chats were made off all the same, and are turned on.
+    func testAnIPhoneWithNoStoredDefaultsHasItsChatsTurnedOn() throws {
+        let state = try stateOfBuild2026121001(storesDefaults: false)
+        let model = launch(state, on: .phone)
+        XCTAssertEqual(model.defaults.telemetryDensity, .cockpit)
+        XCTAssertEqual(model.conversation(state.chat)?.settings.telemetryDensity, .cockpit)
+        XCTAssertEqual(try storedDensity(state), .cockpit)
+    }
+
+    /// On an iPad and a Mac the earlier default was on: off there was the
+    /// person's choice, and stays, in General and in the chat.
+    func testAnIPadOrMacThatWasTurnedOffStaysOff() throws {
+        for device in [MinirunDeviceClass.pad, .mac] {
+            let state = try stateOfBuild2026121001()
+            let model = launch(state, on: device)
+            XCTAssertEqual(model.defaults.telemetryDensity, .strip, "\(device)")
+            XCTAssertEqual(
+                model.conversation(state.chat)?.settings.telemetryDensity, .strip, "\(device)")
+            XCTAssertEqual(try storedDensity(state), .strip, "\(device)")
+        }
+    }
+
+    // MARK: The button
+
+    /// It moves while a reply is written, and only then; under Reduce Motion
+    /// it is coloured and still.
+    func testTheButtonBreathesOnlyWhileAReplyIsWritten() {
+        typealias Motion = InstrumentsButtonMotion
+        XCTAssertEqual(Motion.mode(isWriting: false, reduceMotion: false), .still)
+        XCTAssertEqual(Motion.mode(isWriting: false, reduceMotion: true), .still)
+        XCTAssertEqual(Motion.mode(isWriting: true, reduceMotion: false), .breathing)
+        XCTAssertEqual(Motion.mode(isWriting: true, reduceMotion: true), .held)
+    }
+
+    /// The breath is a function of the time alone: it starts at the glow's
+    /// low end, is fullest half a breath in, and repeats; the hues turn once
+    /// a period. Under Reduce Motion one frame, inside the glow's bounds.
+    func testTheBreathFollowsTheClockAlone() {
+        typealias Motion = InstrumentsButtonMotion
+        let glow = MRMotion.instrumentsBreathGlow
+        let breath = MRMotion.instrumentsBreathPeriod
+        XCTAssertGreaterThanOrEqual(MRColor.instrumentsBreath.count, 3, "more than one hue")
+        XCTAssertEqual(Motion.frame(at: 0), Motion.Frame(turn: 0, glow: glow.lowerBound))
+        XCTAssertEqual(Motion.frame(at: breath / 2).glow, glow.upperBound, accuracy: 1e-9)
+        XCTAssertEqual(Motion.frame(at: breath).glow, glow.lowerBound, accuracy: 1e-9)
+        XCTAssertEqual(
+            Motion.frame(at: MRMotion.instrumentsHuePeriod / 4).turn, 0.25, accuracy: 1e-9)
+        for step in 0..<200 {
+            let t = Double(step) * 0.137
+            let frame = Motion.frame(at: t)
+            XCTAssertTrue(glow.contains(frame.glow), "\(t)")
+            XCTAssertTrue((0..<1).contains(frame.turn), "\(t)")
+            let later = Motion.frame(at: t + breath * MRMotion.instrumentsHuePeriod)
+            XCTAssertEqual(later.glow, frame.glow, accuracy: 1e-9, "\(t)")
+            let apart = abs(later.turn - frame.turn)
+            XCTAssertLessThan(min(apart, 1 - apart), 1e-9, "\(t)")
+        }
+        XCTAssertTrue(glow.contains(Motion.heldFrame.glow))
+        XCTAssertGreaterThan(Motion.heldFrame.glow, glow.lowerBound)
+    }
 }
 
 // MARK: - Test support
@@ -1976,7 +2444,8 @@ extension AppModel {
         userDefaults injectedDefaults: UserDefaults? = nil,
         store injectedStore: ConversationStore? = nil,
         now: Date = Date(),
-        device: DeviceProfile? = nil
+        device: DeviceProfile? = nil,
+        deviceClass: MinirunDeviceClass? = nil
     ) -> AppModel {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("MinirunTests-\(UUID().uuidString)", isDirectory: true)
@@ -2013,6 +2482,7 @@ extension AppModel {
             // or device happened to host the bundle.
             device: device,
             seedRecordedRuns: false,
+            deviceClass: deviceClass,
             startDiscovery: false)
     }
 }
@@ -2053,7 +2523,7 @@ private final class FailingRunScopeStorage: StorageManaging, @unchecked Sendable
 /// chat that did open later was titled "Chat settings".
 ///
 /// This walks the model side of that route for every model in the catalogue,
-/// on every device the dial tests plan for: from the model page in Settings, a
+/// on every device the dial tests plan for: from the model page in Models, a
 /// verified model's New chat creates a conversation, the route survives the
 /// Chats stack's first write, and the conversation it lands on has a plan that
 /// either runs or names its refusal (which the composer then shows with the
@@ -2091,9 +2561,8 @@ final class NewChatDestinationTests: XCTestCase {
             for entry in CatalogFixtures.all {
                 let label = "\(entry.id.rawValue) on the \(deviceName)"
                 let app = AppModel.freshForTests(installedModels: [entry.id], device: device)
-                // Where the owner was: the model page, inside Settings.
+                // Where the owner was: the model page, in Models.
                 app.openSettings(.models)
-                app.activatePendingSettingsNavigation()
 
                 // The tests' runtimes are preview stand-ins, so "offered" is
                 // the gate `newConversation` itself keeps: an available copy
@@ -2103,11 +2572,12 @@ final class NewChatDestinationTests: XCTestCase {
                 let created = app.newConversation(modelID: entry.id)
                 guard offered else {
                     XCTAssertNil(created, "\(label): no New chat is offered, none is made")
-                    XCTAssertEqual(app.destination, .settings, label)
+                    XCTAssertTrue(app.isSettingsPresented, label)
                     continue
                 }
                 let id = try XCTUnwrap(created, "\(label): New chat created nothing")
                 XCTAssertEqual(app.destination, .conversation(id), label)
+                XCTAssertFalse(app.isSettingsPresented, label)
 
                 // The Chats stack introduces itself with an empty path, then
                 // acknowledges the route; the chat must still be the page.
@@ -2166,7 +2636,6 @@ final class AbsentDefaultModelTests: XCTestCase {
                 XCTAssertTrue(app.canCreateConversation, place)
                 if fromSettings {
                     app.openSettings(.models)
-                    app.activatePendingSettingsNavigation()
                 }
                 let id = try XCTUnwrap(create(app), "\(place): New chat created nothing")
                 app.setConversationNavigationPath([])
@@ -2181,29 +2650,11 @@ final class AbsentDefaultModelTests: XCTestCase {
     }
 }
 
-final class RelativeDateTests: XCTestCase {
-    /// "1 days ago" sat under an iPad chat row.
-    func testRelativeDatesAgreeWithTheirNumber() {
-        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
-        func ago(_ seconds: TimeInterval) -> String {
-            MRFormat.relative(now.addingTimeInterval(-seconds), now: now)
-        }
-        XCTAssertEqual(ago(0), "just now")
-        XCTAssertEqual(ago(-3_600), "just now", "a date ahead of the clock is not in the past")
-        XCTAssertEqual(ago(60), "1 min ago")
-        XCTAssertEqual(ago(3_600), "1 h ago")
-        XCTAssertEqual(ago(86_400), "1 day ago")
-        XCTAssertEqual(ago(86_400 * 2 - 1), "1 day ago")
-        XCTAssertEqual(ago(86_400 * 2), "2 days ago")
-        XCTAssertEqual(ago(86_400 * 30), "30 days ago")
-    }
-}
-
 #if os(iOS)
     import SwiftUI
     import UIKit
 
-    /// The iPhone's chat page, pushed the way the Chats tab pushes it, in a
+    /// The iPhone's chat page, pushed the way the Chats list pushes it, in a
     /// real window at an iPhone 16 Pro's size. Its navigation bar has to carry
     /// the chat's own title: on 0.7 a closed inspector attached to this page
     /// put "Chat settings" there, and the same confusion could leave the page
@@ -2270,8 +2721,8 @@ final class RelativeDateTests: XCTestCase {
                 let stack = try XCTUnwrap(navigation, "no navigation stack in the window")
                 XCTAssertEqual(stack.viewControllers.count, 2, "the chat was not pushed")
                 let title = stack.topViewController?.navigationItem.title
-                XCTAssertEqual(title, Conversation.untitled, "the chat page names the chat")
-                XCTAssertNotEqual(title, "Chat settings")
+                XCTAssertEqual(title, ConversationTitle.newChat, "the chat page names the chat")
+                XCTAssertNotEqual(title, "Chat Settings")
 
                 let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
                     window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
@@ -2322,5 +2773,637 @@ final class ChatSupportAgreesWithNewChatTests: XCTestCase {
             }
             XCTAssertTrue(review.hasVerifiedRuntime(for: .deepseekV41Flash))
         #endif
+    }
+}
+
+/// When the composer takes focus as a chat opens.
+final class ComposerFocusOnOpenTests: XCTestCase {
+    private func focuses(
+        mac: Bool = false, empty: Bool = true, running: Bool = false, blocked: Bool = false,
+        sheet: Bool = false
+    ) -> Bool {
+        ComposerFocusOnOpen.focuses(
+            isMac: mac, isEmpty: empty, isRunning: running, isBlocked: blocked, isSheetOpen: sheet)
+    }
+
+    func testANewChatThatCanTakeAMessageFocusesTheField() {
+        XCTAssertTrue(focuses())
+    }
+
+    func testAChatWithMessagesARunningReplyOrANoticeKeepsTheKeyboardDown() {
+        XCTAssertFalse(focuses(empty: false))
+        XCTAssertFalse(focuses(running: true))
+        XCTAssertFalse(focuses(blocked: true), "the keyboard would cover the notice")
+    }
+
+    func testAnOpenSheetKeepsFocusWhereItIs() {
+        XCTAssertFalse(focuses(sheet: true))
+        XCTAssertFalse(focuses(mac: true, sheet: true))
+    }
+
+    func testTheMacAlwaysFocusesTheField() {
+        XCTAssertTrue(focuses(mac: true, empty: false, running: true, blocked: true))
+    }
+}
+
+/// The chat's status line under the composer field, in each state it has.
+final class ChatStatusLineTests: XCTestCase {
+
+    private let limit: UInt64 = 3_500_000_000
+
+    private func line(
+        live: ChatStatusLine.Live? = nil, lastReply: MessageTelemetry? = nil,
+        context: Double? = nil, limit: UInt64? = nil
+    ) -> ChatStatusLine {
+        ChatStatusLine.resolve(
+            modelName: "Qwen4 35B-A3B", limitBytes: limit ?? self.limit, live: live,
+            lastReply: lastReply, contextFraction: context)
+    }
+
+    private func live(
+        _ phase: ChatStatusLine.Live.Phase, rate: Double? = nil, used: UInt64? = nil
+    ) -> ChatStatusLine.Live {
+        ChatStatusLine.Live(phase: phase, tokensPerSecond: rate, usedBytes: used, limitBytes: limit)
+    }
+
+    private func reply(rate: Double?, peak: UInt64, limit: UInt64) -> MessageTelemetry {
+        MessageTelemetry(
+            wallSeconds: 30, tokensPerSecond: rate, bytesPerToken: nil,
+            peakFootprintBytes: peak, declaredBudgetBytes: limit, budgetRespected: peak <= limit)
+    }
+
+    func testANewChatShowsTheLimitAlone() {
+        let new = line(context: 0)
+        XCTAssertEqual(new.modelName, "Qwen4 35B-A3B")
+        XCTAssertNil(new.rate)
+        XCTAssertEqual(new.memory, "3.5 GB")
+        XCTAssertNil(new.context, "a chat with no reply has no context figure")
+        XCTAssertEqual(new.spokenFigures, "3.5 gigabytes")
+    }
+
+    func testBeforeTheFirstTokenTheRatesPlaceSaysThePhase() {
+        XCTAssertEqual(line(live: live(.preparing)).rate, "Preparing")
+        XCTAssertEqual(line(live: live(.reading(part: 1, of: 1))).rate, "Reading")
+        let parts = line(live: live(.reading(part: 2, of: 5)))
+        XCTAssertEqual(parts.rate, "Reading 2 of 5")
+        XCTAssertEqual(parts.spokenRate, "Reading, part 2 of 5")
+        XCTAssertEqual(line(live: live(.restoring)).rate, "Restoring")
+        // Memory is the limit alone until the run has measured some.
+        XCTAssertEqual(line(live: live(.reading(part: 1, of: 1))).memory, "3.5 GB")
+        XCTAssertEqual(
+            line(live: live(.reading(part: 1, of: 1), used: 20_000_000)).memory, "3.5 GB",
+            "a figure that rounds to 0.0 is not stated")
+        XCTAssertEqual(
+            line(live: live(.reading(part: 1, of: 1), used: 2_700_000_000)).memory,
+            "2.7 of 3.5 GB")
+    }
+
+    func testWhileWritingTheRateAndMemoryAreLive() {
+        let fast = line(live: live(.writing, rate: 1.84, used: 2_700_000_000), context: 0.12)
+        XCTAssertEqual(fast.rate, "1.8 tok/s")
+        XCTAssertEqual(fast.memory, "2.7 of 3.5 GB")
+        XCTAssertEqual(fast.context, "12% context")
+        XCTAssertFalse(fast.contextIsHigh)
+        XCTAssertEqual(
+            fast.spokenFigures,
+            "1.8 tokens per second, 2.7 of 3.5 gigabytes, 12 percent of context used")
+
+        let slow = line(live: live(.writing, rate: 1.0 / 12, used: 2_700_000_000))
+        XCTAssertEqual(slow.rate, "12 s/token")
+        XCTAssertEqual(slow.spokenRate, "12 seconds per token")
+
+        // Text has arrived but no decode rate is measured yet.
+        XCTAssertEqual(line(live: live(.writing)).rate, "Writing")
+    }
+
+    func testAtRestTheLastRepliesFiguresStay() {
+        let rest = line(
+            lastReply: reply(rate: 1.8, peak: 2_700_000_000, limit: limit), context: 0.2)
+        XCTAssertEqual(rest.rate, "1.8 tok/s")
+        XCTAssertEqual(rest.memory, "2.7 of 3.5 GB")
+        XCTAssertEqual(rest.context, "20% context")
+
+        // The chat's memory changed since: the line states the new limit.
+        let changed = line(
+            lastReply: reply(rate: 1.8, peak: 2_700_000_000, limit: limit),
+            limit: 5_000_000_000)
+        XCTAssertEqual(changed.rate, "1.8 tok/s")
+        XCTAssertEqual(changed.memory, "5.0 GB")
+
+        // A reply with no measured rate leaves the rate out.
+        XCTAssertNil(line(lastReply: reply(rate: nil, peak: 1, limit: limit)).rate)
+    }
+
+    func testContextTakesTheWarningColourFromNinetyPercent() {
+        let rest = reply(rate: 2, peak: 1, limit: limit)
+        XCTAssertFalse(line(lastReply: rest, context: 0.89).contextIsHigh)
+        XCTAssertTrue(line(lastReply: rest, context: 0.9).contextIsHigh)
+        XCTAssertEqual(line(lastReply: rest, context: 0.9).context, "90% context")
+        XCTAssertNil(line(lastReply: rest, context: nil).context, "no ceiling, no context")
+    }
+
+    /// "0% context" says nothing: the figure appears once it reads 1%.
+    func testContextAppearsFromOnePercent() {
+        let rest = reply(rate: 2, peak: 1, limit: limit)
+        XCTAssertNil(line(lastReply: rest, context: 0).context)
+        XCTAssertNil(line(lastReply: rest, context: 0.004).context)
+        XCTAssertNil(line(lastReply: rest, context: 0.004).spokenContext)
+        XCTAssertEqual(line(lastReply: rest, context: 0.006).context, "1% context")
+    }
+
+    func testContextCountsThePromptAndWhatWasWrittenSince() {
+        XCTAssertEqual(
+            ChatStatusLine.contextFraction(promptTokens: 900, generatedTokens: 100, ceiling: 10_000),
+            0.1)
+        XCTAssertNil(
+            ChatStatusLine.contextFraction(promptTokens: nil, generatedTokens: 100, ceiling: 10_000))
+        XCTAssertNil(
+            ChatStatusLine.contextFraction(promptTokens: 900, generatedTokens: 100, ceiling: nil))
+    }
+
+    func testTheLivePhaseComesFromTheRunsOwnSnapshot() {
+        var snapshot = RunSnapshot()
+        snapshot.state = .running
+        snapshot.phase = RunPhase(
+            name: "prefill", generationStage: .prefill, fraction: 0.4, detail: "block 16/40",
+            promptPass: RunPromptPassProgress(pass: 2, of: 5))
+        XCTAssertEqual(
+            ChatStatusLine.Live(snapshot: snapshot, limitBytes: limit).phase,
+            .reading(part: 2, of: 5))
+
+        snapshot.phase = RunPhase(
+            name: "prefill", generationStage: .prefill,
+            replay: RunReplayProgress(token: 10, of: 400))
+        XCTAssertEqual(ChatStatusLine.Live(snapshot: snapshot, limitBytes: limit).phase, .restoring)
+
+        snapshot.phase = RunPhase(name: "preparing", generationStage: .preparing)
+        XCTAssertEqual(ChatStatusLine.Live(snapshot: snapshot, limitBytes: limit).phase, .preparing)
+
+        snapshot.tokens = [
+            TokenEvent(
+                index: 0, tokenID: 785, text: nil, secondsSincePreviousToken: 3,
+                isPrefillToken: true)
+        ]
+        XCTAssertEqual(ChatStatusLine.Live(snapshot: snapshot, limitBytes: limit).phase, .writing)
+        XCTAssertEqual(
+            PendingTurnView.visibleText(snapshot), "", "a token with no text shows nothing")
+    }
+
+    func testTheLineUpdatesAtMostTwiceASecond() {
+        XCTAssertEqual(ChatStatusLineView.updateInterval, 0.5)
+    }
+
+    func testNoStatusTextCarriesALabelWordOrAMiddleDot() {
+        let samples = [
+            line(), line(live: live(.reading(part: 2, of: 5), used: 1)),
+            line(live: live(.writing, rate: 1.8, used: 2), context: 0.95),
+            line(lastReply: reply(rate: 0.2, peak: 3, limit: limit), context: 0.5),
+        ]
+        for sample in samples {
+            let text = [sample.rate, sample.memory, sample.context].compactMap { $0 }
+                .joined(separator: " ")
+            for word in ["speed", "memory", "cache", "\u{00B7}", "\u{2014}"] {
+                XCTAssertFalse(text.lowercased().contains(word), "\(text) carries \(word)")
+            }
+        }
+    }
+}
+
+/// Chats in the list say when they last moved the way a list does, and the
+/// sidebar groups them by date.
+final class ChatListPresentationTests: XCTestCase {
+    private var calendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Vienna")!
+        return calendar
+    }
+
+    private let locale = Locale(identifier: "en_GB")
+
+    private func date(_ text: String) -> Date {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = calendar.timeZone
+        return formatter.date(from: text)!
+    }
+
+    func testARowSaysTheTimeTodayThenYesterdayThenTheDay() {
+        let now = date("2026-12-07T18:00:00+01:00")
+        func text(_ when: String) -> String {
+            ChatRowTime.text(date(when), now: now, calendar: calendar, locale: locale)
+        }
+        XCTAssertEqual(text("2026-12-07T17:46:00+01:00"), "17:46")
+        XCTAssertEqual(text("2026-12-06T09:05:00+01:00"), "Yesterday")
+        XCTAssertEqual(text("2026-12-03T09:05:00+01:00"), "Thursday")
+        XCTAssertEqual(text("2026-11-20T09:05:00+01:00"), "20 Nov")
+        XCTAssertEqual(text("2025-11-20T09:05:00+01:00"), "20 Nov 2025")
+    }
+
+    func testAChatWithNoTitleYetIsANewChat() {
+        let conversation = Conversation(
+            settings: ConversationSettings(model: .kimiK3, memoryBudgetBytes: 1))
+        XCTAssertEqual(ConversationTitle.display(conversation), "New Chat")
+    }
+}
+
+import SwiftUI
+#if os(macOS)
+    import AppKit
+#endif
+#if os(iOS)
+    import UIKit
+#endif
+
+// MARK: - The chat's screens, drawn
+
+/// The chat and the chats list in the states a person sees, drawn in a real
+/// window in both appearances: a new chat, a long chat with a finished reply,
+/// a reply that failed, a chat blocked from sending, and the list with
+/// several chats and with none. The images are attached for review.
+@MainActor
+final class ChatScreenRenderTests: XCTestCase {
+
+    static func fixture() throws -> (model: AppModel, chats: [String: UUID]) {
+        #if os(iOS)
+            let device = DeviceProfile(
+                platform: .iOS, processMemoryBudgetBytes: 6 << 30, hasMLXGPU: true,
+                hasIncreasedMemoryLimitEntitlement: true, processLimitBytes: 6 << 30)
+            let model = AppModel.freshForTests(
+                installedModels: [.deepseekV41Flash],
+                device: MinirunDeviceProfile.resolve(base: device))
+        #else
+            let model = AppModel.freshForTests(installedModels: [.deepseekV41Flash])
+        #endif
+        var chats: [String: UUID] = [:]
+
+        let error = try XCTUnwrap(model.newConversation(modelID: .deepseekV41Flash))
+        model.update(error) { conversation in
+            conversation.title = "Summarise the Habsburg succession"
+            conversation.messages = [
+                Message(role: .user, text: "Summarise the Habsburg succession in three lines."),
+                Message(
+                    role: .assistant,
+                    text: "Charles VI had no surviving sons, so the Pragmatic Sanction of 1713",
+                    namedError:
+                        "posix(pread, /Volumes/K3NVME/deepseek-v41-flash/layer17/w1.tile, EIO)",
+                    failure: .retryAfterStorageReturns, failureDrive: "K3NVME"),
+            ]
+        }
+        chats["error"] = error
+
+        let long = try XCTUnwrap(model.newConversation(modelID: .deepseekV41Flash))
+        let limit = try XCTUnwrap(model.conversation(long)).settings.memoryBudgetBytes
+        model.update(long) { conversation in
+            conversation.title = "Why is the sky blue?"
+            var messages: [Message] = []
+            let exchanges: [(String, String)] = [
+                (
+                    "Why is the sky blue?",
+                    "Sunlight is scattered by the molecules of the air. Shorter wavelengths "
+                        + "scatter much more than longer ones, so blue light reaches your eyes "
+                        + "from every part of the sky."
+                ),
+                (
+                    "Then why are sunsets red?",
+                    "At sunset the light crosses far more air before it reaches you. "
+                        + "Most of the blue is scattered away on the way, and what is left is "
+                        + "**orange and red**."
+                ),
+                (
+                    "Can you show the formula?",
+                    "Rayleigh scattering grows with the inverse fourth power of the "
+                        + "wavelength:\n\n```\nI ∝ 1 / λ^4\n```\n\nSo light at 450 nm scatters "
+                        + "about *4.4 times* as much as light at 650 nm."
+                ),
+                (
+                    "Give me three facts to remember.",
+                    "- The sky is blue because of Rayleigh scattering.\n"
+                        + "- Sunsets are red because the path through the air is longer.\n"
+                        + "- Clouds are white because their droplets scatter every colour alike."
+                ),
+            ]
+            for (question, answer) in exchanges {
+                messages.append(Message(role: .user, text: question))
+                messages.append(
+                    Message(
+                        role: .assistant, text: answer,
+                        telemetry: MessageTelemetry(
+                            model: .deepseekV41Flash, wallSeconds: 42, tokensPerSecond: 1.8,
+                            bytesPerToken: nil, peakFootprintBytes: limit * 4 / 5,
+                            declaredBudgetBytes: limit, budgetRespected: true)))
+            }
+            conversation.messages = messages
+        }
+        chats["long"] = long
+
+        let blocked = try XCTUnwrap(model.newConversation(modelID: .deepseekV41Flash))
+        model.update(blocked) { conversation in
+            conversation.title = "Plans for Saturday"
+            conversation.settings.model = .kimiK3
+            conversation.messages = [Message(role: .user, text: "What should we do on Saturday?")]
+        }
+        model.setDraft("Somewhere indoors, please", in: blocked)
+        chats["blocked"] = blocked
+
+        // Last: a chat with nothing in it is the one New Chat hands back.
+        chats["new"] = try XCTUnwrap(model.newConversation(modelID: .deepseekV41Flash))
+        return (model, chats)
+    }
+
+    #if os(iOS)
+        private struct Pushed: View {
+            let model: AppModel
+            let target: UUID?
+            @State private var path: [UUID] = []
+
+            var body: some View {
+                NavigationStack(path: $path) {
+                    ConversationListView(openSettings: { _ in })
+                        .navigationDestination(for: UUID.self) { id in
+                            ConversationView(conversationID: id)
+                        }
+                }
+                .environment(model)
+                .task {
+                    await Task.yield()
+                    if let target { path = [target] }
+                }
+            }
+        }
+
+        private func draw(
+            _ model: AppModel, target: UUID?, named name: String, size: CGSize, regular: Bool
+        ) async throws {
+            let scene = try XCTUnwrap(
+                UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            for style in [UIUserInterfaceStyle.light, .dark] {
+                let window = UIWindow(windowScene: scene)
+                window.frame = CGRect(origin: .zero, size: size)
+                window.overrideUserInterfaceStyle = style
+                let host = UIHostingController(rootView: Pushed(model: model, target: target))
+                if regular { host.traitOverrides.horizontalSizeClass = .regular }
+                window.rootViewController = host
+                window.makeKeyAndVisible()
+                try await Task.sleep(for: .milliseconds(1_200))
+                let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
+                    window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+                }
+                let file = "\(name)-\(style == .dark ? "dark" : "light")"
+                let png = try XCTUnwrap(image.pngData())
+                let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+                attachment.name = "\(file).png"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+        }
+
+        func testTheChatScreensDrawOnAnIPhoneAndAnIPad() async throws {
+            let (model, chats) = try Self.fixture()
+            let devices: [(String, CGSize, Bool)] = [
+                ("iphone", CGSize(width: 402, height: 874), false),
+                ("ipad", CGSize(width: 744, height: 1133), true),
+            ]
+            for (device, size, regular) in devices {
+                for state in ["new", "long", "error", "blocked"] {
+                    try await draw(
+                        model, target: chats[state], named: "\(device)-chat-\(state)", size: size,
+                        regular: regular)
+                }
+                try await draw(
+                    model, target: nil, named: "\(device)-chats-list", size: size,
+                    regular: regular)
+            }
+            let empty = AppModel.freshForTests(installedModels: [.deepseekV41Flash])
+            try await draw(
+                empty, target: nil, named: "iphone-chats-empty",
+                size: CGSize(width: 402, height: 874), regular: false)
+        }
+    #endif
+
+    #if os(macOS)
+        func testTheChatDrawsAtMacWidth() throws {
+            let (model, chats) = try Self.fixture()
+            for state in ["new", "long", "error", "blocked"] {
+                let id = try XCTUnwrap(chats[state])
+                for scheme in [ColorScheme.light, .dark] {
+                    let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                    let host = NSHostingView(
+                        rootView: NavigationStack {
+                            ConversationView(conversationID: id)
+                        }
+                        .environment(model))
+                    host.appearance = appearance
+                    host.frame = NSRect(x: 0, y: 0, width: 960, height: 760)
+                    let window = NSWindow(
+                        contentRect: host.frame, styleMask: [.borderless], backing: .buffered,
+                        defer: false)
+                    window.appearance = appearance
+                    window.contentView = host
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+                    host.display()
+                    let size = host.bounds.size
+                    let rep = try XCTUnwrap(
+                        NSBitmapImageRep(
+                            bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2),
+                            pixelsHigh: Int(size.height * 2), bitsPerSample: 8,
+                            samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+                    rep.size = size
+                    host.cacheDisplay(in: host.bounds, to: rep)
+                    window.contentView = nil
+                    let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                    let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+                    attachment.name = "mac-chat-\(state)-\(scheme == .dark ? "dark" : "light").png"
+                    attachment.lifetime = .keepAlways
+                    add(attachment)
+                }
+            }
+        }
+    #endif
+}
+
+#if DEBUG
+    /// The review fixture's finished chat: a whole sentence, finished at
+    /// once, so a capture never depends on how fast the machine runs.
+    @MainActor
+    final class ReviewFinishedChatTests: XCTestCase {
+        func testTheFinishedChatIsAWholeSentenceFinishedAtOnce() async throws {
+            let started = Date()
+            let model = AppModel.visualReviewPreview(
+                arguments: ["-MinirunReviewPreview", "YES", "-MinirunReviewState", "chat-finished"])
+            let id = try XCTUnwrap(model.conversations.first?.id)
+            while model.isRunning(id) || model.conversation(id)?.messages.count != 2 {
+                if Date().timeIntervalSince(started) > 30 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let seconds = Date().timeIntervalSince(started)
+            XCTAssertFalse(model.isRunning(id))
+            XCTAssertEqual(
+                model.conversation(id)?.messages.last?.text,
+                "The weights stay on disk, and only the layer being computed is resident.")
+            XCTAssertEqual(model.runSnapshot(for: id).state, .finished)
+            // Under a second where the per-layer sleeps took about 20 s; the
+            // bound leaves room for a loaded machine.
+            XCTAssertLessThan(seconds, 3, "the finished chat took \(seconds) s")
+        }
+    }
+#endif
+
+/// The ring around Stop (owner, 2026-12-09: "和输出速度无关"). While a reply
+/// is written, what the ring is given does not change from token to token,
+/// so its motion cannot follow the rate.
+final class ReplyRingTests: XCTestCase {
+
+    /// A writing snapshot: `tokens` tokens done, `layer` layers of the next
+    /// pass done.
+    static func writing(tokens: Int, layer: Int, of layers: Int = 40) -> RunSnapshot {
+        var snapshot = RunSnapshot()
+        snapshot.state = .running
+        snapshot.ladder = (0..<layers).map {
+            LayerCell(
+                index: $0, status: .pending, storedBytes: 1, widenedBytes: 2,
+                wallSeconds: nil, wasStaged: false)
+        }
+        snapshot.tokens = (0..<tokens).map {
+            TokenEvent(
+                index: $0, tokenID: $0, text: "t", secondsSincePreviousToken: 0.1,
+                isPrefillToken: $0 == 0)
+        }
+        snapshot.apply(
+            RunPhase(
+                name: "decode token \(tokens)", generationStage: .decode,
+                fraction: Double(layer) / Double(layers), detail: "block \(layer)/\(layers)"))
+        return snapshot
+    }
+
+    func testWhileAReplyIsWrittenTheRingIsGivenTheSameFromTokenToToken() {
+        let first = ComposerProgress(snapshot: Self.writing(tokens: 3, layer: 10))
+        for (tokens, layer) in [(3, 39), (4, 0), (4, 20), (9, 1), (120, 33)] {
+            XCTAssertEqual(
+                ComposerProgress(snapshot: Self.writing(tokens: tokens, layer: layer)), first,
+                "token \(tokens), layer \(layer): the ring is given something new")
+        }
+    }
+
+    /// Ten seconds of writing at an iPhone's 2 tokens a second and at an
+    /// iPad's 8, every layer boundary fed to the ring's motion as the ring
+    /// is fed: the angle is the same at every moment, one turn every
+    /// `MRMotion.orbitPeriod`.
+    func testTheRingTurnsAtOnePaceAt2And8TokensASecond() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        func turns(tokensPerSecond: Double) -> [Double] {
+            var motion = ReplyRingMotion()
+            motion.update(.reading(1), isStalled: false, at: start.addingTimeInterval(-0.5))
+            var events = [(Date, ComposerProgress)]()
+            let layers = 40
+            let layerSeconds = 1 / tokensPerSecond / Double(layers)
+            var t = 0.0
+            var token = 1
+            while t < 10 {
+                for layer in 0...layers {
+                    events.append(
+                        (
+                            start.addingTimeInterval(t + Double(layer) * layerSeconds),
+                            ComposerProgress(snapshot: Self.writing(tokens: token, layer: layer, of: layers))
+                        ))
+                }
+                t += 1 / tokensPerSecond
+                token += 1
+            }
+            var shown = [Double]()
+            var next = 0
+            var last: ComposerProgress?
+            for sample in stride(from: 0.25, through: 10, by: 0.25) {
+                let now = start.addingTimeInterval(sample)
+                while next < events.count, events[next].0 <= now {
+                    // As the ring: only a change of what it is given reaches it.
+                    if events[next].1 != last {
+                        motion.update(events[next].1.stage, isStalled: false, at: events[next].0)
+                        last = events[next].1
+                    }
+                    next += 1
+                }
+                shown.append(motion.turns(at: now) ?? -1)
+            }
+            return shown
+        }
+        let slow = turns(tokensPerSecond: 2)
+        let fast = turns(tokensPerSecond: 8)
+        XCTAssertEqual(slow.count, 40)
+        for (index, (a, b)) in zip(slow, fast).enumerated() {
+            let seconds = 0.25 * Double(index + 1)
+            XCTAssertEqual(a, b, accuracy: 1e-9, "at \(seconds) s the two paces differ")
+            XCTAssertEqual(a, seconds / MRMotion.orbitPeriod, accuracy: 1e-9, "at \(seconds) s")
+        }
+    }
+
+    /// A stalled layer brings the orbit to rest over the glide, with no jump,
+    /// and it holds still; when the layer ends it picks up from where it
+    /// rests and is back at full pace after the glide.
+    func testAStallBringsTheOrbitToRestAndItPicksUpWhereItRests() {
+        let start = Date(timeIntervalSinceReferenceDate: 0)
+        var motion = ReplyRingMotion()
+        motion.update(.writing, isStalled: false, at: start)
+        let at = { (seconds: Double) in start.addingTimeInterval(seconds) }
+        let period = MRMotion.orbitPeriod
+        let glide = MRMotion.orbitGlide
+        XCTAssertEqual(motion.turns(at: at(3))!, 3 / period, accuracy: 1e-9)
+
+        motion.update(.writing, isStalled: true, at: at(3))
+        XCTAssertEqual(motion.turns(at: at(3))!, 3 / period, accuracy: 1e-9, "a jump when it stalls")
+        let rest = (3 + glide / 2) / period
+        XCTAssertEqual(motion.turns(at: at(3 + glide))!, rest, accuracy: 1e-9)
+        XCTAssertEqual(motion.turns(at: at(9))!, rest, accuracy: 1e-9, "it moves while stalled")
+        // Slower and slower: each tenth of the glide covers less.
+        let steps = stride(from: 3.0, to: 3 + glide, by: glide / 10).map { motion.turns(at: at($0))! }
+        let distances = zip(steps.dropFirst(), steps).map { $0 - $1 }
+        XCTAssertEqual(distances, distances.sorted(by: >), "it does not slow evenly")
+
+        motion.update(.writing, isStalled: false, at: at(9))
+        XCTAssertEqual(motion.turns(at: at(9))!, rest, accuracy: 1e-9, "a jump when it picks up")
+        XCTAssertEqual(
+            motion.turns(at: at(11))! - motion.turns(at: at(10))!, 1 / period, accuracy: 1e-9,
+            "not back at full pace after the glide")
+    }
+
+    /// Reading may show how far it is, and never runs backwards: across the
+    /// prompt's passes the share only grows, and a share lower than one shown
+    /// leaves the ring where it is.
+    func testReadingFillsOnceOverThePassesAndNeverRunsBackwards() {
+        var snapshot = RunSnapshot()
+        snapshot.state = .running
+        snapshot.ladder = (0..<4).map {
+            LayerCell(
+                index: $0, status: .pending, storedBytes: 1, widenedBytes: 2,
+                wallSeconds: nil, wasStaged: false)
+        }
+        var shares = [Double]()
+        for pass in 1...3 {
+            for layer in 0...4 {
+                snapshot.apply(
+                    RunPhase(
+                        name: "prefill", generationStage: .prefill, fraction: Double(layer) / 4,
+                        detail: "", promptPass: RunPromptPassProgress(pass: pass, of: 3)))
+                guard case .reading(let share) = ComposerProgress(snapshot: snapshot).stage else {
+                    return XCTFail("pass \(pass), layer \(layer) is not reading")
+                }
+                shares.append(share)
+            }
+        }
+        XCTAssertEqual(shares.first, 0)
+        XCTAssertEqual(shares.last!, 1, accuracy: 1e-9)
+        XCTAssertEqual(shares, shares.sorted(), "the share runs backwards across passes")
+
+        var motion = ReplyRingMotion()
+        let now = Date()
+        motion.update(.reading(0.6), isStalled: false, at: now)
+        motion.update(.reading(0.2), isStalled: false, at: now)
+        XCTAssertEqual(motion.readShare, 0.6, "the ring ran backwards")
+        motion.update(.writing, isStalled: false, at: now)
+        XCTAssertNotNil(motion.turns(at: now), "writing does not turn the ring")
+        motion.update(.stopping, isStalled: false, at: now.addingTimeInterval(1))
+        XCTAssertNotNil(motion.orbit, "Stopping forgets the orbit")
     }
 }

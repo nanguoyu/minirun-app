@@ -7,11 +7,16 @@ import SwiftUI
     import UIKit
 #endif
 
-/// The platform fork, and the only one in the product.
+/// The app's structure, and the only platform fork at the top of it.
 ///
-/// macOS gets a split view whose sidebar is a list of conversations with
-/// Settings pinned under them; iOS gets two tabs for the same two things.
-/// Everything below this file is shared, because they are the same app.
+/// One place, the chats, in the system's containers: a stack on iPhone (a
+/// split view at regular width), a split view on iPad, one window with a
+/// sidebar on the Mac. Settings, with Models in it, sits at the foot of the
+/// chat list on all three (`SettingsFooter`, a capsule on the iPhone's own
+/// list, `SettingsCapsule`) and opens as a sheet on iPhone
+/// and iPad and in the whole window on the Mac. Instruments and
+/// Chat Settings belong to the open chat: a trailing inspector where there is
+/// room, sheets where there is not.
 struct RootView: View {
     @Environment(AppModel.self) private var model
     #if os(iOS)
@@ -24,19 +29,25 @@ struct RootView: View {
             if let refusal = model.launchRefusal {
                 LaunchRefusalView(refusal: refusal)
             } else {
-                VStack(spacing: 0) {
-                    if let notice = model.visualReviewNotice {
-                        ReviewPreviewBanner(message: notice)
+                #if os(macOS)
+                    MacRootView()
+                #else
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        IPadRootView()
+                    } else {
+                        // The strip sits above the stack, not over it, so
+                        // the bars below it lay out under it.
+                        VStack(spacing: 0) {
+                            if let notice = model.visualReviewNotice {
+                                SampleDataStrip(text: notice)
+                            }
+                            PhoneRootView()
+                        }
                     }
-                    #if os(macOS)
-                        MacRootView()
-                    #else
-                        PhoneRootView()
-                    #endif
-                }
+                #endif
             }
         }
-        .preferredColorScheme(model.appearance.preferredColorScheme)
+        .modifier(NavigationRestoration())
         #if os(iOS)
             .onChange(of: scenePhase, initial: true) { _, phase in
                 model.transitionScene(to: phase.appSceneState)
@@ -51,6 +62,13 @@ struct RootView: View {
                 .background(ReviewLandscapeWindowProbe(enabled: shouldForceReviewLandscape))
             #endif
         #else
+            // On the Mac Settings takes the window (`MacRootView`). About is
+            // the standard About panel there, so a route to it opens that.
+            .onChange(of: model.isSettingsPresented, initial: true) { _, requested in
+                guard requested, model.settingsSection == .about else { return }
+                model.closeSettings()
+                AboutPanel.show()
+            }
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: NSApplication.didBecomeActiveNotification)
@@ -70,66 +88,63 @@ struct RootView: View {
     #endif
 }
 
-#if os(iOS) && DEBUG
-    /// Headless Simulator runs (`simctl`) cannot send menu-bar rotation events
-    /// without GUI assistive permissions. In Debug visual-review launches only,
-    /// `-MinirunReviewOrientation landscape` rotates and resizes the host window
-    /// to the screen's landscape dimensions so `NavigationSplitView`,
-    /// `onGeometryChange` and `.inspector` lay out at full landscape width.
-    private struct ReviewLandscapeWindowProbe: UIViewRepresentable {
-        let enabled: Bool
+// MARK: - State restoration
 
-        final class ProbeView: UIView {
-            var enabled = false
-            private var isApplying = false
+/// Restores the place in front and the open chat once per scene, then mirrors
+/// every change back into the scene's storage. On the Mac it also keeps the
+/// inspector's state. Review launches neither restore nor record anything.
+private struct NavigationRestoration: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @SceneStorage("minirun.navigation.place") private var mirroredPlace = ""
+    @SceneStorage("minirun.navigation.conversation") private var mirroredConversation = ""
+    #if os(macOS)
+        @SceneStorage("minirun.navigation.inspector") private var mirroredInspector = ""
+    #endif
 
-            override func didMoveToWindow() {
-                super.didMoveToWindow()
-                applyIfNeeded()
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                guard model.persistsDefaults, model.launchRefusal == nil else { return }
+                restoreOrInitialize()
             }
-
-            override func layoutSubviews() {
-                super.layoutSubviews()
-                applyIfNeeded()
+            .onChange(of: model.sceneNavigationMirror) { _, _ in
+                if model.persistsDefaults { mirror() }
             }
-
-            func applyIfNeeded() {
-                guard enabled, !isApplying, let window else { return }
-                let screenBounds = window.windowScene?.screen.bounds ?? window.bounds
-                guard screenBounds.height > screenBounds.width else { return }
-                let targetBounds = CGRect(
-                    x: 0, y: 0, width: screenBounds.height, height: screenBounds.width)
-                let targetCenter = CGPoint(
-                    x: screenBounds.width / 2, y: screenBounds.height / 2)
-                let targetTransform = CGAffineTransform(rotationAngle: .pi / 2)
-                if window.bounds != targetBounds || window.center != targetCenter
-                    || window.transform != targetTransform
-                {
-                    isApplying = true
-                    window.transform = targetTransform
-                    window.bounds = targetBounds
-                    window.center = targetCenter
-                    window.setNeedsLayout()
-                    window.layoutIfNeeded()
-                    isApplying = false
+            #if os(macOS)
+                .onChange(of: model.conversationPanel) { _, _ in
+                    if model.persistsDefaults { mirror() }
                 }
-            }
-        }
-
-        func makeUIView(context: Context) -> ProbeView {
-            let view = ProbeView()
-            view.isUserInteractionEnabled = false
-            view.backgroundColor = .clear
-            view.enabled = enabled
-            return view
-        }
-
-        func updateUIView(_ view: ProbeView, context: Context) {
-            view.enabled = enabled
-            DispatchQueue.main.async { view.applyIfNeeded() }
-        }
+            #endif
     }
-#endif
+
+    private func restoreOrInitialize() {
+        guard
+            let stored = AppModel.SceneNavigationMirror(
+                storedPlace: mirroredPlace, storedConversation: mirroredConversation)
+        else {
+            mirror()
+            return
+        }
+        model.restoreNavigation(from: stored)
+        #if os(macOS)
+            model.conversationPanel = AppModel.ConversationPanel(rawValue: mirroredInspector)
+        #endif
+        // A stale chat id is repaired to the Chats list by AppModel; record
+        // that repaired state.
+        mirror()
+    }
+
+    private func mirror() {
+        let state = model.sceneNavigationMirror
+        mirroredPlace = state.place.rawValue
+        mirroredConversation = state.conversationID?.uuidString ?? ""
+        #if os(macOS)
+            mirroredInspector = model.conversationPanel?.rawValue ?? ""
+        #endif
+    }
+}
+
+// MARK: - Shared pieces
 
 #if os(iOS)
     private extension ScenePhase {
@@ -144,23 +159,11 @@ struct RootView: View {
     }
 #endif
 
-private extension AppAppearance {
-    var preferredColorScheme: ColorScheme? {
-        switch self {
-        case .system: nil
-        case .light: .light
-        case .dark: .dark
-        }
-    }
-}
-
-/// A modal that can route into a chat has to get out of the way when it does.
+/// A modal that can route into a chat gets out of the way when it does.
 ///
-/// **Find Models** presents a model page inside its own sheet, and that page's
-/// **New chat** moves the App's destination behind the sheet: the conversation
-/// opens with the browser still covering it, which from the operator's side is
-/// a button that did nothing. A conversation destination is a place the whole
-/// App goes, so a modal standing over it dismisses itself.
+/// A model page shown inside a sheet can start a chat, which opens behind the
+/// sheet. A chat is a place the whole app goes, so a modal standing over it
+/// dismisses itself.
 struct DismissesWhenAChatOpens: ViewModifier {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -178,576 +181,594 @@ extension View {
     }
 }
 
-/// The review fixture is intentionally incapable of touching real bookmarks.
-/// That safety boundary must be visible when somebody operates the window,
-/// rather than existing only in a launch argument they did not type.
-private struct ReviewPreviewBanner: View {
-    let message: String
+/// Settings at the foot of a sidebar, the same on the iPad, the Mac and an
+/// iPhone wide enough for a split view: one full-width row, a gear and the
+/// word, under a hairline, as the 0.7 Mac sidebar had it. The list scrolls
+/// under it and its last row stops above it; the bar adds no fill of its own,
+/// so it takes the sidebar's surface, and keeps clear of the home indicator.
+/// The Mac's Settings sidebar has the same row for Chats. The iPhone's own
+/// list has the capsule instead (`SettingsCapsule`).
+struct SettingsFooter: ViewModifier {
+    var title: LocalizedStringKey = "Settings"
+    var systemImage = "gearshape"
+    var identifier = "settings-button"
+    let action: () -> Void
+    /// Set while the list's search field is open: the row steps aside so it
+    /// does not ride up on the keyboard. Kept in the bar, empty, so the list
+    /// under it is not rebuilt and the field keeps the keyboard.
+    @State private var isSearching = false
 
-    var body: some View {
-        Label(message, systemImage: "eye.trianglebadge.exclamationmark")
-            .font(MRType.caption)
-            .foregroundStyle(MRColor.caution)
-            .padding(.horizontal, MRSpace.s3)
-            .padding(.vertical, MRSpace.s2)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(MRColor.caution.opacity(0.12))
-            .accessibilityIdentifier("visual-review-preview-banner")
+    func body(content: Content) -> some View {
+        content.safeAreaBar(edge: .bottom, spacing: 0) {
+            if !isSearching { row }
+        }
+        #if os(iOS)
+            .onPreferenceChange(TopBarSearchOpenKey.self) { isSearching = $0 }
+        #endif
+    }
+
+    private var row: some View {
+        VStack(spacing: 0) {
+            Divider()
+            Button(action: action) {
+                HStack(spacing: MRSpace.s3) {
+                    Image(systemName: systemImage)
+                        .foregroundStyle(.secondary)
+                    Text(title)
+                    Spacer(minLength: 0)
+                }
+                .font(.body)
+                .padding(.horizontal, SettingsFooterLayout.horizontalPadding)
+                .frame(minHeight: SettingsFooterLayout.rowHeight)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(identifier)
+        }
     }
 }
 
-/// A deliberately inert screen for an unsafe review request. It offers no
-/// navigation into product state because reaching this view means that state
-/// was never opened.
+#if os(iOS)
+    /// Settings on the iPhone's own Chats list (owner, 2026-12-09): a glass
+    /// capsule at the lower leading corner, the gear and the word, in the
+    /// material of the top bar's buttons. No row, no hairline and no band:
+    /// the chats pass under the glass, and the last one stops above it, as
+    /// the bar adds its height to the list's inset. It grows with the text
+    /// size and never shrinks below a 44-point target.
+    struct SettingsCapsule: ViewModifier {
+        let action: () -> Void
+        /// Set while the list's search field is open, and while a keyboard is
+        /// up (Rename's field): the capsule steps aside so it does not ride
+        /// up on the keyboard. Kept in the bar, empty, so the list under it
+        /// is not rebuilt and the field keeps the keyboard.
+        @State private var isSearching = false
+        @State private var isKeyboardUp = false
+        /// The list card's inset from the screen's edge: the system's
+        /// margin, 16 points on an iPhone and 20 on the widest.
+        @State private var cardInset: CGFloat = MRSpace.s4
+
+        func body(content: Content) -> some View {
+            content
+                // A reader of no size: nothing is drawn behind the list.
+                .overlay(alignment: .topLeading) {
+                    SystemLayoutMargin(leading: $cardInset)
+                        .frame(width: 0, height: 0)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                // The edge effect would lay a band across the foot.
+                .scrollEdgeEffectHidden(true, for: .bottom)
+                .safeAreaBar(edge: .bottom, alignment: .leading, spacing: 0) {
+                    if !isSearching, !isKeyboardUp { capsule }
+                }
+                .onPreferenceChange(TopBarSearchOpenKey.self) { isSearching = $0 }
+                .onReceive(
+                    NotificationCenter.default.publisher(
+                        for: UIResponder.keyboardWillShowNotification)
+                ) { _ in isKeyboardUp = true }
+                .onReceive(
+                    NotificationCenter.default.publisher(
+                        for: UIResponder.keyboardWillHideNotification)
+                ) { _ in isKeyboardUp = false }
+        }
+
+        private var capsule: some View {
+            Button(action: action) {
+                Label("Settings", systemImage: "gearshape")
+                    .labelStyle(.titleAndIcon)
+                    .font(.body)
+                    .fixedSize()
+                    .padding(.horizontal, MRSpace.s4)
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .accessibilityIdentifier("settings-button")
+            // The card's inset is the system's margin, wider on a wider
+            // phone, so it is asked for and not written down.
+            .padding(.leading, cardInset + SettingsCapsuleLayout.rowTextInset)
+            .padding(.bottom, SettingsCapsuleLayout.foot)
+        }
+    }
+
+    /// Where the capsule sits in the list's lower leading corner (owner,
+    /// 2026-12-09, "呼吸距离太短"): its leading edge on the chats' titles,
+    /// the list card's inset and a row's text inset in from the screen's
+    /// edge, and as far above the foot's safe area as the chat's composer
+    /// sits, so the two screens' floating controls stand at one height. At
+    /// the card's own inset, on the safe area, it sat on the card's edge,
+    /// close to the screen's.
+    /// Reads the system's minimum layout margin at the leading edge, the
+    /// inset an inset-grouped list gives its card.
+    private struct SystemLayoutMargin: UIViewControllerRepresentable {
+        @Binding var leading: CGFloat
+
+        func makeUIViewController(context: Context) -> Reader {
+            let reader = Reader()
+            reader.report = { value in
+                if abs(leading - value) > 0.5 { leading = value }
+            }
+            return reader
+        }
+
+        func updateUIViewController(_ reader: Reader, context: Context) {}
+
+        final class Reader: UIViewController {
+            var report: ((CGFloat) -> Void)?
+
+            override func viewDidLayoutSubviews() {
+                super.viewDidLayoutSubviews()
+                let margin = systemMinimumLayoutMargins.leading
+                guard margin > 0 else { return }
+                DispatchQueue.main.async { [report] in report?(margin) }
+            }
+
+            override func viewDidLoad() {
+                super.viewDidLoad()
+                view.isUserInteractionEnabled = false
+                view.isAccessibilityElement = false
+            }
+        }
+    }
+
+    enum SettingsCapsuleLayout {
+        /// A row's text inset inside the card. The card's own inset from
+        /// the screen's edge is the scene's margin, 16 points on an iPhone
+        /// and 20 on the widest.
+        static let rowTextInset: CGFloat = MRSpace.s4
+        static let foot: CGFloat = MRLayout.floatingFoot
+    }
+#endif
+
+/// The footer row's measure: a list row's on each platform.
+enum SettingsFooterLayout {
+    #if os(macOS)
+        static let horizontalPadding: CGFloat = MRSpace.s4
+        static let rowHeight: CGFloat = 36
+    #else
+        static let horizontalPadding: CGFloat = MRSpace.s5
+        static let rowHeight: CGFloat = 52
+    #endif
+}
+
+extension View {
+    /// Settings at the foot of a sidebar.
+    func mrSettingsFooter(_ action: @escaping () -> Void) -> some View {
+        modifier(SettingsFooter(action: action))
+    }
+
+    #if os(iOS)
+        /// Settings at the lower leading corner of the iPhone's Chats list.
+        func mrSettingsCapsule(_ action: @escaping () -> Void) -> some View {
+            modifier(SettingsCapsule(action: action))
+        }
+    #endif
+}
+
+/// The screen of a review launch that was asked for wrongly. It offers no way
+/// into the product, because reaching it means nothing was opened.
 private struct LaunchRefusalView: View {
     let refusal: AppModel.LaunchRefusal
 
     var body: some View {
-        VStack(spacing: MRSpace.s4) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(MRColor.caution)
-                .accessibilityHidden(true)
-            Text(refusal.title)
-                .font(MRType.title)
-                .foregroundStyle(MRColor.primary)
+        ContentUnavailableView {
+            Label(refusal.title, systemImage: "exclamationmark.circle")
+        } description: {
             Text(refusal.message)
-                .font(MRType.body)
-                .foregroundStyle(MRColor.secondary)
-            Text(refusal.privacyNote)
-                .font(MRType.caption)
-                .foregroundStyle(MRColor.tertiary)
         }
-        .multilineTextAlignment(.center)
-        .padding(MRSpace.s6)
-        .frame(maxWidth: 480)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .mrWorkspaceSurface()
-        .accessibilityElement(children: .combine)
         .accessibilityIdentifier("launch-refusal")
     }
+}
+
+/// Chats in the sidebar's groups: Today, Yesterday, Previous 7 Days, then one
+/// group per month, newest first.
+struct ConversationDateGroup: Identifiable, Equatable {
+    let title: String
+    let conversationIDs: [UUID]
+
+    var id: String { title }
+
+    static func groups(
+        _ conversations: [Conversation], now: Date = Date(), calendar: Calendar = .current
+    ) -> [ConversationDateGroup] {
+        let today = calendar.startOfDay(for: now)
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        let weekAgo = calendar.date(byAdding: .day, value: -7, to: today) ?? today
+        let currentYear = calendar.component(.year, from: now)
+        var groups: [ConversationDateGroup] = []
+        for conversation in conversations.sorted(by: { $0.updatedAt > $1.updatedAt }) {
+            let date = conversation.updatedAt
+            let title: String
+            if date >= today {
+                title = "Today"
+            } else if date >= yesterday {
+                title = "Yesterday"
+            } else if date >= weekAgo {
+                title = "Previous 7 Days"
+            } else if calendar.component(.year, from: date) == currentYear {
+                title = date.formatted(.dateTime.month(.wide))
+            } else {
+                title = date.formatted(.dateTime.month(.wide).year())
+            }
+            if let last = groups.last, last.title == title {
+                groups[groups.count - 1] = ConversationDateGroup(
+                    title: title, conversationIDs: last.conversationIDs + [conversation.id])
+            } else {
+                groups.append(ConversationDateGroup(title: title, conversationIDs: [conversation.id]))
+            }
+        }
+        return groups
+    }
+}
+
+/// The question a delete asks, in one place for the Mac's sidebar.
+enum ConversationDeletionWording {
+    static func title(_ request: ConversationDeletionRequest) -> String {
+        "Delete \u{201c}\(request.title)\u{201d}?"
+    }
+
+    static func message(_ request: ConversationDeletionRequest) -> String {
+        request.stopsActiveResponse
+            ? "This can't be undone. This also stops the reply."
+            : "This can't be undone."
+    }
+
+    static let confirm = "Delete Chat"
 }
 
 // MARK: - macOS
 
 #if os(macOS)
-    /// One product-owned top row for every macOS column. The window uses a
-    /// hidden title bar, so this is where the title and the one relevant action
-    /// live; AppKit never inserts toolbar group separators between them.
-    struct MacColumnHeader<Trailing: View>: View {
-        let title: String
-        var protectsWindowControls = false
-        var backAction: (() -> Void)?
-        @ViewBuilder var trailing: Trailing
-
-        init(
-            title: String, protectsWindowControls: Bool = false,
-            backAction: (() -> Void)? = nil,
-            @ViewBuilder trailing: () -> Trailing
-        ) {
-            self.title = title
-            self.protectsWindowControls = protectsWindowControls
-            self.backAction = backAction
-            self.trailing = trailing()
-        }
-
-        var body: some View {
-            HStack(spacing: MRSpace.s3) {
-                if let backAction {
-                    Button(action: backAction) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 16, weight: .semibold))
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Back")
-                    .accessibilityLabel("back")
-                }
-                Text(title)
-                    .font(MRType.title)
-                    .foregroundStyle(MRColor.primary)
-                    .lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: MRSpace.s3)
-                trailing
-            }
-            .padding(.leading, protectsWindowControls ? 76 : MRSpace.s4)
-            .padding(.trailing, MRSpace.s4)
-            .frame(height: MacColumnHeaderLayout.height)
-            .contentShape(Rectangle())
-        }
-    }
-
-    enum MacColumnHeaderLayout {
-        static let height: CGFloat = 52
-    }
-
-    extension MacColumnHeader where Trailing == EmptyView {
-        init(
-            title: String, protectsWindowControls: Bool = false,
-            backAction: (() -> Void)? = nil
-        ) {
-            self.init(
-                title: title, protectsWindowControls: protectsWindowControls,
-                backAction: backAction
-            ) { EmptyView() }
-        }
-    }
-
-    /// The standard window controls own the first row of a full-size-content
-    /// window. Sidebar titles live directly below that row, aligned with the
-    /// sidebar's content instead of being pushed sideways around the controls.
-    /// Chat and Settings both use this exact component so navigation cannot
-    /// jump vertically when the operator moves between them.
-    enum MacSidebarHeaderLayout {
-        static let windowControlClearanceHeight: CGFloat = 28
-        static let titleRowHeight: CGFloat = 44
-        static let horizontalPadding: CGFloat = MRSpace.s4
-        static var totalHeight: CGFloat {
-            windowControlClearanceHeight + titleRowHeight
-        }
-    }
-
-    struct MacSidebarHeader: View {
-        let title: String
-
-        var body: some View {
-            VStack(spacing: 0) {
-                Color.clear
-                    .frame(height: MacSidebarHeaderLayout.windowControlClearanceHeight)
-                    .accessibilityHidden(true)
-                HStack {
-                    Text(title)
-                        .font(MRType.title)
-                        .foregroundStyle(MRColor.primary)
-                        .lineLimit(1)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: MRSpace.s3)
-                }
-                .padding(.horizontal, MacSidebarHeaderLayout.horizontalPadding)
-                .frame(height: MacSidebarHeaderLayout.titleRowHeight)
-            }
-            .frame(height: MacSidebarHeaderLayout.totalHeight)
-            .contentShape(Rectangle())
-        }
-    }
-
-    /// Sidebar, detail and panel.
-    ///
-    /// The sidebar lists **conversations** and nothing else, with Settings
-    /// pinned at the bottom. Models used to sit in the sidebar too, and a
-    /// sidebar that mixes a growing list with fixed rows loses the fixed rows
-    /// the moment the list grows: Models is now a section of Settings.
-    struct MacRootView: View {
-        @Environment(AppModel.self) private var model
-
-        var body: some View {
-            Group {
-                // Settings takes the WHOLE window. Its own nav column replaces
-                // the chat sidebar rather than sitting beside it — a settings
-                // surface with the conversation list still visible down the
-                // left reads as a page you are visiting, and this one is a
-                // place you go. "Back to app" is the way out.
-                if model.destination == .settings {
-                    SettingsView()
-                } else {
-                    chatSplit
-                }
-            }
-            .ignoresSafeArea(.container, edges: .top)
-        }
-
-        private var chatSplit: some View {
-            GeometryReader { geometry in
-                HStack(spacing: 0) {
-                    SidebarView()
-                        .frame(width: ConversationWorkspaceLayout.sidebarWidth)
-                        .mrSidebarSurface()
-
-                    Divider()
-
-                    HStack(spacing: 0) {
-                        // The Mac chat workspace does not push destinations. A
-                        // NavigationStack here inserted its own title-bar safe
-                        // area above this product-owned 52-point header, making
-                        // Chats taller than Settings. The detail is deliberately
-                        // direct; iPhone keeps its real navigation stack.
-                        content
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        if isPanelPresented {
-                            panel
-                                .frame(width: effectiveInspectorWidth(for: geometry.size.width))
-                                .overlay(alignment: .topLeading) {
-                                    ZStack(alignment: .topLeading) {
-                                        ConversationInspectorBodyBoundary()
-                                        ConversationInspectorResizeHandle(
-                                            width: inspectorWidthBinding(
-                                                availableWindowWidth: geometry.size.width),
-                                            maximumWidth: ConversationWorkspaceLayout
-                                                .maximumInspectorWidth(
-                                                    availableWindowWidth: geometry.size.width)
-                                        )
-                                        .padding(
-                                            .top,
-                                            ConversationInspectorBoundaryLayout.topInset)
-                                    }
-                                }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .background(MinirunWindowChrome())
-        }
-
-        @ViewBuilder private var content: some View {
-            switch model.destination {
-            case .chats: chatHome
-            case .conversation(let id): ConversationView(conversationID: id)
-            case .settings: EmptyView()
-            }
-        }
-
-        private var chatHome: some View {
-            VStack(spacing: 0) {
-                MacColumnHeader(title: "Chats")
-                Divider()
-                gettingReady
-                    .padding(MRSpace.s7)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .mrWorkspaceSurface()
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Chats")
-        }
-
-        @ViewBuilder private var gettingReady: some View {
-            switch model.chatReadiness {
-            case .ready(let modelID):
-                GettingReadyContent(
-                    systemImage: "bubble.left.and.bubble.right",
-                    title: "Start a conversation",
-                    detail: "\(modelName(modelID)) is verified and ready.",
-                    actionTitle: "New chat",
-                    action: { _ = model.newConversation(modelID: modelID) })
-
-            case .loadingCatalog:
-                GettingReadyContent(
-                    systemImage: "arrow.triangle.2.circlepath",
-                    title: "Loading models",
-                    detail: "Checking the current model catalog.",
-                    showsProgress: true)
-
-            case .catalogUnavailable:
-                GettingReadyContent(
-                    systemImage: "wifi.exclamationmark",
-                    title: "Models could not be loaded",
-                    detail: "No saved catalog is available. Check the connection and try again.",
-                    actionTitle: "Try again",
-                    action: { Task { await model.refreshPublishedModels() } })
-
-            case .needsStorage:
-                GettingReadyContent(
-                    systemImage: "folder.badge.plus",
-                    title: "Choose a model folder",
-                    detail: "Give Minirun access to the folder where local models are kept.",
-                    actionTitle: "Open Storage",
-                    action: { model.openSettings(.storage) })
-
-            case .scanningStorage:
-                GettingReadyContent(
-                    systemImage: "externaldrive",
-                    title: "Scanning your folders",
-                    detail: "Looking for complete Minirun models in the folders you chose.",
-                    showsProgress: true)
-
-            case .needsVerification(let modelID):
-                GettingReadyContent(
-                    systemImage: "checkmark.shield",
-                    title: "Verify \(modelName(modelID))",
-                    detail: "Open Models and verify all published files before starting a chat.",
-                    actionTitle: "Open Models",
-                    action: { model.openSettings(.models) })
-
-            case .needsModel:
-                GettingReadyContent(
-                    systemImage: "square.stack.3d.up",
-                    title: "Choose a model",
-                    detail: "Browse the current catalog, inspect local copies, or start a download.",
-                    actionTitle: "Open Models",
-                    action: { model.openSettings(.models) })
-            }
-        }
-
-        private func modelName(_ id: ModelID) -> String {
-            model.entry(id)?.descriptor.displayName ?? id.rawValue
-        }
-
-        /// The panel belongs to a conversation, and the conversation's own "…"
-        /// menu is the only thing that opens or closes it. Away from a
-        /// conversation there is nothing for it to be about, so there is no
-        /// panel.
-        @State private var inspectorWidth = ConversationWorkspaceLayout.inspectorIdealWidth
-
-        private func effectiveInspectorWidth(for availableWindowWidth: CGFloat) -> CGFloat {
-            ConversationWorkspaceLayout.clampedInspectorWidth(
-                inspectorWidth, availableWindowWidth: availableWindowWidth)
-        }
-
-        private func inspectorWidthBinding(
-            availableWindowWidth: CGFloat
-        ) -> Binding<CGFloat> {
-            Binding(
-                get: { effectiveInspectorWidth(for: availableWindowWidth) },
-                set: {
-                    inspectorWidth = ConversationWorkspaceLayout.clampedInspectorWidth(
-                        $0, availableWindowWidth: availableWindowWidth)
-                })
-        }
-
-        private var isPanelPresented: Bool {
-            guard case .conversation = model.destination else { return false }
-            return model.conversationPanel != nil
-        }
-
-        @ViewBuilder private var panel: some View {
-            if case .conversation(let id) = model.destination {
-                ConversationInspector(conversationID: id)
-            }
-        }
-    }
-
-    private struct GettingReadyContent: View {
-        let systemImage: String
-        let title: String
-        let detail: String
-        var actionTitle: String?
-        var showsProgress = false
-        var action: (() -> Void)?
-
-        var body: some View {
-            VStack(spacing: MRSpace.s4) {
-                if showsProgress {
-                    ProgressView()
-                        .controlSize(.large)
-                        .accessibilityLabel(title)
-                } else {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 34, weight: .light))
-                        .foregroundStyle(MRColor.secondary)
-                        .accessibilityHidden(true)
-                }
-                Text(title)
-                    .font(MRType.title)
-                    .foregroundStyle(MRColor.primary)
-                    .accessibilityAddTraits(.isHeader)
-                Text(detail)
-                    .font(MRType.body)
-                    .foregroundStyle(MRColor.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 440)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let actionTitle, let action {
-                    Button(actionTitle, action: action)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                }
-            }
-            .accessibilityElement(children: .contain)
-        }
-    }
-
-    /// Window and inspector geometry is declared once and never mutated when a
-    /// panel opens. The operator owns the outer window size; the inspector and
-    /// transcript divide whatever width that window currently has.
+    /// The window's geometry, declared once. Opening the inspector divides
+    /// the window; it never changes the outer frame.
     enum ConversationWorkspaceLayout {
         static let defaultWindowWidth: CGFloat = 1_120
         static let defaultWindowHeight: CGFloat = 720
         static let minimumWindowWidth: CGFloat = 960
         static let minimumWindowHeight: CGFloat = 560
-        /// The right inspector divides the detail area only. Keeping the Chats
-        /// column at one width prevents opening information from making the
-        /// user's conversation list jump sideways.
-        static let sidebarWidth: CGFloat = 260
+        static let sidebarMinimumWidth: CGFloat = 200
+        static let sidebarWidth: CGFloat = 240
+        static let sidebarMaximumWidth: CGFloat = 360
         static let minimumConversationWidth: CGFloat = 380
-        static let sidebarDividerWidth: CGFloat = 1
-        static let inspectorMinimumWidth: CGFloat = 300
+        static let inspectorMinimumWidth: CGFloat = MRLayout.inspectorWidth.lowerBound
         static let inspectorIdealWidth: CGFloat = 360
-        static let inspectorMaximumWidth: CGFloat = 520
-
-        static func clampedInspectorWidth(_ width: CGFloat) -> CGFloat {
-            min(inspectorMaximumWidth, max(inspectorMinimumWidth, width))
-        }
-
-        static func maximumInspectorWidth(availableWindowWidth: CGFloat) -> CGFloat {
-            let roomAfterConversation =
-                availableWindowWidth - sidebarWidth - sidebarDividerWidth
-                - minimumConversationWidth
-            return min(
-                inspectorMaximumWidth,
-                max(inspectorMinimumWidth, roomAfterConversation))
-        }
-
-        static func clampedInspectorWidth(
-            _ width: CGFloat, availableWindowWidth: CGFloat
-        ) -> CGFloat {
-            min(
-                maximumInspectorWidth(availableWindowWidth: availableWindowWidth),
-                max(inspectorMinimumWidth, width))
-        }
+        static let inspectorMaximumWidth: CGFloat = MRLayout.inspectorWidth.upperBound
     }
 
-    /// The detail/panel boundary belongs to the conversation body, not the
-    /// product-owned title row. Starting below both 52-point column headers
-    /// keeps that top row visually continuous while retaining the useful
-    /// structure between transcript and inspector content.
-    enum ConversationInspectorBoundaryLayout {
-        static let lineWidth: CGFloat = 1
-        static let resizeTargetWidth: CGFloat = 10
-        static let topInset: CGFloat = MacColumnHeaderLayout.height + 1
-    }
+    /// Sidebar, detail and inspector, in one window. Settings takes the whole
+    /// window: its sections replace the chats in the sidebar, and Chats in
+    /// the sidebar's toolbar comes back.
+    struct MacRootView: View {
+        @Environment(AppModel.self) private var model
 
-    // The right column is an operational console: it contains controls and
-    // live instruments, not general information and not another sidebar. Its
-    // one show/hide symbol, `ConversationPanelToggleStyle`, is shared with the
-    // iPad's inspector and lives in `IPadWorkspace.swift`.
-
-    private struct ConversationInspectorBodyBoundary: View {
         var body: some View {
-            VStack(alignment: .leading, spacing: 0) {
-                Color.clear
-                    .frame(height: ConversationInspectorBoundaryLayout.topInset)
-                    .accessibilityHidden(true)
-                Rectangle()
-                    .fill(MRColor.hairline)
-                    .frame(width: ConversationInspectorBoundaryLayout.lineWidth)
-                    .frame(maxHeight: .infinity)
+            if model.isSettingsPresented {
+                MacSettingsView()
+            } else {
+                chats
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
+        }
+
+        private var chats: some View {
+            NavigationSplitView {
+                MacSidebar()
+                    .navigationSplitViewColumnWidth(
+                        min: ConversationWorkspaceLayout.sidebarMinimumWidth,
+                        ideal: ConversationWorkspaceLayout.sidebarWidth,
+                        max: ConversationWorkspaceLayout.sidebarMaximumWidth)
+            } detail: {
+                detail
+            }
+        }
+
+        @ViewBuilder private var detail: some View {
+            if case .conversation(let id) = model.destination, model.conversation(id) != nil {
+                MacChatDetail(conversationID: id)
+                    .id(id)
+            } else {
+                MacChatHome()
+            }
         }
     }
 
-    /// A wider invisible target sits over the body-only hairline so the panel
-    /// remains easy to resize across the space the current window can safely
-    /// offer without making the visual separator heavy.
-    private struct ConversationInspectorResizeHandle: View {
-        @Binding var width: CGFloat
-        let maximumWidth: CGFloat
-        @State private var dragOriginWidth: CGFloat?
+    /// The chats grouped by date, with Settings at the foot. New Chat sits in
+    /// the sidebar's toolbar beside the system sidebar button.
+    private struct MacSidebar: View {
+        @Environment(AppModel.self) private var model
+        @State private var renamingID: UUID?
+        @State private var renameText = ""
+        @State private var pendingDeletion: ConversationDeletionRequest?
+        @FocusState private var renameFieldFocused: Bool
 
         var body: some View {
-            Color.clear
-                .frame(width: ConversationInspectorBoundaryLayout.resizeTargetWidth)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            let origin = dragOriginWidth ?? width
-                            if dragOriginWidth == nil { dragOriginWidth = origin }
-                            width = min(
-                                maximumWidth,
-                                ConversationWorkspaceLayout.clampedInspectorWidth(
-                                    origin - value.translation.width))
+            List(selection: selection) {
+                ForEach(ConversationDateGroup.groups(model.conversations)) { group in
+                    Section(group.title) {
+                        ForEach(group.conversationIDs, id: \.self) { id in
+                            if let conversation = model.conversation(id) {
+                                row(conversation)
+                                    .tag(id)
+                            }
                         }
-                        .onEnded { _ in dragOriginWidth = nil }
-                )
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active: NSCursor.resizeLeftRight.set()
-                    case .ended: NSCursor.arrow.set()
                     }
                 }
-                .accessibilityElement()
-                .accessibilityLabel("resize chat controls and instruments")
-                .accessibilityValue("\(Int(width.rounded())) points wide")
-                .accessibilityHint("Adjusts the width of the chat controls and instruments panel")
-                .accessibilityAdjustableAction { direction in
-                    let step: CGFloat = 20
-                    switch direction {
-                    case .increment:
-                        width = min(
-                            maximumWidth,
-                            ConversationWorkspaceLayout.clampedInspectorWidth(width + step))
-                    case .decrement:
-                        width = ConversationWorkspaceLayout.clampedInspectorWidth(width - step)
-                    @unknown default:
-                        break
+            }
+            .listStyle(.sidebar)
+            .mrSettingsFooter { model.openSettings() }
+            .animation(MRMotion.layout, value: model.conversations.map(\.id))
+            .onDeleteCommand {
+                if case .conversation(let id) = model.destination,
+                    let conversation = model.conversation(id)
+                {
+                    requestDeletion(conversation)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    MacNewChatButton()
+                }
+            }
+            .confirmationDialog(
+                pendingDeletion.map(ConversationDeletionWording.title) ?? "",
+                isPresented: deletionConfirmationPresented,
+                titleVisibility: .visible
+            ) {
+                if let request = pendingDeletion {
+                    Button(ConversationDeletionWording.confirm, role: .destructive) {
+                        pendingDeletion = nil
+                        model.delete(request.id)
                     }
                 }
+                Button("Cancel", role: .cancel) { pendingDeletion = nil }
+            } message: {
+                if let request = pendingDeletion {
+                    Text(ConversationDeletionWording.message(request))
+                }
+            }
+        }
+
+        @ViewBuilder private func row(_ conversation: Conversation) -> some View {
+            if renamingID == conversation.id {
+                TextField("Title", text: $renameText)
+                    .textFieldStyle(.plain)
+                    .focused($renameFieldFocused)
+                    .onSubmit { commitRename(conversation.id) }
+                    .onExitCommand { renamingID = nil }
+                    .onChange(of: renameFieldFocused) { _, focused in
+                        if !focused, renamingID == conversation.id { commitRename(conversation.id) }
+                    }
+                    .onAppear { renameFieldFocused = true }
+            } else {
+                ConversationRow(
+                    conversation: conversation,
+                    modelName: modelName(conversation),
+                    isRunning: model.isRunning(conversation.id),
+                    followsSelection: true)
+                    .accessibilityIdentifier("conversation-row")
+                    .contextMenu {
+                        Button("Rename\u{2026}") { beginRename(conversation) }
+                        Button("Delete\u{2026}", role: .destructive) {
+                            requestDeletion(conversation)
+                        }
+                    }
+            }
+        }
+
+        private var selection: Binding<UUID?> {
+            Binding(
+                get: {
+                    if case .conversation(let id) = model.destination { return id }
+                    return nil
+                },
+                set: { id in
+                    if let id { model.openConversation(id) }
+                })
+        }
+
+        private var deletionConfirmationPresented: Binding<Bool> {
+            Binding(
+                get: { pendingDeletion != nil },
+                set: { if !$0 { pendingDeletion = nil } })
+        }
+
+        private func beginRename(_ conversation: Conversation) {
+            renameText = conversation.title
+            renamingID = conversation.id
+        }
+
+        private func commitRename(_ id: UUID) {
+            let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+            renamingID = nil
+            guard !title.isEmpty, title != model.conversation(id)?.title else { return }
+            model.rename(id, to: title)
+        }
+
+        private func requestDeletion(_ conversation: Conversation) {
+            pendingDeletion = ConversationDeletionRequest(
+                conversation, isRunning: model.isRunning(conversation.id))
+        }
+
+        private func modelName(_ conversation: Conversation) -> String {
+            model.entry(conversation.settings.model)?.descriptor.displayName
+                ?? conversation.settings.model.rawValue
         }
     }
 
-    /// One resizable inspector with two explicit tabs. Selecting a tab changes
-    /// the inspector's content; the close button hides it without changing the
-    /// window frame or the selected conversation.
-    private struct ConversationInspector: View {
-        let conversationID: UUID
+    /// New Chat: a button, and a button with a menu of the ready models when
+    /// there are several.
+    private struct MacNewChatButton: View {
+        @Environment(AppModel.self) private var model
 
+        var body: some View {
+            let ready = readyModels
+            if ready.count > 1 {
+                Menu {
+                    ForEach(ready, id: \.self) { id in
+                        Button(name(id)) { _ = model.newConversation(modelID: id) }
+                    }
+                } label: {
+                    Label("New Chat", systemImage: "square.and.pencil")
+                } primaryAction: {
+                    _ = model.newConversation()
+                }
+                .help("New Chat")
+                .disabled(!model.canCreateConversation)
+                .accessibilityIdentifier("new-chat")
+            } else {
+                Button {
+                    _ = model.newConversation()
+                } label: {
+                    Label("New Chat", systemImage: "square.and.pencil")
+                }
+                .help("New Chat")
+                .disabled(!model.canCreateConversation)
+                .accessibilityIdentifier("new-chat")
+            }
+        }
+
+        private var readyModels: [ModelID] {
+            let current = model.newChatModel ?? model.defaults.model
+            return model.modelPickerChoices(current: current)
+                .compactMap(\.modelID)
+                .filter { model.modelAvailability(for: $0).isAvailable }
+        }
+
+        private func name(_ id: ModelID) -> String {
+            model.entry(id)?.descriptor.displayName ?? id.rawValue
+        }
+    }
+
+    /// The open chat: its title and model in the window's title, Instruments
+    /// and the inspector toggle trailing, and the inspector itself.
+    private struct MacChatDetail: View {
+        let conversationID: UUID
+        @Environment(AppModel.self) private var model
+
+        var body: some View {
+            ConversationView(conversationID: conversationID)
+                .inspector(isPresented: inspectorPresented) {
+                    MacConversationInspector(conversationID: conversationID)
+                        .inspectorColumnWidth(
+                            min: ConversationWorkspaceLayout.inspectorMinimumWidth,
+                            ideal: ConversationWorkspaceLayout.inspectorIdealWidth,
+                            max: ConversationWorkspaceLayout.inspectorMaximumWidth)
+                }
+                .navigationTitle(title)
+                .navigationSubtitle(subtitle)
+                .toolbarTitleMenu {
+                    Button {
+                        model.conversationPanel = .chatSettings
+                    } label: {
+                        Label(
+                            AppModel.ConversationPanel.chatSettings.rawValue,
+                            systemImage: AppModel.ConversationPanel.chatSettings.systemImage)
+                    }
+                }
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            model.instrumentsReplyID = nil
+                            model.conversationPanel =
+                                model.conversationPanel == .instruments ? nil : .instruments
+                        } label: {
+                            // A label, so the toolbar's item has its name
+                            // (the overflow menu and Customize Toolbar show
+                            // it); its icon is the symbol that breathes.
+                            Label {
+                                Text(AppModel.ConversationPanel.instruments.rawValue)
+                            } icon: {
+                                MRInstrumentsSymbol(
+                                    isWriting: model.runningConversationID == conversationID)
+                            }
+                        }
+                        .help(AppModel.ConversationPanel.instruments.rawValue)
+                        .accessibilityLabel(AppModel.ConversationPanel.instruments.rawValue)
+                        .accessibilityIdentifier("toolbar-instruments")
+
+                        Button {
+                            model.conversationPanel =
+                                model.conversationPanel == nil ? .chatSettings : nil
+                        } label: {
+                            Label(
+                                ConversationPanelToggleStyle.title(
+                                    isShown: model.conversationPanel != nil),
+                                systemImage: ConversationPanelToggleStyle.symbolName)
+                        }
+                        .help(
+                            ConversationPanelToggleStyle.title(
+                                isShown: model.conversationPanel != nil))
+                        .accessibilityIdentifier("toolbar-inspector")
+                    }
+                }
+        }
+
+        private var conversation: Conversation? { model.conversation(conversationID) }
+
+        private var title: String { conversation?.title ?? Conversation.untitled }
+
+        /// The chat's model, or the sample-data label on a review build.
+        private var subtitle: String {
+            if let notice = model.visualReviewNotice { return notice }
+            guard let conversation else { return "" }
+            return model.entry(conversation.settings.model)?.descriptor.displayName
+                ?? conversation.settings.model.rawValue
+        }
+
+        private var inspectorPresented: Binding<Bool> {
+            Binding(
+                get: { model.conversationPanel != nil },
+                set: { if !$0 { model.conversationPanel = nil } })
+        }
+    }
+
+    /// Instruments and Chat Settings, one at a time, chosen at the top.
+    private struct MacConversationInspector: View {
+        let conversationID: UUID
         @Environment(AppModel.self) private var model
 
         var body: some View {
             VStack(spacing: 0) {
-                MacColumnHeader(title: "") {
-                    Button { model.conversationPanel = nil } label: {
-                        Image(systemName: ConversationPanelToggleStyle.symbolName)
-                            .imageScale(.large)
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(MRColor.tierPinned)
-                    .help(ConversationPanelToggleStyle.hideHelp)
-                    .accessibilityLabel("hide chat controls and instruments")
-                }
-
-                Divider()
-
-                HStack(spacing: MRSpace.s2) {
-                    Picker("Inspector", selection: selection) {
-                        ForEach(AppModel.ConversationPanel.allCases) { panel in
-                            Text(panel.rawValue).tag(panel)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    // `Inspector` is the engineering word for this column and
-                    // the only name the hidden label would have offered. What a
-                    // reader needs to hear is what the control chooses between.
-                    .accessibilityLabel("what this panel shows")
-                }
-                .padding(.horizontal, MRSpace.s3)
-                .padding(.vertical, MRSpace.s2)
-
-                Divider()
-
+                ConversationPanelBar(conversationID: conversationID)
+                    .padding(.horizontal, MRSpace.s4)
+                    .padding(.vertical, MRSpace.s2)
                 switch model.conversationPanel ?? .chatSettings {
                 case .chatSettings:
                     ConversationSettingsView(conversationID: conversationID)
                 case .instruments:
-                    InstrumentPanelView(
-                        snapshot: model.runSnapshot(for: conversationID),
-                        runRecord: model.latestRunRecord(for: conversationID))
+                    InstrumentPanelView(snapshot: model.runSnapshot(for: conversationID))
                 }
             }
-            .mrWorkspaceSurface()
+            .frame(maxHeight: .infinity, alignment: .top)
             #if DEBUG
                 .background(ConversationInspectorGeometryProbe())
             #endif
         }
-
-        private var selection: Binding<AppModel.ConversationPanel> {
-            Binding(
-                get: { model.conversationPanel ?? .chatSettings },
-                set: { model.conversationPanel = $0 })
-        }
     }
 
     #if DEBUG
-        /// Hosted layout tests observe the actual inspector SwiftUI places in
-        /// its column. This seam has no storage and is compiled out of Release.
+        /// Hosted layout tests observe the inspector SwiftUI places in its
+        /// column. This seam has no storage and is compiled out of Release.
         @MainActor
         enum ConversationInspectorLayoutObservation {
             static var onLayout: ((CGSize) -> Void)?
@@ -769,202 +790,158 @@ private struct LaunchRefusalView: View {
         }
     #endif
 
-    struct SidebarView: View {
+    /// The detail when no chat is open: one title, at most one line, one
+    /// button.
+    private struct MacChatHome: View {
         @Environment(AppModel.self) private var model
-        @State private var renaming: UUID?
-        @State private var pendingDeletion: ConversationDeletionRequest?
 
         var body: some View {
-            @Bindable var model = model
-            VStack(spacing: 0) {
-                MacSidebarHeader(title: "Minirun")
-                HStack(spacing: MRSpace.s2) {
-                    Text("Chats")
-                        .font(MRType.headline)
-                        .foregroundStyle(MRColor.secondary)
-                    Spacer()
-                    Button {
-                        _ = model.newConversation()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .frame(width: 28, height: 28)
-                    }
-                    .buttonStyle(.plain)
-                    .help("New chat (⌘N)")
-                    .disabled(!model.canCreateConversation)
-                    .accessibilityLabel("new chat")
-                }
-                .padding(.leading, MRSpace.s4)
-                .padding(.trailing, MRSpace.s4)
-                .padding(.top, MRSpace.s3)
-                .padding(.bottom, MRSpace.s2)
+            content
+                .navigationTitle("Chats")
+                .navigationSubtitle(model.visualReviewNotice ?? "")
+                .accessibilityIdentifier("chats-home")
+        }
 
-                List(selection: selection) {
-                    ForEach(model.conversations) { conversation in
-                        ConversationRow(
-                            conversation: conversation,
-                            modelName: modelName(conversation),
-                            isRunning: model.isRunning(conversation.id)
-                        )
-                        .tag(conversation.id)
-                        .contextMenu {
-                            Button("Rename…") { renaming = conversation.id }
-                            Button("Delete…", role: .destructive) {
-                                pendingDeletion = ConversationDeletionRequest(
-                                    conversation, isRunning: model.isRunning(conversation.id))
-                            }
-                        }
+        @ViewBuilder private var content: some View {
+            switch model.chatReadiness {
+            case .ready(let id):
+                ContentUnavailableView {
+                    VStack(spacing: MRSpace.s3) {
+                        mark(id)
+                        Text("Chat with \(name(id))")
                     }
-                    if model.conversations.isEmpty {
-                        Text("No conversations yet.")
-                            .font(MRType.caption)
-                            .foregroundStyle(MRColor.secondary)
-                    }
+                } actions: {
+                    Button("New Chat") { _ = model.newConversation(modelID: id) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                 }
-                .listStyle(.sidebar)
-                .scrollContentBackground(.hidden)
-            }
-            .sheet(item: $renaming) { id in
-                RenameConversationSheet(conversationID: id)
-            }
-            .confirmationDialog(
-                "Delete this conversation?",
-                isPresented: deletionConfirmationPresented,
-                titleVisibility: .visible
-            ) {
-                if let request = pendingDeletion {
-                    Button("Delete conversation", role: .destructive) {
-                        pendingDeletion = nil
-                        model.delete(request.id)
-                    }
+
+            case .loadingCatalog:
+                ProgressView()
+                    .controlSize(.large)
+                    .accessibilityLabel("Loading models")
+
+            case .catalogUnavailable:
+                ContentUnavailableView {
+                    Label("Can't load models", systemImage: "wifi.exclamationmark")
+                } description: {
+                    Text("Check your connection.")
+                } actions: {
+                    Button("Try Again") { Task { await model.refreshPublishedModels() } }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                 }
-                Button("Cancel", role: .cancel) { pendingDeletion = nil }
-            } message: {
-                if let request = pendingDeletion { Text(request.message) }
-            }
-            // Pinned, so it never scrolls away no matter how long the chat list
-            // grows. It is the ONE non-conversation row in this sidebar, and
-            // everything that is not a chat lives behind it.
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    Divider()
-                    Button {
-                        model.openSettings()
-                    } label: {
-                        HStack(spacing: MRSpace.s2) {
-                            Image(systemName: "gearshape")
-                            Text("Settings").font(MRType.body)
-                            Spacer()
-                        }
-                        .padding(.horizontal, MRSpace.s3)
-                        .padding(.vertical, MRSpace.s2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Settings (⌘,)")
-                    .accessibilityLabel("settings")
+
+            case .scanningStorage:
+                VStack(spacing: MRSpace.s3) {
+                    ProgressView().controlSize(.large)
+                    Text("Looking for models\u{2026}").mrTextStyle(.secondary)
                 }
-                // No fill. `.bar` and every opaque colour this app owns read as
-                // a white slab against the sidebar's material; the inset simply
-                // lets the sidebar's own background through, which is the only
-                // way the two can be the same tone in both appearances.
+                .accessibilityElement(children: .combine)
+
+            case .needsVerification(let id):
+                ContentUnavailableView {
+                    VStack(spacing: MRSpace.s3) {
+                        mark(id)
+                        Text("\(name(id)) needs a file check")
+                    }
+                } actions: {
+                    Button("Check Files") { checkFiles(id) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(model.installed.preferredArtifact(for: id) == nil)
+                }
+
+            case .needsStorage, .needsModel:
+                ContentUnavailableView {
+                    Label("Download a model to start.", systemImage: "square.stack.3d.up")
+                } actions: {
+                    Button("Browse Models") { model.openSettings(.models) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                }
             }
         }
 
-        /// The list selects conversations only, so selecting one always means
-        /// the same thing. Settings is a button under the list rather than a
-        /// row in it, and a `nil` selection is what "you are in Settings" looks
-        /// like from here.
-        private var selection: Binding<UUID?> {
-            Binding(
-                get: {
-                    if case .conversation(let id) = model.destination { return id }
-                    return nil
-                },
-                set: { id in
-                    if let id { model.destination = .conversation(id) }
-                })
+        private func mark(_ id: ModelID) -> some View {
+            ModelPublisherMark(
+                identity: .resolve(
+                    modelID: id, displayName: name(id),
+                    repositoryID: model.entry(id)?.descriptor.source.repo?.repoID),
+                fallbackSystemName: "square.stack.3d.up",
+                fallbackColor: .secondary,
+                size: MRLayout.newChatMarkSize)
         }
 
-        private var deletionConfirmationPresented: Binding<Bool> {
-            Binding(
-                get: { pendingDeletion != nil },
-                set: { if !$0 { pendingDeletion = nil } })
+        private func checkFiles(_ id: ModelID) {
+            guard let artifact = model.installed.preferredArtifact(for: id) else { return }
+            Task { await model.installed.verify(artifact, .full) }
         }
 
-        private func modelName(_ conversation: Conversation) -> String {
-            model.entry(conversation.settings.model)?.descriptor.displayName
-                ?? conversation.settings.model.rawValue
+        private func name(_ id: ModelID) -> String {
+            model.entry(id)?.descriptor.displayName ?? id.rawValue
         }
     }
 
-    /// Keyboard is a first-class input on the Mac.
-    struct MinirunCommands: Commands {
-        let model: AppModel
-        let updater: SoftwareUpdater
+    /// Settings in the window: its sections in the sidebar, the selected one
+    /// beside them, following `AppModel.settingsSection` so that a route
+    /// naming Models opens on Models. Chats, at the
+    /// sidebar's foot, goes back, as does Escape.
+    struct MacSettingsView: View {
+        @Environment(AppModel.self) private var model
 
-        var body: some Commands {
-            // Directly under "About Minirun", which is where every
-            // non-App-Store Mac app puts it and therefore the only place an
-            // operator will look for it. Disabled rather than hidden when the
-            // updater is not running: a menu item that vanishes reads as a
-            // build that lost a feature, and Settings → General says why.
-            CommandGroup(after: .appInfo) {
-                Button(SoftwareUpdatePresentation.menuItemTitle) {
-                    updater.checkForUpdates()
-                }
-                .disabled(!updater.canCheckForUpdates)
-            }
-            CommandGroup(replacing: .newItem) {
-                Button("New Chat") { _ = model.newConversation() }
-                    .keyboardShortcut("n", modifiers: .command)
-                    .disabled(!model.canCreateConversation)
-            }
-            CommandGroup(after: .toolbar) {
-                Button(
-                    model.conversationPanel == nil
-                        ? "Show Conversation Information" : "Hide Conversation Information"
-                ) {
-                    model.conversationPanel = model.conversationPanel == nil ? .chatSettings : nil
-                }
-                    .keyboardShortcut("i", modifiers: [.option, .command])
-                    .disabled(!hasSelectedConversation)
-                Button("Instruments Panel") { model.conversationPanel = .instruments }
-                    .keyboardShortcut("i", modifiers: [.option, .shift, .command])
-                    .disabled(!hasSelectedConversation)
-                Divider()
-                Button("Models") { model.openSettings(.models) }
-                    .keyboardShortcut("2", modifiers: .command)
-            }
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") { model.openSettings() }
-                    .keyboardShortcut(",", modifiers: .command)
-            }
-            CommandMenu("Chat") {
-                Button(model.run.isStopping ? "Stopping…" : "Stop") { model.stopTurn() }
-                    .keyboardShortcut(".", modifiers: .command)
-                    .disabled(!model.run.isRunning || model.run.isStopping)
-
-                Button("Regenerate Last Turn") {
-                    if case .conversation(let id) = model.destination {
-                        model.regenerateLastTurn(in: id)
+        var body: some View {
+            NavigationSplitView {
+                List(selection: selection) {
+                    ForEach(SettingsSections.shown) { section in
+                        Label(section.rawValue, systemImage: section.systemImage)
+                            .tag(section)
+                            .accessibilityIdentifier("settings-section-\(section.rawValue)")
                     }
                 }
-                .keyboardShortcut("r", modifiers: [.shift, .command])
-                .disabled(model.run.isRunning)
-
-                Divider()
-
-                Button("Refresh Models") {
-                    Task { await model.refreshPublishedModels() }
+                .listStyle(.sidebar)
+                .navigationSplitViewColumnWidth(
+                    min: ConversationWorkspaceLayout.sidebarMinimumWidth,
+                    ideal: ConversationWorkspaceLayout.sidebarWidth,
+                    max: ConversationWorkspaceLayout.sidebarMaximumWidth)
+                // Where Settings was in the chats' sidebar, the way back.
+                .modifier(
+                    SettingsFooter(
+                        title: "Chats", systemImage: "chevron.backward",
+                        identifier: "settings-done"
+                    ) { model.closeSettings() })
+                .background {
+                    Button("") { model.closeSettings() }
+                        .keyboardShortcut(.cancelAction)
+                        .hidden()
                 }
-                .keyboardShortcut("r", modifiers: .command)
+            } detail: {
+                NavigationStack {
+                    SettingsSectionView(section: shown)
+                }
+                .id(shown)
+                .navigationSubtitle(model.visualReviewNotice ?? "")
             }
         }
 
-        private var hasSelectedConversation: Bool {
-            if case .conversation = model.destination { return true }
-            return false
+        private var shown: AppModel.SettingsSection {
+            SettingsSections.shown.contains(model.settingsSection) ? model.settingsSection : .general
+        }
+
+        private var selection: Binding<AppModel.SettingsSection?> {
+            Binding(
+                get: { shown },
+                set: { if let section = $0 { model.settingsSection = section } })
+        }
+    }
+
+    /// Acknowledgements, from the Help menu.
+    struct AcknowledgementsWindow: View {
+        var body: some View {
+            NavigationStack {
+                AcknowledgementsView()
+            }
+            .frame(minWidth: 420, idealWidth: 480, minHeight: 320, idealHeight: 420)
         }
     }
 #endif
@@ -972,122 +949,468 @@ private struct LaunchRefusalView: View {
 // MARK: - iOS
 
 #if os(iOS)
-    /// Two tabs, matching the Mac's two sidebar destinations. On an iPad the
-    /// same two tabs hold a sidebar and detail at regular width (see
-    /// `RegularChatsRoot`) and the phone's stacks in a compact window.
-    ///
-    /// Models was a third tab. It is a Settings section now for the same reason
-    /// it left the Mac's sidebar — one information architecture, not two — and
-    /// because on a phone the catalog is something you visit to install or
-    /// inspect a model, not something you switch to mid-conversation. The chat
-    /// banner that says a model is missing links straight into it.
+    /// The review build's one line under the status bar.
+    private struct SampleDataStrip: View {
+        let text: String
+
+        var body: some View {
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 22)
+                .background(
+                    Color(uiColor: .secondarySystemFill).ignoresSafeArea(edges: .top))
+                .accessibilityIdentifier("visual-review-preview-banner")
+        }
+    }
+
+    /// The Chats list as the root, a stack, or a split view on an iPhone
+    /// wide enough for one. There is no tab bar: Settings sits at the list's
+    /// foot and opens as a sheet over it.
     struct PhoneRootView: View {
         @Environment(AppModel.self) private var model
         @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-        @SceneStorage("minirun.iOS.navigation.place") private var mirroredPlace = ""
-        @SceneStorage("minirun.iOS.navigation.conversation")
-        private var mirroredConversation = ""
-        @SceneStorage("minirun.iOS.navigation.settingsSection")
-        private var mirroredSettingsSection = ""
-
-        private enum Tab: Hashable { case chats, settings }
 
         var body: some View {
-            TabView(selection: selectedTab) {
-                Group {
-                    if horizontalSizeClass == .regular {
-                        RegularChatsRoot()
-                    } else {
-                        CompactChatsRoot()
-                    }
+            Group {
+                if horizontalSizeClass == .regular {
+                    RegularChatsRoot()
+                } else {
+                    CompactChatsRoot()
                 }
-                .tabItem { Label("Chats", systemImage: "bubble.left.and.bubble.right") }
-                .tag(Tab.chats)
-
-                Group {
-                    if horizontalSizeClass == .regular {
-                        RegularSettingsRoot()
-                    } else {
-                        CompactSettingsRoot()
-                    }
-                }
-                .tabItem { Label("Settings", systemImage: "gearshape") }
-                .tag(Tab.settings)
             }
-            .tint(MRColor.tierPinned)
-            .onAppear {
-                if model.persistsDefaults { restoreOrInitializeSceneMirror() }
-            }
-            .onChange(of: model.destination) { _, _ in
-                if model.persistsDefaults { mirrorNavigation() }
-            }
-            .onChange(of: model.settingsNavigationPath) { _, _ in
-                if model.persistsDefaults { mirrorNavigation() }
+            .sheet(isPresented: settingsPresented) {
+                SettingsSheet()
             }
         }
 
-        private var selectedTab: Binding<Tab> {
+        private var settingsPresented: Binding<Bool> {
             Binding(
-                get: { model.destination == .settings ? .settings : .chats },
-                set: { tab in
-                    switch tab {
-                    case .chats:
-                        if model.destination == .settings { model.backToApp() }
-                    case .settings:
-                        if model.destination != .settings { model.openSettingsRoot() }
+                get: { model.isSettingsPresented },
+                set: { if !$0 { model.closeSettings() } })
+        }
+    }
+
+    /// The iPad: one split view. The sidebar is the chat list, New Chat and
+    /// the sidebar button in its top row and Settings at its foot; the detail
+    /// is the open chat. Settings opens as a page-sized sheet with its own
+    /// stack, so Models and a model's page have room, and closing it leaves a
+    /// download running.
+    ///
+    /// Where the window has room for both (`ChatListPlacement`), the list is
+    /// a column beside the chat and stays as the sidebar button left it.
+    /// Where it has not, the list slides in over the chat, pushing the chat
+    /// aside, and goes when a chat is chosen or started. Either way a swipe
+    /// that starts anywhere on the chat brings the list in and takes it away,
+    /// following the finger.
+    ///
+    /// At compact width (Slide Over, a narrow Split View) the split collapses
+    /// to one column: the list, and the chat pushed over it, with Back.
+    struct IPadRootView: View {
+        @Environment(AppModel.self) private var model
+        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        /// The whole window's width, measured outside the split so opening the
+        /// inspector or moving the list cannot move the decisions it feeds.
+        @State private var windowWidth: CGFloat = 0
+        @State private var compactColumn: NavigationSplitViewColumn = .sidebar
+        /// What the sidebar button or a swipe last did where the list sits
+        /// beside the chat.
+        @State private var listShownBesideChat = true
+        /// The same, kept with the scene across launches. A review launch
+        /// neither restores nor records it.
+        @SceneStorage("ipad-chat-list-beside-chat") private var storedListShownBesideChat = true
+        /// Whether the list is in where it slides over the chat.
+        @State private var listShownOverChat = false
+        /// The split's own column. Hidden only while the list is away and
+        /// still, so VoiceOver and the keyboard never reach a list off screen.
+        @State private var columnVisibility: NavigationSplitViewVisibility = .all
+        /// The list's position, 0 away and 1 in, while a finger or an
+        /// animation moves it; nil when it rests.
+        @State private var slideProgress: CGFloat?
+        @State private var dragStart: CGFloat = 0
+        /// Counts the moves, so a move that ends late cannot undo a newer one.
+        @State private var moveGeneration = 0
+        @State private var listWidth = IPadWorkspaceLayout.sidebarIdealWidth
+
+        var body: some View {
+            Color.clear
+                .ignoresSafeArea()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    windowWidth = width
+                }
+                .overlay(alignment: .leading) { split }
+                .environment(\.conversationPanelPresentation, panelPresentation)
+                .task(id: model.conversationNavigationActivationID) {
+                    // The detail reads the destination directly, but the pending
+                    // route must still be acknowledged: a scene that changes width
+                    // class would otherwise carry an unacknowledged intent into
+                    // the collapsed column and ignore the next Back.
+                    await Task.yield()
+                    model.activatePendingConversationNavigation()
+                }
+                .onChange(of: model.destination) { _, _ in showDetailWhenCollapsed() }
+                // A chat the person chose or started, the open one included;
+                // not the chat that takes a deleted one's place, which keeps
+                // the list where the person is deleting.
+                .onChange(of: model.chatBroughtToFrontID) { _, _ in
+                    listAfterChoosingChat()
+                }
+                .focusedSceneValue(
+                    \.chatListToggle,
+                    slides
+                        ? ChatListToggle(isShown: listShown) { moveList(shown: !listShown) }
+                        : nil)
+                .onChange(of: horizontalSizeClass, initial: true) { _, _ in
+                    showDetailWhenCollapsed()
+                    restList()
+                }
+                .onAppear {
+                    guard model.persistsDefaults else { return }
+                    listShownBesideChat = storedListShownBesideChat
+                    restList()
+                }
+                .onChange(of: listShownBesideChat) { _, shown in
+                    if model.persistsDefaults { storedListShownBesideChat = shown }
+                }
+                .onChange(of: placement) { _, _ in restList() }
+                // The window is measured after the first layout: until then
+                // nothing slides, and the list's place is decided once it is.
+                .onChange(of: slides) { _, _ in restList() }
+                .onChange(of: listCoversChat) { _, covers in
+                    // The keyboard belongs to the chat under the list.
+                    if covers { endEditing() }
+                }
+                .onChange(of: compactColumn) { _, column in
+                    // Back in the collapsed column closes the chat it showed.
+                    guard horizontalSizeClass == .compact, column == .sidebar else { return }
+                    model.setConversationNavigationPath([])
+                }
+                .sheet(isPresented: settingsPresented) {
+                    SettingsSheet()
+                        .presentationSizing(.page)
+                }
+        }
+
+        private var split: some View {
+            let slide = ChatListSlide(
+                windowWidth: windowWidth, listWidth: listWidth, placement: slidePlacement,
+                progress: progress)
+            let moving = slides && (slideProgress != nil || listCoversChat)
+            return NavigationSplitView(
+                columnVisibility: columnVisibilityBinding, preferredCompactColumn: $compactColumn
+            ) {
+                sidebar
+            } detail: {
+                detail
+                    .toolbar {
+                        if slides, !listShown {
+                            ToolbarItem(placement: .topBarLeading) {
+                                SidebarToggleButton(isShown: false) { moveList(shown: true) }
+                            }
+                        }
+                    }
+                    .overlay { scrim }
+                    .accessibilityHidden(listCoversChat)
+                    .gesture(
+                        ChatListSwipeGesture(
+                            isEnabled: slides, isListShown: listShown,
+                            began: dragBegan, changed: dragChanged, ended: dragEnded,
+                            cancelled: dragCancelled))
+            }
+            .navigationSplitViewStyle(.balanced)
+            .frame(width: moving ? slide.splitWidth : nil)
+            .offset(x: moving ? slide.offset : 0)
+        }
+
+        private var sidebar: some View {
+            ConversationListView(
+                openSettings: model.openSettings, isSidebar: true,
+                hideSidebar: slides && listShown ? { moveList(shown: false) } : nil
+            )
+                .navigationBarTitleDisplayMode(.inline)
+                .mrSettingsFooter { model.openSettingsRoot() }
+                .toolbar(removing: .sidebarToggle)
+                .navigationSplitViewColumnWidth(
+                    min: IPadWorkspaceLayout.sidebarMinimumWidth,
+                    ideal: IPadWorkspaceLayout.sidebarIdealWidth,
+                    max: IPadWorkspaceLayout.sidebarMaximumWidth)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                    if width > 0, slideProgress == nil { listWidth = width }
+                }
+                .accessibilityAction(.escape) {
+                    if listCoversChat { moveList(shown: false) }
+                }
+        }
+
+        // MARK: The list's movement
+
+        /// Over the chat, the chat darkens under the list and a tap on it
+        /// takes the list away.
+        @ViewBuilder private var scrim: some View {
+            if slides, slidePlacement == .overChat, progress > 0 {
+                Color.black.opacity(0.18 * progress)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { moveList(shown: false) }
+                    .accessibilityHidden(true)
+            }
+        }
+
+        /// The list moves only in a regular-width window that has been
+        /// measured; the collapsed column has the system's Back instead.
+        private var slides: Bool { horizontalSizeClass == .regular && windowWidth > 0 }
+
+        private var placement: ChatListPlacement {
+            ChatListPlacement.resolve(
+                windowWidth: windowWidth,
+                inspectorWidth: hasDetail && inspectorPresented.wrappedValue
+                    ? IPadWorkspaceLayout.inspectorIdealWidth : 0)
+        }
+
+        /// How the list moves: over an open chat where there is no room for
+        /// both, so the chat keeps its width; beside the empty detail always,
+        /// so its New Chat stays whole on the screen.
+        private var slidePlacement: ChatListPlacement { hasDetail ? placement : .besideChat }
+
+        /// The list lies over the chat and the chat waits under it.
+        private var listCoversChat: Bool {
+            slides && slidePlacement == .overChat && listShown
+        }
+
+        private var listShown: Bool {
+            placement == .besideChat ? listShownBesideChat : listShownOverChat
+        }
+
+        private var progress: CGFloat { slideProgress ?? (listShown ? 1 : 0) }
+
+        private var moveAnimation: Animation? { reduceMotion ? nil : MRMotion.layout }
+
+        /// The split shows its column as it sets up, whatever it was told.
+        /// The reader cannot reach the split's own toggle (the App draws the
+        /// button and owns the shortcut), so a change from the split is put
+        /// back to what the list says.
+        private var columnVisibilityBinding: Binding<NavigationSplitViewVisibility> {
+            Binding(
+                get: { columnVisibility },
+                set: { visibility in
+                    columnVisibility = visibility
+                    guard slides else { return }
+                    Task { @MainActor in
+                        withTransaction(Transaction(animation: nil)) {
+                            columnVisibility = restingVisibility
+                        }
                     }
                 })
         }
 
-        private func restoreOrInitializeSceneMirror() {
-            guard let place = AppModel.SceneNavigationMirror.Place(rawValue: mirroredPlace) else {
-                mirrorNavigation()
-                return
-            }
-            let conversationID = UUID(uuidString: mirroredConversation)
-            let settingsSection = AppModel.SettingsSection(rawValue: mirroredSettingsSection)
-            model.restoreNavigation(
-                from: AppModel.SceneNavigationMirror(
-                    place: place, conversationID: conversationID,
-                    settingsSection: settingsSection))
-            // A stale conversation id is deliberately repaired to Chats by
-            // AppModel; mirror that repaired truth back into the scene record.
-            mirrorNavigation()
+        private var restingVisibility: NavigationSplitViewVisibility {
+            !slides || listShown || slideProgress != nil ? .all : .detailOnly
         }
 
-        private func mirrorNavigation() {
-            let mirror = model.sceneNavigationMirror
-            mirroredPlace = mirror.place.rawValue
-            mirroredConversation = mirror.conversationID?.uuidString ?? ""
-            mirroredSettingsSection = mirror.settingsSection?.rawValue ?? ""
+        private func listAfterChoosingChat() {
+            guard slides, hasDetail,
+                !placement.listShownAfterChoosingChat(wasShown: listShown)
+            else { return }
+            moveList(shown: false)
+        }
+
+        /// Puts the list where it belongs after the window's width or class
+        /// changed: without room it is in only while no chat is open.
+        private func restList() {
+            moveGeneration += 1
+            slideProgress = nil
+            if slides, placement == .overChat { listShownOverChat = !hasDetail }
+            columnVisibility = restingVisibility
+        }
+
+        private func endEditing() {
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+
+        private func setListShown(_ shown: Bool) {
+            if placement == .besideChat {
+                listShownBesideChat = shown
+            } else {
+                listShownOverChat = shown
+            }
+        }
+
+        /// The sidebar button, the shortcut, a choice of chat and the scrim.
+        private func moveList(shown: Bool) {
+            guard slides, shown != listShown || slideProgress != nil else { return }
+            guard moveAnimation != nil else { return settle(shown: shown) }
+            // Lay the list out just past the edge first, then slide it.
+            withTransaction(Transaction(animation: nil)) {
+                columnVisibility = .all
+                if slideProgress == nil { slideProgress = listShown ? 1 : 0 }
+            }
+            let generation = moveGeneration
+            Task { @MainActor in
+                await Task.yield()
+                guard generation == moveGeneration else { return }
+                settle(shown: shown)
+            }
+        }
+
+        /// Ends a move at `shown`, animated unless Reduce Motion is on, then
+        /// lets the split rest with the column hidden if the list went away.
+        private func settle(shown: Bool) {
+            setListShown(shown)
+            moveGeneration += 1
+            let generation = moveGeneration
+            let rest = {
+                guard generation == moveGeneration else { return }
+                withTransaction(Transaction(animation: nil)) {
+                    slideProgress = nil
+                    columnVisibility = shown ? .all : .detailOnly
+                }
+            }
+            guard let animation = moveAnimation, slideProgress != nil else { return rest() }
+            withAnimation(animation) {
+                slideProgress = shown ? 1 : 0
+            } completion: {
+                rest()
+            }
+        }
+
+        private func dragBegan() {
+            moveGeneration += 1
+            dragStart = progress
+            withTransaction(Transaction(animation: nil)) {
+                columnVisibility = .all
+                slideProgress = dragStart
+            }
+        }
+
+        private func dragChanged(_ translation: CGFloat) {
+            withTransaction(Transaction(animation: nil)) {
+                slideProgress = ChatListSlide.progress(
+                    from: dragStart, translation: translation, listWidth: listWidth)
+            }
+        }
+
+        private func dragEnded(_ translation: CGFloat, _ velocity: CGFloat) {
+            let reached = ChatListSlide.progress(
+                from: dragStart, translation: translation, listWidth: listWidth)
+            settle(shown: ChatListSlide.settlesShown(progress: reached, velocity: velocity))
+        }
+
+        private func dragCancelled() {
+            settle(shown: dragStart >= 0.5)
+        }
+
+        // MARK: Detail
+
+        @ViewBuilder private var detail: some View {
+            if case .conversation(let id) = model.destination, model.conversation(id) != nil {
+                // The inspector belongs to this column and to no other
+                // container: attached inside the phone's pushed page it
+                // hosted its content there while closed (see
+                // `ConversationView`). The band goes on the chat itself,
+                // inside the inspector: outside it, its inset never reached
+                // the transcript, and the first message lay under the band.
+                ConversationView(conversationID: id)
+                    .modifier(ReviewBand())
+                    .inspector(isPresented: inspectorPresented) {
+                        IPadConversationInspector(conversationID: id)
+                    }
+            } else {
+                IOSChatHome()
+                    .modifier(ReviewBand())
+            }
+        }
+
+        private var hasDetail: Bool {
+            if case .conversation(let id) = model.destination {
+                return model.conversation(id) != nil
+            }
+            return false
+        }
+
+        private func showDetailWhenCollapsed() {
+            compactColumn = hasDetail ? .detail : .sidebar
+        }
+
+        private var panelPresentation: ConversationPanelPresentation {
+            ConversationPanelPresentation.resolve(
+                horizontalSizeClass: horizontalSizeClass, windowWidth: windowWidth)
+        }
+
+        /// Shown only when this window has room for it. Narrowing the window
+        /// hides the column without forgetting which segment it was on, so
+        /// widening it again brings the same one back.
+        private var inspectorPresented: Binding<Bool> {
+            Binding(
+                get: { panelPresentation == .sideBySide && model.conversationPanel != nil },
+                set: { presented in
+                    if !presented, panelPresentation == .sideBySide {
+                        model.conversationPanel = nil
+                    }
+                })
+        }
+
+        private var settingsPresented: Binding<Bool> {
+            Binding(
+                get: { model.isSettingsPresented },
+                set: { if !$0 { model.closeSettings() } })
         }
     }
 
-    /// The compact stacks bind directly to AppModel. A banner opening Models,
-    /// a running-turn shortcut and a restored destination therefore drive the
-    /// same paths as taps in the UI.
+    /// The review build's "Sample Data" on the iPad: a line at the top of the
+    /// content column, over the column's own surface, so the sidebar runs to
+    /// the window's top edge and the band adds no colour of its own.
+    private struct ReviewBand: ViewModifier {
+        @Environment(AppModel.self) private var model
+
+        func body(content: Content) -> some View {
+            content
+                // The soft edge, as under the bar alone: under a bar and this
+                // band the hard edge drew a hairline across the column.
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .safeAreaBar(edge: .top, spacing: 0) {
+                    if let notice {
+                        Text(notice)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, minHeight: 22)
+                            .accessibilityIdentifier("visual-review-preview-banner")
+                    }
+                }
+        }
+
+        private var notice: String? {
+            #if DEBUG
+                if model.reviewHidesBand { return nil }
+            #endif
+            return model.visualReviewNotice
+        }
+    }
+
+    /// The compact stack binds directly to AppModel, so a notice, a
+    /// running-reply shortcut and a restored destination drive the same path
+    /// as taps.
     private struct CompactChatsRoot: View {
         @Environment(AppModel.self) private var model
 
         var body: some View {
             NavigationStack(path: path) {
                 ConversationListView(openSettings: model.openSettings)
+                    .mrSettingsCapsule {
+                        model.openSettingsRoot()
+                    }
                     .navigationDestination(for: UUID.self) { id in
                         ConversationView(conversationID: id)
-                            // A pushed conversation is the whole screen. The
-                            // tab bar under the composer cost the transcript
-                            // a band of height and put a second navigation
-                            // surface below the thing being typed into; the
-                            // platform hides it for a pushed detail and
-                            // restores it on pop.
-                            .toolbar(.hidden, for: .tabBar)
                     }
             }
             .task(id: model.conversationNavigationActivationID) {
-                // Same order as Settings: let this lazily created stack finish
-                // its empty initialization write, then acknowledge the route
-                // the App asked for. Without it a New chat tapped in the
-                // Settings tab created the chat and stayed where it was.
+                // Let this lazily created stack finish its empty
+                // initialization write, then acknowledge the route the App
+                // asked for. Without it a New Chat on a model page created
+                // the chat and left the screen where it was.
                 await Task.yield()
                 model.activatePendingConversationNavigation()
             }
@@ -1103,34 +1426,9 @@ private struct LaunchRefusalView: View {
         }
     }
 
-    private struct CompactSettingsRoot: View {
-        @Environment(AppModel.self) private var model
-
-        var body: some View {
-            NavigationStack(path: path) {
-                IOSSettingsIndex()
-                    .navigationDestination(for: AppModel.SettingsSection.self) { section in
-                        SettingsSectionView(section: section)
-                    }
-            }
-            .task(id: model.settingsNavigationActivationID) {
-                // Let the lazily created stack finish its empty initialization
-                // write before acknowledging a direct Models/Storage route.
-                await Task.yield()
-                model.activatePendingSettingsNavigation()
-            }
-        }
-
-        private var path: Binding<[AppModel.SettingsSection]> {
-            Binding(
-                get: { model.settingsNavigationPath },
-                set: model.setSettingsNavigationPath)
-        }
-    }
-
-    /// iPad keeps the phone's two top-level destinations, but gives each one a
-    /// native sidebar/detail relationship instead of stretching an iPhone
-    /// push stack across a regular-width scene.
+    /// The Chats list at regular width on an iPhone: the list as the
+    /// sidebar, the chat as the detail, and from 1,000 points of width a
+    /// trailing inspector.
     private struct RegularChatsRoot: View {
         @Environment(AppModel.self) private var model
         @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -1141,6 +1439,8 @@ private struct LaunchRefusalView: View {
         var body: some View {
             NavigationSplitView {
                 ConversationListView(openSettings: model.openSettings, isSidebar: true)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .mrSettingsFooter { model.openSettingsRoot() }
                     .navigationSplitViewColumnWidth(
                         min: IPadWorkspaceLayout.sidebarMinimumWidth,
                         ideal: IPadWorkspaceLayout.sidebarIdealWidth,
@@ -1157,28 +1457,19 @@ private struct LaunchRefusalView: View {
                         .inspector(isPresented: inspectorPresented) {
                             IPadConversationInspector(conversationID: id)
                         }
-                        // `.inspector` hosts the chat in a container of its
-                        // own, laid out below the navigation bar and backed by
-                        // the system background. The chat's `abyss` stopped at
-                        // that container's top, and the band under the bar was
-                        // the container's white (black in dark appearance)
-                        // beside a sidebar on `abyss`. The column's surface is
-                        // painted outside the container, under the bar too.
-                        .mrWorkspaceSurface()
                 } else {
                     IOSChatHome()
                 }
             }
             .environment(\.conversationPanelPresentation, panelPresentation)
-            .mrTabSurface()
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
                 windowWidth = width
             }
             .task(id: model.conversationNavigationActivationID) {
-                // iPad reads the destination directly, but the pending route
-                // must still be acknowledged here: a scene that changes width
-                // class would otherwise carry an unacknowledged intent into the
-                // compact stack and ignore the next Back.
+                // The split reads the destination directly, but the pending
+                // route must still be acknowledged here: a scene that changes
+                // width class would otherwise carry an unacknowledged intent
+                // into the compact stack and ignore the next Back.
                 await Task.yield()
                 model.activatePendingConversationNavigation()
             }
@@ -1190,8 +1481,8 @@ private struct LaunchRefusalView: View {
         }
 
         /// Shown only when this window has room for it. Narrowing the window
-        /// hides the column without forgetting which tab it was on, so widening
-        /// it again brings the same panel back.
+        /// hides the column without forgetting which segment it was on, so
+        /// widening it again brings the same one back.
         private var inspectorPresented: Binding<Bool> {
             Binding(
                 get: { panelPresentation == .sideBySide && model.conversationPanel != nil },
@@ -1203,90 +1494,41 @@ private struct LaunchRefusalView: View {
         }
     }
 
-    private struct RegularSettingsRoot: View {
+    /// Settings as a sheet: its pages in a grouped list, each pushed.
+    private struct SettingsSheet: View {
         @Environment(AppModel.self) private var model
 
         var body: some View {
-            NavigationSplitView {
-                IOSSettingsIndex(selection: selection)
-                    .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 340)
-            } detail: {
-                NavigationStack {
-                    SettingsSectionView(section: shownSection)
+            NavigationStack(path: path) {
+                SettingsContent()
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { model.closeSettings() }
+                                .accessibilityIdentifier("settings-done")
+                        }
+                    }
+                .navigationDestination(for: AppModel.SettingsSection.self) { section in
+                    SettingsSectionView(section: section)
                 }
             }
-            .mrTabSurface()
             .task(id: model.settingsNavigationActivationID) {
+                // Let the new stack finish its initialization write before
+                // acknowledging a direct route to one page.
                 await Task.yield()
                 model.activatePendingSettingsNavigation()
             }
         }
 
-        /// A wide window always shows a section. Opening Settings from the tab
-        /// used to land on an empty detail column that only asked for a choice
-        /// from the sidebar beside it; with nothing chosen it shows General,
-        /// the first row, and the sidebar marks it.
-        private var shownSection: AppModel.SettingsSection {
-            model.settingsNavigationPath.last ?? .general
-        }
-
-        private var selection: Binding<AppModel.SettingsSection?> {
+        private var path: Binding<[AppModel.SettingsSection]> {
             Binding(
-                get: { shownSection },
-                set: { section in
-                    if let section {
-                        model.openSettings(section)
-                    } else {
-                        model.setSettingsNavigationPath([])
-                    }
-                })
-        }
-    }
-
-    private struct IOSSettingsIndex: View {
-        @Environment(AppModel.self) private var model
-        var selection: Binding<AppModel.SettingsSection?>?
-
-        init(selection: Binding<AppModel.SettingsSection?>? = nil) {
-            self.selection = selection
-        }
-
-        var body: some View {
-            if let selection {
-                // The iPad's rail: the construction of the Chats sidebar
-                // beside it (`mrSidebarList()`), not the phone's grouped cards.
-                List(selection: selection) {
-                    ForEach(visibleSections) { section in
-                        Label(section.rawValue, systemImage: section.systemImage)
-                            .accessibilityIdentifier("settings-section-\(section.rawValue)")
-                            .tag(section)
-                    }
-                }
-                .mrSidebarList()
-                .navigationTitle("Settings")
-            } else {
-                List(visibleSections) { section in
-                    NavigationLink(value: section) {
-                        Label(section.rawValue, systemImage: section.systemImage)
-                    }
-                    .accessibilityIdentifier("settings-section-\(section.rawValue)")
-                    .mrSettingsRow()
-                }
-                .mrSettingsList()
-                .navigationTitle("Settings")
-            }
-        }
-
-        private var visibleSections: [AppModel.SettingsSection] {
-            AppModel.SettingsSection.allCases.filter {
-                $0 != .downloads || model.showsDownloadsSection
-            }
+                get: { model.settingsNavigationPath },
+                set: model.setSettingsNavigationPath)
         }
     }
 
     /// The regular-width Chats detail when no chat is open: the same empty
-    /// state the phone's Chats tab draws, so a wide window has one, in one
-    /// wording, and the sidebar beside it does not repeat it.
+    /// state the iPhone's Chats list draws.
     private struct IOSChatHome: View {
         @Environment(AppModel.self) private var model
 
@@ -1294,4 +1536,195 @@ private struct LaunchRefusalView: View {
             ChatsEmptyState(openSettings: model.openSettings)
         }
     }
+
+    #if DEBUG
+        /// Headless Simulator runs (`simctl`) cannot send menu-bar rotation
+        /// events without GUI assistive permissions. In Debug review launches
+        /// only, `-MinirunReviewOrientation landscape` rotates and resizes the
+        /// host window to the screen's landscape dimensions so
+        /// `NavigationSplitView`, `onGeometryChange` and `.inspector` lay out
+        /// at full landscape width.
+        private struct ReviewLandscapeWindowProbe: UIViewRepresentable {
+            let enabled: Bool
+
+            final class ProbeView: UIView {
+                var enabled = false
+                private var isApplying = false
+
+                override func didMoveToWindow() {
+                    super.didMoveToWindow()
+                    applyIfNeeded()
+                }
+
+                override func layoutSubviews() {
+                    super.layoutSubviews()
+                    applyIfNeeded()
+                }
+
+                func applyIfNeeded() {
+                    guard enabled, !isApplying, let window else { return }
+                    let screenBounds = window.windowScene?.screen.bounds ?? window.bounds
+                    guard screenBounds.height > screenBounds.width else { return }
+                    let targetBounds = CGRect(
+                        x: 0, y: 0, width: screenBounds.height, height: screenBounds.width)
+                    let targetCenter = CGPoint(
+                        x: screenBounds.width / 2, y: screenBounds.height / 2)
+                    let targetTransform = CGAffineTransform(rotationAngle: .pi / 2)
+                    if window.bounds != targetBounds || window.center != targetCenter
+                        || window.transform != targetTransform
+                    {
+                        isApplying = true
+                        window.transform = targetTransform
+                        window.bounds = targetBounds
+                        window.center = targetCenter
+                        window.setNeedsLayout()
+                        window.layoutIfNeeded()
+                        isApplying = false
+                    }
+                }
+            }
+
+            func makeUIView(context: Context) -> ProbeView {
+                let view = ProbeView()
+                view.isUserInteractionEnabled = false
+                view.backgroundColor = .clear
+                view.enabled = enabled
+                return view
+            }
+
+            func updateUIView(_ view: ProbeView, context: Context) {
+                view.enabled = enabled
+                DispatchQueue.main.async { view.applyIfNeeded() }
+            }
+        }
+    #endif
 #endif
+
+// MARK: - Menus and shortcuts
+
+/// The Mac's window scenes.
+enum MinirunWindowID {
+    static let main = "main"
+    static let acknowledgements = "acknowledgements"
+}
+
+/// The menu commands, on the Mac and on an iPad with a keyboard. Every
+/// toolbar item is also a command here.
+struct MinirunCommands: Commands {
+    let model: AppModel
+    #if os(macOS)
+        let updater: SoftwareUpdater
+        @Environment(\.openWindow) private var openWindow
+    #endif
+
+    var body: some Commands {
+        #if os(macOS)
+            CommandGroup(replacing: .appInfo) {
+                Button("About Minirun") { AboutPanel.show() }
+            }
+            CommandGroup(after: .help) {
+                Button(AboutPresentation.acknowledgementsTitle) {
+                    openWindow(id: MinirunWindowID.acknowledgements)
+                }
+            }
+            // Directly under About Minirun, where every Mac app outside the
+            // App Store puts it.
+            CommandGroup(after: .appInfo) {
+                Button(SoftwareUpdatePresentation.menuItemTitle) {
+                    updater.checkForUpdates()
+                }
+                .disabled(!updater.canCheckForUpdates)
+            }
+        #else
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings\u{2026}") { model.openSettingsRoot() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+        #endif
+        #if os(macOS)
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings\u{2026}") { model.openSettings() }
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+        #endif
+        CommandGroup(replacing: .newItem) {
+            Button("New Chat") { _ = model.newConversation() }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!model.canCreateConversation)
+        }
+        #if os(macOS)
+            SidebarCommands()
+        #endif
+        CommandGroup(before: .toolbar) {
+            #if os(iOS)
+                ChatListSidebarCommand()
+            #endif
+            Button("Models") { model.openSettings(.models) }
+                .keyboardShortcut("2", modifiers: .command)
+            Button("Refresh Model List") {
+                model.installed.refresh()
+                Task { await model.refreshPublishedModels() }
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            Divider()
+            Button(ConversationPanelToggleStyle.title(isShown: model.conversationPanel != nil)) {
+                model.conversationPanel = model.conversationPanel == nil ? .chatSettings : nil
+            }
+            .keyboardShortcut("i", modifiers: [.option, .command])
+            .disabled(!hasOpenChat)
+            Button(AppModel.ConversationPanel.instruments.rawValue) {
+                model.instrumentsReplyID = nil
+                model.conversationPanel = .instruments
+            }
+            .keyboardShortcut("i", modifiers: [.option, .shift, .command])
+            .disabled(!hasOpenChat)
+            Button(AppModel.ConversationPanel.chatSettings.rawValue) {
+                model.conversationPanel = .chatSettings
+            }
+            .disabled(!hasOpenChat)
+            Divider()
+        }
+        CommandMenu("Chat") {
+            Button("Stop Reply") { model.stopTurn() }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(!model.run.isRunning || model.run.isStopping)
+            Button("Regenerate Reply") {
+                if case .conversation(let id) = model.destination {
+                    model.regenerateLastTurn(in: id)
+                }
+            }
+            .keyboardShortcut("r", modifiers: [.shift, .command])
+            .disabled(model.run.isRunning || !hasOpenChat)
+            thinkingMenu
+        }
+    }
+
+    /// The open chat's thinking levels, the menu bar's way to the composer's
+    /// control: the same levels, the current one checked, unavailable while
+    /// a reply is written. Absent for a model that does not think.
+    @ViewBuilder private var thinkingMenu: some View {
+        if case .conversation(let id) = model.destination,
+            let conversation = model.conversation(id),
+            let current = model.thinkingLevel(in: conversation)
+        {
+            Divider()
+            Picker(
+                "Thinking",
+                selection: Binding(
+                    get: { current },
+                    set: { model.setThinkingLevel($0, in: id) })
+            ) {
+                ForEach(model.thinkingLevels(for: conversation.settings.model)) { level in
+                    Text(level.title).tag(level)
+                }
+            }
+            .disabled(model.isRunning(id))
+        }
+    }
+
+    /// A chat is open and in front.
+    private var hasOpenChat: Bool {
+        guard case .conversation = model.destination else { return false }
+        return true
+    }
+}

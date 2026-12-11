@@ -5,20 +5,19 @@ import MinirunKit
 // MARK: - Synthetic preview/test instrumentation
 // =============================================================================
 //
-// Product runners report expert/cache/read-ahead evidence in
-// `RunTelemetry.instrumentation` and publish model payload flow through the
-// runner-owned fixed-window stream on `RunSession`. The Debug preview runner
-// predates those product bindings and still publishes its synthetic
-// ladder/flow values through this second stream:
+// Product runners report expert, cache and read-ahead figures in
+// `RunTelemetry.instrumentation` and publish read rates through the runner's
+// fixed-window stream on `RunSession`. The Debug preview runner predates
+// those bindings and publishes its sample values through this second stream:
 //
-//   D, layer ladder      — per-layer status, stored/widened bytes, wall seconds
-//   E, byte-flow ribbon  — the deterministic/expert split at sample rate
-//   F, overlap meter     — the `Stalls` pair and the read-ahead wait/stage pair
-//   G, cache strip       — hits, misses, evictions, rejected admissions, pinned
+//   ladder     the layer bar: per-layer status, stored bytes, wall seconds
+//   flow       the disk chart: layer and expert read rates
+//   stalls     Waiting on disk
+//   cache      the expert cache figures
+//   readAhead  Read ahead and the largest read-ahead buffer
 //
-// This is not execution authority and the live K3 product path does not depend
-// on it. Missing samples stay missing; the panel never turns an absent preview
-// counter into a measured zero.
+// The K3 product path does not depend on it. A sample that is missing stays
+// missing: Instruments never shows an absent preview counter as a zero.
 
 /// One synthetic preview/test sample outside the canonical product telemetry.
 struct InstrumentSample: Sendable, Equatable {

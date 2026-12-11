@@ -35,6 +35,15 @@ public struct Qwen4PassTimings: Sendable, Equatable {
     /// The layer's closing `eval`: the GPU finishing the work submitted for
     /// the layer (the experts' products, the shared expert, the update).
     public var layerEvalSeconds: Double = 0
+    /// The final mixer, output-head matmul, logits readback and greedy choice
+    /// (excluding streamed head reads, which sit in `headReadSeconds` or
+    /// `readAheadWaitSeconds`).
+    public var headComputeSeconds: Double = 0
+    /// MTP draft head catch-up and provisional chain (filled at the cycle level).
+    public var mtpDraftSeconds: Double = 0
+    /// MTP rollback of rejected rows and provisional head trim (filled at the
+    /// cycle level).
+    public var mtpRollbackSeconds: Double = 0
     /// Layers this covers (one pass's layer count, summed over passes).
     public var layers = 0
 
@@ -44,6 +53,7 @@ public struct Qwen4PassTimings: Sendable, Equatable {
     public var attributedSeconds: Double {
         denseReadSeconds + headReadSeconds + readAheadWaitSeconds + ngramSeconds
             + routerSeconds + expertWaitSeconds + expertCopySeconds + layerEvalSeconds
+            + headComputeSeconds + mtpDraftSeconds + mtpRollbackSeconds
     }
 
     /// `self` and `other`, bracket by bracket.
@@ -57,6 +67,9 @@ public struct Qwen4PassTimings: Sendable, Equatable {
         sum.expertWaitSeconds += other.expertWaitSeconds
         sum.expertCopySeconds += other.expertCopySeconds
         sum.layerEvalSeconds += other.layerEvalSeconds
+        sum.headComputeSeconds += other.headComputeSeconds
+        sum.mtpDraftSeconds += other.mtpDraftSeconds
+        sum.mtpRollbackSeconds += other.mtpRollbackSeconds
         sum.layers += other.layers
         return sum
     }

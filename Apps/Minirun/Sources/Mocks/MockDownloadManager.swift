@@ -233,6 +233,23 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
         return job
     }
 
+    /// The sample transfer wrote nothing, so removal only forgets the job.
+    @discardableResult
+    func removeFiles(of job: DownloadJobID) async throws -> DownloadRemovalReceipt {
+        guard let current = snapshot(job) else { throw DownloadError.unknownJob(job) }
+        guard current.state != .running, current.state != .verifying else {
+            throw DownloadError.jobAlreadyRunning(job)
+        }
+        let removed = withLock { () -> Bool in
+            jobs.removeValue(forKey: job)
+            continuations.removeValue(forKey: job)?.finish()
+            return true
+        }
+        return DownloadRemovalReceipt(
+            job: job, removedFileCount: removed ? current.fileIndex : 0,
+            removedBytes: current.progress.verifiedBytes, removedDirectory: true)
+    }
+
     func jobs() async -> [DownloadJobSummary] {
         withLock {
             jobs.values.map {

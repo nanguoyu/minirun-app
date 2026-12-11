@@ -30,63 +30,42 @@ final class Qwen4AppTests: XCTestCase {
             "Qwen4 is in the shipped registry while its entry pins the candidate commit")
     }
 
-    #if os(macOS)
-        /// The Settings app's Development group exposes both switches: the
-        /// opt-in token-id recording switch (default off) and Qwen4's elastic
-        /// expert pool switch (default on for TestFlight A/B).
-        func testTheIOSSettingsBundleExposesBothDevelopmentSwitches() throws {
-            let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-                .appendingPathComponent("../Resources-iOS/Settings.bundle/Root.plist")
-                .standardizedFileURL
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                throw XCTSkip("this tree carries no iOS Settings bundle")
-            }
-            let root = try XCTUnwrap(
-                try PropertyListSerialization.propertyList(
-                    from: Data(contentsOf: url), format: nil) as? [String: Any])
-            let items = try XCTUnwrap(root["PreferenceSpecifiers"] as? [[String: Any]])
-            XCTAssertEqual(
-                items.compactMap { $0["Key"] as? String },
-                [
-                    "minirun.development.recordTokenIDsInRunRecords",
-                    "minirun.development.holdQwen4Experts",
-                ])
-            let defaultsByKey = Dictionary(
-                uniqueKeysWithValues: items.compactMap { item -> (String, Bool)? in
-                    guard let key = item["Key"] as? String,
-                        let defaultValue = item["DefaultValue"] as? Bool
-                    else { return nil }
-                    return (key, defaultValue)
-                })
-            XCTAssertEqual(defaultsByKey["minirun.development.recordTokenIDsInRunRecords"], false)
-            XCTAssertEqual(defaultsByKey["minirun.development.holdQwen4Experts"], true)
-        }
-    #endif
-
-    func testQwen4ExpertPoolSettingDefaultsPerPlatformWhenUnset() throws {
+    /// Until the Development page sets them, the expert pool, the lock of
+    /// the resident weights and the pool's own lock are on on an iPhone and
+    /// an iPad and off on a Mac, and the held width is the rule's. A value
+    /// set is what they read, so the page still overrides each.
+    func testQwen4MemorySettingsDefaultByPlatformUntilSet() throws {
         let suite = "minirun-qwen4-expert-pool-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         XCTAssertEqual(
             Qwen4ExpertPoolSetting.defaultsKey,
             "minirun.development.holdQwen4Experts")
-        #if os(macOS)
-            XCTAssertFalse(Qwen4ExpertPoolSetting.defaultValue)
+        #if os(iOS)
+            let platformDefault = true
         #else
-            XCTAssertTrue(Qwen4ExpertPoolSetting.defaultValue)
+            let platformDefault = false
         #endif
-        XCTAssertEqual(
-            Qwen4ExpertPoolSetting.isEnabled(in: defaults),
-            Qwen4ExpertPoolSetting.defaultValue)
-        defaults.set(false, forKey: Qwen4ExpertPoolSetting.defaultsKey)
-        XCTAssertFalse(Qwen4ExpertPoolSetting.isEnabled(in: defaults))
-        defaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
-        XCTAssertTrue(Qwen4ExpertPoolSetting.isEnabled(in: defaults))
+        XCTAssertEqual(Qwen4ExpertPoolSetting.defaultValue, platformDefault)
+        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), platformDefault)
+        XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), platformDefault)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), platformDefault)
+        XCTAssertNil(Qwen4HeldWidthSetting.width(in: defaults))
+        defaults.set(!platformDefault, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), !platformDefault)
+        defaults.set(!platformDefault, forKey: Qwen4HeldExpertLockSetting.defaultsKey)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), !platformDefault)
+        Qwen4HeldWidthSetting.set(16, in: defaults)
+        XCTAssertEqual(Qwen4HeldWidthSetting.width(in: defaults), 16)
+        Qwen4HeldWidthSetting.set(nil, in: defaults)
+        XCTAssertNil(Qwen4HeldWidthSetting.width(in: defaults))
     }
 
-    /// Flipping `minirun.development.holdQwen4Experts` outside the app (such as
-    /// in iOS Settings) updates `AppModel`'s observable state and recomputes an
-    /// open chat's memory dial when Minirun becomes active again.
+    #if os(macOS)
+    /// On a Mac, flipping `minirun.development.holdQwen4Experts` outside the
+    /// app updates `AppModel`'s observable state and recomputes an open
+    /// chat's memory dial when Minirun becomes active again. An iPhone and an
+    /// iPad do not read it (``testAPhoneAndAnIPadRunAtTheDefaultsWhateverWasStored``).
     func testFlippingHoldQwen4ExpertsRefreshesOpenChatsDialOnForeground() throws {
         let suite = "minirun-qwen4-foreground-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -97,6 +76,8 @@ final class Qwen4AppTests: XCTestCase {
                 processMemoryBudgetBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
                 hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
                 processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes))
+        // Off as set outside the app, whatever the platform's default.
+        defaults.set(false, forKey: Qwen4ExpertPoolSetting.defaultsKey)
         let model = AppModel.preview(
             userDefaults: defaults, model: .qwen4_35BA3B, device: phone, opensAChat: true)
         let id = try XCTUnwrap(model.conversations.first?.id)
@@ -105,14 +86,10 @@ final class Qwen4AppTests: XCTestCase {
         model.setBudget(generous, in: id)
         model.transitionScene(to: .active)
 
-        #if os(macOS)
-            XCTAssertFalse(model.holdsQwen4RoutedExperts)
-            let unsetPlan = try XCTUnwrap(
-                model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
-            XCTAssertEqual(unsetPlan.qwen4HeldExpertsPerLayer, 0)
-        #else
-            XCTAssertTrue(model.holdsQwen4RoutedExperts)
-        #endif
+        XCTAssertFalse(model.holdsQwen4RoutedExperts)
+        let unsetPlan = try XCTUnwrap(
+            model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        XCTAssertEqual(unsetPlan.qwen4HeldExpertsPerLayer, 0)
 
         // Flip ON in external defaults and foreground Minirun.
         defaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
@@ -125,9 +102,7 @@ final class Qwen4AppTests: XCTestCase {
         model.transitionScene(to: .background)
         model.transitionScene(to: .active)
         XCTAssertTrue(model.holdsQwen4RoutedExperts)
-        #if os(macOS)
-            XCTAssertTrue(didObserve)
-        #endif
+        XCTAssertTrue(didObserve)
         let onPlan = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
         XCTAssertEqual(onPlan.qwen4HeldExpertsPerLayer, 34)
         XCTAssertGreaterThan(onPlan.qwen4HeldExpertBytes, 0)
@@ -151,58 +126,204 @@ final class Qwen4AppTests: XCTestCase {
         XCTAssertEqual(offPlan.hotSetBytes, 0)
         XCTAssertEqual(offPlan.conversationTokenCeiling, onPlan.conversationTokenCeiling)
     }
+    #endif
+
+    // MARK: Qwen4's memory settings on an iPhone and an iPad
+
+    /// What build 2026121002 can leave under the four keys its Development
+    /// page had: the owner's phone after the second pair of 2026-12-10, a
+    /// width of 12 stated and the held experts' lock off
+    /// (`docs/experiments/2026-12-10-iphone-held-rule-first-run.md`), and
+    /// each of the four set away from its default.
+    static let storedByBuild2026121002: [[String: Any]] = [
+        [
+            "minirun.development.qwen4HeldExpertsPerLayer": 12,
+            "minirun.development.lockQwen4HeldExperts": false,
+        ],
+        [
+            "minirun.development.holdQwen4Experts": false,
+            "minirun.development.lockQwen4Weights": false,
+            "minirun.development.lockQwen4HeldExperts": false,
+            "minirun.development.qwen4HeldExpertsPerLayer": 33,
+        ],
+    ]
+
+    /// On an iPhone and an iPad, whose Development page no longer has Qwen4's
+    /// memory settings, what an earlier build stored under them has no
+    /// effect: a turn holds experts at the rule's width with the weights and
+    /// the held experts locked, and a new chat starts where it starts with
+    /// nothing stored (on the 8 GB iPhone, Balanced, 4.67 GB, 19 a layer).
+    /// On a Mac the page keeps them, and what is stored is what a turn takes.
+    func testAPhoneAndAnIPadRunAtTheDefaultsWhateverWasStored() throws {
+        #if os(iOS)
+            let clean = try phoneModel(stored: [:])
+            let cleanStart = try Self.newChatOnThe8GBPhone(clean.model)
+            XCTAssertEqual(cleanStart.preset, .balanced)
+            XCTAssertEqual(MRFormat.bytesDecimal(cleanStart.plan.budgetBytes), "4.67 GB")
+            XCTAssertEqual(cleanStart.plan.qwen4HeldExpertsPerLayer, 19)
+        #endif
+        for stored in Self.storedByBuild2026121002 {
+            let (model, defaults) = try phoneModel(stored: stored)
+            let conversation = try XCTUnwrap(model.conversations.first)
+            let runner = Qwen4ProductRuntimeProvider.runner(
+                for: conversation, chat: nil, defaults: defaults)
+            #if os(iOS)
+                // The turn.
+                XCTAssertTrue(runner.holdsRoutedExperts, "\(stored)")
+                XCTAssertTrue(runner.locksResidentWeights, "\(stored)")
+                XCTAssertTrue(runner.locksHeldExperts, "\(stored)")
+                XCTAssertNil(runner.heldExpertsByHand, "\(stored)")
+                // The dial: what it reads, a new chat on the 8 GB iPhone, and
+                // this device's new chat and open chat.
+                XCTAssertTrue(model.holdsQwen4RoutedExperts, "\(stored)")
+                XCTAssertNil(model.qwen4HeldExpertsByHand, "\(stored)")
+                let start = try Self.newChatOnThe8GBPhone(model)
+                XCTAssertEqual(start.preset, cleanStart.preset, "\(stored)")
+                XCTAssertEqual(start.plan.budgetBytes, cleanStart.plan.budgetBytes, "\(stored)")
+                XCTAssertEqual(
+                    start.plan.qwen4HeldExpertsPerLayer, cleanStart.plan.qwen4HeldExpertsPerLayer,
+                    "\(stored)")
+                let newChat = try XCTUnwrap(model.defaultBudgetPlan(for: .qwen4_35BA3B))
+                let cleanNewChat = try XCTUnwrap(clean.model.defaultBudgetPlan(for: .qwen4_35BA3B))
+                XCTAssertEqual(newChat.budgetBytes, cleanNewChat.budgetBytes, "\(stored)")
+                XCTAssertEqual(
+                    newChat.qwen4HeldExpertsPerLayer, cleanNewChat.qwen4HeldExpertsPerLayer,
+                    "\(stored)")
+                let open = try XCTUnwrap(model.budgetPlan(for: conversation))
+                let cleanOpen = try XCTUnwrap(
+                    clean.model.budgetPlan(for: try XCTUnwrap(clean.model.conversations.first)))
+                XCTAssertEqual(open.budgetBytes, cleanOpen.budgetBytes, "\(stored)")
+                XCTAssertEqual(
+                    open.qwen4HeldExpertsPerLayer, cleanOpen.qwen4HeldExpertsPerLayer, "\(stored)")
+            #else
+                XCTAssertEqual(
+                    runner.holdsRoutedExperts,
+                    stored["minirun.development.holdQwen4Experts"] as? Bool ?? false)
+                XCTAssertEqual(
+                    runner.locksResidentWeights,
+                    stored["minirun.development.lockQwen4Weights"] as? Bool ?? false)
+                XCTAssertFalse(runner.locksHeldExperts)
+                XCTAssertEqual(
+                    runner.heldExpertsByHand,
+                    stored["minirun.development.qwen4HeldExpertsPerLayer"] as? Int)
+                XCTAssertEqual(model.qwen4HeldExpertsByHand, runner.heldExpertsByHand)
+            #endif
+        }
+    }
+
+    /// A preview instance on the 8 GB iPhone's terms over a defaults domain
+    /// holding `stored`, removed when the test ends.
+    private func phoneModel(stored: [String: Any]) throws -> (model: AppModel, defaults: UserDefaults) {
+        let suite = "minirun-qwen4-stored-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for (key, value) in stored { defaults.set(value, forKey: key) }
+        let phone = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS,
+                processMemoryBudgetBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes))
+        let model = AppModel.preview(
+            userDefaults: defaults, model: .qwen4_35BA3B, device: phone, opensAChat: true)
+        return (model, defaults)
+    }
+
+    /// The dial of a new Qwen4 chat on the 8 GB iPhone 16 Pro, as `model`
+    /// reads the pool and the held width (``AppModel/qwen4BudgetPlan``), at
+    /// the phone's held-expert rule from the records' 96 MB entry rather than
+    /// the running host's: the preset it starts at and its plan there.
+    private static func newChatOnThe8GBPhone(
+        _ model: AppModel
+    ) throws -> (preset: BudgetPlan.Preset, plan: BudgetPlan) {
+        let ceiling = StatedDeviceCeiling.iPhone8GBBytes
+        let ladder = Qwen4DialLadder(
+            census: CatalogFixtures.qwen4PreviewCensus,
+            config: try CatalogFixtures.qwen4PreviewConfig(),
+            policy: AppModel.qwen4Policy(for: model.device), residencyCeilingBytes: ceiling,
+            heldExpertRule: Qwen4HeldExpertRule(
+                physicalMemoryBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                entryFootprintBytes: 96_290_872),
+            heldExpertsByHand: model.qwen4HeldExpertsByHand)
+        let positions = Qwen4DecodeRunner.defaultNewTokens
+        let base = BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(
+                    ladder: ladder, positions: positions,
+                    holdsExperts: model.holdsQwen4RoutedExperts)),
+            budgetBytes: 0, maximumNewTokens: positions, deviceCeilingBytes: ceiling,
+            residencyCeilingBytes: ceiling, readAheadDepth: 0)
+        let preset = AppModel.newChatPreset(
+            for: .qwen4_35BA3B, processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+            plan: base)
+        return (preset, base.with(budgetBytes: base.budget(for: preset)))
+    }
 
     // MARK: The download on an iPhone
 
     /// A 34.4 GB download on an iPhone's own storage keeps 2 GB free beside
-    /// it, so it needs 36.4 GB free; on a Mac it keeps 8.59 GB and needs
-    /// 43.0 GB. Each is told the figure it needs beside the figure it has.
-    func testTheDownloadNamesTheFreeSpaceItNeedsWithWhatItKeepsFree() {
+    /// it, so it needs 36.4 GB; on a Mac it keeps 8.59 GB and needs 43.0 GB.
+    /// The place that is short says that one number, once.
+    func testTheDownloadNamesTheSpaceItNeedsWithWhatItKeepsFree() {
         let need = CatalogFixtures.qwen4.descriptor.totalBytes
         let options = DownloadOptions()
         let phone = options.freeSpaceHeadroomBytes(onDeviceStorage: true, platform: .iOS)
         let mac = options.freeSpaceHeadroomBytes(onDeviceStorage: true, platform: .macOS)
-        XCTAssertEqual(MRFormat.bytesDecimal(need), "34.4 GB")
-        XCTAssertEqual(MRFormat.bytesDecimal(need + phone), "36.4 GB")
-        XCTAssertEqual(MRFormat.bytesDecimal(need + mac), "43.0 GB")
+        XCTAssertEqual(MRFormat.size(need), "34.4 GB")
+
+        func verdict(_ headroom: UInt64, available: Int64) -> DestinationVerdict? {
+            DestinationVerdict.resolve(
+                .refused(
+                    .insufficientFreeSpace(
+                        needBytes: need, headroomBytes: headroom, availableBytes: available,
+                        volume: nil)),
+                folderRefusal: nil)
+        }
         XCTAssertEqual(
-            VolumeRow.shortSentence(
-                needBytes: need, headroomBytes: phone, availableBytes: 36_000_000_000),
-            "Needs 36.4 GB free here. 36.0 GB is free.")
+            verdict(phone, available: 36_000_000_000)?.line,
+            "Not enough space. This download needs 36.4 GB.")
         XCTAssertEqual(
-            VolumeRow.shortSentence(
-                needBytes: need, headroomBytes: mac, availableBytes: 40_000_000_000),
-            "Needs 43.0 GB free here. 40.0 GB is free.")
-        XCTAssertEqual(
-            VolumeRow.fitsSentence(spareBytes: 50_000_000_000 - Int64(need + phone)),
-            "fits, 13.6 GB to spare")
-        XCTAssertEqual(
-            VolumeRow.fitsSentence(spareBytes: 50_000_000_000 - Int64(need + mac)),
-            "fits, 7.02 GB to spare")
+            verdict(mac, available: 40_000_000_000)?.line,
+            "Not enough space. This download needs 43.0 GB.")
+        XCTAssertNil(DestinationVerdict.resolve(.fits(spareBytes: 1), folderRefusal: nil)?.line)
+        XCTAssertEqual(StorageCapacityPresentation.available(36_000_000_000), "36.0 GB available")
+        XCTAssertEqual(StorageCapacityPresentation.available(1_400_000_000_000), "1.40 TB available")
+        XCTAssertEqual(StorageCapacityPresentation.available(0), "Full")
+        XCTAssertNil(StorageCapacityPresentation.available(nil))
     }
 
-    /// The refusal the owner's iPhone showed, in the words a person reads:
-    /// the figures in GB to one decimal and what to do, no byte counts, no
-    /// volume's internal name.
-    func testTheFreeSpaceRefusalReadsAsSentences() {
-        let message = FreeSpaceRefusalCopy.message(
-            needBytes: 34_390_043_665, headroomBytes: 2_000_000_000,
-            availableBytes: 36_000_000_000, device: "iPhone", onDevice: true)
+    /// Every reason a place cannot take a download is one line in the voice
+    /// of the product: no byte counts, no internal names, no dashes.
+    func testEveryDestinationRefusalIsOneSentenceWithItsFix() {
+        let verdicts: [DestinationVerdict] = [
+            .tooSmall(neededBytes: 36_390_043_665), .readOnly, .occupied, .unknownSpace,
+            .unusable,
+        ]
         XCTAssertEqual(
-            message,
-            "Needs 36.4 GB free here. 36.0 GB is free. "
-                + "Free up space on this iPhone, or choose a drive.")
-        XCTAssertEqual(FreeSpaceRefusalCopy.headline, "Not enough free space here.")
+            verdicts.compactMap(\.line),
+            [
+                "Not enough space. This download needs 36.4 GB.",
+                "This drive is read-only.",
+                "This folder already has other files under the model's name. Choose another.",
+                "Minirun can't read the free space here. Choose another folder.",
+                "Minirun can't save to this folder. Choose another.",
+            ])
         XCTAssertEqual(
-            FreeSpaceRefusalCopy.message(
-                needBytes: 34_390_043_665, headroomBytes: 8_589_934_592,
-                availableBytes: 0, device: "Mac", onDevice: false),
-            "Needs 43.0 GB free here. Nothing is free. "
-                + "Free up space on this drive, or choose another one.")
-        for text in [message, FreeSpaceRefusalCopy.headline] {
-            XCTAssertFalse(text.contains("bytes"))
-            XCTAssertFalse(text.contains("headroom"))
-            XCTAssertFalse(text.contains("\u{2014}"))
+            DestinationVerdict.resolve(
+                .refused(.destinationIsReadOnlyVolume(path: "/Volumes/X")), folderRefusal: nil),
+            .readOnly)
+        XCTAssertEqual(
+            DestinationVerdict.resolve(.unknown(reason: "statfs"), folderRefusal: nil),
+            .unknownSpace)
+        XCTAssertEqual(
+            DestinationVerdict.resolve(.fits(spareBytes: 1), folderRefusal: "holds K3"),
+            .occupied)
+        for line in verdicts.compactMap(\.line) {
+            XCTAssertFalse(line.contains("bytes"))
+            XCTAssertFalse(line.contains("headroom"))
+            XCTAssertFalse(line.contains("\u{2014}"))
         }
     }
 
@@ -250,7 +371,7 @@ final class Qwen4AppTests: XCTestCase {
         XCTAssertNil(settings.reasoningEffort)
         XCTAssertEqual(settings.qwen4ReasoningEffort, Qwen4ThinkingDefault.reasoningEffort)
         XCTAssertEqual(Qwen4ThinkingDefault.reasoningEffort, .off)
-        settings.reasoningEffort = Qwen4ThinkingDefault.thinkingEffort.rawValue
+        settings.reasoningEffort = Qwen4ReasoningEffort.high.rawValue
         XCTAssertEqual(settings.qwen4ReasoningEffort, .high)
         let encoded = try JSONEncoder().encode(settings)
         XCTAssertEqual(try JSONDecoder().decode(ConversationSettings.self, from: encoded), settings)
@@ -294,12 +415,11 @@ final class Qwen4AppTests: XCTestCase {
                     promptPass: RunPromptPassProgress(pass: pass, of: count)))
             return snapshot
         }
-        XCTAssertEqual(snapshot(1, of: 1).readingSentence, "Reading your message")
-        XCTAssertEqual(
-            snapshot(1, of: 2).readingSentence, "Reading your message, part 1 of 2")
-        XCTAssertEqual(
-            InstrumentPanelView(snapshot: snapshot(2, of: 2)).stageDetail,
-            "Reading your message, part 2 of 2")
+        XCTAssertEqual(snapshot(1, of: 1).readingSentence, "Reading")
+        XCTAssertEqual(snapshot(1, of: 2).readingSentence, "Reading")
+        XCTAssertEqual(snapshot(1, of: 1).readingStatus, "Reading")
+        XCTAssertEqual(snapshot(1, of: 2).readingStatus, "Reading 1 of 2")
+        XCTAssertEqual(InstrumentStatus(snapshot: snapshot(2, of: 2)).trailing, "Part 2 of 2")
     }
 
     // MARK: The history a held state stands for
@@ -466,10 +586,16 @@ private func XCTAssertThrowsErrorAsync<T>(
 /// a stand-in of the official file's size, recorded under the official
 /// digest, which is what the identity gate reads.
 enum Qwen4ContainerFixture {
-    static func write(into container: URL) throws {
+    /// `sourceRevision` is the source commit the manifest states; `gate` is
+    /// the fill byte of one tile, so two releases can differ in one file of
+    /// the same size, as the publication's tiles do.
+    static func write(
+        into container: URL, sourceRevision: String = Qwen4Publication.sourceRevision,
+        gate: UInt8 = 2, formatVersion: Int? = nil
+    ) throws {
         let payload: [(String, Data)] = [
             ("layer00/layer00-deterministic.bin", Data(repeating: 1, count: 64)),
-            ("layer00/layer00-gate.tile", Data(repeating: 2, count: 32)),
+            ("layer00/layer00-gate.tile", Data(repeating: gate, count: 32)),
             ("global00/global00-head.tile", Data(repeating: 3, count: 48)),
             ("ple01/ple01-ngram.rowpage", Data(repeating: 4, count: 16)),
         ]
@@ -484,11 +610,11 @@ enum Qwen4ContainerFixture {
         func record(_ data: Data) -> [String: Any] {
             ["bytes": data.count, "sha256": FileDigestComputer.sha256(of: data)]
         }
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "format": "qwen4_moe_container",
             "source": [
                 "repo": Qwen4Publication.sourceRepository,
-                "revision": Qwen4Publication.sourceRevision,
+                "revision": sourceRevision,
             ],
             "files": Dictionary(uniqueKeysWithValues: payload.map { ($0.0, record($0.1)) }),
             "metadata_files": [
@@ -499,6 +625,9 @@ enum Qwen4ContainerFixture {
                 ],
             ],
         ]
+        if let formatVersion {
+            manifest["format_version"] = formatVersion
+        }
         try JSONSerialization.data(withJSONObject: manifest).write(
             to: container.appendingPathComponent("manifest.json"))
         try Data("Apache License, Version 2.0\n".utf8).write(

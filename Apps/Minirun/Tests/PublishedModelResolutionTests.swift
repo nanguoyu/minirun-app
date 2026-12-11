@@ -26,8 +26,8 @@ import XCTest
 final class PublishedModelResolutionTests: XCTestCase {
 
     /// The publication's tree at the pinned commit, as the Hub lists it.
-    private static let qwen4Files = 175
-    private static let qwen4Bytes: UInt64 = 34_390_043_665
+    private static let qwen4Files = 93
+    private static let qwen4Bytes: UInt64 = 34_388_701_800
 
     /// Every row the recording lists, with the counts its tree gives.
     private static let recordedRows: [String: (files: Int, bytes: UInt64)] = [
@@ -147,7 +147,7 @@ final class PublishedModelResolutionTests: XCTestCase {
         let entry = try XCTUnwrap(model.entry(.qwen4_35BA3B))
         let repository = try XCTUnwrap(entry.descriptor.source.repo)
         XCTAssertTrue(Qwen4Publication.isPinnedPublication(repository))
-        XCTAssertEqual(repository.revision, "a50c7c30f3ed592dcc189531705125e75ce455b7")
+        XCTAssertEqual(repository.revision, "6426c575ca44ebeb1aa7817eb5a8039575a81d88")
         XCTAssertEqual(entry.descriptor.displayName, "Qwen4 35B-A3B")
         XCTAssertEqual(entry.descriptor.architecture, .qwen4MoE)
         XCTAssertEqual(entry.descriptor.layout, .qwen4Container)

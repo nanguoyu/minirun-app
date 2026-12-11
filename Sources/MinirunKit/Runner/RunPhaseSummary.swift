@@ -99,11 +99,18 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
     /// whoever bracketed it.
     public let passSeconds: Double
     public let terms: [RunPhaseTerm]
+    /// A speculative decode pass's drafts and the leading drafts it
+    /// accepted (Qwen4's MTP cycle); nil for a pass that verified none.
+    public let draftedTokens: Int?
+    public let acceptedDrafts: Int?
 
     public init(
         passKind: RunPassKind, passIndex: Int?, passCount: Int = 1,
-        passSeconds: Double, terms: [RunPhaseTerm]
+        passSeconds: Double, terms: [RunPhaseTerm], draftedTokens: Int? = nil,
+        acceptedDrafts: Int? = nil
     ) {
+        self.draftedTokens = draftedTokens
+        self.acceptedDrafts = acceptedDrafts
         self.passKind = passKind
         self.passIndex = passIndex
         self.passCount = max(0, passCount)
@@ -235,6 +242,7 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case passKind, passIndex, passCount, passSeconds, terms
         case attributedSeconds, unattributedSeconds
+        case draftedTokens, acceptedDrafts
     }
 
     public init(from decoder: Decoder) throws {
@@ -244,6 +252,8 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
         passCount = try container.decodeIfPresent(Int.self, forKey: .passCount) ?? 1
         passSeconds = try container.decode(Double.self, forKey: .passSeconds)
         terms = try container.decode([RunPhaseTerm].self, forKey: .terms)
+        draftedTokens = try container.decodeIfPresent(Int.self, forKey: .draftedTokens)
+        acceptedDrafts = try container.decodeIfPresent(Int.self, forKey: .acceptedDrafts)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -253,6 +263,8 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
         try container.encode(passCount, forKey: .passCount)
         try container.encode(passSeconds, forKey: .passSeconds)
         try container.encode(terms, forKey: .terms)
+        try container.encodeIfPresent(draftedTokens, forKey: .draftedTokens)
+        try container.encodeIfPresent(acceptedDrafts, forKey: .acceptedDrafts)
         // Derived, written so a reader of the record does not have to redo the
         // arithmetic — and never read back, so the two cannot disagree.
         try container.encode(attributedSeconds, forKey: .attributedSeconds)
@@ -352,6 +364,12 @@ public enum RunPhaseTermName {
     /// Routed experts' tiles copied out of the pool into the arrays the
     /// gather multiplies.
     public static let expertStackCopy = "expertStackCopy"
+    /// Qwen4 MTP: catching the draft head up on verified rows and drafting the
+    /// cycle's candidate tokens before the main model verifies them.
+    public static let mtpDraft = "mtpDraft"
+    /// Qwen4 MTP: replaying Gated DeltaNet and truncating caches after
+    /// rejected draft rows, plus trimming the draft head's provisional cache.
+    public static let mtpRollback = "mtpRollback"
 
     private static let names: [String: String] = [
         unattributed: "Unattributed",
@@ -381,6 +399,8 @@ public enum RunPhaseTermName {
         ngramRowRead: "N-gram row reads",
         routingWithScoreWait: "Routing and waiting for the GPU",
         expertStackCopy: "Copying expert weights",
+        mtpDraft: "MTP draft",
+        mtpRollback: "MTP rollback",
     ]
 
     /// One honest sentence about what a term measures, for a legend or a
@@ -458,6 +478,12 @@ public enum RunPhaseTermName {
         expertStackCopy:
             "Copying the routed experts' weights out of the pool into the arrays "
             + "the GPU multiplies.",
+        mtpDraft:
+            "Catching the MTP draft head up on verified rows and drafting the "
+            + "cycle's candidate tokens.",
+        mtpRollback:
+            "Replaying recurrent states and truncating attention caches after "
+            + "rejected draft rows.",
     ]
 
     /// A sentence for a term, or nil when this build does not know the term.

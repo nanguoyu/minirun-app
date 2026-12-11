@@ -26,6 +26,9 @@ public struct HarnessTelemetry: Codable, Equatable, Sendable {
     public var declaredBudgetBytes: UInt64
     public var thermalState: String
     public var lowPowerModeEnabled: Bool
+    /// The process's pages the system holds compressed, part of
+    /// `footprintBytes`; nil where the platform does not say.
+    public var compressedBytes: UInt64? = nil
 
     public var budgetFraction: Double {
         declaredBudgetBytes == 0 ? 0 : Double(peakFootprintBytes) / Double(declaredBudgetBytes)
@@ -42,7 +45,8 @@ public struct HarnessTelemetry: Codable, Equatable, Sendable {
             peakResidentBytes: usage?.peakResidentBytes ?? 0,
             declaredBudgetBytes: declaredBudgetBytes,
             thermalState: ThermalState.currentName,
-            lowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled)
+            lowPowerModeEnabled: ProcessInfo.processInfo.isLowPowerModeEnabled,
+            compressedBytes: footprint?.compressedBytes)
     }
 }
 

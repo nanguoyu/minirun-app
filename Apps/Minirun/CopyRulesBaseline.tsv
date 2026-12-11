@@ -1,0 +1,5 @@
+# Interface copy findings per file and category, today. CopyRulesTests fails when a count rises.
+# category	count	path
+engineering-term	11	Apps/Minirun/Sources/Model/AppModel.swift
+semicolon	1	Apps/Minirun/Sources/Model/AppModel.swift
+engineering-term	2	Apps/Minirun/Sources/Model/DownloadController.swift

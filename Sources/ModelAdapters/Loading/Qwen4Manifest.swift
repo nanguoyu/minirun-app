@@ -51,6 +51,8 @@ public struct Qwen4ArtifactBehaviour: Sendable, Equatable {
 public struct Qwen4Manifest: Sendable {
     public static let format = "qwen4_moe_container"
     public static let formatVersion = 1
+    public static let bundleFormatVersion = 2
+    public static let readableFormatVersions = [1, 2]
 
     /// Where a tensor's bytes are (design section 12, item 4).
     public enum Placement: Sendable, Equatable {
@@ -58,12 +60,16 @@ public struct Qwen4Manifest: Sendable {
         case stream(file: String, offset: UInt64)
         /// Piece `i` of the tensor is at `offset + i * stride` of a tile file.
         case tiles(file: String, offset: UInt64, stride: Int, count: Int)
+        /// Piece `i` of the tensor is at `offset + i * stride` of a co-located
+        /// routed-expert bundle file (`EXPB`).
+        case expertBundle(file: String, offset: UInt64, stride: Int, count: Int)
         /// Rows `firstRow ..< firstRow + rows` of the row pages, one region.
         case rows(file: String, firstRow: UInt64, rows: Int, region: String)
 
         public var file: String {
             switch self {
-            case .stream(let file, _), .tiles(let file, _, _, _), .rows(let file, _, _, _):
+            case .stream(let file, _), .tiles(let file, _, _, _),
+                .expertBundle(let file, _, _, _), .rows(let file, _, _, _):
                 return file
             }
         }
@@ -96,14 +102,36 @@ public struct Qwen4Manifest: Sendable {
         public let tileStride: Int
     }
 
+    public struct BundleProjection: Sendable, Equatable {
+        public let rows: Int
+        public let cols: Int
+        public let bits: Int
+        public let groupSize: Int
+        public let offsetInBundle: Int
+        public let packedBytes: Int
+        public let scaleBytes: Int
+        public let biasBytes: Int
+
+        public var payloadBytes: Int { packedBytes + scaleBytes + biasBytes }
+    }
+
+    public struct BundleFile: Sendable, Equatable {
+        public let experts: Int
+        public let bundlePayloadBytes: Int
+        public let bundleStride: Int
+        public let firstBundleOffset: UInt64
+        public let projections: [String: BundleProjection]
+    }
+
     public struct File: Sendable {
         public let path: String
-        /// `stream`, `tiles` or `rowpage`.
+        /// `stream`, `tiles`, `expert_bundle` or `rowpage`.
         public let kind: String
         public let unit: String
         public let bytes: UInt64
         public let sha256: String?
         public let tiles: TileFile?
+        public let bundle: BundleFile?
     }
 
     public struct NGram: Sendable, Equatable {
@@ -120,6 +148,7 @@ public struct Qwen4Manifest: Sendable {
         public let eos: Int
     }
 
+    public let containerFormatVersion: Int
     public let sourceName: String
     public let sourceRepository: String
     public let sourceRevision: String
@@ -157,10 +186,12 @@ public struct Qwen4Manifest: Sendable {
     private init(_ root: Qwen4JSONFields) throws {
         let format = try root.string("format")
         let version = try root.integer("format_version")
-        guard format == Self.format, version == Self.formatVersion else {
+        guard format == Self.format, Self.readableFormatVersions.contains(version) else {
             throw Qwen4Error.artifact(
-                "format \(format) version \(version) is not \(Self.format) version \(Self.formatVersion)")
+                "format \(format) version \(version) is not \(Self.format) version "
+                    + "\(Self.readableFormatVersions.map(String.init).joined(separator: " or "))")
         }
+        containerFormatVersion = version
         let source = try root.object("source")
         sourceName = try source.string("name")
         sourceRepository = try source.string("repo")
@@ -245,17 +276,48 @@ public struct Qwen4Manifest: Sendable {
             let fields = Qwen4JSONFields(entry, path: "files.\(path).")
             let kind = try fields.string("kind")
             var tiles: TileFile?
+            var bundle: BundleFile?
             if kind == "tiles" {
                 tiles = TileFile(
                     rows: try fields.positive("rows"), cols: try fields.positive("cols"),
                     tiles: try fields.positive("tiles"), bits: try fields.positive("bits"),
                     groupSize: try fields.positive("group_size"),
                     tileStride: try fields.positive("tile_stride"))
+            } else if kind == "expert_bundle" {
+                let rawProjs = try fields.object("projections")
+                var projections = [String: BundleProjection]()
+                for name in ["gate", "up", "down"] {
+                    let p = try rawProjs.object(name)
+                    let offset = try p.integer("offset_in_bundle")
+                    guard offset >= 0 else {
+                        throw Qwen4Error.artifact(
+                            "files.\(path).projections.\(name).offset_in_bundle is negative")
+                    }
+                    let biasBytes = try p.integer("bias_bytes")
+                    guard biasBytes >= 0 else {
+                        throw Qwen4Error.artifact(
+                            "files.\(path).projections.\(name).bias_bytes is negative")
+                    }
+                    projections[name] = BundleProjection(
+                        rows: try p.positive("rows"), cols: try p.positive("cols"),
+                        bits: try p.positive("bits"), groupSize: try p.positive("group_size"),
+                        offsetInBundle: offset,
+                        packedBytes: try p.positive("packed_bytes"),
+                        scaleBytes: try p.positive("scale_bytes"),
+                        biasBytes: biasBytes)
+                }
+                let firstOffset = try fields.positive("first_bundle_offset")
+                bundle = BundleFile(
+                    experts: try fields.positive("experts"),
+                    bundlePayloadBytes: try fields.positive("bundle_payload_bytes"),
+                    bundleStride: try fields.positive("bundle_stride"),
+                    firstBundleOffset: UInt64(firstOffset),
+                    projections: projections)
             }
             files[path] = File(
                 path: path, kind: kind, unit: try fields.string("unit"),
                 bytes: UInt64(try fields.positive("bytes")),
-                sha256: try fields.optionalString("sha256"), tiles: tiles)
+                sha256: try fields.optionalString("sha256"), tiles: tiles, bundle: bundle)
         }
         self.files = files
 
@@ -277,6 +339,10 @@ public struct Qwen4Manifest: Sendable {
                 placement = .stream(file: file, offset: UInt64(try where_.integer("offset")))
             case "tiles":
                 placement = .tiles(
+                    file: file, offset: UInt64(try where_.integer("offset")),
+                    stride: try where_.positive("stride"), count: try where_.positive("count"))
+            case "expert_bundle":
+                placement = .expertBundle(
                     file: file, offset: UInt64(try where_.integer("offset")),
                     stride: try where_.positive("stride"), count: try where_.positive("count"))
             case "rows":
@@ -358,6 +424,46 @@ public struct Qwen4Manifest: Sendable {
             throw Qwen4Error.artifact("the manifest has no tile file \(path)")
         }
         return file
+    }
+
+    /// The co-located routed-expert bundle file (`EXPB`) of `unit`, or `nil`
+    /// when `unit` uses legacy v1 per-projection tile files.
+    public func bundleFile(unit: String) -> File? {
+        let path = "\(unit)/\(unit)-experts.bundle"
+        guard let file = files[path], file.kind == "expert_bundle", file.bundle != nil else {
+            return nil
+        }
+        return file
+    }
+
+    /// Whether `unit` carries routed-expert weights in either v2 bundle or v1
+    /// per-projection tile form.
+    public func hasRoutedExpertFiles(unit: String) -> Bool {
+        bundleFile(unit: unit) != nil || (try? tileFile(unit: unit, kind: "gate")) != nil
+    }
+
+    /// Projection geometry for `unit` and `kind` (`gate`, `up`, `down`) in a
+    /// uniform `TileFile` shape regardless of whether the container uses v2
+    /// co-located bundles or v1 separate tile files.
+    public func expertProjectionTile(unit: String, kind: String) throws -> (
+        path: String, tile: TileFile
+    ) {
+        if let file = bundleFile(unit: unit), let bundle = file.bundle,
+            let projection = bundle.projections[kind]
+        {
+            return (
+                file.path,
+                TileFile(
+                    rows: projection.rows,
+                    cols: projection.cols,
+                    tiles: bundle.experts,
+                    bits: projection.bits,
+                    groupSize: projection.groupSize,
+                    tileStride: projection.payloadBytes)
+            )
+        }
+        let file = try tileFile(unit: unit, kind: kind)
+        return (file.path, file.tiles!)
     }
 
     /// The row-page file of the n-gram table.

@@ -281,6 +281,44 @@ enum BudgetRefusal: Equatable, Sendable {
         }
     }
 
+    /// The notice above the composer of a chat whose memory is out of
+    /// range. Use sets the value only when the person taps it.
+    func chatNotice(device: String) -> UserNotice {
+        switch self {
+        case .belowArithmeticFloor(let minimum, _), .belowOnRecordMinimum(let minimum, _),
+            .belowRequiredMinimum(let minimum, _):
+            return UserNotice.chatNeedsMemory(atLeast: minimum).with(details: diagnostic)
+        case .aboveDeviceCeiling(let ceiling, _):
+            return UserNotice.deviceHas(ceiling, device: device).with(details: diagnostic)
+        }
+    }
+
+    /// The same notice under the memory dial, which names the model rather
+    /// than the chat.
+    func dialNotice(device: String) -> UserNotice {
+        switch self {
+        case .belowArithmeticFloor(let minimum, _), .belowOnRecordMinimum(let minimum, _),
+            .belowRequiredMinimum(let minimum, _):
+            return UserNotice.modelNeedsMemory(atLeast: minimum).with(details: diagnostic)
+        case .aboveDeviceCeiling(let ceiling, _):
+            return UserNotice.deviceHas(ceiling, device: device).with(details: diagnostic)
+        }
+    }
+
+    /// The numbers, for Copy Details.
+    var diagnostic: String {
+        switch self {
+        case .belowArithmeticFloor(let required, let stated):
+            return "memory \(stated) B is below the arithmetic minimum \(required) B"
+        case .belowOnRecordMinimum(let minimum, let stated):
+            return "memory \(stated) B is below the minimum on record \(minimum) B"
+        case .belowRequiredMinimum(let minimum, let stated):
+            return "memory \(stated) B is below the required minimum \(minimum) B"
+        case .aboveDeviceCeiling(let ceiling, let stated):
+            return "memory \(stated) B is above the device ceiling \(ceiling) B"
+        }
+    }
+
     func runError(model: ModelID) -> RunError {
         switch self {
         case .belowArithmeticFloor(let required, let stated):
@@ -306,8 +344,15 @@ struct ReadAheadRefusal: Equatable, Sendable {
     let requestedDepth: Int
 
     var message: String {
-        "Saved read-ahead depth \(requestedDepth) is unavailable. Minirun currently supports "
-            + "Auto (one layer) or Off. Choose Auto or Off before running."
+        notice.text
+    }
+
+    /// Above the composer, and in the dial's place. Use Automatic restates
+    /// the setting; nothing changes it by itself.
+    var notice: UserNotice {
+        UserNotice(
+            "This chat's read-ahead setting is no longer available.",
+            action: .useAutomaticReadAhead, details: namedError)
     }
 
     var namedError: String {
@@ -380,10 +425,10 @@ enum ReadAheadSetting: Equatable, Sendable {
 
     var title: String {
         switch self {
-        case .auto: return "Auto (on — recommended)"
-        case .off: return "Off (serial)"
-        case .explicit(1): return "On (one layer)"
-        case .explicit(let depth): return "Unsupported depth \(depth)"
+        case .auto: return "Automatic"
+        case .off: return "Off"
+        case .explicit(1): return "On"
+        case .explicit: return "Unavailable"
         }
     }
 
@@ -602,24 +647,32 @@ struct BudgetPlan: Equatable, Sendable {
         return pinPlan?.pinnedGlobals?.unit == .outputHead
     }
 
-    /// What is held, in units — the sentence the panel's metric shows.
-    ///
-    /// "43 of 43" and "43 of 43 + output head" are different residencies and
-    /// different per-token reads, and the difference is 1.06 GB, so the head is
-    /// named wherever the layer count is.
+    /// What is kept in memory, the dial's Kept in memory row: "Nothing",
+    /// "12 of 40 layers", "All 40 layers", "All 40 layers and 30 percent of
+    /// experts". The output head is Instruments' detail (Memory plan); the
+    /// read from disk says what it is worth.
     var residentUnitsLabel: String {
-        guard pinnedLayerCount > 0 || pinsOutputHead || residentExpertPartCount > 0 else {
-            return "None"
+        guard pinnedLayerCount > 0 || pinsOutputHead || residentExpertPartCount > 0
+            || qwen4HeldExpertsPerLayer > 0
+        else {
+            // copy-scan: allow negative-assurance (the audit's value for an empty row, section 4.1)
+            return "Nothing"
         }
-        let layers = "\(pinnedLayerCount) of \(profile.layerCount)"
-        let held = pinsOutputHead ? "\(layers) + output head" : layers
-        if residentExpertPartCount > 0 {
-            return "\(held) + experts \(residentExpertPartCount)/\(expertPartCount)"
+        let total = profile.layerCount
+        let layers =
+            pinnedLayerCount >= total
+            ? "All \(total) layers" : "\(pinnedLayerCount) of \(total) layers"
+        let expertShare: Double?
+        if residentExpertPartCount > 0, expertPartCount > 0 {
+            expertShare = Double(residentExpertPartCount) / Double(expertPartCount)
+        } else if qwen4HeldExpertsPerLayer > 0, qwen4RoutedExperts > 0 {
+            expertShare = Double(qwen4HeldExpertsPerLayer) / Double(qwen4RoutedExperts)
+        } else {
+            expertShare = nil
         }
-        if qwen4HeldExpertsPerLayer > 0 {
-            return "\(held) + \(qwen4HeldExpertsPerLayer) of \(qwen4RoutedExperts) experts/layer"
-        }
-        return held
+        guard let expertShare else { return layers }
+        let percent = max(1, Int((expertShare * 100).rounded()))
+        return "\(layers) and \(percent) percent of experts"
     }
 
     /// Routed experts each Qwen4 layer holds across tokens in the elastic
@@ -669,17 +722,6 @@ struct BudgetPlan: Equatable, Sendable {
     /// generation reaches this conversation's response limit.
     var pinnedLayerBytesServedAtTokenLimit: UInt64 {
         pinPlan?.projectedPinnedLayerBytesServedAtTokenLimit ?? 0
-    }
-
-    var pinReuseSentence: String? {
-        guard pinnedLayerCount > 0 else { return nil }
-        let fill = MRFormat.bytesDecimal(firstPassPinnedLayerFillBytes)
-        guard maximumNewTokens > 1 else {
-            return "The first token fills \(fill); a one-token response cannot reuse it."
-        }
-        return "The first token fills \(fill). Up to "
-            + "\(MRFormat.bytesDecimal(pinnedLayerBytesServedAtTokenLimit)) can be reused "
-            + "across tokens 2–\(maximumNewTokens)."
     }
 
     /// The layers held, as ranges — the shape the legend prints.
@@ -750,8 +792,8 @@ struct BudgetPlan: Equatable, Sendable {
         return pinPlan?.nextPinBudgetBytes
     }
 
-    /// The sentence the dial puts under the composition bar: which unit the next
-    /// increase admits, and what it costs.
+    /// Instruments' Next step row: what the next increase keeps in memory
+    /// and what it costs, "1.06 GB more keeps the output head".
     var nextPinSentence: String? {
         if let qwen4 = profile.qwen4 {
             // A rung past what the device offers is not one a budget buys here.
@@ -761,12 +803,12 @@ struct BudgetPlan: Equatable, Sendable {
             else { return nil }
             let name: String
             switch next.rung {
-            case .layerDense: name = "every layer's dense weights"
+            case .layerDense: name = "every layer"
             case .layerDenseAndHead: name = "the output head"
-            case .everything: name = "every routed expert"
+            case .everything: name = "every expert"
             case .floor, .mtpDense: return nil
             }
-            return "+\(MRFormat.bytesDecimal(next.bytes - budgetBytes)) pins \(name)."
+            return "\(MRFormat.size(next.bytes - budgetBytes)) more keeps \(name)"
         }
         guard let plan = pinPlan, let budget = plan.nextPinBudgetBytes, budget > budgetBytes,
             let unit = plan.nextPinUnit
@@ -774,13 +816,13 @@ struct BudgetPlan: Equatable, Sendable {
         let name: String
         switch unit {
         case .deterministicLayer(let layer): name = "layer \(layer)"
-        case .globalsBundle: name = "the globals bundle"
+        case .globalsBundle: name = "the shared weights"
         case .outputHead: name = "the output head"
-        case .expertHotSet(let experts): name = "an expert hot set of \(experts)/layer"
+        case .expertHotSet(let experts): name = "\(experts) experts per layer"
         case .routedExperts(let layer, let projection):
-            name = "every routed expert of layer \(layer), projection \(projection + 1) of 3"
+            name = "part \(projection + 1) of 3 of layer \(layer)'s experts"
         }
-        return "+\(MRFormat.bytesDecimal(budget - budgetBytes)) pins \(name)."
+        return "\(MRFormat.size(budget - budgetBytes)) more keeps \(name)"
     }
 
     /// Per-token bytes this plan still reads, and what it saves. Both come from
@@ -881,9 +923,9 @@ struct BudgetPlan: Equatable, Sendable {
     /// affordable — plus the staged pair, so the tier the operator is being
     /// offered is actually funded rather than one byte short of it.
     enum Preset: String, CaseIterable, Identifiable, Sendable {
-        case floor = "Floor"
+        case floor = "Minimum"
         case balanced = "Balanced"
-        case generous = "Generous"
+        case generous = "Maximum"
 
         var id: String { rawValue }
     }
@@ -1065,24 +1107,58 @@ struct BudgetPlan: Equatable, Sendable {
             return max(
                 profile.refusalThresholdBytes, qwen4.ladder.floorPreset(positions: qwen4.positions))
         case .balanced:
-            // The rung: the highest whose price fits three fifths of the
-            // device, every expert only as a whole. The budget: that rung
-            // priced for a conversation of `qwen4BalancedConversationTokens`,
-            // or, where the share cannot hold that, the share itself, which is
-            // the longest chat the share holds at that rung. A rung is never
-            // dropped to keep the length.
-            let share = balancedShareBytes
-            let rungBytes = boundary(in: snapPoints, atOrBelow: share, fallbackIndex: 1)
-            guard rungBytes <= share, let qwen4 = profile.qwen4,
-                let rung = qwen4.snapPoints.first(where: { $0.bytes == rungBytes })?.rung
-            else { return rungBytes }
-            let conversation = qwen4.ladder.plan(
-                rung, positions: max(qwen4.positions, Self.qwen4BalancedConversationTokens)
-            ).requiredBytes
-            return max(rungBytes, min(conversation, share))
+            let shared = qwen4ShareBalancedBudget
+            return qwen4PoolBalancedBudget(above: shared) ?? shared
         case .generous:
             return max(profile.refusalThresholdBytes, deviceCeilingBytes)
         }
+    }
+
+    /// Qwen4's Balanced by the share. The rung: the highest whose price fits
+    /// three fifths of the device, every expert only as a whole. The budget:
+    /// that rung priced for a conversation of
+    /// `qwen4BalancedConversationTokens`, or, where the share cannot hold
+    /// that, the share itself, which is the longest chat the share holds at
+    /// that rung. A rung is never dropped to keep the length.
+    private var qwen4ShareBalancedBudget: UInt64 {
+        let share = balancedShareBytes
+        let rungBytes = boundary(in: snapPoints, atOrBelow: share, fallbackIndex: 1)
+        guard rungBytes <= share, let qwen4 = profile.qwen4,
+            let rung = qwen4.snapPoints.first(where: { $0.bytes == rungBytes })?.rung
+        else { return rungBytes }
+        let conversation = qwen4.ladder.plan(
+            rung, positions: max(qwen4.positions, Self.qwen4BalancedConversationTokens)
+        ).requiredBytes
+        return max(rungBytes, min(conversation, share))
+    }
+
+    /// Where Qwen4's Balanced by the share (`shared`) holds the dense weights
+    /// and head but funds no held experts, and the device's rule allows a
+    /// pool its margin sets: the smallest budget that funds that pool
+    /// (`Qwen4DialLadder.marginFundedBudget`), never above the ceiling. The
+    /// owner's decision of 2026-12-07; on the 8 GB iPhone it is the dense
+    /// weights and head and 19 experts a layer, 4.67 GB, at the records'
+    /// 96 MB entry (14 and 4.32 GB before the margin became a quarter of the
+    /// device's memory on 2026-12-10). Nil everywhere else: where
+    /// Balanced already holds a pool (the iPad mini) or the pool is off, it
+    /// is the share's.
+    private func qwen4PoolBalancedBudget(above shared: UInt64) -> UInt64? {
+        guard let qwen4 = profile.qwen4, qwen4.holdsExperts,
+            let current = qwen4.ladder.choice(
+                budgetBytes: shared, positions: qwen4.positions, holdsExperts: true),
+            current.rung == .layerDenseAndHead, current.heldExpertsPerLayer == 0,
+            let funded = qwen4.ladder.marginFundedBudget(
+                positions: qwen4.positions, ceilingBytes: deviceCeilingBytes),
+            funded.bytes > shared
+        else { return nil }
+        return funded.bytes
+    }
+
+    /// Whether Qwen4's Balanced is the budget that funds the rule's pool
+    /// rather than the share's: a new chat starts there even though it is
+    /// above Balanced's share.
+    var balancedFundsTheRulesPool: Bool {
+        strategy == .rungLadder && qwen4PoolBalancedBudget(above: qwen4ShareBalancedBudget) != nil
     }
 
     /// The largest snap point that fits under `target`.
@@ -1098,99 +1174,6 @@ struct BudgetPlan: Equatable, Sendable {
         guard points.count > 1 else { return profile.refusalThresholdBytes }
         if let best = points.dropFirst().last(where: { $0 <= target }) { return best }
         return points[min(fallbackIndex, points.count - 1)]
-    }
-
-    /// What a preset buys, in the ladder's own terms. Computed by re-planning at
-    /// the preset's budget, so the label cannot promise a tier the plan does not
-    /// contain.
-    func explanation(for preset: Preset) -> String {
-        let target = budget(for: preset)
-        if strategy == .rungLadder {
-            let candidate = with(budgetBytes: target)
-            guard candidate.isRunnable else {
-                return "More than this device offers."
-            }
-            let tokens = candidate.conversationTokenCeiling.map {
-                " Conversations up to \(MRFormat.grouped($0)) tokens."
-            } ?? ""
-            if candidate.pinnedLayerCount == 0 {
-                // The run's own plan prices the turn's pass, not the whole
-                // conversation's, so whether it reads ahead is the preset's
-                // test: the floor's minimum and the window and read-ahead.
-                let readsAhead = profile.qwen4.map {
-                    target >= $0.ladder.floorMinimum(positions: $0.positions)
-                        + $0.ladder.floorStreamBytes
-                } ?? false
-                return (readsAhead
-                    ? "Nothing held resident: every layer streams, read ahead of the one "
-                        + "computing."
-                    : "Nothing held resident: every layer streams, every token.") + tokens
-            }
-            return "\(candidate.residentUnitsLabel) resident, about "
-                + "\(MRFormat.bytesDecimal(candidate.bytesSavedPerToken)) fewer bytes per token."
-                + tokens
-        }
-        if strategy == .boundedLayerStreaming {
-            if case .floor = preset {
-                // Not "the V4 envelope": two models draw this sentence now, and
-                // a label that named one of them would be wrong for the other.
-                return "The minimum envelope this model is admitted at. Nothing is held "
-                    + "resident: every layer streams, every token."
-            }
-            let candidate = with(budgetBytes: target)
-            let layers = candidate.pinnedLayerCount
-            let total = profile.layerCount
-            guard layers > 0 else {
-                return "The first pin boundary this ladder has. This device cannot reach it."
-            }
-            let saved = MRFormat.bytesDecimal(candidate.bytesSavedPerToken)
-            // The head is the rung after the last layer, and it is worth a
-            // gigabyte and more a token — 1.06 GB on V4, 1.32 GB on V4.1 — so a
-            // preset that reached it says so.
-            let head = candidate.pinsOutputHead ? " + output head" : ""
-            if layers >= total {
-                let parts = candidate.residentExpertPartCount
-                let experts = parts > 0
-                    ? " and \(parts) of \(candidate.expertPartCount) expert projections" : ""
-                let sentence = "All \(total) layers\(head)\(experts) resident — about \(saved) "
-                    + "fewer bytes per token."
-                guard preset == .balanced, let limit = balancedFullResidencyLimit else {
-                    return sentence
-                }
-                return sentence + " " + Self.fullResidencyLimitSentence(limit)
-            }
-            return "\(layers) of \(total) layers\(head) resident — about \(saved) fewer bytes "
-                + "per token."
-        }
-        switch preset {
-        case .floor:
-            return "The minimum that runs. Below this Minirun refuses. Nothing is pinned: "
-                + "every layer streams, every token."
-        case .balanced, .generous:
-            let candidate = with(budgetBytes: target)
-            let layers = candidate.pinnedLayerCount
-            guard layers > 0 else {
-                return "The first pin boundary this ladder has, plus the staged pair. This "
-                    + "device cannot reach it."
-            }
-            let share = Double(candidate.pinnedBytes) / Double(max(1, profile.deterministicStoredBytes))
-            return "Keeps \(layers) of \(profile.layerCount) model layers in memory "
-                + "(\(MRFormat.bytesDecimal(candidate.pinnedBytes)), "
-                + "\(Int((share * 100).rounded())) % of their stored size) and prepares the "
-                + "next layer."
-        }
-    }
-
-    /// Why a share that would hold every routed expert holds none.
-    static func fullResidencyLimitSentence(_ limit: FullExpertResidency) -> String {
-        switch limit {
-        case .aboveResidencyCeiling(_, let ceiling):
-            return "Every routed expert would fit in this share, but this device's GPU keeps "
-                + "at most \(MRFormat.bytesDecimal(ceiling)) resident."
-        default:
-            return "Every routed expert would fit in this share, but some of their arrays are "
-                + "larger than the largest buffer this device's GPU allocates."
-        }
     }
 
     /// A preset above the device ceiling is shown disabled with the deficit,

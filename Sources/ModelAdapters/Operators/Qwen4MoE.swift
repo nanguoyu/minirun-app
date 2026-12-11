@@ -71,38 +71,110 @@ public enum Qwen4Router {
         guard topK > 0, topK <= experts else {
             throw Qwen4Error.operatorInput("router: top \(topK) of \(experts) experts")
         }
-        let scores: MLXArray
+        let scores = Self.scores(
+            hidden: hidden, routerWeight: routerWeight, arithmetic: arithmetic, stream: stream)
+        let host = scores.asType(.float32, stream: stream).asArray(Float.self)
+        return finish(
+            scores: scores, host: host, tokens: hidden.shape[0], experts: experts, topK: topK,
+            arithmetic: arithmetic, stream: stream)
+    }
+
+    /// ``select(hidden:routerWeight:topK:arithmetic:stream:)`` of each row
+    /// of `rows` (each `[1, D]`) alone, as a decode step selects for its
+    /// token, with every row's scores brought to the host in one
+    /// evaluation: an MTP verify pass's rows, which an unquantised product
+    /// of several rows would compute with another kernel.
+    public static func selectEach(
+        _ rows: [MLXArray],
+        routerWeight: MLXArray,
+        topK: Int,
+        arithmetic: Qwen4RouterArithmetic,
+        stream: StreamOrDevice = .default
+    ) throws -> [Selection] {
+        let experts = routerWeight.shape[0]
+        guard topK > 0, topK <= experts else {
+            throw Qwen4Error.operatorInput("router: top \(topK) of \(experts) experts")
+        }
+        for row in rows {
+            guard row.ndim == 2, row.shape[0] == 1, row.shape[1] == routerWeight.shape[1] else {
+                throw Qwen4Error.operatorInput(
+                    "router: row \(row.shape) and weight \(routerWeight.shape) do not agree")
+            }
+        }
+        let scores = rows.map {
+            Self.scores(hidden: $0, routerWeight: routerWeight, arithmetic: arithmetic, stream: stream)
+        }
+        let wide = scores.map { $0.asType(.float32, stream: stream) }
+        eval(wide)
+        return zip(scores, wide).map { score, host in
+            finish(
+                scores: score, host: host.asArray(Float.self), tokens: 1, experts: experts,
+                topK: topK, arithmetic: arithmetic, stream: stream)
+        }
+    }
+
+    static func scores(
+        hidden: MLXArray, routerWeight: MLXArray, arithmetic: Qwen4RouterArithmetic,
+        stream: StreamOrDevice
+    ) -> MLXArray {
         switch arithmetic {
         case .softmaxThenTopK:
             let logits = matmul(hidden, routerWeight.transposed(1, 0, stream: stream), stream: stream)
-            scores = softmax(logits, axis: -1, precise: true, stream: stream)
+            return softmax(logits, axis: -1, precise: true, stream: stream)
         case .topKThenSoftmax:
-            scores = matmul(
+            return matmul(
                 hidden.asType(.float32, stream: stream),
                 routerWeight.transposed(1, 0, stream: stream), stream: stream)
         }
-        let host = scores.asType(.float32, stream: stream).asArray(Float.self)
+    }
+
+    /// The selection from the scores and their host copy.
+    static func finish(
+        scores: MLXArray, host: [Float], tokens: Int, experts: Int, topK: Int,
+        arithmetic: Qwen4RouterArithmetic, stream: StreamOrDevice
+    ) -> Selection {
         let bfloat = scores.dtype == .bfloat16
         var ids = [[Int]]()
         var gaps = [Int]()
-        ids.reserveCapacity(hidden.shape[0])
-        for token in 0..<hidden.shape[0] {
-            let row = host[(token * experts)..<((token + 1) * experts)]
-            let base = row.startIndex
-            let order = (0..<experts).sorted { a, b in
-                let left = row[base + a]
-                let right = row[base + b]
-                return left != right ? left > right : a < b
+        ids.reserveCapacity(tokens)
+        let keep = Swift.min(topK + 1, experts)
+        var bestIDs = [Int](repeating: 0, count: keep)
+        var bestVals = [Float](repeating: -.infinity, count: keep)
+        for token in 0..<tokens {
+            let base = token * experts
+            var filled = 0
+            for index in 0..<experts {
+                let value = host[base + index]
+                if filled == keep {
+                    let lastVal = bestVals[keep - 1]
+                    if value < lastVal || (value == lastVal && index > bestIDs[keep - 1]) {
+                        continue
+                    }
+                }
+                var pos = filled < keep ? filled : keep - 1
+                if filled < keep { filled += 1 }
+                while pos > 0 {
+                    let prevVal = bestVals[pos - 1]
+                    let prevID = bestIDs[pos - 1]
+                    if value > prevVal || (value == prevVal && index < prevID) {
+                        bestVals[pos] = prevVal
+                        bestIDs[pos] = prevID
+                        pos -= 1
+                    } else {
+                        break
+                    }
+                }
+                bestVals[pos] = value
+                bestIDs[pos] = index
             }
-            ids.append(Array(order[0..<topK]))
+            ids.append(Array(bestIDs[0..<topK]))
             if topK < experts {
-                gaps.append(
-                    steps(row[base + order[topK - 1]], row[base + order[topK]], bfloat16: bfloat))
+                gaps.append(steps(bestVals[topK - 1], bestVals[topK], bfloat16: bfloat))
             } else {
                 gaps.append(Int.max)
             }
         }
-        let indices = MLXArray(ids.flatMap { $0.map(Int32.init) }, [hidden.shape[0], topK])
+        let indices = MLXArray(ids.flatMap { $0.map(Int32.init) }, [tokens, topK])
         let chosen = takeAlong(scores, indices, axis: -1, stream: stream)
         let weights: MLXArray
         switch arithmetic {
@@ -173,9 +245,13 @@ public enum Qwen4MoE {
         public let up: AffineWeights
         public let down: AffineWeights
         public let expertGate: AffineWeights
+        /// Optional row-concatenated `[gate | up]` sharing memory with `gate`
+        /// and `up` so one `affineMM` computes both.
+        public let mergedGateUp: AffineWeights?
 
         public init(
-            gate: AffineWeights, up: AffineWeights, down: AffineWeights, expertGate: AffineWeights
+            gate: AffineWeights, up: AffineWeights, down: AffineWeights, expertGate: AffineWeights,
+            mergedGateUp: AffineWeights? = nil
         ) throws {
             guard gate.experts == nil, up.experts == nil, down.experts == nil,
                 expertGate.experts == nil, up.inFeatures == gate.inFeatures,
@@ -185,10 +261,18 @@ public enum Qwen4MoE {
             else {
                 throw Qwen4Error.operatorInput("shared expert shapes do not agree")
             }
+            if let merged = mergedGateUp {
+                guard merged.experts == nil, merged.inFeatures == gate.inFeatures,
+                    merged.outFeatures == gate.outFeatures + up.outFeatures
+                else {
+                    throw Qwen4Error.operatorInput("merged shared gate/up shapes do not agree")
+                }
+            }
             self.gate = gate
             self.up = up
             self.down = down
             self.expertGate = expertGate
+            self.mergedGateUp = mergedGateUp
         }
     }
 
@@ -236,8 +320,18 @@ public enum Qwen4MoE {
         guard x.ndim == 2, x.shape[1] == expert.gate.inFeatures else {
             throw Qwen4Error.operatorInput("shared expert: x \(x.shape)")
         }
-        let hidden = qwen4SiLU(affineMM(x, expert.gate, stream: stream), stream: stream)
-            * affineMM(x, expert.up, stream: stream)
+        let gate: MLXArray
+        let up: MLXArray
+        if let merged = expert.mergedGateUp {
+            let gu = affineMM(x, merged, stream: stream)
+            let width = expert.gate.outFeatures
+            gate = gu[0..., 0..<width]
+            up = gu[0..., width...]
+        } else {
+            gate = affineMM(x, expert.gate, stream: stream)
+            up = affineMM(x, expert.up, stream: stream)
+        }
+        let hidden = qwen4SiLU(gate, stream: stream) * up
         let output = affineMM(hidden, expert.down, stream: stream)
         return sigmoid(affineMM(x, expert.expertGate, stream: stream), stream: stream) * output
     }

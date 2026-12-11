@@ -6,38 +6,33 @@
 
     @testable import MinirunApp
 
-    /// The response limit is drawn, not merely computed.
+    /// Reply length is drawn, not merely computed.
     ///
-    /// Since the reply ceiling follows the chat's budget it reaches the model's
-    /// position limit, seven digits. This draws the head of Chat settings'
-    /// Generation card offscreen at three ceilings (the 64-token default, K3's
-    /// 8 GB floor and the position limit), with the field holding its maximum,
-    /// at the settings panel's narrowest width, in both appearances. The PNGs
-    /// are attached as `response-limit-<ceiling>-<light|dark>` for a reviewer.
+    /// Since the reply ceiling follows the chat's memory it reaches the
+    /// model's position limit, seven digits. This draws Chat Settings' Reply
+    /// length row offscreen at three ceilings (64 tokens, K3's 8 GB minimum
+    /// and the position limit), holding its maximum, at the inspector's
+    /// narrowest width, in both appearances, and checks the menu's choices.
+    /// The PNGs are attached as `response-limit-<ceiling>-<light|dark>`.
     @MainActor
     final class ResponseLimitRenderTests: XCTestCase {
 
-        /// The panel at its narrowest, less the settings view's own padding on
-        /// both sides, is the Generation card's width.
+        /// The inspector at its narrowest.
         private let panelWidth = ConversationWorkspaceLayout.inspectorMinimumWidth
 
         /// Drawn through an `NSHostingView` in an offscreen window rather than
-        /// `ImageRenderer`: the response limit is an AppKit text field, which
-        /// `ImageRenderer` draws as a placeholder, and the value in it is the
-        /// thing under review.
+        /// `ImageRenderer`, which draws AppKit menus as placeholders.
         private func render(ceiling: Int, scheme: ColorScheme) throws -> NSImage {
-            let content = ResponseLimitControl(value: .constant(ceiling), ceiling: ceiling)
-                .padding(MRSpace.s3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .mrCard()
-                .padding(MRSpace.s3)
-                .frame(width: panelWidth)
-                .background(MRColor.abyss)
-                .environment(\.colorScheme, scheme)
+            let content = Form {
+                Section { ReplyLengthControl(value: .constant(ceiling), ceiling: ceiling) }
+            }
+            .mrGroupedForm()
+            .frame(width: panelWidth, height: 90)
+            .environment(\.colorScheme, scheme)
             let host = NSHostingView(rootView: content)
             let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
             host.appearance = appearance
-            let size = host.fittingSize
+            let size = NSSize(width: panelWidth, height: 90)
             host.frame = NSRect(origin: .zero, size: size)
             let window = NSWindow(
                 contentRect: host.frame, styleMask: [.borderless], backing: .buffered,
@@ -73,14 +68,19 @@
         }
 
         func testTheResponseLimitDrawsAtEveryCeiling() throws {
-            let expected: [Int: String] = [
-                64: "1 to 64 tokens",
-                12_584: "1 to 12,584 tokens",
-                1_048_576: "1 to 1,048,576 tokens",
+            let expected: [Int: [String]] = [
+                64: ["Maximum (64)"],
+                12_584: ["Short (512)", "Medium (2,048)", "Long (8,192)", "Maximum (12,584)"],
+                1_048_576: [
+                    "Short (512)", "Medium (2,048)", "Long (8,192)", "Maximum (1,048,576)",
+                ],
             ]
             for ceiling in [64, 12_584, 1_048_576] {
-                let control = ResponseLimitControl(value: .constant(ceiling), ceiling: ceiling)
-                XCTAssertEqual(control.rangeText, expected[ceiling])
+                XCTAssertEqual(
+                    ReplyLengthOptions.options(ceiling: ceiling).map(\.title), expected[ceiling])
+                XCTAssertEqual(
+                    ReplyLengthOptions.rangeHint(ceiling: ceiling),
+                    "Enter 1 to \(MRFormat.grouped(ceiling)).")
                 for scheme in [ColorScheme.light, .dark] {
                     let image = try render(ceiling: ceiling, scheme: scheme)
                     XCTAssertEqual(image.size.width, panelWidth, accuracy: 0.5)
@@ -122,13 +122,12 @@
             let mac = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
             let phone = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
             let cases: [(Int, String)] = [
-                (try ceiling(mac, mac.minimumBudgetBytes), "1 to 1,110 tokens"),
-                (try ceiling(phone, phone.minimumBudgetBytes), "1 to 1,598 tokens"),
-                (try ceiling(mac, 34_400_000_000), "1 to 1,048,576 tokens"),
+                (try ceiling(mac, mac.minimumBudgetBytes), "Maximum (1,110)"),
+                (try ceiling(phone, phone.minimumBudgetBytes), "Maximum (1,598)"),
+                (try ceiling(mac, 34_400_000_000), "Maximum (1,048,576)"),
             ]
             for (value, text) in cases {
-                let control = ResponseLimitControl(value: .constant(value), ceiling: value)
-                XCTAssertEqual(control.rangeText, text)
+                XCTAssertEqual(ReplyLengthOptions.options(ceiling: value).last?.title, text)
                 for scheme in [ColorScheme.light, .dark] {
                     let image = try render(ceiling: value, scheme: scheme)
                     XCTAssertEqual(image.size.width, panelWidth, accuracy: 0.5)
@@ -140,13 +139,12 @@
         }
 
         /// K3 on iOS since the two-token tier went: the 8 GB iPhone's ceiling
-        /// still holds two tokens, the iPad mini's 11.60 GB holds 77,688. The
-        /// field has no tier sentence under it any more. Attached as
+        /// still holds two tokens, the iPad mini's 11.60 GB holds 77,688.
+        /// Attached as
         /// `response-limit-k3-ios-<ceiling>-<light|dark>`.
         func testK3ResponseLimitOnIOSDevicesDraws() throws {
-            for (value, text) in [(2, "1 to 2 tokens"), (77_688, "1 to 77,688 tokens")] {
-                let control = ResponseLimitControl(value: .constant(value), ceiling: value)
-                XCTAssertEqual(control.rangeText, text)
+            for (value, text) in [(2, "Maximum (2)"), (77_688, "Maximum (77,688)")] {
+                XCTAssertEqual(ReplyLengthOptions.options(ceiling: value).last?.title, text)
                 for scheme in [ColorScheme.light, .dark] {
                     let image = try render(ceiling: value, scheme: scheme)
                     XCTAssertEqual(image.size.width, panelWidth, accuracy: 0.5)
@@ -157,15 +155,13 @@
             }
         }
 
-        /// The field is as wide as its widest value, so seven digits are never
-        /// clipped; a short range keeps the 72 pt it always had.
-        func testTheFieldFitsTheWidestValueOfItsRange() {
-            XCTAssertEqual(IntegerField.fittingWidth(for: 1...64), 72)
-            let seven = IntegerField.fittingWidth(for: 1...1_048_576)
-            XCTAssertGreaterThanOrEqual(seven, 7 * IntegerField.digitAdvance + 2 * MRSpace.s2)
-            XCTAssertGreaterThanOrEqual(seven, IntegerField.fittingWidth(for: 1...12_584))
-            // The field and the row's label still fit the narrowest panel.
-            XCTAssertLessThan(seven, panelWidth / 2)
+        /// A custom entry outside 1 to the ceiling keeps the previous value.
+        func testACustomLengthOutsideTheRangeKeepsThePreviousValue() {
+            XCTAssertEqual(ReplyLengthOptions.custom("1", ceiling: 64), 1)
+            XCTAssertEqual(ReplyLengthOptions.custom("64", ceiling: 64), 64)
+            XCTAssertNil(ReplyLengthOptions.custom("65", ceiling: 64))
+            XCTAssertNil(ReplyLengthOptions.custom("", ceiling: 64))
+            XCTAssertNil(ReplyLengthOptions.custom("-3", ceiling: 64))
         }
     }
 #endif

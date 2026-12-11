@@ -79,6 +79,9 @@ public enum Qwen4PLE {
     public struct Weights {
         public let keyProjection: AffineWeights
         public let valueProjection: AffineWeights
+        /// Optional row-concatenated `[key_proj | value_proj]` sharing memory
+        /// with `keyProjection` and `valueProjection`.
+        public let mergedKeyValue: AffineWeights?
         public let normKey: MLXArray
         public let normQuery: MLXArray
         public let normConv: MLXArray
@@ -95,7 +98,7 @@ public enum Qwen4PLE {
         public init(
             keyProjection: AffineWeights, valueProjection: AffineWeights, normKey: MLXArray,
             normQuery: MLXArray, normConv: MLXArray, convolution: MLXArray, streams: Int,
-            hidden: Int, dilation: Int
+            hidden: Int, dilation: Int, mergedKeyValue: AffineWeights? = nil
         ) throws {
             let width = streams * hidden
             guard streams > 0, hidden > 0, dilation > 0 else {
@@ -127,8 +130,18 @@ public enum Qwen4PLE {
             guard kernel.shape[1] >= 1 else {
                 throw Qwen4Error.operatorInput("PLE conv1d kernel is empty")
             }
+            if let merged = mergedKeyValue {
+                guard merged.experts == nil, merged.outFeatures == width + hidden,
+                    merged.inFeatures == keyProjection.inFeatures
+                else {
+                    throw Qwen4Error.operatorInput(
+                        "PLE merged key/value \(merged.outFeatures)x\(merged.inFeatures) does not "
+                            + "fit \(width + hidden)x\(keyProjection.inFeatures)")
+                }
+            }
             self.keyProjection = keyProjection
             self.valueProjection = valueProjection
+            self.mergedKeyValue = mergedKeyValue
             self.normKey = normKey
             self.normQuery = normQuery
             self.normConv = normConv
@@ -200,11 +213,20 @@ public enum Qwen4PLE {
         }
         let tokens = hidden.shape[0]
         let view = [tokens, weights.streams, weights.hidden]
+        let rawKeys: MLXArray
+        let values: MLXArray
+        if let merged = weights.mergedKeyValue {
+            let kv = affineMM(embeddings, merged, stream: stream)
+            rawKeys = kv[0..., 0..<width]
+            values = kv[0..., width...]
+        } else {
+            rawKeys = affineMM(embeddings, weights.keyProjection, stream: stream)
+            values = affineMM(embeddings, weights.valueProjection, stream: stream)
+        }
         let keys = try Qwen4RMSNorm.apply(
-            affineMM(embeddings, weights.keyProjection, stream: stream), weight: weights.normKey,
+            rawKeys, weight: weights.normKey,
             convention: convention, groupSize: weights.hidden, eps: eps, stream: stream
         ).reshaped(view, stream: stream)
-        let values = affineMM(embeddings, weights.valueProjection, stream: stream)
         let queries = try Qwen4RMSNorm.apply(
             hidden, weight: weights.normQuery, convention: convention, groupSize: weights.hidden,
             eps: eps, stream: stream

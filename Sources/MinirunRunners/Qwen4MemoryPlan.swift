@@ -77,26 +77,26 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
         var strides = [UInt64]()
         var tiles = [Qwen4ExpertTileBytes]()
         for projection in ["gate", "up", "down"] {
-            let file = try manifest.tileFile(unit: "layer00", kind: projection)
-            let stated = file.tiles!
+            let (path, stated) = try manifest.expertProjectionTile(unit: "layer00", kind: projection)
             strides.append(UInt64(stated.tileStride))
             let tile = Qwen4ExpertTileBytes(
                 packedBytes: UInt64(stated.rows * stated.cols * stated.bits / 8),
                 scaleBytes: UInt64(stated.rows * (stated.cols / stated.groupSize) * 2))
             guard tile.tileBytes == UInt64(stated.tileStride) else {
                 throw Qwen4Error.artifact(
-                    "\(file.path): a \(stated.tileStride)-byte tile is not \(tile.packedBytes) "
+                    "\(path): a \(stated.tileStride)-byte tile is not \(tile.packedBytes) "
                         + "packed and twice \(tile.scaleBytes) scale bytes")
             }
             // A held slot is one shape in every layer.
             for layer in 1..<config.numberOfLayers {
-                let other = try manifest.tileFile(unit: Qwen4Manifest.layerUnit(layer), kind: projection)
-                guard let theirs = other.tiles, theirs.rows == stated.rows,
+                let (otherPath, theirs) = try manifest.expertProjectionTile(
+                    unit: Qwen4Manifest.layerUnit(layer), kind: projection)
+                guard theirs.rows == stated.rows,
                     theirs.cols == stated.cols, theirs.bits == stated.bits,
                     theirs.groupSize == stated.groupSize, theirs.tileStride == stated.tileStride
                 else {
                     throw Qwen4Error.artifact(
-                        "\(other.path)'s \(projection) tiles are not layer 0's shape")
+                        "\(otherPath)'s \(projection) tiles are not layer 0's shape")
                 }
             }
             tiles.append(tile)
@@ -114,8 +114,26 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
             ngramPageBytes: 4096, ngramHeads: config.ngramHeadCount,
             routedExpertBytes: families["routed_expert"] ?? 0, expertBytes: strides.reduce(0, +),
             largestExpertTileBytes: strides.max() ?? 0,
-            mtpDenseBytes: families["mtp_dense"] ?? 0,
-            mtpExpertBytes: families["mtp_routed_expert"] ?? 0, expertTiles: tiles)
+            mtpDenseBytes: Self.carriesMTPHead(manifest) ? families["mtp_dense"] ?? 0 : 0,
+            mtpExpertBytes: Self.carriesMTPHead(manifest) ? families["mtp_routed_expert"] ?? 0 : 0,
+            expertTiles: tiles)
+    }
+
+    /// Whether the manifest holds a whole MTP head the runner drafts with:
+    /// its fusion, its layer's attention, router and mixers, its own mixer,
+    /// and routed expert tiles. A census of a container without one prices
+    /// no MTP term (its MTP figures are 0).
+    static func carriesMTPHead(_ manifest: Qwen4Manifest) -> Bool {
+        guard let unit = manifest.mtpUnits.first,
+            manifest.hasRoutedExpertFiles(unit: unit)
+        else { return false }
+        let prefix = Qwen4ModuleLayout.mtpPrefix
+        return [
+            "fc_embedding.weight", "fc_hidden.weight", "pre_fc_norm_embedding.weight",
+            "pre_fc_norm_hidden.weight", "hyper_connection_mixer.input_mix_weight_down.weight",
+            "layers.0.self_attn.q_proj.weight", "layers.0.self_attn.o_proj.weight",
+            "layers.0.mlp.gate.weight", "layers.0.attn_hyper_connection.hc_norm.weight",
+        ].allSatisfy { manifest.tensors[prefix + $0] != nil }
     }
 
     /// What one layer of a held pool of `width` experts reserves: per
@@ -312,13 +330,20 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// Read streamed items with the file cache off (`F_NOCACHE`); nil for
     /// ``Qwen4MemoryPlan/defaultBypassesFileCache``.
     public var streamsBypassFileCache: Bool?
+    /// Open routed-expert tile descriptors with the file cache off (`F_NOCACHE`)
+    /// so expert misses do not flood UBC and drive VM compression; nil defaults
+    /// to `false` (``resolvedExpertsBypassFileCache``). ``forIOS(processLimitBytes:name:)``
+    /// sets `true`; ``forMac(memoryBytes:)`` leaves it off so large-RAM Macs
+    /// keep warm OS file cache across turns.
+    public var expertsBypassFileCache: Bool?
 
     public init(
         name: String, transientExecutionBytes: UInt64, mlxCacheBytes: UInt64,
         maximumPositions: Int?, statedPassTokens: Int? = nil, rollbackWindow: Int,
         activationBytes: Int = 2, deviceCeilingBytes: UInt64? = nil,
         maximumBufferBytes: UInt64? = nil, statedReadAheadDepth: Int? = nil,
-        statedHeadWindowTiles: Int? = nil, residencyCeilingBytes: UInt64? = nil
+        statedHeadWindowTiles: Int? = nil, residencyCeilingBytes: UInt64? = nil,
+        expertsBypassFileCache: Bool? = nil
     ) {
         self.residencyCeilingBytes = residencyCeilingBytes
         self.activationBytes = activationBytes
@@ -332,6 +357,12 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
         self.maximumBufferBytes = maximumBufferBytes
         self.statedReadAheadDepth = statedReadAheadDepth
         self.statedHeadWindowTiles = statedHeadWindowTiles
+        self.expertsBypassFileCache = expertsBypassFileCache
+    }
+
+    /// Whether routed-expert reads open tile files with `F_NOCACHE`.
+    public var resolvedExpertsBypassFileCache: Bool {
+        expertsBypassFileCache ?? false
     }
 
     /// The same policy priced for a context of `positions`.
@@ -386,7 +417,8 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
             name: name, transientExecutionBytes: unattributedBytes, mlxCacheBytes: 256_000_000,
             maximumPositions: nil, rollbackWindow: 0,
             deviceCeilingBytes: StatedDeviceCeiling.statedCeiling(
-                forProcessLimit: processLimitBytes))
+                forProcessLimit: processLimitBytes),
+            expertsBypassFileCache: true)
     }
 
     /// A Mac with `memoryBytes` of memory, or the running Mac's when nil: an
@@ -395,7 +427,8 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     public static func forMac(memoryBytes: UInt64? = nil) -> Qwen4MemoryPolicy {
         Qwen4MemoryPolicy(
             name: "Mac", transientExecutionBytes: unattributedBytes, mlxCacheBytes: 512_000_000,
-            maximumPositions: nil, rollbackWindow: 0, deviceCeilingBytes: memoryBytes)
+            maximumPositions: nil, rollbackWindow: 0, deviceCeilingBytes: memoryBytes,
+            expertsBypassFileCache: false)
     }
 
     /// The policy of the device `profile` describes: where the system
@@ -562,6 +595,11 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
     /// found in the pool.
     public let readBytesPerToken: UInt64
 
+    /// How the held width was chosen, when the plan sized it
+    /// (``heldWidthChoice(after:census:config:policy:budgetBytes:rule:statedWidth:previousHeldExpertsPerLayer:)``);
+    /// nil for a stated width or none.
+    public var heldWidthChoice: Qwen4HeldWidthChoice? = nil
+
     public var pinnedBytes: UInt64 {
         pinnedLayerDenseBytes + pinnedFinalMixerBytes + pinnedHeadBytes + pinnedMTPDenseBytes
             + pinnedExpertBytes
@@ -676,11 +714,20 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
     ///     the chosen positive width, one layer's new slab is priced in
     ///     ``heldExpertResizeBytes`` so the layer-at-a-time resize fits the
     ///     budget too.
+    ///   - heldExpertRule: with `sizesHeldExpertsByBudget`, the device's rule
+    ///     for how much it may hold (``Qwen4HeldExpertRule``): the width is
+    ///     also no wider than the rule's margin allows. Nil sizes by the
+    ///     budget and the device's ceilings alone.
+    ///   - heldExpertsByHand: with `sizesHeldExpertsByBudget`, a width set by
+    ///     hand in place of the rule's, still no wider than the budget and the
+    ///     device allow (the Development page's experiment). The plan's
+    ///     ``heldWidthChoice`` says what each bound allowed.
     public static func plan(
         rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
         policy: Qwen4MemoryPolicy, budgetBytes: UInt64? = nil, expertPoolSlots: Int? = nil,
         mtp: Bool = false, blockTokens: Int? = nil, heldExpertsPerLayer: Int? = nil,
-        sizesHeldExpertsByBudget: Bool = false, previousHeldExpertsPerLayer: Int = 0
+        sizesHeldExpertsByBudget: Bool = false, previousHeldExpertsPerLayer: Int = 0,
+        heldExpertRule: Qwen4HeldExpertRule? = nil, heldExpertsByHand: Int? = nil
     ) -> Qwen4MemoryPlan {
         let base = plan(
             rung: rung, census: census, config: config, policy: policy, budgetBytes: budgetBytes,
@@ -688,27 +735,35 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             previousHeld: 0)
         guard rung == .layerDenseAndHead else { return base }
         let width: Int
+        var choice: Qwen4HeldWidthChoice?
         if let stated = heldExpertsPerLayer {
             width = heldWidth(stated, census: census)
         } else if sizesHeldExpertsByBudget, let budgetBytes {
-            width =
-                largestHeldWidth(
-                    after: base, census: census, config: config, policy: policy,
-                    budgetBytes: budgetBytes,
-                    previousHeldExpertsPerLayer: previousHeldExpertsPerLayer) ?? 0
+            let chosen = heldWidthChoice(
+                after: base, census: census, config: config, policy: policy,
+                budgetBytes: budgetBytes, rule: heldExpertRule, statedWidth: heldExpertsByHand,
+                previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+            choice = chosen
+            width = chosen.width
         } else {
             width = 0
         }
-        guard width > 0 else { return base }
+        guard width > 0 else {
+            var unheld = base
+            unheld.heldWidthChoice = choice
+            return unheld
+        }
         // The context the base plan priced, then the pass with the experts
         // held, under the residency ceiling too: held experts are GPU arrays.
         let ceiling = Swift.min(
             budgetBytes ?? policy.resolvedCeilingBytes, policy.resolvedResidencyCeilingBytes)
-        return plan(
+        var held = plan(
             rung: rung, census: census, config: config, policy: base.policy,
             budgetBytes: ceiling, expertPoolSlots: expertPoolSlots, mtp: mtp,
             blockTokens: base.blockTokens, held: width,
             previousHeld: previousHeldExpertsPerLayer)
+        held.heldWidthChoice = choice
+        return held
     }
 
     /// A stated held width as a plan takes it: 0 stays 0; anything else is at

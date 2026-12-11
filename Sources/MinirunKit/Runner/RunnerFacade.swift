@@ -231,14 +231,29 @@ public struct RunnerCapabilities: Sendable, Equatable {
     /// States, rather than implies, when tokens appear. A caller that draws a
     /// per-token cursor against a `.perPass` runner draws a cursor that jumps.
     public let tokenEventGranularity: TokenEventGranularity
+    /// The levels of thinking this runner's prompt encoder renders, by the
+    /// encoder's own names, the one that answers at once first. Empty: the
+    /// model does not think, and a chat offers no control for it.
+    public let thinkingLevels: [String]
+    /// The text that opens and closes a reply's reasoning, as the model writes
+    /// it. Nil: the model does not think, or writes no reasoning apart.
+    public let thinkingMarkers: ThinkingMarkers?
+    /// Whether the model has a draft head the runner can draft tokens ahead
+    /// with and check in one pass (Qwen4's MTP head). A chat of such a model
+    /// offers the choice; the runner is told it for each turn.
+    public let hasDraftHead: Bool
 
     public init(
         model: ModelID, layout: ArtifactLayout, supportedKnobs: Set<String>,
         minimumBudgetBytes: UInt64, maximumNewTokens: Int, defaultNewTokens: Int? = nil,
         acceptsTextPrompts: Bool,
         requiresMLX: Bool, supportsPinPlan: Bool = false,
-        tokenEventGranularity: TokenEventGranularity
+        tokenEventGranularity: TokenEventGranularity,
+        thinkingLevels: [String] = [],
+        thinkingMarkers: ThinkingMarkers? = nil,
+        hasDraftHead: Bool = false
     ) {
+        self.hasDraftHead = hasDraftHead
         self.model = model
         self.layout = layout
         self.supportedKnobs = supportedKnobs
@@ -250,6 +265,21 @@ public struct RunnerCapabilities: Sendable, Equatable {
         self.requiresMLX = requiresMLX
         self.supportsPinPlan = supportsPinPlan
         self.tokenEventGranularity = tokenEventGranularity
+        self.thinkingLevels = thinkingLevels
+        self.thinkingMarkers = thinkingMarkers
+    }
+}
+
+/// The text around a reply's reasoning. A reply written at a level that
+/// thinks reads: reasoning, `close`, answer. `open` is what the model may
+/// write before the reasoning when its prompt did not.
+public struct ThinkingMarkers: Equatable, Sendable {
+    public let open: String
+    public let close: String
+
+    public init(open: String, close: String) {
+        self.open = open
+        self.close = close
     }
 }
 
@@ -541,6 +571,10 @@ public struct RunTelemetry: Sendable, Codable, Equatable {
     /// infer the basis from a model id.
     public let entryFootprintBytes: UInt64?
     public let residentBytes: UInt64
+    /// The process's pages the system holds compressed
+    /// (`task_vm_info.compressed`), part of ``footprintBytes``; nil where the
+    /// runner did not sample it.
+    public let compressedBytes: UInt64?
     /// `os_proc_available_memory()`, where the platform has it.
     public let availableBytes: UInt64?
     public let mlxActiveBytes: UInt64
@@ -566,11 +600,13 @@ public struct RunTelemetry: Sendable, Codable, Equatable {
         byteAccountingReported: Bool? = true,
         declaredBudgetBytes: UInt64, footprintBytes: UInt64, peakFootprintBytes: UInt64,
         entryFootprintBytes: UInt64? = nil,
-        residentBytes: UInt64, availableBytes: UInt64?, mlxActiveBytes: UInt64,
+        residentBytes: UInt64, compressedBytes: UInt64? = nil,
+        availableBytes: UInt64?, mlxActiveBytes: UInt64,
         mlxCacheBytes: UInt64, mlxPeakBytes: UInt64, thermalState: ThermalStateName,
         lowPowerMode: Bool, batteryLevel: Float?,
         instrumentation: RunInstrumentationTelemetry? = nil
     ) {
+        self.compressedBytes = compressedBytes
         self.at = at
         self.elapsed = elapsed
         self.phase = phase
@@ -854,21 +890,150 @@ public struct RunResidency: Sendable, Codable, Equatable {
     public let heldExpertsPerLayer: Int?
     /// Bytes reserved by those slabs once every layer has run.
     public let heldExpertBytes: UInt64?
+    /// Drafts a speculative cycle makes at most (Qwen4's MTP head); 0 when
+    /// the run decodes one token a pass; nil when the runner has no drafter.
+    public let mtpDepth: Int?
+    /// What drafting adds to the plan, priced (``mtpDepth`` > 0).
+    public let mtpBytes: UInt64?
+    /// What the run asked the system to keep in memory of what it holds, and
+    /// what it was granted; nil when it asked nothing.
+    public let weightLock: RunWeightLock?
+    /// How the held width was chosen: the rule's inputs, the width each bound
+    /// allows, and which one bound; nil when the runner sizes no pool.
+    public let heldExpertRule: RunHeldExpertRule?
 
     public init(
         plan: String, residentBytes: [String: UInt64], streams: [String],
         requiredBytes: UInt64? = nil,
-        heldExpertsPerLayer: Int? = nil, heldExpertBytes: UInt64? = nil
+        heldExpertsPerLayer: Int? = nil, heldExpertBytes: UInt64? = nil,
+        mtpDepth: Int? = nil, mtpBytes: UInt64? = nil,
+        weightLock: RunWeightLock? = nil, heldExpertRule: RunHeldExpertRule? = nil
     ) {
+        self.heldExpertRule = heldExpertRule
+        self.mtpDepth = mtpDepth
+        self.mtpBytes = mtpBytes
         self.plan = plan
         self.residentBytes = residentBytes
         self.streams = streams
         self.requiredBytes = requiredBytes
         self.heldExpertsPerLayer = heldExpertsPerLayer
         self.heldExpertBytes = heldExpertBytes
+        self.weightLock = weightLock
     }
 
     public var totalResidentBytes: UInt64 { residentBytes.values.reduce(0, +) }
+}
+
+/// A request to keep a run's resident weights in physical memory, so the
+/// system neither pages them out nor compresses them (`mlock`), and what the
+/// system granted. The bytes are ones the run already holds: a lock adds
+/// nothing to the footprint.
+public struct RunWeightLock: Sendable, Codable, Equatable {
+    /// The call made: `mlock`.
+    public let call: String
+    /// What was asked to be kept: the kinds (`layerDense`, `finalMixer`,
+    /// `head`) whose allocations were asked for, and their bytes.
+    public let kinds: [String]
+    public let requestedBytes: UInt64
+    public let requestedRegions: Int
+    /// What the system keeps.
+    public let lockedBytes: UInt64
+    public let lockedRegions: Int
+    /// `locked` when every region was granted, `partial` when some were,
+    /// `refused` when none was.
+    public let result: String
+    /// The first refusal as the call reported it (`ENOMEM (12): ...`); nil
+    /// when nothing was refused.
+    public let error: String?
+    /// The process's `RLIMIT_MEMLOCK` soft limit when the lock was asked for;
+    /// nil when it is unlimited.
+    public let memlockLimitBytes: UInt64?
+    /// The bytes kept, by kind; nil in records written before it existed.
+    public let lockedBytesByKind: [String: UInt64]?
+
+    public init(
+        call: String = "mlock", kinds: [String], requestedBytes: UInt64, requestedRegions: Int,
+        lockedBytes: UInt64, lockedRegions: Int, error: String?, memlockLimitBytes: UInt64?,
+        lockedBytesByKind: [String: UInt64]? = nil
+    ) {
+        self.lockedBytesByKind = lockedBytesByKind
+        self.call = call
+        self.kinds = kinds
+        self.requestedBytes = requestedBytes
+        self.requestedRegions = requestedRegions
+        self.lockedBytes = lockedBytes
+        self.lockedRegions = lockedRegions
+        self.result =
+            lockedRegions == requestedRegions && requestedRegions > 0
+            ? "locked" : lockedRegions == 0 ? "refused" : "partial"
+        self.error = error
+        self.memlockLimitBytes = memlockLimitBytes
+    }
+
+    /// Whether every region asked for is kept.
+    public var isComplete: Bool { result == "locked" }
+}
+
+/// How a run chose the routed experts each layer holds across tokens: the
+/// device's terms, the turn's, and the width each bound allows. The width is
+/// the least of them; ``bound`` names which one set it.
+public struct RunHeldExpertRule: Sendable, Codable, Equatable {
+    /// The device's physical memory.
+    public let physicalMemoryBytes: UInt64
+    /// The per-process limit the system enforces; nil where it enforces none.
+    public let processLimitBytes: UInt64?
+    /// The process footprint the turn's budget is measured from.
+    public let entryFootprintBytes: UInt64
+    /// `os_proc_available_memory()` when the turn started; nil where the
+    /// platform has none.
+    public let availableAtStartBytes: UInt64?
+    /// What the rule keeps available to the process after the plan.
+    public let marginBytes: UInt64
+    /// The device's memory the rule works in: the process limit, never more
+    /// than physical memory; physical memory where there is no limit. Nil in
+    /// records written before 2026-12-10, when the margin was a share of
+    /// physical memory.
+    public let deviceMemoryBytes: UInt64?
+    /// The margin is one part in this many of ``deviceMemoryBytes``; nil in
+    /// records written before 2026-12-10.
+    public let marginDivisor: UInt64?
+    /// The most a plan may require so that the margin stays: the device's
+    /// memory less the entry footprint and the margin.
+    public let ceilingBytes: UInt64
+    /// The widest the budget funds, the widest the margin allows, the widest
+    /// the GPU's residency ceiling and buffer limit allow, and a width set by
+    /// hand; nil where that bound does not apply.
+    public let budgetWidth: Int
+    public let marginWidth: Int?
+    public let deviceWidth: Int
+    public let statedWidth: Int?
+    /// The width taken.
+    public let width: Int
+    /// `budget`, `margin`, `device`, `stated`, `everyExpert` or `none`
+    /// (the budget funds not even one token's experts).
+    public let bound: String
+
+    public init(
+        physicalMemoryBytes: UInt64, processLimitBytes: UInt64?, entryFootprintBytes: UInt64,
+        availableAtStartBytes: UInt64?, marginBytes: UInt64, ceilingBytes: UInt64,
+        budgetWidth: Int, marginWidth: Int?, deviceWidth: Int, statedWidth: Int?, width: Int,
+        bound: String, deviceMemoryBytes: UInt64? = nil, marginDivisor: UInt64? = nil
+    ) {
+        self.deviceMemoryBytes = deviceMemoryBytes
+        self.marginDivisor = marginDivisor
+        self.physicalMemoryBytes = physicalMemoryBytes
+        self.processLimitBytes = processLimitBytes
+        self.entryFootprintBytes = entryFootprintBytes
+        self.availableAtStartBytes = availableAtStartBytes
+        self.marginBytes = marginBytes
+        self.ceilingBytes = ceilingBytes
+        self.budgetWidth = budgetWidth
+        self.marginWidth = marginWidth
+        self.deviceWidth = deviceWidth
+        self.statedWidth = statedWidth
+        self.width = width
+        self.bound = bound
+    }
 }
 
 public struct ThermalTransition: Sendable, Codable, Equatable {

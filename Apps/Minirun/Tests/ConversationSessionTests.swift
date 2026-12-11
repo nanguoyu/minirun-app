@@ -198,12 +198,14 @@ final class ConversationSessionTests: XCTestCase {
         XCTAssertFalse(model.run.isRunning)
         XCTAssertEqual(model.drafts[id], "a question long enough to pass six preview ids")
         XCTAssertTrue(model.runPreparationReachedLength(for: id))
-        let sentence = try XCTUnwrap(model.runPreparationError(for: id))
-        XCTAssertTrue(sentence.hasPrefix("With this message the chat would be "), sentence)
-        XCTAssertTrue(
-            sentence.hasSuffix(
-                "reads at most 6 in one conversation. Start a new chat to keep going."),
-            sentence)
+        let notice = try XCTUnwrap(model.runPreparationNotice(for: id))
+        XCTAssertTrue(notice.text.hasPrefix("This chat has reached "), notice.text)
+        XCTAssertTrue(notice.text.hasSuffix("'s length limit."), notice.text)
+        XCTAssertEqual(notice.action, .newChat)
+        XCTAssertEqual(model.runPreparationError(for: id), notice.text)
+        let details = try XCTUnwrap(notice.details)
+        XCTAssertTrue(details.hasPrefix("With this message the chat would be "), details)
+        XCTAssertTrue(details.hasSuffix("reads at most 6 in one conversation."), details)
 
         // A turn that fits is not refused for its length.
         let roomy = AppModel.freshForTests(runtimePromptTokenCeiling: 512, store: store)
@@ -220,7 +222,12 @@ final class ConversationSessionTests: XCTestCase {
                 modelName: "DeepSeek V4.1 Flash", promptTokens: 530, ceiling: 512
             ).description,
             "With this message the chat would be 530 tokens, and DeepSeek V4.1 Flash reads "
-                + "at most 512 in one conversation. Start a new chat to keep going.")
+                + "at most 512 in one conversation.")
+        XCTAssertEqual(
+            ConversationLengthRefusal(
+                modelName: "DeepSeek V4.1 Flash", promptTokens: 530, ceiling: 512
+            ).notice.text,
+            "This chat has reached DeepSeek V4.1 Flash's length limit.")
     }
 
     // MARK: - V4.1's options

@@ -2,67 +2,6 @@ import SwiftUI
 
 #if os(macOS)
     import AppKit
-
-    /// SwiftUI collapses the entire title-bar host when its automatic toolbar
-    /// items are removed, including the standard window controls. Minirun owns
-    /// the header rows, but it remains a normal Mac window: this bridge restores
-    /// the traffic lights over full-size content and never reads or mutates the
-    /// outer frame.
-    struct MinirunWindowChrome: NSViewRepresentable {
-        final class HostView: NSView {
-            private var updateObserver: NSObjectProtocol?
-
-            override func viewDidMoveToWindow() {
-                super.viewDidMoveToWindow()
-                if let updateObserver {
-                    NotificationCenter.default.removeObserver(updateObserver)
-                }
-                updateObserver = window.map { window in
-                    NotificationCenter.default.addObserver(
-                        forName: NSWindow.didUpdateNotification,
-                        object: window,
-                        queue: .main
-                    ) { [weak self] _ in
-                        self?.configureWindow()
-                    }
-                }
-                configureWindow()
-            }
-
-            deinit {
-                if let updateObserver {
-                    NotificationCenter.default.removeObserver(updateObserver)
-                }
-            }
-
-            func configureWindow() {
-                guard let window else { return }
-                window.titleVisibility = .hidden
-                window.titlebarAppearsTransparent = true
-                window.titlebarSeparatorStyle = .none
-                if window.toolbar != nil { window.toolbar = nil }
-                if !window.titlebarAccessoryViewControllers.isEmpty {
-                    window.titlebarAccessoryViewControllers = []
-                }
-                window.styleMask.insert(.titled)
-                window.styleMask.insert(.fullSizeContentView)
-                for kind in [
-                    NSWindow.ButtonType.closeButton,
-                    .miniaturizeButton,
-                    .zoomButton,
-                ] {
-                    window.standardWindowButton(kind)?.isHidden = false
-                    window.standardWindowButton(kind)?.alphaValue = 1
-                }
-            }
-        }
-
-        func makeNSView(context: Context) -> HostView { HostView() }
-
-        func updateNSView(_ view: HostView, context: Context) {
-            DispatchQueue.main.async { view.configureWindow() }
-        }
-    }
 #endif
 
 /// Reads values only from this process's argument vector. Unlike an application
@@ -169,9 +108,8 @@ enum MinirunProcessContext {
     /// windows produced by the old panel sizer after the implementation was
     /// fixed.
     ///
-    /// This migration is versioned and runs once. Frames saved after it —
-    /// including every deliberate user resize — are left alone on subsequent
-    /// launches.
+    /// This migration is versioned and runs once. Frames saved after it,
+    /// including every deliberate resize, are left alone on later launches.
     enum MinirunWindowRestorationMigration {
         enum Result: Equatable {
             case notPermitted
@@ -216,21 +154,15 @@ enum MinirunProcessContext {
     }
 #endif
 
-/// Minirun: download a pre-converted artifact and run it on device with the
-/// weights streaming from disk.
+/// Minirun: chat with a model far larger than this device's memory. The
+/// person chooses how much memory a chat may use; the rest of the model is
+/// read from disk for every token.
 ///
-/// The product is one idea rendered as a screen — a **stated** memory budget,
-/// with the tier split visible and live telemetry proving the run kept it. Four
-/// invariants of the codebase are load-bearing here and not engineering trivia:
-/// a budget is stated before a run and never emergent; invalid configuration is
-/// refused with a named error and never clamped; where files and metadata
-/// disagree, the files win; and every byte lands in exactly one bucket.
-///
-/// This target links the package's catalogue, storage and real K3 runtime. The
-/// product registers K3 only when the current HF snapshot, complete local
-/// verification and the artifact-published tokenizer identity agree; every
-/// other model fails closed. Preview stand-ins are injected only by SwiftUI
-/// previews and tests. See DESIGN.md.
+/// This target links the package's catalogue, storage and the product
+/// runtimes. A model chats only when its files have passed a full check
+/// against the published digests; every other model fails closed. Preview
+/// stand-ins are injected only by SwiftUI previews, tests and the review
+/// fixture. See `Apps/Minirun/DESIGN.md`, section 12.
 @main
 struct MinirunApp: App {
 
@@ -278,38 +210,38 @@ struct MinirunApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
-            RootView()
-                .environment(model)
-                .tint(MRColor.tierPinned)
-            #if os(macOS)
-                .environment(updater)
-                // A practical lower bound for sidebar + transcript. The
-                // inspector divides this space when opened; no panel state is
-                // allowed to mutate the outer window frame.
-                .background(MinirunWindowChrome())
-                .frame(
-                    minWidth: ConversationWorkspaceLayout.minimumWindowWidth,
-                    minHeight: ConversationWorkspaceLayout.minimumWindowHeight)
-            #endif
-        }
         #if os(macOS)
+            // One window. Its toolbar, sidebar and inspector are the system's;
+            // opening the inspector divides the window and never resizes it.
+            Window("Minirun", id: MinirunWindowID.main) {
+                RootView()
+                    .environment(model)
+                    .environment(updater)
+                    .frame(
+                        minWidth: ConversationWorkspaceLayout.minimumWindowWidth,
+                        minHeight: ConversationWorkspaceLayout.minimumWindowHeight)
+            }
             .defaultSize(
                 width: ConversationWorkspaceLayout.defaultWindowWidth,
                 height: ConversationWorkspaceLayout.defaultWindowHeight)
-            .windowStyle(.hiddenTitleBar)
             .commands { MinirunCommands(model: model, updater: updater) }
+
+            // Settings takes the main window (`MacRootView`); Command-comma
+            // is `MinirunCommands`' Settings….
+
+            Window(AboutPresentation.acknowledgementsTitle, id: MinirunWindowID.acknowledgements) {
+                AcknowledgementsWindow()
+            }
+            .windowResizability(.contentSize)
         #else
+            WindowGroup {
+                RootView()
+                    .environment(model)
+            }
             // The Mac's shortcuts for an iPad's hardware keyboard. Without a
             // keyboard attached nothing here is reachable, so the phone's
             // touch interface is unchanged.
-            .commands { IPadCommands(model: model) }
+            .commands { MinirunCommands(model: model) }
         #endif
-
-        // There is deliberately no separate `Settings` scene: Settings is a
-        // full surface in the detail pane — its own left nav over General,
-        // Storage, Models and About — reached from the pinned sidebar row or
-        // ⌘,. Two settings surfaces would be exactly the confusion this build
-        // set out to remove.
     }
 }

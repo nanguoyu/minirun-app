@@ -1,518 +1,625 @@
 import MinirunKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Storage access, mounted volumes, and explicit drive assessment.
+#if os(macOS)
+    import AppKit
+#endif
+
+/// Storage: the folders Minirun keeps models in, each with the space
+/// available on its drive.
 ///
-/// This page deliberately does not enumerate models or artifacts. A storage
-/// location is a permission and a drive is a piece of hardware; model presence,
-/// integrity, and provenance belong on the Models screen.
+/// A system list. A folder is added in one step through the system folder
+/// picker, and removed with a swipe or from its context menu after one
+/// confirmation. Removing a folder never deletes files. On the Mac a folder
+/// opens its own page, with Show in Finder and the speed test.
 ///
-/// In the product-page language (DESIGN I.37) a folder is a row and not a card:
-/// a drive glyph, the folder's name, its path in mono, and one dot with one
-/// sentence — *Mounted, assessed 3 days ago*. What the drive measured is a
-/// definition list with the digits aligned, and everything that acts on the
-/// folder is a text link beside it. The one filled button on the page adds a
-/// folder, because that is the one thing this page is for.
+/// Nothing on this page spins while it is at rest: the scan in progress is
+/// one line of text, and the speed test shows a determinate bar.
 struct StorageSettingsView: View {
     @Environment(AppModel.self) private var model
-    @State private var pendingLocationRemoval: StorageLocationRemovalRequest?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pendingRemoval: StorageLocationRemovalRequest?
 
     var body: some View {
-        page
-        .frame(maxWidth: .infinity)
-        .mrProductPage()
-        .mrPhoneNavigationTitle("Storage")
-        #if os(iOS)
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    StorageRefreshButton(placement: .navigationBar)
+        content
+            .navigationTitle(StorageCopy.title)
+            .onAppear {
+                model.refreshVolumes()
+                model.installed.refresh()
+                model.assessments.load(
+                    locationPaths: model.installed.locationKeys.compactMap {
+                        model.installed.recordedPath(of: $0)
+                    })
+            }
+            .confirmationDialog(
+                pendingRemoval.map { StorageCopy.removeTitle($0.displayName) } ?? "",
+                isPresented: removalPresented,
+                titleVisibility: .visible,
+                presenting: pendingRemoval
+            ) { request in
+                Button(StorageCopy.remove, role: .destructive) {
+                    pendingRemoval = nil
+                    withAnimation(MRMotion.animation(.layout, reduceMotion: reduceMotion)) {
+                        model.installed.removeLocation(request.key)
+                    }
                 }
+                Button(StorageCopy.cancel, role: .cancel) { pendingRemoval = nil }
+            } message: { _ in
+                Text(StorageCopy.removeMessage)
             }
-        #endif
-        .onAppear {
-            model.refreshVolumes()
-            model.installed.refresh()
-            model.assessments.load(
-                locationPaths: model.installed.locationKeys.compactMap {
-                    model.installed.recordedPath(of: $0)
-                })
-        }
-        .confirmationDialog(
-            "Stop using this folder?",
-            isPresented: locationRemovalConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            if let request = pendingLocationRemoval {
-                Button("Stop using folder", role: .destructive) {
-                    pendingLocationRemoval = nil
-                    model.installed.removeLocation(request.key)
+    }
+
+    @ViewBuilder private var content: some View {
+        if model.installed.hasLocation {
+            StorageFolderList(pendingRemoval: $pendingRemoval)
+        } else {
+            #if os(macOS)
+                // A form, so the page keeps the shape of the other Settings pages.
+                Form {
+                    MRSection(StorageCopy.folders) {
+                        Text(StorageCopy.noFolders)
+                            .foregroundStyle(.secondary)
+                        AddFolderButton()
+                        AddFolderNotice()
+                    }
                 }
-            }
-            Button("Cancel", role: .cancel) { pendingLocationRemoval = nil }
-        } message: {
-            if let request = pendingLocationRemoval {
-                Text(
-                    "Models stored only in \(request.displayName) will no longer be available "
-                        + "until you add this folder again. No files will be deleted."
-                )
-            }
+                .mrGroupedForm()
+            #else
+                ContentUnavailableView {
+                    Label(StorageCopy.noFolders, systemImage: "folder")
+                } actions: {
+                    AddFolderButton()
+                    AddFolderNotice()
+                }
+            #endif
         }
     }
 
-    /// With nothing registered the first-run guidance IS the page, and on the
-    /// phone it fills the screen instead of hanging off the top of a scroll
-    /// view above an empty drive inventory.
-    @ViewBuilder private var page: some View {
-        #if os(iOS)
-            if model.installed.hasLocation {
-                scrollingPage
-            } else {
-                NoStorageLocationCard()
-                    .padding(MRSpace.s4)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        #else
-            scrollingPage
-        #endif
-    }
-
-    private var scrollingPage: some View {
-        ScrollView {
-            StorageSettingsPage(pendingLocationRemoval: $pendingLocationRemoval)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var locationRemovalConfirmationPresented: Binding<Bool> {
+    private var removalPresented: Binding<Bool> {
         Binding(
-            get: { pendingLocationRemoval != nil },
-            set: { if !$0 { pendingLocationRemoval = nil } })
+            get: { pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } })
     }
 }
 
-/// The Storage page, without the scroll view around it.
-///
-/// Split out for the same reason `ModelDetailPage` is: `ImageRenderer` draws
-/// nothing at all for a macOS `ScrollView`, and this page has three states a
-/// reviewer has to be able to look at — a folder on a plugged-in drive that has
-/// been assessed, a folder whose drive is in a drawer, and no folders at all.
-/// The screen owns the removal confirmation; the page only sets the binding,
-/// which is what keeps it a pure function of the app model.
-struct StorageSettingsPage: View {
-    @Binding var pendingLocationRemoval: StorageLocationRemovalRequest?
+/// The folders, then Add Folder….
+struct StorageFolderList: View {
+    @Binding var pendingRemoval: StorageLocationRemovalRequest?
 
     @Environment(AppModel.self) private var model
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // One or the other, never both: with nothing registered the card IS
-            // the storage-locations section, and repeating its button in an
-            // empty section underneath is the sort of doubling that made this
-            // screen hard to read.
-            if model.installed.hasLocation {
-                storageLocations
-            } else {
-                NoStorageLocationCard()
+        Form {
+            MRSection(title: StorageCopy.folders) {
+                ForEach(folders) { folder in
+                    row(folder)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button {
+                                pendingRemoval = folder.removalRequest
+                            } label: {
+                                Label(StorageCopy.remove, systemImage: "minus.circle")
+                            }
+                            .tint(.red)
+                        }
+                        .contextMenu {
+                            #if os(macOS)
+                                if let path = folder.path {
+                                    Button(StorageCopy.showInFinder) { StorageFinder.reveal(path) }
+                                        .disabled(!folder.isConnected)
+                                }
+                            #endif
+                            Button(role: .destructive) {
+                                pendingRemoval = folder.removalRequest
+                            } label: {
+                                Label(StorageCopy.removeEllipsis, systemImage: "minus.circle")
+                            }
+                        }
+                }
+                AddFolderButton()
+                AddFolderNotice()
+            } footer: {
+                if model.installed.isScanning {
+                    Text(StorageCopy.lookingForModels)
+                }
             }
-            // iOS never enumerates volumes — the code below says so — so the
-            // phone showed "MOUNTED DRIVES 0" and a paragraph about drives it
-            // can never list. The folder grants are the whole of what Storage
-            // means there.
-            #if os(macOS)
-                volumes
-            #endif
         }
-        .padding(pagePadding)
-        .frame(maxWidth: 860, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var pagePadding: CGFloat {
-        #if os(macOS)
-            MRSpace.s5
-        #else
-            MRSpace.s4
+        .mrGroupedForm()
+        .animation(MRMotion.animation(.layout, reduceMotion: reduceMotion), value: folderIDs)
+        #if os(iOS)
+            .refreshable {
+                model.refreshVolumes()
+                model.installed.refresh()
+            }
         #endif
     }
 
-    // MARK: - Folders Minirun may access
+    private var folders: [StorageFolder] {
+        model.installed.locationKeys.map { StorageFolder(key: $0, model: model) }
+    }
 
-    /// The persistent folder grants discovery may scan. What a scan finds is a
-    /// model fact and is intentionally rendered on Models, not repeated here.
-    private var storageLocations: some View {
-        MRPageSection(title: "Folders Minirun can access", showsSeparator: false) {
-            Text(StorageLocationsPresentation.explanation)
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
+    private var folderIDs: [String] { folders.map(\.id) }
 
-            AddLocationOutcomeLine()
-
-            if let locationError = model.installed.locationError {
-                MRInlineNote(
-                    message: locationError, title: "A folder could not be read")
+    @ViewBuilder private func row(_ folder: StorageFolder) -> some View {
+        #if os(macOS)
+            NavigationLink {
+                StorageFolderPage(key: folder.key)
+            } label: {
+                StorageFolderRow(folder: folder)
             }
+        #else
+            StorageFolderRow(folder: folder)
+        #endif
+    }
+}
 
-            ForEach(model.installed.locationKeys, id: \.rawValue) { key in
-                MRHairline()
-                locationRow(key)
-            }
+/// One folder: where it is, and the space available there or why it cannot
+/// be used now.
+struct StorageFolderRow: View {
+    let folder: StorageFolder
 
-            HStack(spacing: MRSpace.s3) {
-                AddLocationButton()
-                if model.installed.isScanning {
-                    HStack(spacing: MRSpace.s2) {
-                        ProgressView().controlSize(.small)
-                        Text("Scanning…")
-                            .font(MRType.prose)
-                            .foregroundStyle(MRColor.secondary)
-                    }
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MRSpace.s1) {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: MRSpace.s1) {
+                    name
+                    status
                 }
-                Spacer(minLength: 0)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: MRSpace.labelToControl) {
+                    name
+                    Spacer(minLength: 0)
+                    status
+                }
             }
-            .padding(.top, MRSpace.s2)
+            if folder.state == .lostAccess {
+                MRNotice(StorageCopy.lostAccess)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var name: some View {
+        Label {
+            Text(folder.name)
+        } icon: {
+            Image(systemName: folder.systemImage)
+                .foregroundStyle(.secondary)
         }
     }
 
-    /// One folder: the drive it is on, what it is called, where it is, and the
-    /// one sentence that says whether Minirun can read it right now.
-    @ViewBuilder private func locationRow(_ key: StorageKey) -> some View {
+    @ViewBuilder private var status: some View {
+        switch folder.state {
+        case .available(let size, let spoken):
+            let text = size == StorageCopy.full ? size : StorageCopy.available(size)
+            Text(text)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(
+                    size == StorageCopy.full ? spoken : StorageCopy.available(spoken))
+        case .notConnected:
+            MRStatusWord(StorageCopy.notConnected)
+        case .cannotOpen:
+            MRStatusWord(StorageCopy.cannotOpen, state: .attention)
+        case .lostAccess, .unknownSpace:
+            EmptyView()
+        }
+    }
+}
+
+/// A registered folder as Storage shows it.
+struct StorageFolder: Identifiable, Equatable {
+    enum State: Equatable {
+        /// Connected: the space available ("1.40 TB"), or "Full". The second
+        /// value is the spoken form.
+        case available(String, spoken: String)
+        /// Connected, and the drive does not report its free space.
+        case unknownSpace
+        /// The drive is not plugged in.
+        case notConnected
+        /// The drive is here and the folder cannot be read.
+        case cannotOpen
+        /// The grant records no path, so the folder has to be added again.
+        case lostAccess
+    }
+
+    let key: StorageKey
+    let name: String
+    let path: String?
+    let state: State
+    let systemImage: String
+
+    var id: String { key.rawValue }
+    var isConnected: Bool {
+        switch state {
+        case .available, .unknownSpace: return true
+        case .notConnected, .cannotOpen, .lostAccess: return false
+        }
+    }
+
+    var removalRequest: StorageLocationRemovalRequest {
+        StorageLocationRemovalRequest(key: key, displayName: name)
+    }
+
+    init(key: StorageKey, name: String, path: String?, state: State, systemImage: String) {
+        self.key = key
+        self.name = name
+        self.path = path
+        self.state = state
+        self.systemImage = systemImage
+    }
+
+    @MainActor
+    init(key: StorageKey, model: AppModel) {
         let path = model.installed.recordedPath(of: key)
         let scan = model.installed.report.locations.first { $0.storageKey == key }
-        let report = path.flatMap { model.assessments.report(forLocationPath: $0) }
-        let status = StorageFolderStatusPresentation.resolve(
-            isMounted: scan?.isMounted ?? false,
+        let volume = path.flatMap { Self.volume(holding: $0, in: model.volumes) }
+        let freeBytes = path.flatMap {
+            model.storage.freeSpace(at: URL(fileURLWithPath: $0)).downloadBytes
+        }
+        let state = Self.resolve(
             hasRecordedPath: path != nil,
-            assessedAt: report?.assessedAt)
-        VStack(alignment: .leading, spacing: MRSpace.s3) {
-            MRQuietRow {
-                HStack(alignment: .top, spacing: MRSpace.s3) {
-                    Image(
-                        systemName: StorageFolderPresentation.systemImage(
-                            isInternal: isInternal(path),
-                            isMounted: scan?.isMounted ?? false)
-                    )
-                    .imageScale(.large)
-                    .foregroundStyle(MRColor.tertiary)
-                    .frame(width: 24)
-                    .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: MRSpace.s1) {
-                        Text(scan?.displayName ?? path ?? key.rawValue)
-                            .font(MRType.prose.weight(.medium))
-                            .foregroundStyle(MRColor.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        MRPathLabel(path: path ?? "path not recorded")
-                        MRStatusLine(tone: status.tone, sentence: status.sentence)
-                    }
-                }
-            } trailing: {
-                Button("Remove") {
-                    pendingLocationRemoval = StorageLocationRemovalRequest(
-                        key: key,
-                        displayName: scan?.displayName ?? path ?? key.rawValue)
-                }
-                .mrTextLink(.quiet)
-                .help("Stop scanning this folder. No files are deleted.")
+            isMounted: scan?.isMounted ?? false,
+            driveIsPresent: volume != nil,
+            availableBytes: freeBytes)
+        self.init(
+            key: key,
+            name: scan?.displayName
+                ?? path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? key.rawValue,
+            path: path,
+            state: state,
+            systemImage: Self.systemImage(
+                isInternal: volume?.isInternal, device: MinirunDeviceClass.current))
+    }
+
+    /// The mounted volume a folder is on. A folder under `/Volumes` whose
+    /// drive is unplugged is on no volume, though the startup disk's `/`
+    /// prefixes its path.
+    static func volume(holding path: String, in volumes: [VolumeDescriptor]) -> VolumeDescriptor? {
+        let match = volumes
+            .filter { volume in
+                volume.mountPath == "/"
+                    || path == volume.mountPath || path.hasPrefix(volume.mountPath + "/")
             }
-
-            // Only when there is something to draw. An empty measurement block
-            // still costs this row a gap, and a folder whose drive is away then
-            // reads as a row with a paragraph missing from it.
-            if showsAssessment(path: path, scan: scan, report: report) {
-                assessment(key, path: path, scan: scan, report: report)
-            }
-        }
-        .padding(.vertical, MRSpace.s2)
+            .max { $0.mountPath.count < $1.mountPath.count }
+        if match?.mountPath == "/", path.hasPrefix("/Volumes/") { return nil }
+        return match
     }
 
-    /// Whether this folder has a measurement, a measurement in flight, or a
-    /// control that could start one.
-    private func showsAssessment(
-        path: String?, scan: LocationScan?, report: VolumeAssessmentReport?
-    ) -> Bool {
-        if report != nil { return true }
-        #if os(iOS)
-            // The phone always says why it does not measure.
-            return true
-        #else
-            return model.assessments.inFlight == path || scan?.isMounted == true
-        #endif
-    }
-
-    /// Whether the volume holding `path` is the machine's own disk. Nil when no
-    /// mounted volume claims that path — the glyph then says "external", which
-    /// is the honest guess for a folder the app was handed.
-    private func isInternal(_ path: String?) -> Bool? {
-        guard let path else { return nil }
-        return
-            model.volumes
-            .filter { path.hasPrefix($0.mountPath) }
-            .max { $0.mountPath.count < $1.mountPath.count }?
-            .isInternal
-    }
-
-    // MARK: - Drive performance
-
-    /// The assessment for one location: the control that takes it, the progress
-    /// while it runs, and the facts afterwards.
-    ///
-    /// The control is the only way an assessment ever happens, and it says how
-    /// much it will read before it is pressed. Nothing on this screen writes to
-    /// the volume.
-    @ViewBuilder private func assessment(
-        _ key: StorageKey, path: String?, scan: LocationScan?,
-        report: VolumeAssessmentReport?
-    ) -> some View {
-        let assessments = model.assessments
-        VStack(alignment: .leading, spacing: MRSpace.s3) {
-            #if os(iOS)
-                // Read-only on the phone and the iPad. The port is the
-                // ceiling, and there is no second port to move the drive to.
-                if report == nil {
-                    Text(
-                        "Drive assessment is available on Mac. On "
-                            + "\(MinirunDeviceClass.current.displayName), Minirun reports "
-                            + "capacity and access without claiming an unmeasured read rate."
-                    )
-                    .font(MRType.prose)
-                    .foregroundStyle(MRColor.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-            #else
-                if assessments.inFlight == path {
-                    VStack(alignment: .leading, spacing: MRSpace.s2) {
-                        MRProgressBar(fraction: assessments.progress?.fraction ?? 0)
-                            .frame(maxWidth: 320)
-                        HStack(spacing: MRSpace.s4) {
-                            Text(assessments.progress.map(Self.progressLabel) ?? "starting…")
-                                .font(MRType.prose)
-                                .foregroundStyle(MRColor.secondary)
-                            Button("Stop") { assessments.cancel() }
-                                .mrTextLink(.quiet)
-                        }
-                    }
-                } else if report == nil, scan?.isMounted == true {
-                    // Only for a drive that is here. The status line above
-                    // already says what a folder on an unplugged drive needs,
-                    // and a greyed-out control under it would be a second,
-                    // wordless answer to the same question.
-                    Button("Measure this drive") {
-                        Task { await model.assess(key) }
-                    }
-                    .mrTextLink()
-                    .disabled(assessments.isRunning)
-                    .help(Self.assessmentHelp(plannedBytes: assessments.plannedBytes))
-                }
-                if let startError = assessments.startError, assessments.inFlight == nil {
-                    MRInlineNote(
-                        message: startError, title: "That measurement did not start")
-                }
-            #endif
-
-            if let report, let path {
-                AssessmentFacts(
-                    report: report,
-                    // Both controls are absent on the read-only surface: a
-                    // report the phone cannot take is a report it has no
-                    // business discarding either.
-                    onReassess: Self.canAssess
-                        ? { Task { await model.assess(key) } } : nil,
-                    onForget: Self.canAssess
-                        ? { assessments.forget(locationPath: path) } : nil)
-            }
-        }
-    }
-
-    /// Whether this platform takes assessments at all. False on iOS, where the
-    /// report is shown and never taken.
-    private static var canAssess: Bool {
-        #if os(iOS)
-            return false
-        #else
-            return true
-        #endif
-    }
-
-    static func assessmentHelp(plannedBytes: UInt64) -> String {
-        "Read about " + MRFormat.bytesDecimal(plannedBytes)
-            + " from files already on this volume and report its sequential and scattered "
-            + "read rates. Nothing is written."
-    }
-
-    private static func progressLabel(_ progress: ReadSpotProgress) -> String {
-        switch progress.phase {
-        case .choosingTargets: return "choosing files to read"
-        case .sequential:
-            return "sequential reads, \(MRFormat.bytesDecimal(progress.bytesRead)) so far"
-        case .scattered:
-            return "scattered reads, \(MRFormat.bytesDecimal(progress.bytesRead)) so far"
-        }
-    }
-
-    // MARK: - Mounted drives
-
-    private var volumes: some View {
-        MRPageSection(title: "Mounted drives") {
-            Text(
-                "These drives are visible to the system. Minirun can read only the folders "
-                    + "you add above."
-            )
-            .font(MRType.prose)
-            .foregroundStyle(MRColor.tertiary)
-            .fixedSize(horizontal: false, vertical: true)
-            if let volumeError = model.volumeError {
-                MRInlineNote(message: volumeError, title: "The drive list is incomplete")
-            }
-            ForEach(model.volumes) { volume in
-                MRHairline()
-                mountedDriveRow(volume)
-            }
-        }
-    }
-
-    /// One mounted drive, as a row of this page.
-    ///
-    /// Deliberately not `VolumeRow`: that component carries a destination's
-    /// capacity verdict and its named refusal, which is a question the download
-    /// sheet asks and this page does not. Here a drive is a name, a path, what
-    /// it is, and how much of it is free.
-    private func mountedDriveRow(_ volume: VolumeDescriptor) -> some View {
-        MRQuietRow {
-            HStack(alignment: .top, spacing: MRSpace.s3) {
-                Image(
-                    systemName: StorageVolumePresentation.systemImage(
-                        isInternal: volume.isInternal, isSelected: false)
-                )
-                .imageScale(.large)
-                .foregroundStyle(MRColor.tertiary)
-                .frame(width: 24)
-                .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: MRSpace.s1) {
-                    Text(volume.name ?? volume.mountPath)
-                        .font(MRType.prose.weight(.medium))
-                        .foregroundStyle(MRColor.primary)
-                    MRPathLabel(path: volume.mountPath, systemImage: "externaldrive")
-                    let traits = StorageFolderPresentation.traits(volume)
-                    if !traits.isEmpty {
-                        FigureRow(figures: traits, spacing: MRSpace.s3)
-                            .font(MRType.prose)
-                            .foregroundStyle(MRColor.tertiary)
-                    }
-                    if let refusal = volume.writeRefusal {
-                        Text(refusal)
-                            .font(MRType.prose)
-                            .foregroundStyle(MRColor.caution)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        } trailing: {
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(StorageCapacityPresentation.freeSpace(volume.space.downloadBytes))
-                    .font(MRType.figure)
-                    .foregroundStyle(
-                        volume.space.downloadBytes == nil
-                            ? MRColor.caution : MRColor.primary)
-            }
-        }
-        .padding(.vertical, MRSpace.s1)
-    }
-}
-
-/// The sentences and glyphs the Storage page composes, as values.
-///
-/// A folder's line is the whole of what this page claims about it — whether the
-/// drive is plugged in, and whether anybody has measured how fast it reads —
-/// and it is assembled from two independent sources, so it is resolved here and
-/// checked in the suite rather than built inside a `body`.
-struct StorageFolderStatus: Equatable {
-    let tone: MRPageStatusTone
-    let sentence: String
-}
-
-enum StorageFolderStatusPresentation {
+    /// The row's state from what the scan and the drive report. A drive
+    /// that is plugged in with a folder that cannot be read is Can't Open,
+    /// not Not Connected.
     static func resolve(
-        isMounted: Bool, hasRecordedPath: Bool, assessedAt: Date?, now: Date = Date()
-    ) -> StorageFolderStatus {
-        guard hasRecordedPath else {
-            return StorageFolderStatus(
-                tone: .attention,
-                sentence: "This grant records no path. Remove it and add the folder again.")
+        hasRecordedPath: Bool, isMounted: Bool, driveIsPresent: Bool, availableBytes: Int64?
+    ) -> State {
+        guard hasRecordedPath else { return .lostAccess }
+        guard isMounted else { return driveIsPresent ? .cannotOpen : .notConnected }
+        guard let availableBytes else { return .unknownSpace }
+        if availableBytes <= 0 {
+            return .available(StorageCopy.full, spoken: StorageCopy.full)
         }
-        guard isMounted else {
-            return StorageFolderStatus(
-                tone: .attention,
-                sentence: "Not connected. Plug the drive in, or remove the folder.")
+        let bytes = UInt64(availableBytes)
+        return .available(MRFormat.size(bytes), spoken: MRFormat.spokenSize(bytes))
+    }
+
+    /// The device's own storage shows the device, as the Files app does; any
+    /// other drive shows a drive.
+    static func systemImage(isInternal: Bool?, device: MinirunDeviceClass) -> String {
+        guard isInternal == true else { return "externaldrive" }
+        switch device {
+        case .phone: return "iphone"
+        case .pad: return "ipad"
+        case .mac: return "internaldrive"
         }
-        guard let assessedAt else {
-            return StorageFolderStatus(
-                tone: .ready, sentence: "Mounted, read rate not measured")
-        }
-        return StorageFolderStatus(
-            tone: .ready,
-            sentence: "Mounted, assessed \(MRFormat.relative(assessedAt, now: now))")
     }
 }
 
-enum StorageFolderPresentation {
-    /// A drive glyph, and a crossed-out one when the drive is away — the row's
-    /// status sentence says the same thing in words, so the glyph is never the
-    /// only carrier.
-    static func systemImage(isInternal: Bool?, isMounted: Bool) -> String {
-        guard isMounted else { return "externaldrive.badge.xmark" }
-        return isInternal == true ? "internaldrive" : "externaldrive"
-    }
-
-    static func traits(_ volume: VolumeDescriptor) -> [String] {
-        var result: [String] = []
-        if volume.isInternal == true { result.append("Internal") }
-        if volume.space.isRemovable { result.append("Removable") }
-        if volume.isEjectable == true { result.append("Ejectable") }
-        if volume.space.isReadOnly { result.append("Read-only") }
-        return result
-    }
-}
-
-enum StorageLocationsPresentation {
-    static let explanation =
-        "Minirun scans only the folders you add here. A folder keeps its read access across "
-        + "a relaunch and a drive replug; remove it whenever Minirun should stop using it."
-}
-
-struct StorageLocationRemovalRequest {
+struct StorageLocationRemovalRequest: Equatable {
     let key: StorageKey
     let displayName: String
 }
 
-/// One visible action refreshes both storage facts shown on this page: the
-/// mounted-volume inventory and the contents of every authorized folder.
-/// macOS places it in the product-owned Storage header; iOS uses the native
-/// navigation bar.
-struct StorageRefreshButton: View {
-    /// Storage's Rescan is in the phone's navigation bar and in the Mac's own
-    /// column header, and those two surfaces draw a control differently. See
-    /// `MRControlPlacement`.
-    var placement: MRControlPlacement = .page
+// MARK: - Adding a folder
 
+/// Add Folder…: the system folder picker, and the folder is added when one
+/// is chosen. In a review build it is disabled.
+struct AddFolderButton: View {
+    @Environment(AppModel.self) private var model
+    #if os(iOS)
+        @State private var isPicking = false
+    #endif
+
+    var body: some View {
+        #if os(macOS)
+            Button(StorageCopy.addFolder) { choose() }
+                .disabled(isReview)
+        #else
+            Button(StorageCopy.addFolder) { isPicking = true }
+                .disabled(isReview)
+                .fileImporter(isPresented: $isPicking, allowedContentTypes: [.folder]) { result in
+                    switch result {
+                    case .success(let url): model.installed.addLocation(url)
+                    case .failure(let error):
+                        model.installed.noteAddFailed((error as NSError).localizedDescription)
+                    }
+                }
+        #endif
+    }
+
+    private var isReview: Bool { model.visualReviewNotice != nil }
+
+    #if os(macOS)
+        private func choose() {
+            guard !isReview else { return }
+            switch FolderChooser.run(
+                startingAt: nil, prompt: StorageCopy.pickerPrompt,
+                message: StorageCopy.pickerMessage)
+            {
+            case .chose(let url): model.installed.addLocation(url)
+            case .cancelled: model.installed.noteAddCancelled()
+            }
+        }
+    #endif
+}
+
+/// How the last Add Folder… ended, when it needs saying: the folder was
+/// already added, or Minirun cannot use it. A folder that was added simply
+/// appears in the list.
+struct AddFolderNotice: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        Button {
-            model.refreshVolumes()
-            model.installed.refresh()
-        } label: {
-            if model.installed.isScanning {
-                HStack(spacing: MRSpace.s1) {
-                    ProgressView().controlSize(.small)
-                    Text("Scanning…")
+        if let notice = StorageCopy.addNotice(
+            outcome: model.installed.lastAddOutcome,
+            locationError: model.installed.locationError)
+        {
+            MRNotice(notice.text, kind: notice.kind.mrKind, details: notice.details)
+                .mrNoticeTransition()
+        }
+    }
+}
+
+// MARK: - A folder's page (Mac)
+
+#if os(macOS)
+    /// One folder on the Mac: the space available, Show in Finder, and the
+    /// speed test.
+    struct StorageFolderPage: View {
+        let key: StorageKey
+
+        @Environment(AppModel.self) private var model
+
+        var body: some View {
+            let folder = StorageFolder(key: key, model: model)
+            Form {
+                MRSection {
+                    switch folder.state {
+                    case .available(let text, let spoken):
+                        MRValueRow(StorageCopy.availableLabel, value: text, spokenValue: spoken)
+                    case .notConnected:
+                        LabeledContent(StorageCopy.statusLabel) {
+                            MRStatusWord(StorageCopy.notConnected)
+                        }
+                    case .cannotOpen:
+                        LabeledContent(StorageCopy.statusLabel) {
+                            MRStatusWord(StorageCopy.cannotOpen, state: .attention)
+                        }
+                    case .lostAccess:
+                        MRNotice(StorageCopy.lostAccess)
+                    case .unknownSpace:
+                        EmptyView()
+                    }
+                    if let path = folder.path {
+                        HStack {
+                            Spacer()
+                            Button(StorageCopy.showInFinder) { StorageFinder.reveal(path) }
+                                .disabled(!folder.isConnected)
+                        }
+                    }
                 }
-            } else {
-                Text("Rescan")
+                if let path = folder.path {
+                    StorageSpeedTestSection(key: key, path: path, isConnected: folder.isConnected)
+                }
+            }
+            .mrGroupedForm()
+            .navigationTitle(folder.name)
+        }
+    }
+
+    /// Test Speed, the bar while it runs, and what it measured.
+    struct StorageSpeedTestSection: View {
+        let key: StorageKey
+        let path: String
+        let isConnected: Bool
+
+        @Environment(AppModel.self) private var model
+
+        var body: some View {
+            let assessments = model.assessments
+            let report = assessments.report(forLocationPath: path)
+            let result = report.map { SpeedTestResult(report: $0) }
+            MRSection(StorageCopy.speedTest) {
+                if assessments.inFlight == path {
+                    VStack(alignment: .leading, spacing: MRSpace.lineGap) {
+                        ProgressView(value: assessments.progress?.fraction ?? 0) {
+                            Text(StorageCopy.testing)
+                        }
+                        HStack {
+                            Spacer()
+                            Button(StorageCopy.stop) { assessments.cancel() }
+                        }
+                    }
+                } else {
+                    if let result {
+                        ForEach(result.rows, id: \.label) { row in
+                            MRValueRow(row.label, value: row.value, spokenValue: row.spoken)
+                        }
+                        ForEach(result.notes, id: \.text) { note in
+                            MRNotice(note.text, kind: note.needsAttention ? .attention : .plain)
+                        }
+                    }
+                    if let startError = assessments.startError, assessments.inFlight == nil {
+                        MRNotice(StorageCopy.speedTestFailed, details: startError)
+                    }
+                    HStack {
+                        Spacer()
+                        Button(result == nil ? StorageCopy.testSpeed : StorageCopy.testAgain) {
+                            Task { await model.assess(key) }
+                        }
+                        .disabled(!isConnected || assessments.isRunning)
+                    }
+                }
             }
         }
-        .mrOutlineAction(placement)
-        .help("Recheck mounted drives and authorized folders")
-        .accessibilityLabel("rescan storage")
-        .disabled(model.installed.isScanning)
+    }
+
+    enum StorageFinder {
+        static func reveal(_ path: String) {
+            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+        }
+    }
+#endif
+
+/// What a speed test measured, as rows: Read speed, Random read speed,
+/// Connection and Tested, and at most two lines under them.
+struct SpeedTestResult: Equatable {
+    struct Row: Equatable {
+        let label: String
+        let value: String
+        var spoken: String?
+    }
+
+    struct Note: Equatable {
+        let text: String
+        let needsAttention: Bool
+    }
+
+    let rows: [Row]
+    let notes: [Note]
+
+    init(report: VolumeAssessmentReport, now: Date = Date()) {
+        var rows: [Row] = []
+        if let spot = report.spot {
+            if let read = MRFormat.bytesPerSecond(spot.sequentialBytesPerSecond) {
+                rows.append(Row(label: StorageCopy.readSpeed, value: read))
+            }
+            if let random = MRFormat.bytesPerSecond(spot.scatteredBytesPerSecond) {
+                rows.append(Row(label: StorageCopy.randomReadSpeed, value: random))
+            }
+        }
+        if let connection = StorageCopy.connection(report.classification.linkClass) {
+            rows.append(Row(label: StorageCopy.connectionLabel, value: connection))
+        }
+        rows.append(
+            Row(label: StorageCopy.tested, value: StorageCopy.ago(report.assessedAt, now: now)))
+        self.rows = rows
+
+        var notes: [Note] = []
+        if let multiple = report.classification.fasterTierMultiple, multiple > 1 {
+            notes.append(Note(text: StorageCopy.fasterPort(multiple: multiple), needsAttention: false))
+        }
+        if let spot = report.spot, spot.shortReadCount > 0 {
+            notes.append(Note(text: StorageCopy.incompleteData, needsAttention: true))
+        }
+        self.notes = notes
+    }
+}
+
+// MARK: - Words
+
+/// The words of Storage.
+enum StorageCopy {
+    static let title = "Storage"
+    static let folders = "Folders"
+    static let noFolders = "No Folders"
+    static let addFolder = "Add Folder…"
+    static let lookingForModels = "Looking for models…"
+    static let notConnected = "Not connected"
+    static let cannotOpen = "Can't open"
+    static let lostAccess = "Minirun lost access to this folder. Add it again."
+    static let full = "Full"
+    static let remove = "Remove"
+    static let removeEllipsis = "Remove…"
+    static let cancel = "Cancel"
+    static let removeMessage = "Minirun stops using this folder. Its files stay where they are."
+    static let alreadyAdded = "That folder is already added."
+    static let cannotUse = "Minirun can't use that folder."
+    static let pickerPrompt = "Add"
+    static let pickerMessage = "Choose a folder for models."
+    static let showInFinder = "Show in Finder"
+    static let availableLabel = "Available"
+    static let statusLabel = "Status"
+    static let speedTest = "Speed"
+    static let testSpeed = "Test Speed"
+    static let testAgain = "Test Again"
+    static let testing = "Testing…"
+    static let stop = "Stop"
+    static let speedTestFailed = "The speed test couldn't start."
+    static let readSpeed = "Read speed"
+    static let randomReadSpeed = "Random read speed"
+    static let connectionLabel = "Connection"
+    static let tested = "Tested"
+    static let incompleteData = "This drive returned incomplete data. Check the cable, then test again."
+
+    static func removeTitle(_ name: String) -> String { "Remove \(name)?" }
+
+    static func available(_ size: String) -> String { "\(size) available" }
+
+    /// The connection a measured rate puts the drive on. Nil when the rate
+    /// sits between two known connections.
+    static func connection(_ link: LinkClass) -> String? {
+        switch link {
+        case .internalNVMe: return "Internal"
+        case .usb4OrThunderbolt: return "USB4 or Thunderbolt"
+        case .usb3Gen2: return "USB 3.2 Gen 2"
+        case .belowUSB3Gen2: return "Slower than USB 3.2 Gen 2"
+        case .ambiguous: return nil
+        }
+    }
+
+    /// "A USB4 or Thunderbolt port would be about 3 times faster." The only
+    /// faster connection the classification names is USB4 or Thunderbolt.
+    static func fasterPort(multiple: Double) -> String {
+        let port = connection(.usb4OrThunderbolt) ?? "faster"
+        let times =
+            multiple < 2
+            ? String(format: "%.1f", multiple)
+            : String(Int(multiple.rounded()))
+        return "A \(port) port would be about \(times) times faster."
+    }
+
+    /// "3 days ago", "2 hours ago".
+    static func ago(_ date: Date, now: Date = Date()) -> String {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        formatter.dateTimeStyle = .named
+        return formatter.localizedString(for: date, relativeTo: now)
+    }
+
+    /// What Add Folder… says after it ran (`InstalledModels.AddOutcome`'s
+    /// notice): nothing for a folder that was added (the row appears) or a
+    /// picker that was cancelled.
+    static func addNotice(
+        outcome: InstalledModels.AddOutcome?, locationError: String?
+    ) -> UserNotice? {
+        if let outcome {
+            if let notice = outcome.notice { return notice }
+            if case .added = outcome { return nil }
+        }
+        return locationError.map { UserNotice(cannotUse, details: $0) }
+    }
+}
+
+extension UserNotice.Kind {
+    /// The notice view's kind for a model-layer notice.
+    var mrKind: MRNotice.Kind {
+        switch self {
+        case .attention: return .attention
+        case .failure: return .failure
+        case .plain: return .plain
+        }
     }
 }

@@ -1,70 +1,113 @@
-import SwiftUI
 import MinirunKit
+import SwiftUI
 
-/// One conversation, as a row: what it is about, what answers it, and when it
-/// last moved.
-///
-/// The model badge is not decoration — a conversation states its model, and two
-/// chats in the same list can be running different ones at different budgets.
+/// One chat, as a row: its title, then what answers it and when it last
+/// moved. While a reply is being written the time gives way to "Writing…"
+/// and a small ring shows the reply's progress.
 struct ConversationRow: View {
     let conversation: Conversation
     let modelName: String
     var isRunning = false
-    /// True in the iPad's sidebar, where the list marks the open chat with
-    /// the accent and turns the selected row's text white. The text then uses
-    /// the list's hierarchical styles, which follow that; the fixed tokens
-    /// left the model name and the time dark grey on the blue.
+    /// True in a sidebar that marks the open chat. The row's text uses the
+    /// hierarchical label styles, which follow the selection either way.
     var followsSelection = false
+    /// The pass in flight, for the ring while a reply is written.
+    var progress: ComposerProgress?
+    var now = Date()
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(conversation.title)
-                .font(MRType.body)
-                .foregroundStyle(textStyle(MRColor.primary, .primary))
-                .lineLimit(1)
-            HStack(spacing: MRSpace.s2) {
-                Text(modelName)
-                    .font(Self.subtitleFont)
-                    .foregroundStyle(textStyle(MRColor.secondary, .secondary))
+        HStack(spacing: MRSpace.s3) {
+            VStack(alignment: .leading, spacing: MRSpace.s0) {
+                Text(ConversationTitle.display(conversation))
+                    .font(MRTextStyle.headline.font)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(MRFormat.relative(conversation.updatedAt))
-                    .font(Self.subtitleFont)
-                    .foregroundStyle(textStyle(MRColor.tertiary, .tertiary))
-                if isRunning {
-                    Circle()
-                        .fill(MRColor.streamDet)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-                }
+                Text(subtitle)
+                    .font(MRTextStyle.secondary.font)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if isRunning {
+                MRReplyRing(stage: progress?.stage ?? .reading(0), diameter: 18, lineWidth: 2)
+                .tint(Color.accentColor)
+                .accessibilityHidden(true)
+                .transition(.opacity)
             }
         }
-        .padding(.vertical, 2)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(conversation.title)
+        .padding(.vertical, MRSpace.s0)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(ConversationTitle.display(conversation))
         .accessibilityValue(
-            "\(modelName), updated \(MRFormat.relative(conversation.updatedAt))"
-                + (isRunning ? ", a turn is running" : ""))
+            isRunning
+                ? "\(modelName), writing a reply"
+                : "\(modelName), \(ChatRowTime.text(conversation.updatedAt, now: now))")
     }
 
-    private func textStyle(_ token: Color, _ level: HierarchicalShapeStyle) -> AnyShapeStyle {
-        followsSelection ? AnyShapeStyle(level) : AnyShapeStyle(token)
-    }
-
-    /// A model name and "just now" are prose, not telemetry. The Mac sidebar
-    /// keeps its dense mono line; on the phone the same line in mono read as a
-    /// code listing under every chat title.
-    private static var subtitleFont: Font {
-        #if os(iOS)
-            MRType.caption
-        #else
-            MRType.micro
-        #endif
+    private var subtitle: String {
+        isRunning
+            ? "\(modelName), Writing\u{2026}"
+            : "\(modelName), \(ChatRowTime.text(conversation.updatedAt, now: now))"
     }
 }
 
-/// Rename, as a sheet with one field. Small on purpose: a title is the only
-/// thing here a person edits by hand.
+/// When a chat last moved, as a list says it: the time today, "Yesterday",
+/// the weekday within the week, then the date.
+enum ChatRowTime {
+    static func text(
+        _ date: Date, now: Date = Date(), calendar: Calendar = .autoupdatingCurrent,
+        locale: Locale = .autoupdatingCurrent
+    ) -> String {
+        var calendar = calendar
+        calendar.locale = locale
+        func formatted(_ template: String) -> String {
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.setLocalizedDateFormatFromTemplate(template)
+            return formatter.string(from: date)
+        }
+        let days =
+            calendar.dateComponents(
+                [.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: now)
+            ).day ?? 0
+        switch days {
+        case ...0:
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.dateStyle = .none
+            formatter.timeStyle = .short
+            return formatter.string(from: date)
+        case 1:
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .none
+            formatter.doesRelativeDateFormatting = true
+            // The formatter says "Yesterday" against the clock, not against
+            // `now`, so it is handed the clock's own yesterday: the word in
+            // the person's language, for the day `now` calls yesterday.
+            let yesterday = calendar.date(byAdding: .day, value: -1, to: Date()) ?? date
+            return formatter.string(from: yesterday)
+        case 2...6:
+            return formatted("EEEE")
+        default:
+            if calendar.component(.year, from: date) == calendar.component(.year, from: now) {
+                return formatted("dMMM")
+            }
+            return formatted("dMMMy")
+        }
+    }
+}
+
+/// Rename, as a small sheet with one field. The phone and the iPad rename in
+/// a system alert instead (`ConversationListView`).
 struct RenameConversationSheet: View {
     let conversationID: UUID
     @Environment(AppModel.self) private var model
@@ -75,16 +118,10 @@ struct RenameConversationSheet: View {
         NavigationStack {
             Form {
                 TextField("Title", text: $title)
-                    .accessibilityLabel("conversation title")
-                Text(
-                    "A renamed conversation keeps its name: the title stops being derived from "
-                        + "the first message."
-                )
-                .font(MRType.micro)
-                .foregroundStyle(MRColor.tertiary)
+                    .accessibilityLabel("Title")
             }
             .formStyle(.grouped)
-            .navigationTitle("Rename")
+            .navigationTitle("Rename Chat")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -99,18 +136,20 @@ struct RenameConversationSheet: View {
             }
         }
         #if os(macOS)
-            .frame(minWidth: 360, minHeight: 200)
+            .frame(minWidth: 360, minHeight: 160)
         #else
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
         #endif
-        .onAppear { title = model.conversation(conversationID)?.title ?? "" }
+        .onAppear {
+            title = model.conversation(conversationID).map(ConversationTitle.display) ?? ""
+        }
     }
 }
 
-/// Immutable presentation state for a destructive conversation action. Taking
-/// the title and run state at the moment the action is requested keeps the
-/// confirmation truthful even if the list reorders while the dialog is open.
+/// What deleting a chat asks. The title and whether a reply is running are
+/// taken when the person asks, so the question stays true while the list
+/// moves behind it.
 struct ConversationDeletionRequest: Identifiable, Equatable {
     let id: UUID
     let title: String
@@ -118,25 +157,27 @@ struct ConversationDeletionRequest: Identifiable, Equatable {
 
     init(_ conversation: Conversation, isRunning: Bool) {
         id = conversation.id
-        title = conversation.title
+        title = ConversationTitle.display(conversation)
         stopsActiveResponse = isRunning
     }
 
+    /// Delete “Why is the sky blue?”?
+    var dialogTitle: String { "Delete \u{201C}\(title)\u{201D}?" }
+
     var message: String {
-        var text = "Conversation: \u{201c}\(title)\u{201d}\n\n"
-            + "This permanently deletes the conversation and cannot be undone."
-        if stopsActiveResponse {
-            text += " The current response will be stopped safely before deletion."
-        }
-        return text + " Model files and other conversations are not affected."
+        stopsActiveResponse
+            ? "This can't be undone. This also stops the reply."
+            : "This can't be undone."
     }
+
+    static let actionTitle = "Delete Chat"
 }
 
 enum EmptyChatsAction: Equatable, Sendable {
     case newChat
     case retryCatalog
-    case storage
     case models
+    case checkFiles(ModelID)
 }
 
 struct EmptyChatsButton: Equatable, Sendable {
@@ -144,94 +185,83 @@ struct EmptyChatsButton: Equatable, Sendable {
     let action: EmptyChatsAction
 }
 
-/// Product hierarchy for the empty Chats destination. This is derived from
-/// the same readiness authority that gates creation, so the prominent action
-/// can never invite a state transition the model will refuse.
+/// The empty Chats screen for each state of readiness: one title, at most
+/// one line under it, one button. Derived from the same readiness that gates
+/// creating a chat, so the button never offers what would be refused.
 struct EmptyChatsPresentation: Equatable, Sendable {
-    let systemImage: String
-    let title: String
-    let detail: String
-    let showsProgress: Bool
+    enum Figure: Equatable, Sendable {
+        /// The model's mark, 56 points.
+        case mark(ModelID)
+        /// A progress indicator, while something is being found or loaded.
+        case progress
+        case none
+    }
+
+    let figure: Figure
+    let title: String?
+    let detail: String?
     let primary: EmptyChatsButton?
-    let secondary: EmptyChatsButton?
+
+    var showsProgress: Bool { figure == .progress }
 
     init(readiness: ChatReadiness, modelName: (ModelID) -> String) {
         switch readiness {
         case .ready(let model):
-            systemImage = "bubble.left.and.bubble.right"
-            title = "Start a conversation"
-            detail = "\(modelName(model)) is verified and ready."
-            showsProgress = false
-            primary = EmptyChatsButton(title: "New chat", action: .newChat)
-            secondary = nil
+            figure = .mark(model)
+            title = "Chat with \(modelName(model))"
+            detail = nil
+            primary = EmptyChatsButton(title: "New Chat", action: .newChat)
 
         case .loadingCatalog:
-            systemImage = "arrow.triangle.2.circlepath"
-            title = "Loading models"
-            detail = "Checking the current model catalog before starting a chat."
-            showsProgress = true
+            figure = .progress
+            title = nil
+            detail = nil
             primary = nil
-            secondary = nil
 
         case .catalogUnavailable:
-            systemImage = "wifi.exclamationmark"
-            title = "Models could not be loaded"
-            detail = "Check the connection and try again. Your local files are unchanged."
-            showsProgress = false
-            primary = EmptyChatsButton(title: "Try again", action: .retryCatalog)
-            secondary = EmptyChatsButton(title: "Open Storage", action: .storage)
+            figure = .none
+            title = "Can't load models"
+            detail = "Check your connection."
+            primary = EmptyChatsButton(title: "Try Again", action: .retryCatalog)
 
-        case .needsStorage:
-            systemImage = "folder.badge.plus"
-            title = "Choose a model folder"
-            detail = "Give Minirun access to a folder where it can find or keep local models."
-            showsProgress = false
-            primary = EmptyChatsButton(title: "Choose Storage", action: .storage)
-            secondary = EmptyChatsButton(title: "Find Models", action: .models)
+        case .needsStorage, .needsModel:
+            figure = .none
+            title = "Download a model to start."
+            detail = nil
+            primary = EmptyChatsButton(title: "Browse Models", action: .models)
 
         case .scanningStorage:
-            systemImage = "externaldrive"
-            title = "Scanning your folders"
-            detail = "Looking for complete Minirun models in the folders you chose."
-            showsProgress = true
-            primary = EmptyChatsButton(title: "Open Storage", action: .storage)
-            secondary = nil
+            figure = .progress
+            title = nil
+            detail = "Looking for models\u{2026}"
+            primary = nil
 
         case .needsVerification(let model):
-            systemImage = "checkmark.shield"
-            title = "Verify \(modelName(model))"
-            detail = "A local copy is present. Verify all published files before chatting."
-            showsProgress = false
-            primary = EmptyChatsButton(title: "Open Models", action: .models)
-            secondary = EmptyChatsButton(title: "Storage", action: .storage)
-
-        case .needsModel:
-            systemImage = "square.stack.3d.up"
-            title = "Find a model"
-            detail = "Browse Minirun models, then choose where to keep a local copy."
-            showsProgress = false
-            primary = EmptyChatsButton(title: "Find Models", action: .models)
-            secondary = EmptyChatsButton(title: "Storage", action: .storage)
+            figure = .mark(model)
+            title = "\(modelName(model)) needs a file check."
+            detail = nil
+            primary = EmptyChatsButton(title: "Check Files", action: .checkFiles(model))
         }
     }
 }
 
 #if os(iOS)
-    /// The phone's Chats tab: the same rows as the Mac sidebar, in the idiom the
-    /// platform expects — swipe to delete, tap to open.
+    /// The Chats list: the iPhone's root, and the iPad's sidebar.
     struct ConversationListView: View {
         let openSettings: (AppModel.SettingsSection) -> Void
-        /// True in the iPad's sidebar. The rows are then a sidebar `List` that
-        /// marks the open chat, built as the Settings rail beside it is
-        /// (`mrSidebarList()`), rather than the phone's pushing rows.
-        ///
-        /// The sidebar also leaves the empty state to the detail column
-        /// beside it: two "Start a conversation" blocks side by side said the
-        /// same thing twice in two wordings. It says only that there are no
-        /// chats, as the Mac's does.
+        /// True in the iPad's sidebar. The rows are then a sidebar list
+        /// grouped by date that marks the open chat, and the empty state is
+        /// left to the detail column beside it.
         var isSidebar = false
+        /// The iPad's Hide Sidebar, after New Chat in the top row, while the
+        /// list is in.
+        var hideSidebar: (() -> Void)? = nil
         @Environment(AppModel.self) private var model
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @State private var query = ""
+        @State private var isSearchOpen = false
         @State private var renaming: UUID?
+        @State private var renameDraft = ""
         @State private var pendingDeletion: ConversationDeletionRequest?
 
         var body: some View {
@@ -239,12 +269,12 @@ struct EmptyChatsPresentation: Equatable, Sendable {
                 if model.conversations.isEmpty {
                     if !isSidebar {
                         ChatsEmptyState(openSettings: openSettings)
+                            .transition(.opacity)
                     } else {
-                        Text("No conversations yet.")
-                            .font(MRType.caption)
-                            .foregroundStyle(MRColor.secondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                            .padding(MRSpace.s4)
+                        Text("No Chats")
+                            .mrTextStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .transition(.opacity)
                     }
                 } else if isSidebar {
                     sidebarList
@@ -252,93 +282,151 @@ struct EmptyChatsPresentation: Equatable, Sendable {
                     conversationList
                 }
             }
-            .mrWorkspaceSurface()
+            .animation(
+                MRMotion.animation(.layout, reduceMotion: reduceMotion),
+                value: model.conversations.isEmpty)
             .navigationTitle("Chats")
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        _ = model.newReadyConversation()
-                    } label: {
-                        Image(systemName: "square.and.pencil")
+                if !isSearchOpen {
+                    if !isSidebar, !model.conversations.isEmpty {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            TopBarSearchButton(isOpen: $isSearchOpen, identifier: "chats-search")
+                        }
                     }
-                    .disabled(!model.canCreateReadyConversation)
-                    .accessibilityLabel("new chat")
+                    ToolbarItem(placement: .topBarTrailing) { newChatButton }
+                    if let hideSidebar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SidebarToggleButton(isShown: true, action: hideSidebar)
+                        }
+                    }
                 }
             }
-            .sheet(item: $renaming) { id in
-                RenameConversationSheet(conversationID: id)
+            .alert("Rename Chat", isPresented: renamePresented) {
+                TextField("Title", text: $renameDraft)
+                Button("Cancel", role: .cancel) { renaming = nil }
+                Button("Rename") {
+                    if let id = renaming { model.rename(id, to: renameDraft) }
+                    renaming = nil
+                }
+                .disabled(renameDraft.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .alert(
-                "Delete this conversation?",
-                isPresented: deletionConfirmationPresented
-            ) {
-                if let request = pendingDeletion {
-                    Button("Delete conversation", role: .destructive) {
-                        pendingDeletion = nil
-                        model.delete(request.id)
-                    }
+                pendingDeletion?.dialogTitle ?? "",
+                isPresented: deletionPresented,
+                presenting: pendingDeletion
+            ) { request in
+                Button(ConversationDeletionRequest.actionTitle, role: .destructive) {
+                    pendingDeletion = nil
+                    model.delete(request.id)
                 }
                 Button("Cancel", role: .cancel) { pendingDeletion = nil }
-            } message: {
-                if let request = pendingDeletion { Text(request.message) }
+            } message: { request in
+                Text(request.message)
             }
         }
 
+        // MARK: Lists
+
         private var conversationList: some View {
+            ScrollViewReader { proxy in
+                conversationRows
+                    .onChange(of: isSearchOpen) { _, open in
+                        // The bar's height changes as the field takes its
+                        // place; without this the first row sat under it.
+                        guard open, let first = filtered.first?.id else { return }
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(50))
+                            proxy.scrollTo(first, anchor: .top)
+                        }
+                    }
+            }
+        }
+
+        private var conversationRows: some View {
             List {
-                ForEach(model.conversations) { conversation in
+                ForEach(filtered) { conversation in
                     Button {
                         model.openConversation(conversation.id)
                     } label: {
-                        HStack(spacing: MRSpace.s2) {
-                            ConversationRow(
-                                conversation: conversation,
-                                modelName: modelName(conversation),
-                                isRunning: model.isRunning(conversation.id))
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(MRColor.tertiary)
-                                .accessibilityHidden(true)
-                        }
-                        // Without this the row only reacted where the glyphs
-                        // were: a plain button's hit area is its content, and
-                        // a stack of `Text` has no fill to hit. A tap on the
-                        // empty trailing half of the row did nothing.
-                        .contentShape(Rectangle())
+                        ConversationRow(
+                            conversation: conversation,
+                            modelName: modelName(conversation),
+                            isRunning: model.isRunning(conversation.id),
+                            progress: progress(conversation))
                     }
-                    .buttonStyle(.plain)
+                    .tint(.primary)
                     .accessibilityIdentifier("conversation-row")
-                    // The list and the page are one surface. The default row
-                    // background is pure black in dark mode and read as a band
-                    // laid over the app's navy.
-                    .listRowBackground(MRColor.abyss)
-                    .listRowSeparatorTint(MRColor.hairline)
                     .modifier(rowActions(conversation))
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
+            .listStyle(.insetGrouped)
+            .overlay { searchEmptyState }
+            .modifier(TopBarSearch(text: $query, isOpen: $isSearchOpen))
+            .animation(MRMotion.animation(.layout, reduceMotion: reduceMotion), value: rowIDs)
         }
 
-        /// The iPad's sidebar: a row selects its chat and the list marks it,
-        /// as the Settings rail marks its section. No row background and no
-        /// disclosure chevron; the chat opens beside the list, not over it.
+        /// The iPad's sidebar: chats under Today, Yesterday, Previous 7 Days,
+        /// then by month. A row selects its chat and the list marks it.
         private var sidebarList: some View {
-            List(selection: sidebarSelection) {
-                ForEach(model.conversations) { conversation in
-                    ConversationRow(
-                        conversation: conversation,
-                        modelName: modelName(conversation),
-                        isRunning: model.isRunning(conversation.id),
-                        followsSelection: true
-                    )
-                    .tag(conversation.id)
-                    .accessibilityIdentifier("conversation-row")
-                    .modifier(rowActions(conversation))
+            let chats = filtered
+            let byID = Dictionary(chats.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            return List(selection: sidebarSelection) {
+                ForEach(ConversationDateGroup.groups(chats)) { group in
+                    Section {
+                        ForEach(group.conversationIDs.compactMap { byID[$0] }) { conversation in
+                            // The system's selection: a grey platter under
+                            // primary text, as in the Mac sidebar.
+                            row(conversation, followsSelection: true)
+                                .tag(conversation.id)
+                                .accessibilityIdentifier("conversation-row")
+                                .modifier(rowActions(conversation))
+                        }
+                    } header: {
+                        Text(group.title).textCase(nil)
+                    }
                 }
             }
-            .mrSidebarList()
+            .listStyle(.sidebar)
+            .overlay { searchEmptyState }
+            .searchable(text: $query)
+            .animation(MRMotion.animation(.layout, reduceMotion: reduceMotion), value: rowIDs)
         }
+
+        private func row(_ conversation: Conversation, followsSelection: Bool = false)
+            -> some View
+        {
+            ConversationRow(
+                conversation: conversation,
+                modelName: modelName(conversation),
+                isRunning: model.isRunning(conversation.id),
+                followsSelection: followsSelection,
+                progress: progress(conversation))
+        }
+
+        /// The ring's progress, for the chat whose reply is being written.
+        private func progress(_ conversation: Conversation) -> ComposerProgress? {
+            guard model.isRunning(conversation.id) else { return nil }
+            return ComposerProgress(snapshot: model.runSnapshot(for: conversation.id))
+        }
+
+        @ViewBuilder private var searchEmptyState: some View {
+            if filtered.isEmpty, !searchText.isEmpty {
+                ContentUnavailableView.search(text: searchText)
+            }
+        }
+
+        private var searchText: String { query }
+
+        private var filtered: [Conversation] {
+            let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !needle.isEmpty else { return model.conversations }
+            return model.conversations.filter { conversation in
+                ConversationTitle.display(conversation).localizedStandardContains(needle)
+                    || conversation.messages.contains { $0.text.localizedStandardContains(needle) }
+            }
+        }
+
+        private var rowIDs: [UUID] { filtered.map(\.id) }
 
         private var sidebarSelection: Binding<UUID?> {
             Binding(
@@ -351,21 +439,64 @@ struct EmptyChatsPresentation: Equatable, Sendable {
                 })
         }
 
-        private func rowActions(_ conversation: Conversation) -> ConversationRowActions {
-            ConversationRowActions(
-                rename: { renaming = conversation.id },
-                delete: { requestDeletion(conversation) })
+        // MARK: New Chat
+
+        /// The screen's primary action. With several models ready, a long
+        /// press lists them.
+        @ViewBuilder private var newChatButton: some View {
+            let ready = readyModels
+            if ready.count > 1 {
+                Menu {
+                    ForEach(ready, id: \.id) { entry in
+                        Button(entry.descriptor.displayName) {
+                            _ = model.newConversation(modelID: entry.id)
+                        }
+                    }
+                } label: {
+                    Label("New Chat", systemImage: "square.and.pencil")
+                } primaryAction: {
+                    _ = model.newReadyConversation()
+                }
+                .accessibilityIdentifier("chats-new-chat")
+            } else {
+                Button {
+                    _ = model.newReadyConversation()
+                } label: {
+                    Label("New Chat", systemImage: "square.and.pencil")
+                }
+                .disabled(!model.canCreateReadyConversation)
+                .accessibilityIdentifier("chats-new-chat")
+            }
         }
 
-        private var deletionConfirmationPresented: Binding<Bool> {
+        private var readyModels: [CatalogEntry] {
+            model.entries.filter { model.modelAvailability(for: $0.id).isAvailable }
+        }
+
+        // MARK: Rename and delete
+
+        private func rowActions(_ conversation: Conversation) -> ConversationRowActions {
+            ConversationRowActions(
+                rename: {
+                    renameDraft = ConversationTitle.display(conversation)
+                    renaming = conversation.id
+                },
+                delete: {
+                    pendingDeletion = ConversationDeletionRequest(
+                        conversation, isRunning: model.isRunning(conversation.id))
+                })
+        }
+
+        private var renamePresented: Binding<Bool> {
+            Binding(
+                get: { renaming != nil },
+                set: { if !$0 { renaming = nil } })
+        }
+
+        private var deletionPresented: Binding<Bool> {
             Binding(
                 get: { pendingDeletion != nil },
                 set: { if !$0 { pendingDeletion = nil } })
-        }
-
-        private func requestDeletion(_ conversation: Conversation) {
-            pendingDeletion = ConversationDeletionRequest(
-                conversation, isRunning: model.isRunning(conversation.id))
         }
 
         private func modelName(_ conversation: Conversation) -> String {
@@ -374,8 +505,7 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         }
     }
 
-    /// Rename and delete on a chat's row, by swipe and by context menu, in
-    /// the phone's list and the iPad's sidebar alike.
+    /// Rename and delete on a chat's row, by swipe and by context menu.
     private struct ConversationRowActions: ViewModifier {
         let rename: () -> Void
         let delete: () -> Void
@@ -383,25 +513,115 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         func body(content: Content) -> some View {
             content
                 .swipeActions(edge: .trailing) {
-                    // Both tints are explicit. The app tints its whole
-                    // scene, and the destructive role alone was not enough
-                    // to keep Delete from drawing in that same blue beside
-                    // Rename — two actions, one colour, no hierarchy.
-                    Button("Delete", role: .destructive, action: delete)
-                        .tint(MRColor.refuse)
-                    Button("Rename", action: rename)
-                        .tint(MRColor.tierPinned)
+                    Button("Delete", systemImage: "trash", role: .destructive, action: delete)
+                        .tint(MRColor.failure)
+                    Button("Rename", systemImage: "pencil", action: rename)
+                        .tint(.gray)
                 }
                 .contextMenu {
-                    Button("Rename", action: rename)
-                    Button("Delete\u{2026}", role: .destructive, action: delete)
+                    Button("Rename\u{2026}", systemImage: "pencil", action: rename)
+                    Button("Delete\u{2026}", systemImage: "trash", role: .destructive, action: delete)
                 }
         }
     }
 
-    /// The Chats empty state, in one place and one wording: the phone's Chats
-    /// tab and the iPad's detail column both draw this, from the same
-    /// readiness authority that gates creation.
+    /// Search on an iPhone list (owner, 2026-12-09): a magnifier in the top
+    /// bar, beside the screen's other buttons, and no field until it is
+    /// tapped. Then the bar gives way to the field, full width with Cancel
+    /// beside it and the keyboard up; Cancel clears the query and gives the
+    /// bar back.
+    ///
+    /// Not `.searchable`: on an iPhone the system puts that field at the foot
+    /// of the screen in every placement, above the keyboard once it is up.
+    struct TopBarSearch: ViewModifier {
+        @Binding var text: String
+        @Binding var isOpen: Bool
+        var prompt: LocalizedStringKey = "Search"
+        @FocusState private var isFocused: Bool
+
+        func body(content: Content) -> some View {
+            content
+                .toolbar(isOpen ? .hidden : .automatic, for: .navigationBar)
+                .safeAreaBar(edge: .top, spacing: 0) {
+                    if isOpen {
+                        HStack(spacing: MRSpace.s3) {
+                            field
+                            Button("Cancel", action: close)
+                                .accessibilityIdentifier("search-cancel")
+                        }
+                        .padding(.horizontal, MRSpace.s4)
+                        .padding(.vertical, MRSpace.s2)
+                    }
+                }
+                .preference(key: TopBarSearchOpenKey.self, value: isOpen)
+        }
+
+        private var field: some View {
+            HStack(spacing: MRSpace.s2) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField(prompt, text: $text)
+                    .focused($isFocused)
+                    .submitLabel(.search)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("search-field")
+                    .task {
+                        // Asked once the field is on screen; asked as it
+                        // appears, the keyboard does not come up.
+                        try? await Task.sleep(for: .milliseconds(150))
+                        isFocused = true
+                    }
+                if !text.isEmpty {
+                    Button {
+                        text = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear")
+                }
+            }
+            .padding(.horizontal, MRSpace.s3)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .background(Capsule().fill(Color(uiColor: .tertiarySystemFill)))
+        }
+
+        private func close() {
+            text = ""
+            isFocused = false
+            isOpen = false
+        }
+    }
+
+    /// True while a `TopBarSearch` below has its field open, so the Chats
+    /// list's Settings can step aside for the keyboard.
+    struct TopBarSearchOpenKey: PreferenceKey {
+        static let defaultValue = false
+        static func reduce(value: inout Bool, nextValue: () -> Bool) {
+            value = value || nextValue()
+        }
+    }
+
+    /// The magnifier that opens a `TopBarSearch` field.
+    struct TopBarSearchButton: View {
+        @Binding var isOpen: Bool
+        let identifier: String
+
+        var body: some View {
+            Button {
+                isOpen = true
+            } label: {
+                Label("Search", systemImage: "magnifyingglass")
+            }
+            .accessibilityIdentifier(identifier)
+        }
+    }
+
+    /// The empty Chats screen, in one place and one wording: the iPhone's
+    /// list and the iPad's detail column both draw it.
     struct ChatsEmptyState: View {
         let openSettings: (AppModel.SettingsSection) -> Void
         @Environment(AppModel.self) private var model
@@ -409,69 +629,63 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         var body: some View {
             let presentation = EmptyChatsPresentation(
                 readiness: model.chatReadiness,
-                modelName: { id in
-                    model.entry(id)?.descriptor.displayName ?? id.rawValue
-                })
-            return ContentUnavailableView {
+                modelName: { id in model.entry(id)?.descriptor.displayName ?? id.rawValue })
+            ContentUnavailableView {
                 VStack(spacing: MRSpace.s3) {
-                    if presentation.showsProgress {
-                        ProgressView()
-                            .controlSize(.large)
-                            .accessibilityLabel(presentation.title)
-                    } else {
-                        Image(systemName: presentation.systemImage)
-                            .font(.system(size: 34, weight: .light))
-                            .foregroundStyle(MRColor.secondary)
-                            .accessibilityHidden(true)
+                    figure(presentation.figure)
+                    if let title = checkTitle(presentation) ?? presentation.title {
+                        Text(title)
+                            .mrTextStyle(.title)
+                            .multilineTextAlignment(.center)
+                            .padding(.bottom, presentation.detail == nil ? MRSpace.s3 : 0)
                     }
-                    Text(presentation.title)
-                        .font(MRType.title)
-                        .foregroundStyle(MRColor.primary)
                 }
             } description: {
-                Text(presentation.detail)
-                    .font(MRType.body)
-                    .foregroundStyle(MRColor.secondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-            } actions: {
-                VStack(spacing: MRSpace.s2) {
-                    if let primary = presentation.primary {
-                        emptyActionButton(primary, prominent: true)
-                    }
-                    if let secondary = presentation.secondary {
-                        emptyActionButton(secondary, prominent: false)
-                    }
+                if let progress = checkProgress(presentation) {
+                    MRLinearProgress("Checking Files", fraction: progress)
+                        .frame(maxWidth: 240)
+                } else if let detail = presentation.detail {
+                    Text(detail)
                 }
-                .frame(maxWidth: 280)
+            } actions: {
+                if let primary = presentation.primary, checkProgress(presentation) == nil {
+                    Button(primary.title) { perform(primary.action) }
+                        .buttonStyle(.glassProminent)
+                        .controlSize(.large)
+                }
+            }
+            .accessibilityIdentifier("chats-empty-state")
+        }
+
+        @ViewBuilder private func figure(_ figure: EmptyChatsPresentation.Figure) -> some View {
+            switch figure {
+            case .mark(let id):
+                ModelPublisherMark(
+                    identity: .resolve(
+                        modelID: id,
+                        displayName: model.entry(id)?.descriptor.displayName ?? id.rawValue,
+                        repositoryID: model.entry(id)?.descriptor.source.repo?.repoID),
+                    fallbackSystemName: "cpu", fallbackColor: .secondary,
+                    size: MRLayout.newChatMarkSize)
+            case .progress:
+                ProgressView()
+                    .controlSize(.large)
+            case .none:
+                EmptyView()
             }
         }
 
-        @ViewBuilder private func emptyActionButton(
-            _ item: EmptyChatsButton,
-            prominent: Bool
-        ) -> some View {
-            if prominent {
-                Button {
-                    perform(item.action)
-                } label: {
-                    Text(item.title)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .frame(minHeight: MRAccessibility.minimumIOSTouchTarget)
-            } else {
-                Button {
-                    perform(item.action)
-                } label: {
-                    Text(item.title)
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
-                .frame(minHeight: MRAccessibility.minimumIOSTouchTarget)
-            }
+        /// The model's file check, while it runs from here.
+        private func checkProgress(_ presentation: EmptyChatsPresentation) -> Double? {
+            guard case .checkFiles(let id) = presentation.primary?.action,
+                let artifact = model.installed.preferredArtifact(for: id),
+                model.installed.verificationInFlight == artifact.rootPath
+            else { return nil }
+            return model.installed.verificationProgress?.fraction ?? 0
+        }
+
+        private func checkTitle(_ presentation: EmptyChatsPresentation) -> String? {
+            checkProgress(presentation) == nil ? nil : "Checking files\u{2026}"
         }
 
         private func perform(_ action: EmptyChatsAction) {
@@ -480,18 +694,21 @@ struct EmptyChatsPresentation: Equatable, Sendable {
                 _ = model.newReadyConversation()
             case .retryCatalog:
                 Task { await model.refreshPublishedModels() }
-            case .storage:
-                openSettings(.storage)
             case .models:
                 openSettings(.models)
+            case .checkFiles(let id):
+                guard let artifact = model.installed.preferredArtifact(for: id) else {
+                    openSettings(.models)
+                    return
+                }
+                Task { await model.installed.verify(artifact, .full) }
             }
         }
-
     }
 #endif
 
-/// `UUID` as a sheet item, so `sheet(item:)` can carry which conversation is
-/// being renamed without a second piece of state to keep in step.
+/// `UUID` as a sheet item, so `sheet(item:)` can carry which chat is being
+/// renamed without a second piece of state to keep in step.
 extension UUID: @retroactive Identifiable {
     public var id: UUID { self }
 }

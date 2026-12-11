@@ -86,9 +86,11 @@ enum Qwen4AuthorityFixture {
 
     /// Complete evidence over every file under `container`, which must be a
     /// direct child of `location`, held as a rooted authority.
+    /// `repository` is the publication the evidence names; nil names the
+    /// fixture's own (``fixtureRepository``).
     static func authority(
         for container: URL, beneath location: URL, index: ArtifactIndexIdentity,
-        sealed: [String: String] = [:]
+        sealed: [String: String] = [:], repository: HuggingFaceRepoRef? = nil
     ) throws -> ArtifactRuntimeAuthority {
         let root = try ArtifactVerificationRoot.open(
             relativeComponents: [container.lastPathComponent], beneath: location)
@@ -129,9 +131,11 @@ enum Qwen4AuthorityFixture {
         }
         let evidence = ArtifactVerificationEvidence(
             model: .qwen4_35BA3B,
-            repository: HuggingFaceRepoRef(
-                repoID: fixtureRepository,
-                revision: String(plan.prefix(40)).padding(toLength: 40, withPad: "0", startingAt: 0)),
+            repository: repository
+                ?? HuggingFaceRepoRef(
+                    repoID: fixtureRepository,
+                    revision: String(plan.prefix(40)).padding(
+                        toLength: 40, withPad: "0", startingAt: 0)),
             treeIdentity: plan, completenessAuthorityIdentity: plan, selectedPlanIdentity: plan,
             treeFileCount: files.count,
             treePayloadFileCount: files.filter(\.isPayload).count,

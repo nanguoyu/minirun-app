@@ -41,6 +41,12 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// The most of a plan's pinned weights the GPU keeps resident; nil when
     /// the device states no such limit.
     public let residencyCeilingBytes: UInt64?
+    /// How much of the device held experts may take (``Qwen4HeldExpertRule``);
+    /// nil sizes them by the budget and the device's ceilings alone.
+    public var heldExpertRule: Qwen4HeldExpertRule?
+    /// A held width set by hand in place of the rule's (the Development
+    /// page's experiment); nil for the rule's.
+    public var heldExpertsByHand: Int?
 
     /// The rungs the runner takes, in the dial's order. The MTP rung needs a
     /// drafter, which this runner does not have.
@@ -50,23 +56,28 @@ public struct Qwen4DialLadder: Sendable, Equatable {
 
     public init(
         census: Qwen4ByteCensus, config: Qwen4Config,
-        policy: Qwen4MemoryPolicy = .current, residencyCeilingBytes: UInt64? = nil
+        policy: Qwen4MemoryPolicy = .current, residencyCeilingBytes: UInt64? = nil,
+        heldExpertRule: Qwen4HeldExpertRule? = nil, heldExpertsByHand: Int? = nil
     ) {
         self.census = census
         self.config = config
         self.policy = policy
         self.residencyCeilingBytes = residencyCeilingBytes
+        self.heldExpertRule = heldExpertRule
+        self.heldExpertsByHand = heldExpertsByHand
     }
 
     /// The ladder of an opened container.
     public init(
         container: Qwen4Container, policy: Qwen4MemoryPolicy = .current,
-        residencyCeilingBytes: UInt64? = nil
+        residencyCeilingBytes: UInt64? = nil, heldExpertRule: Qwen4HeldExpertRule? = nil,
+        heldExpertsByHand: Int? = nil
     ) throws {
         self.init(
             census: try Qwen4ByteCensus(manifest: container.manifest, config: container.config),
             config: container.config, policy: policy,
-            residencyCeilingBytes: residencyCeilingBytes)
+            residencyCeilingBytes: residencyCeilingBytes, heldExpertRule: heldExpertRule,
+            heldExpertsByHand: heldExpertsByHand)
     }
 
     /// The positions a plan is priced at: at least one, at most the model's.
@@ -81,7 +92,8 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// When `sizesHeldExpertsByBudget` is true and `budgetBytes` is stated at
     /// ``Qwen4MemoryRung/layerDenseAndHead``, the spare budget above the
     /// context and shortest pass buys held experts across tokens, reusing or
-    /// resizing `previousHeldExpertsPerLayer`.
+    /// resizing `previousHeldExpertsPerLayer`, no wider than
+    /// ``heldExpertRule`` allows, or ``heldExpertsByHand`` where it is set.
     public func plan(
         _ rung: Qwen4MemoryRung, positions: Int, budgetBytes: UInt64? = nil,
         blockTokens: Int? = nil, sizesHeldExpertsByBudget: Bool = false,
@@ -96,7 +108,41 @@ public struct Qwen4DialLadder: Sendable, Equatable {
             policy: stated, budgetBytes: budgetBytes ?? 0,
             blockTokens: blockTokens,
             sizesHeldExpertsByBudget: sizesHeldExpertsByBudget && budgetBytes != nil,
-            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer,
+            heldExpertRule: heldExpertRule, heldExpertsByHand: heldExpertsByHand)
+    }
+
+    /// The smallest budget at which a conversation reaching `positions`
+    /// holds the width the held-expert rule's margin allows on this device,
+    /// and that width; nil without a rule, with a width set by hand, when
+    /// the device's `ceilingBytes` buys a rung other than dense and head or
+    /// holds no pool there, or when the margin is not what sets the width at
+    /// the ceiling (the budget or the GPU's ceilings would then be what a
+    /// larger budget buys up to the ceiling itself).
+    ///
+    /// The budget is that width's plan with the shortest pass, the price
+    /// ``largestHeldWidth`` holds a width to, so ``choice(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``
+    /// at it holds exactly the width and one byte less holds one fewer. The
+    /// dial's Balanced takes it on a device whose Balanced share funds no
+    /// pool (design section 19.7).
+    public func marginFundedBudget(
+        positions: Int, ceilingBytes: UInt64
+    ) -> (bytes: UInt64, width: Int)? {
+        guard heldExpertRule != nil, heldExpertsByHand == nil,
+            let top = choice(budgetBytes: ceilingBytes, positions: positions),
+            top.rung == .layerDenseAndHead, let held = top.heldWidthChoice, held.bound == .margin,
+            held.width > 0
+        else { return nil }
+        var stated = policy.withContext(clamped(positions))
+        if let residencyCeilingBytes {
+            stated.residencyCeilingBytes = residencyCeilingBytes
+        }
+        let bytes = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: census, config: config, policy: stated,
+            budgetBytes: 0, heldExpertsPerLayer: held.width
+        ).requiredBytes
+        guard bytes <= ceilingBytes else { return nil }
+        return (bytes, held.width)
     }
 
     /// Whether the device offers `rung` at all.
@@ -131,6 +177,52 @@ public struct Qwen4DialLadder: Sendable, Equatable {
             }
         }
         return nil
+    }
+
+    /// The rung and plan ``choice(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``
+    /// takes, and what drafting with the MTP head adds to it
+    /// (``Qwen4MTPPlan``). The rung, every refusal and the longest
+    /// conversation are those of the plan without MTP: MTP takes only what
+    /// that plan leaves. Where held experts took the whole remainder, they
+    /// are sized again after MTP's terms, at the same rung; MTP is off when
+    /// even that leaves no room.
+    public func mtpChoice(
+        budgetBytes: UInt64, positions: Int, blockTokens: Int? = nil, holdsExperts: Bool = true,
+        previousHeldExpertsPerLayer: Int = 0, enabled: Bool,
+        evidence: Qwen4MTPEvidence = .measured
+    ) -> (plan: Qwen4MemoryPlan, mtp: Qwen4MTPPlan)? {
+        guard
+            let plan = choice(
+                budgetBytes: budgetBytes, positions: positions, blockTokens: blockTokens,
+                holdsExperts: holdsExperts,
+                previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+        else { return nil }
+        let mtp = Qwen4MTPPlan.choice(
+            for: plan, census: census, config: config, budgetBytes: budgetBytes, enabled: enabled,
+            evidence: evidence)
+        // Only a head the budget could not fit beside the held experts is
+        // tried again: off by the setting, without a head or without a
+        // gaining depth stays off.
+        guard enabled, mtp.depth == 0, plan.heldExpertsPerLayer > 0, census.mtpDenseBytes > 0,
+            census.mtpExpertBytes > 0
+        else { return (plan, mtp) }
+        for depth in evidence.gainingDepths(rung: plan.rung) {
+            let bound = Qwen4MTPPlan.terms(depth: depth, plan: plan, census: census, config: config)
+            guard bound.bytes < budgetBytes else { continue }
+            let reduced = self.plan(
+                plan.rung, positions: positions, budgetBytes: budgetBytes - bound.bytes,
+                blockTokens: blockTokens, sizesHeldExpertsByBudget: holdsExperts,
+                previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+            let terms = Qwen4MTPPlan.terms(
+                depth: depth, plan: reduced, census: census, config: config,
+                reason: "depth \(depth), held experts sized after it")
+            if reduced.requiredBytes + terms.bytes <= budgetBytes,
+                reduced.passTransient.largestArrayBytes <= reduced.maximumBufferBytes
+            {
+                return (reduced, terms)
+            }
+        }
+        return (plan, mtp)
     }
 
     /// The smallest budget at which each offered rung runs a conversation

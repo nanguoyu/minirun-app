@@ -43,8 +43,10 @@ struct PreviewTokenizer: PromptTokenizing {
         return ids.isEmpty ? [1] : ids
     }
 
+    /// The sample replies' own words. An id outside them adds nothing: a
+    /// transcript shows text, never ids.
     func decode(tokenIDs: [Int]) -> String {
-        tokenIDs.map { "‹\($0)›" }.joined()
+        tokenIDs.compactMap { PreviewReplies.text(for: $0) }.joined()
     }
 }
 
@@ -55,7 +57,8 @@ extension ModelRuntimeRegistry {
         entries: [CatalogEntry], fault: MockDecodeRunner.Fault? = nil,
         artifactCensus: ArtifactCensus? = nil,
         workingSetReserveBytes: (@Sendable (Int, Int) throws -> UInt64)? = nil,
-        promptTokenCeiling: Int? = nil
+        promptTokenCeiling: Int? = nil,
+        qwen4Shape: Qwen4ReviewRun? = nil
     ) -> ModelRuntimeRegistry {
         let runtimes = entries.compactMap { entry -> ModelRuntime? in
             // This is fixture routing, not product capability. The product
@@ -79,6 +82,7 @@ extension ModelRuntimeRegistry {
             ) { conversation in
                 let runner = MockDecodeRunner(entry: entry)
                 runner.fault = fault
+                if let qwen4Shape { runner.qwen4Shape = qwen4Shape }
                 runner.turnIndex = conversation.messages.filter { $0.role == .assistant }.count
                 return runner
             }
@@ -134,13 +138,56 @@ enum PreviewReplies {
         Continuation(tokenID: 13, text: "."),
     ]
 
+    /// The ladder's first word when the reply goes round it again: after the
+    /// full stop it needs its space, or the text reads "resident.The".
+    static let streamedAgain = Continuation(tokenID: 578, text: " The")
+
+    /// A Qwen4 reply written at a level that thinks: its reasoning, the
+    /// closing marker the runtime declares, and its answer. The ids are
+    /// invented; only the words matter to the transcript.
+    static let thought: [Continuation] = {
+        let reasoning = "The question asks why the sky looks blue. Sunlight is scattered by "
+            + "the molecules of the air, and shorter wavelengths scatter far more than "
+            + "longer ones. I will answer in two sentences."
+        let answer = " Air molecules scatter the short blue wavelengths of sunlight far more "
+            + "than the red ones. That scattered blue light reaches your eyes from every "
+            + "part of the sky."
+        var words: [String] = []
+        for (index, word) in reasoning.split(separator: " ").enumerated() {
+            words.append(index == 0 ? String(word) : " " + word)
+        }
+        words.append("</think>")
+        for word in answer.split(separator: " ") { words.append(" " + word) }
+        return words.enumerated().map { Continuation(tokenID: 900_000 + $0.offset, text: $0.element) }
+    }()
+
+    /// Where `thought`'s answer starts: the id after its closing marker.
+    static var thoughtAnswerStart: Int {
+        (thought.firstIndex { $0.text == "</think>" } ?? 0) + 1
+    }
+
+    /// The text of a sample reply's id.
+    static func text(for tokenID: Int) -> String? {
+        textByID[tokenID]
+    }
+
+    private static let textByID: [Int: String] = Dictionary(
+        (deterministic + streamed + [streamedAgain] + thought).map { ($0.tokenID, $0.text) },
+        uniquingKeysWith: { first, _ in first })
+
     /// `count` tokens for the given turn, walking the ladder so turn 2 continues
     /// where turn 1 stopped.
     static func tokens(model: ModelID, turnIndex: Int, count: Int) -> [Continuation] {
         let ladder = model == .kimiK3 ? deterministic : streamed
         guard count > 0, !ladder.isEmpty else { return [] }
         let start = turnIndex * max(1, count)
-        return (0..<count).map { ladder[(start + $0) % ladder.count] }
+        return (0..<count).map { offset in
+            let position = start + offset
+            if model != .kimiK3, position > 0, position % ladder.count == 0 {
+                return streamedAgain
+            }
+            return ladder[position % ladder.count]
+        }
     }
 }
 #endif

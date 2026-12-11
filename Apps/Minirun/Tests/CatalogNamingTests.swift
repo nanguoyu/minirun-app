@@ -104,265 +104,233 @@ final class CatalogNamingTests: XCTestCase {
             locallyBuilt.provenanceSubtitle, "built locally by Tools/local_containers")
     }
 
-    /// A bundled fixture list is not a product ceiling. The catalog
-    /// header reports the open-ended scan result and never renders "x of 4".
-    func testTheCatalogSummaryReportsWhatTheScanFoundWithoutAClosedTotal() {
-        let summary = ModelCatalogPresentation.scanSummary(
-            installedCount: 1, mountedLocationCount: 1, unavailableLocationCount: 2)
-        XCTAssertEqual(summary, "1 local model, 1 location mounted, 2 unavailable")
-        XCTAssertFalse(summary.contains("of 4"))
-
-        XCTAssertEqual(
-            ModelCatalogPresentation.scanSummary(
-                installedCount: 0, mountedLocationCount: 2, unavailableLocationCount: 0),
-            "0 local models, 2 locations mounted")
+    /// The first section is named for the device; no summary line counts
+    /// models or drives above it.
+    func testTheFirstSectionIsNamedForTheDevice() {
+        XCTAssertEqual(ModelCatalogPresentation.localTitle(device: "iPhone"), "On This iPhone")
+        XCTAssertEqual(ModelCatalogPresentation.localTitle(device: "Mac"), "On This Mac")
     }
 
-    func testModelRowPrefersAnActualLastRunOverAStorageProjection() {
-        let fitness = PlatformFitness(
-            verdict: .runnable, reason: "supported", requiredFreeBytes: 1,
-            headroomBytes: 1)
-
-        XCTAssertEqual(
-            ModelRowPresentation.note(fitness: fitness, lastRunSecondsPerToken: 265),
-            "Last run 4:25/token")
-    }
-
-    func testModelRowCallsAnAbsentProductRunWhatItIs() {
-        let fitness = PlatformFitness(
-            verdict: .runnable, reason: "supported", requiredFreeBytes: 1,
-            headroomBytes: 1)
-
-        XCTAssertNil(
-            ModelRowPresentation.note(fitness: fitness, lastRunSecondsPerToken: nil))
-    }
-
-    /// The limit and the evidence are two different facts, and a row that could
-    /// print only one of them printed the wrong one: the pill said "Runs with
-    /// limits" and the measured time it took here went missing.
-    func testAModelThatRunsWithLimitsStillCarriesItsMeasuredTime() {
-        let fitness = PlatformFitness(
-            verdict: .runnableWithCaveats, reason: "supported, with the device limit",
-            requiredFreeBytes: 1, headroomBytes: 1)
-
-        XCTAssertEqual(
-            ModelRowPresentation.note(fitness: fitness, lastRunSecondsPerToken: 265),
-            "Runs with limits, last run 4:25/token")
-    }
-
-    /// A device that cannot run the model says so in the row's own words
-    /// rather than in a red pill.
-    func testADeviceThatCannotRunTheModelSaysSoInWords() {
-        let fitness = PlatformFitness(
+    /// A row says the size, and when the device cannot use the model, why,
+    /// in a few words.
+    func testARowSaysTheSizeAndWhyADeviceCannotUseTheModel() {
+        let refused = PlatformFitness(
             verdict: .refused, reason: "not enough memory", requiredFreeBytes: 1,
             headroomBytes: 1)
-
+        let limit = ModelRowLine.limit(refused, minimumBytes: 8_000_000_000)
+        XCTAssertEqual(limit, "needs \(MRFormat.size(8_000_000_000)) of memory")
         XCTAssertEqual(
-            ModelRowPresentation.note(fitness: fitness, lastRunSecondsPerToken: nil),
-            "Won't run on this device")
+            ModelRowLine.resolve(size: 1_560_000_000_000, phase: nil, copy: nil, limit: limit)
+                .spoken,
+            "1.56 TB, needs \(MRFormat.size(8_000_000_000)) of memory")
+
+        let noRunner = PlatformFitness(
+            verdict: .noRunner, reason: "", requiredFreeBytes: 1, headroomBytes: nil)
+        XCTAssertEqual(ModelRowLine.limit(noRunner, minimumBytes: nil), "not supported yet")
+
+        for verdict in [PlatformFitness.Verdict.runnable, .runnableWithCaveats] {
+            let fitness = PlatformFitness(
+                verdict: verdict, reason: "", requiredFreeBytes: 1, headroomBytes: 1)
+            XCTAssertNil(ModelRowLine.limit(fitness, minimumBytes: 1))
+        }
+        XCTAssertEqual(
+            ModelRowLine.resolve(size: 34_400_000_000, phase: nil, copy: .ready),
+            ModelRowLine(text: "34.4 GB"))
     }
 
-    @MainActor
-    func testPersistedTurnRateRemainsAttributedAfterAConversationChangesModel() throws {
-        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("MinirunPersistedRate-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let store = ConversationStore(directory: directory)
-        var conversation = Conversation(
-            settings: ConversationSettings(
-                model: .deepseekV4Flash, memoryBudgetBytes: 8_000_000_000))
-        conversation.append(
-            Message(
-                role: .assistant, text: "measured",
-                telemetry: MessageTelemetry(
-                    model: .kimiK3, wallSeconds: 530, tokensPerSecond: 1 / 265,
-                    bytesPerToken: nil, peakFootprintBytes: 1,
-                    declaredBudgetBytes: 8_000_000_000, budgetRespected: true,
-                    logitsDigest: nil, thermalState: nil)))
-        try store.save(conversation)
-
-        let entries = CatalogFixtures.productPreview
-        let model = AppModel(
-            entries: entries, catalogSnapshot: CatalogFixtures.productPreviewSnapshot,
-            runtimes: .preview(entries: entries), store: store,
-            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
-            downloadServices: .preview(entries: entries), startDiscovery: false)
-
+    /// What needs the person is one orange word group after the size.
+    func testWhatNeedsThePersonIsOneOrangeWordGroupAfterTheSize() {
+        let size: UInt64 = 34_400_000_000
         XCTAssertEqual(
-            try XCTUnwrap(model.lastRunSecondsPerToken(for: .kimiK3)),
-            265, accuracy: 0.001)
-        XCTAssertNil(model.lastRunSecondsPerToken(for: .deepseekV4Flash))
+            ModelRowLine.resolve(size: size, phase: nil, copy: .needsCheck),
+            ModelRowLine(text: "34.4 GB", attention: "needs a file check"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(size: size, phase: nil, copy: .driveAway(drive: "K3NVME")),
+            ModelRowLine(text: "34.4 GB", attention: "K3NVME not connected"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(size: size, phase: nil, copy: .incomplete),
+            ModelRowLine(text: "34.4 GB", attention: "incomplete"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(size: size, phase: .failed(bytes: nil, total: 0), copy: nil),
+            ModelRowLine(text: "34.4 GB", attention: "download failed"))
+        // Lower case after the size's comma, as "64.0 GB, not supported yet";
+        // a drive's name keeps its own case, and a line with no size starts
+        // with a capital.
+        let stopped = { (cause: DownloadStopCause) in
+            ModelRowLine.resolve(
+                size: size, phase: .interrupted(bytes: nil, total: 0, cause: cause), copy: nil,
+                device: "iPhone")
+        }
+        XCTAssertEqual(
+            stopped(.noInternet),
+            ModelRowLine(text: "34.4 GB", attention: "no internet connection"))
+        XCTAssertEqual(
+            stopped(.tooHot), ModelRowLine(text: "34.4 GB", attention: "this iPhone is too hot"))
+        XCTAssertEqual(
+            stopped(.driveDisconnected(drive: "K3NVME", isBack: false)),
+            ModelRowLine(text: "34.4 GB", attention: "K3NVME not connected"))
+        XCTAssertEqual(
+            stopped(.driveFull(drive: "K3NVME", short: 1)),
+            ModelRowLine(text: "34.4 GB", attention: "K3NVME is full"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(size: nil, phase: nil, copy: .needsCheck),
+            ModelRowLine(text: "", attention: "Needs a file check"))
     }
 
-    func testCatalogSourceCopyDistinguishesLiveCacheFallbackAndReviewData() {
+    /// A download replaces the line with its own words and puts a ring
+    /// beside the row.
+    func testADownloadReplacesTheLineAndShowsARing() {
+        let downloading = ModelRowLine.resolve(
+            size: 517_000_000_000,
+            phase: .downloading(bytes: 47_600_000_000, total: 517_000_000_000, secondsLeft: 14_400),
+            copy: nil)
+        XCTAssertEqual(downloading.text, "Downloading, about 4 hours left")
+        XCTAssertNil(downloading.attention)
+        XCTAssertEqual(try XCTUnwrap(downloading.ring), 47.6 / 517, accuracy: 0.001)
+
+        let paused = ModelRowLine.resolve(
+            size: 64_000_000_000, phase: .paused(bytes: 32_500_000_000, total: 64_000_000_000),
+            copy: nil)
         XCTAssertEqual(
-            ModelCatalogPresentation.sourceStatus(
-                origin: .live, isRefreshing: false, hasRefreshError: false,
-                isReviewPreview: false),
-            "Up to date")
-        XCTAssertEqual(
-            ModelCatalogPresentation.sourceStatus(
-                origin: .cached, isRefreshing: false, hasRefreshError: false,
-                isReviewPreview: false),
-            "Saved model list")
-        XCTAssertEqual(
-            ModelCatalogPresentation.sourceStatus(
-                origin: .bundled, isRefreshing: false, hasRefreshError: true,
-                isReviewPreview: false),
-            "Update unavailable")
-        XCTAssertEqual(
-            ModelCatalogPresentation.sourceStatus(
-                origin: .bundled, isRefreshing: true, hasRefreshError: false,
-                isReviewPreview: true),
-            "Sample model list")
+            paused,
+            ModelRowLine(
+                text: "Paused, \(MRFormat.size(32_500_000_000)) of \(MRFormat.size(64_000_000_000))"))
+
+        let checking = ModelRowLine.resolve(
+            size: 1, phase: .checking(checked: 1, total: 3, fraction: 0.33), copy: nil)
+        XCTAssertEqual(checking.text, "Checking files…")
+        XCTAssertEqual(checking.ring, 0.33)
+
+        let updating = ModelRowLine.resolve(
+            size: 1, phase: nil, copy: .ready, update: .updating(bytes: 1, total: 4))
+        XCTAssertEqual(updating, ModelRowLine(text: "Updating", ring: 0.25))
     }
 
-    func testModelFitnessUsesProductLanguageInsteadOfRuntimeCodes() {
-        XCTAssertEqual(ModelFitnessPresentation.status(.runnable), "Ready")
+    /// Each state of a copy's update is one line, in the download's words:
+    /// plain while it moves or waits, one orange group when it needs the
+    /// person, and nothing for a copy on a drive that is away.
+    func testEachUpdateStateIsOneLine() {
+        let size: UInt64 = 34_400_000_000
+        func line(_ update: ModelUpdateState, copy: ModelCopyState = .ready, started: Bool = false)
+            -> ModelRowLine
+        {
+            ModelRowLine.resolve(
+                size: size, phase: nil, copy: copy, update: update, updateStarted: started)
+        }
         XCTAssertEqual(
-            ModelFitnessPresentation.status(.runnableWithCaveats), "Runs with limits")
+            line(.available(bytes: 512_000_000, files: 3)),
+            ModelRowLine(text: "34.4 GB, update available"))
         XCTAssertEqual(
-            ModelFitnessPresentation.status(.refused), "Can't run on this device")
+            line(.available(bytes: 512_000_000, files: 3), copy: .needsCheck),
+            ModelRowLine(text: "34.4 GB, update available"),
+            "the page offers the update before a file check, and so does the row")
         XCTAssertEqual(
-            ModelFitnessPresentation.status(.noRunner), "Can't run in this version")
+            line(.paused(bytes: 1, total: 4)), ModelRowLine(text: "Update paused"))
+        XCTAssertEqual(
+            line(.unfinished(bytes: 1, files: 2), copy: .needsCheck),
+            ModelRowLine(text: "34.4 GB", attention: "update didn't finish"))
+        XCTAssertEqual(
+            line(.failed("HTTP 403", reason: .refusedByServer), started: true),
+            ModelRowLine(text: "34.4 GB", attention: "update failed"))
+        XCTAssertEqual(
+            line(.failed("offline")), ModelRowLine(text: "34.4 GB"),
+            "a failed look for an update is not a failed update")
+        XCTAssertEqual(
+            line(.paused(bytes: 1, total: 4), copy: .driveAway(drive: "K3NVME")),
+            ModelRowLine(text: "34.4 GB", attention: "K3NVME not connected"))
     }
 
-    func testModelDetailSeparatesAppCompatibilityFromFileIntegrity() {
-        let fitness = PlatformFitness(
-            verdict: .runnable,
-            reason: "A verified runtime is available and fits this device's reported budget.",
-            requiredFreeBytes: 1,
-            headroomBytes: 1)
-        let artifact = DiscoveredArtifact(
-            rootPath: "/Volumes/Test/K3", locationPath: "/Volumes/Test",
-            index: .unreadable, model: .kimiK3, displayName: "Kimi K3",
-            bytesOnDisk: 10, fileCount: 2, expectedFileCount: 2,
-            expectedBytes: 10, verification: .unverified, verifiedAt: nil,
-            scannedAt: Date())
-
-        let compatibility = ModelCompatibilityPresentation.resolve(
-            modelName: "Kimi K3", fitness: fitness,
-            availability: .unverifiedArtifact)
-        XCTAssertEqual(compatibility.status, "Supported")
-        XCTAssertEqual(compatibility.reason, "This version supports Kimi K3 on this device.")
-        XCTAssertEqual(compatibility.tone, .ok)
-
-        let integrity = ModelIntegrityPresentation.resolve(
-            installations: [artifact], mounted: [artifact])
-        XCTAssertEqual(integrity.status, "Full verification required")
+    /// A failed download names its reason in the notice's one sentence when
+    /// the engine gave one; the row keeps its two words.
+    func testAFailedDownloadSaysWhyWhenItKnows() {
+        let cases: [(TransferFailureReason?, String)] = [
+            (nil, "Download failed."),
+            (.fileNotOnServer, "Download failed because a file is missing from the server."),
+            (.refusedByServer, "Download failed because the server refused it."),
+            (.notEnoughSpace(needed: nil), "Download failed because there isn't enough space."),
+            (
+                .notEnoughSpace(needed: 6_200_000_000),
+                "Download failed because it needs \(MRFormat.size(6_200_000_000)) more space."
+            ),
+            (.folderGone, "Download failed because its folder was moved or deleted."),
+        ]
+        for (reason, sentence) in cases {
+            let phase = DownloadPhase.failed(bytes: nil, total: 0, reason: reason)
+            XCTAssertEqual(DownloadWords.notice(phase)?.text, sentence)
+            XCTAssertEqual(DownloadWords.rowLine(phase).text, "Download failed")
+        }
         XCTAssertEqual(
-            integrity.reason, "Verify all files before using this local copy in a chat.")
-        XCTAssertEqual(integrity.tone, .verify)
+            TransferFailureReason(.transport(status: 404, path: "a", attempt: 1)), .fileNotOnServer)
+        XCTAssertEqual(
+            TransferFailureReason(.transport(status: 403, path: "a", attempt: 1)), .refusedByServer)
+        XCTAssertEqual(TransferFailureReason(.scopeLost(path: "a")), .folderGone)
+        XCTAssertEqual(
+            TransferFailureReason(
+                .destinationNotWritable(path: "a", reason: "No such file or directory")),
+            .folderGone)
+        XCTAssertEqual(
+            TransferFailureReason(
+                .insufficientFreeSpace(
+                    needBytes: 10, headroomBytes: 2, availableBytes: 4, volume: nil)),
+            .notEnoughSpace(needed: 8))
+        XCTAssertNil(TransferFailureReason(.digestUnavailable(path: "a")))
+        XCTAssertEqual(
+            TransferFailureReason(error: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))),
+            .folderGone)
     }
 
-    func testModelDetailShowsMissingRunnerAndSpotCheckAsIndependentFacts() {
-        let fitness = PlatformFitness(
-            verdict: .noRunner,
-            reason: "This version can find the model, but cannot run it yet.",
-            requiredFreeBytes: 1,
-            headroomBytes: nil)
-        let artifact = DiscoveredArtifact(
-            rootPath: "/Volumes/Test/H3", locationPath: "/Volumes/Test",
-            index: .unreadable, model: .minimaxH3, displayName: "MiniMax H3",
-            bytesOnDisk: 10, fileCount: 2, expectedFileCount: 2,
-            expectedBytes: 10, verification: .spotChecked, verifiedAt: Date(),
-            scannedAt: Date())
-
-        let compatibility = ModelCompatibilityPresentation.resolve(
-            modelName: "MiniMax H3", fitness: fitness,
-            availability: .unverifiedArtifact)
-        XCTAssertEqual(compatibility.status, "Not supported by this version")
+    /// The page's state follows the disk: a copy that is not checked asks
+    /// for a check, and a checked copy this version cannot chat with says so
+    /// and offers no button.
+    func testThePageStateFollowsTheCopyAndWhatThisVersionCanDo() {
+        typealias Facts = ModelPagePresentation.Facts
+        XCTAssertEqual(ModelPagePresentation.state(Facts(copy: .needsCheck)), .needsCheck)
         XCTAssertEqual(
-            compatibility.reason,
-            "This version can manage MiniMax H3, but cannot use it in a chat.")
-        XCTAssertEqual(compatibility.tone, .neutral)
+            ModelPagePresentation.primary(for: .needsCheck), .checkFiles)
 
-        let integrity = ModelIntegrityPresentation.resolve(
-            installations: [artifact], mounted: [artifact])
-        XCTAssertEqual(integrity.status, "Spot-check only")
-        XCTAssertTrue(integrity.reason.contains("Verify all files"))
-        XCTAssertEqual(integrity.tone, .verify)
+        let cannotChat = UserNotice.cannotChatYet(model: "MiniMax H3")
+        let state = ModelPagePresentation.state(Facts(copy: .ready, cannotChat: cannotChat))
+        XCTAssertEqual(state, .readyCannotChat(cannotChat))
+        XCTAssertNil(ModelPagePresentation.primary(for: state))
+        XCTAssertEqual(
+            ModelPagePresentation.notice(for: state, model: "MiniMax H3")?.text,
+            "This version of Minirun can't chat with MiniMax H3 yet.")
     }
 
-    func testModelsSeparatesLocalInventoryFromRemoteDiscovery() throws {
+    /// Models is one list: the models on this device, then the ones available
+    /// to download. There is no sheet, no summary, no Sort.
+    func testModelsIsOneListWithTwoSections() throws {
         let appRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(
             contentsOf: appRoot.appendingPathComponent("Sources/Screens/ModelCatalogView.swift"),
             encoding: .utf8)
-        let toolbarStart = try XCTUnwrap(source.range(of: ".toolbar {"))
-        let toolbarEnd = try XCTUnwrap(
-            source.range(of: ".task {", range: toolbarStart.upperBound..<source.endIndex))
-        let toolbar = String(source[toolbarStart.lowerBound..<toolbarEnd.lowerBound])
 
-        // One surface, hairlines, no cards: the models list speaks the model
-        // page's language now, so it paints `panel` across the whole column
-        // rather than stacking rows on `abyss`.
-        XCTAssertTrue(source.contains(".mrProductPage()"))
-        XCTAssertFalse(source.contains("StatusChip("))
-        XCTAssertTrue(toolbar.contains("FindModelsButton()"))
-        XCTAssertTrue(source.contains("Button(\"Find Models\")"))
-        XCTAssertTrue(source.contains("RemoteModelBrowserView"))
-        XCTAssertTrue(source.contains("ForEach(model.localEntriesForPresentation)"))
+        XCTAssertTrue(source.contains("ModelCatalogPresentation.localTitle("))
+        XCTAssertTrue(source.contains("Text(\"Available\")"))
+        XCTAssertTrue(source.contains("model.localEntriesForPresentation"))
         XCTAssertTrue(source.contains("model.publishedModelsForPresentation"))
-        XCTAssertEqual(toolbar.components(separatedBy: "ToolbarItem").count - 1, 1)
-        XCTAssertTrue(source.contains("model.installed.refresh()"))
-        XCTAssertTrue(source.contains("await model.refreshPublishedModels()"))
-        XCTAssertFalse(source.contains("ModelCatalogRefreshButton"))
-
-        let browserStart = try XCTUnwrap(
-            source.range(of: "private struct RemoteModelBrowserView"))
-        let browserEnd = try XCTUnwrap(
-            source.range(of: "private struct RemoteModelDetailLoader"))
-        let browser = String(source[browserStart.lowerBound..<browserEnd.lowerBound])
-        XCTAssertTrue(browser.contains("refreshPublishedModelsIfNeeded"))
-        XCTAssertFalse(browser.contains("refreshCatalog()"))
+        XCTAssertTrue(source.contains("refreshPublishedModelsIfNeeded"))
+        XCTAssertTrue(source.contains("Button(\"Add Existing Folder…\""))
+        XCTAssertTrue(source.contains("Button(\"Refresh Model List\""))
+        XCTAssertFalse(source.contains("Download Models"))
+        XCTAssertFalse(source.contains(".sheet("))
+        XCTAssertFalse(source.contains("catalogSort"))
+        XCTAssertFalse(source.contains("StatusChip("))
+        XCTAssertFalse(source.contains("refreshCatalog()"))
     }
 
-    func testRemoteModelBrowserSearchAndActionsAreExplicit() {
+    func testSearchMatchesAModelByAnyOfItsNames() {
         let k3 = CatalogFixtures.kimiK3
-        let published = PublishedModelReference(
-            id: k3.id, displayName: k3.descriptor.displayName,
-            repository: k3.descriptor.source.repo!)
-
-        XCTAssertTrue(RemoteModelBrowserPresentation.matches(published, query: "kimi"))
-        XCTAssertTrue(RemoteModelBrowserPresentation.matches(published, query: "nanguoyu"))
-        XCTAssertFalse(RemoteModelBrowserPresentation.matches(published, query: "minimax"))
-        XCTAssertEqual(RemoteModelBrowserPresentation.summary(count: 3), "3 published models")
+        let names = [k3.descriptor.displayName, k3.id.rawValue, k3.descriptor.source.repo!.repoID]
+        XCTAssertTrue(ModelCatalogPresentation.matches("kimi", names: names))
+        XCTAssertTrue(ModelCatalogPresentation.matches("nanguoyu", names: names))
+        XCTAssertTrue(ModelCatalogPresentation.matches("  ", names: names))
+        XCTAssertFalse(ModelCatalogPresentation.matches("minimax", names: names))
     }
 
-    func testRemoteModelBrowserMakesTheWholeRowTheNavigationTarget() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: appRoot.appendingPathComponent("Sources/Screens/ModelCatalogView.swift"),
-            encoding: .utf8)
-        let rowStart = try XCTUnwrap(source.range(of: "private func remoteRow"))
-        let rowEnd = try XCTUnwrap(
-            source.range(of: "private var remoteEmptyState", range: rowStart.upperBound..<source.endIndex))
-        let row = String(source[rowStart.lowerBound..<rowEnd.lowerBound])
-
-        // The whole row is the destination: one `NavigationLink` whose label is
-        // the row, a tap target that covers it, and the chevron that says so.
-        // `MRListRow` carries the full-width frame; the row carries the rest.
-        XCTAssertTrue(row.contains("MRListRow {"))
-        XCTAssertTrue(row.contains(".contentShape(Rectangle())"))
-        XCTAssertTrue(row.contains("MRDisclosureChevron()"))
-        XCTAssertEqual(row.components(separatedBy: "NavigationLink").count - 1, 1)
-        XCTAssertFalse(row.contains("hasLocalCopy ? \"On this device\" : \"View\""))
-    }
-
-    func testRemoteBrowserKeepsTheCurrentListUsableWhileAnExplicitUpdateRuns() {
-        XCTAssertEqual(
-            ModelCatalogPresentation.sourceStatus(
-                origin: .cached, isRefreshing: true, hasRefreshError: false,
-                isReviewPreview: false),
-            "Updating the list")
-    }
-
-    func testModelDetailDoesNotRenderEmptyTimingOrHistorySections() throws {
+    func testTheModelPageCarriesNoRunHistory() throws {
         let appRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -373,9 +341,9 @@ final class CatalogNamingTests: XCTestCase {
             contentsOf: appRoot.appendingPathComponent("Sources/Screens/MemoryDialView.swift"),
             encoding: .utf8)
 
-        XCTAssertTrue(detail.contains("if !records.isEmpty { history(records) }"))
+        XCTAssertFalse(detail.contains("Recent runs"))
+        XCTAssertFalse(detail.contains("history(for:"))
         XCTAssertFalse(detail.contains("Download another copy"))
-        XCTAssertFalse(detail.contains("No run of this model has been made"))
         XCTAssertFalse(dial.contains("Projected speed"))
         XCTAssertFalse(dial.contains("ProjectionStrip("))
     }
@@ -562,19 +530,12 @@ final class CatalogNamingTests: XCTestCase {
             let fitness = model.effectiveProductFitness(for: entry)
             XCTAssertFalse(model.hasVerifiedRuntime(for: entry.id))
             XCTAssertEqual(fitness.verdict, .noRunner)
-            XCTAssertTrue(fitness.reason.contains("cannot run it yet"))
+            XCTAssertTrue(fitness.reason.contains("can't chat with"), fitness.reason)
             XCTAssertEqual(fitness.requiredFreeBytes, entry.descriptor.totalBytes)
             XCTAssertNil(fitness.headroomBytes)
-            XCTAssertNil(model.projection(for: entry))
-            // "Container only" is the same claim as the old "Storage and
-            // verification only", in the words a 230-point row column holds:
-            // this build can keep and check the files and cannot chat with
-            // them.
+            // The row's few words for a model this build cannot chat with.
             XCTAssertEqual(
-                ModelRowPresentation.note(
-                    fitness: fitness,
-                    lastRunSecondsPerToken: nil),
-                "Container only")
+                ModelRowLine.limit(fitness, minimumBytes: nil), "not supported yet")
         }
     }
 

@@ -105,8 +105,16 @@ public struct ModelCatalogSnapshot: Codable, Sendable, Equatable {
     ) -> RetainedPublication? {
         guard let listed = descriptor(id),
             let retained = RetainedPublications.publication(
-                of: id, holding: index, in: self.retained),
-            !(listed.source.repo.map { retained.isRepository($0.repoID) } ?? false)
+                of: id, holding: index, in: self.retained)
+        else { return nil }
+        if retained.isEarlierCommitOfListing {
+            // The same repository, listed at a later commit.
+            guard let repository = listed.source.repo, retained.isRepository(repository.repoID),
+                repository.revision != retained.pinnedRevision
+            else { return nil }
+            return retained
+        }
+        guard !(listed.source.repo.map { retained.isRepository($0.repoID) } ?? false)
         else { return nil }
         return retained
     }

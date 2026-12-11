@@ -43,13 +43,19 @@ public struct VerificationReport: Sendable, Codable, Equatable {
     /// anything. Nil for every download-side verification and for any artifact
     /// pass that read its whole plan. See ADR 0014.
     public let carryForward: ArtifactCarryForwardSummary?
+    /// Path → why the file was recorded without a document ID, when this pass
+    /// asked for one and could not get it. Never a fault: the file is checked
+    /// and recorded as it is. Nil when there is nothing to say, which is every
+    /// pass off iOS (``ArtifactDocumentIDs``).
+    public let documentIDNotes: [String: String]?
 
     public init(
         job: DownloadJobID, model: ModelID, depth: VerificationDepth, checkedAt: Date,
         ok: [String], missing: [String], wrongSize: [SizeMismatch],
         wrongDigest: [DigestMismatch], unreadable: [String: String], extraneous: [String],
         bytesToRefetch: UInt64 = 0,
-        carryForward: ArtifactCarryForwardSummary? = nil
+        carryForward: ArtifactCarryForwardSummary? = nil,
+        documentIDNotes: [String: String]? = nil
     ) {
         self.job = job
         self.model = model
@@ -63,6 +69,19 @@ public struct VerificationReport: Sendable, Codable, Equatable {
         self.extraneous = extraneous
         self.bytesToRefetch = bytesToRefetch
         self.carryForward = carryForward
+        self.documentIDNotes = documentIDNotes?.isEmpty == false ? documentIDNotes : nil
+    }
+
+    /// One clause for a sentence an operator reads, or nil: how many files
+    /// were recorded without a document ID, and the first one's reason.
+    public var documentIDSentence: String? { Self.documentIDSentence(documentIDNotes) }
+
+    /// The same clause for any set of notes, so a transfer's hand-off and a
+    /// verifier pass spell it alike.
+    public static func documentIDSentence(_ notes: [String: String]?) -> String? {
+        guard let notes, let first = notes.keys.sorted().first else { return nil }
+        let count = notes.count == 1 ? "1 file" : "\(notes.count) files"
+        return "Recorded without a document ID: \(count) (\(first): \(notes[first]!))."
     }
 
     /// Every planned file is present and correct. Extraneous files do not make

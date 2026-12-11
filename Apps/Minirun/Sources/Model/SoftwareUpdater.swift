@@ -176,43 +176,33 @@ enum SoftwareUpdatePolicy {
             controller?.updater.automaticallyChecksForUpdates = isOn
         }
 
-        /// The one sentence the Settings row shows under its title.
-        var explanation: String {
-            switch state {
-            case .running:
-                return SoftwareUpdatePresentation.runningExplanation
-            case .unsignedBuild:
-                return SoftwareUpdatePresentation.unsignedBuildExplanation
-            case .notThisLaunch:
-                return SoftwareUpdatePresentation.reviewLaunchExplanation
-            }
-        }
+        /// Nothing: the toggle says what it does, and a build that cannot
+        /// update hides the Updates group instead of explaining why.
+        var explanation: String? { nil }
     }
 #endif
 
-/// Sentences, kept out of the view so a test can name them.
+/// The Updates group's words, kept out of the view so a test can name them.
 enum SoftwareUpdatePresentation {
-    static let panelTitle = "Software update"
-    static let automaticTitle = "Automatically check for updates"
-    static let checkNowTitle = "Check now"
+    static let panelTitle = "Updates"
+    static let automaticTitle = "Check for updates automatically"
+    static let checkNowTitle = "Check Now"
     static let menuItemTitle = "Check for Updates…"
 
-    static let runningExplanation =
-        "Minirun asks downloads.minirun.dev once a day whether a newer signed build exists. "
-        + "Nothing about this Mac or your conversations is sent."
-    static let unsignedBuildExplanation =
-        "This build carries no update-signing key, so it cannot verify a downloaded update. "
-        + "Updates are disabled."
-    static let reviewLaunchExplanation =
-        "Updates are disabled in this launch mode so a review build cannot change the "
-        + "installed app."
-
-    /// "Never checked" is a fact; a blank trailing value is a bug the reader
-    /// has to diagnose.
-    static func lastCheck(_ date: Date?, now: Date = Date()) -> String {
-        guard let date else { return "Never checked" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return "Checked \(formatter.localizedString(for: date, relativeTo: now))"
+    /// "Last checked today, 09:12", or nothing before the first check.
+    static func lastCheck(
+        _ date: Date?, now: Date = Date(), calendar: Calendar = .autoupdatingCurrent
+    ) -> String {
+        guard let date else { return "" }
+        var when = MRFormat.relativeDate(date, now: now, calendar: calendar)
+        // "Today" and "Yesterday" are words inside this sentence; a weekday
+        // or a date keeps its capital.
+        let yesterday = calendar.date(byAdding: .day, value: -1, to: now) ?? now
+        if calendar.isDate(date, inSameDayAs: now)
+            || calendar.isDate(date, inSameDayAs: yesterday)
+        {
+            when = when.prefix(1).lowercased() + when.dropFirst()
+        }
+        return "Last checked \(when)"
     }
 }

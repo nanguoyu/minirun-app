@@ -41,7 +41,7 @@ final class AccessibilityNamesTests: XCTestCase {
         for screen in [
             "RootView.swift", "ConversationView.swift", "ConversationListView.swift",
             "ConversationSettingsView.swift", "ModelCatalogView.swift", "ModelDetailView.swift",
-            "SettingsView.swift", "StorageSettingsView.swift", "DownloadsView.swift",
+            "SettingsView.swift", "StorageSettingsView.swift",
             "DownloadDetailView.swift", "DestinationPicker.swift", "InstrumentPanelView.swift",
             "MemoryDialView.swift", "AboutView.swift",
         ] {
@@ -79,6 +79,25 @@ final class AccessibilityNamesTests: XCTestCase {
         XCTAssertTrue(unnamed.first?.description.contains("Sidebar.swift:3") ?? false)
     }
 
+    /// A `Link` whose label is a custom view names itself only through an
+    /// accessibility label.
+    func testALinkWithACustomLabelNeedsAName() {
+        let unnamed = """
+            Link(destination: url) {
+                Image(systemName: "arrow.up.right")
+            }
+            """
+        let named = """
+            Link(destination: url) {
+                Image(systemName: "arrow.up.right")
+            }
+            .accessibilityLabel(title)
+            """
+        XCTAssertEqual(
+            ControlNameAudit.unnamedControls(in: unnamed, fileName: "About.swift").count, 1)
+        XCTAssertTrue(ControlNameAudit.unnamedControls(in: named, fileName: "About.swift").isEmpty)
+    }
+
     /// `help` is a pointer tooltip, not a name: the phone has no pointer, and
     /// VoiceOver does not read it in place of a missing label.
     func testAHelpTooltipDoesNotCountAsAName() {
@@ -114,7 +133,7 @@ final class AccessibilityNamesTests: XCTestCase {
         let source = """
             Button("New chat") { newChat() }
             Button(actionTitle, action: action)
-            Button(ForgetTransferConfirmation.actionTitle, role: .destructive) { forget() }
+            Button(RemoveDownloadConfirmation.actionTitle, role: .destructive) { remove() }
             Picker("Sort", selection: $sort) { Text("Name").tag(0) }.labelsHidden()
             Toggle("Check automatically", isOn: $automatic).labelsHidden()
             """
@@ -171,7 +190,7 @@ final class AccessibilityNamesTests: XCTestCase {
 
             struct SilentGlyph: View {
                 var body: some View {
-                    Circle().fill(MRColor.hairline)
+                    Circle().fill(MRColor.track)
                 }
             }
             """
@@ -184,7 +203,7 @@ final class AccessibilityNamesTests: XCTestCase {
     func testTheProductComponentIndexKnowsTheRowsButtonsWrapAround() throws {
         let index = try ControlNameAudit.productComponentIndex()
         XCTAssertEqual(index["ConversationRow"], true)
-        XCTAssertEqual(index["VolumeRow"], true)
+        XCTAssertEqual(index["DestinationRow"], true)
     }
 }
 
@@ -216,9 +235,11 @@ enum ControlNameAudit {
 
     /// Control types whose first argument, when it is not one of the labelled
     /// forms below, is the title they display.
-    private static let controlKinds = ["Button", "Menu", "Picker", "Toggle"]
+    private static let controlKinds = ["Button", "Link", "Menu", "Picker", "Toggle"]
     /// First-argument labels that mean "no title was given here".
-    private static let untitledFirstArguments = ["action:", "isOn:", "selection:", "value:"]
+    private static let untitledFirstArguments = [
+        "action:", "destination:", "isOn:", "selection:", "value:",
+    ]
 
     static func productSourceDirectory() -> URL {
         URL(fileURLWithPath: #filePath)

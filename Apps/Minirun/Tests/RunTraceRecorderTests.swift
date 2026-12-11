@@ -507,7 +507,7 @@ final class RunTraceRecorderTests: XCTestCase {
         XCTAssertFalse(run.objects.contains { $0["text"] != nil })
         XCTAssertFalse(RunTraceRecorder.containsTokenIDs(run.url))
         XCTAssertEqual(
-            RunRecordFile(url: run.url, containsTokenIDs: false).shareTitle, "Share run record")
+            RunRecordFile(url: run.url, containsTokenIDs: false).shareTitle, "Share Run Record…")
     }
 
     /// With the development setting on, for a gate run, the ids are recorded
@@ -529,7 +529,7 @@ final class RunTraceRecorderTests: XCTestCase {
         XCTAssertTrue(RunTraceRecorder.containsTokenIDs(run.url))
         XCTAssertEqual(
             RunRecordFile(url: run.url, containsTokenIDs: true).shareTitle,
-            "Share run record with token ids")
+            "Share Run Record with Token IDs…")
     }
 
     // MARK: Deciding from the contents, failing closed
@@ -636,7 +636,7 @@ final class RunTraceRecorderTests: XCTestCase {
             RunRecordFile(
                 url: cutWithout, containsTokenIDs: RunTraceRecorder.containsTokenIDs(cutWithout)
             ).shareTitle,
-            "Share run record with token ids")
+            "Share Run Record with Token IDs…")
 
         RunTraceRecorder.removeUnrequestedTokenIDs(in: directory)
         let manager = FileManager.default
@@ -773,14 +773,14 @@ final class RunTraceRecorderTests: XCTestCase {
                 in: directory.appendingPathComponent("absent"), conversationID: mine))
     }
 
-    /// **Where Share run record appears**: at the foot of the Instruments
-    /// panel, after a finished run (with and without token ids) and on the
-    /// empty panel a relaunch shows,
-    /// at the Mac inspector's width and the phone's, in both appearances. The
-    /// PNGs land in `minirun-run-record` under the test host's temporary
-    /// directory for a visual review.
+    /// **What Share Run Record does**: in Instruments' bar, live after a
+    /// finished reply, named for the token ids when the record has them, and
+    /// dimmed while a reply is written or with no record. The panel under the
+    /// bar is drawn at this platform's widths, in both appearances; its
+    /// Record section has Copy and All Runs and no Share
+    /// (`InstrumentRecordShareTests`).
     @MainActor
-    func testTheShareActionDrawsAtTheFootOfTheInstrumentsPanel() async throws {
+    func testShareRunRecordIsLiveForAFinishedReplyWithARecord() async throws {
         let entry = CatalogFixtures.deepseekV4Flash
         let controller = RunController()
         let ended = expectation(description: "turn ended")
@@ -805,78 +805,41 @@ final class RunTraceRecorderTests: XCTestCase {
             RunTraceRecorder.filename(conversationID: UUID(), startedAt: Date()))
         let record = RunRecordFile(url: url, containsTokenIDs: false)
         let withIDs = RunRecordFile(url: url, containsTokenIDs: true)
-        let output = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("minirun-run-record", isDirectory: true)
-        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        #if os(iOS)
-            let widths: [(CGFloat, String)] = [(390, "iphone"), (340, "ipad-inspector")]
-        #else
-            let widths: [(CGFloat, String)] = [(372, "mac"), (390, "phone")]
-        #endif
-        var drawn = 0
-        let states: [(String, RunSnapshot, RunRecordFile)] = [
-            ("finished", finished, record),
-            ("finished-with-ids", finished, withIDs),
-            ("idle", RunSnapshot(), record),
-        ]
-        for (state, snapshot, shared) in states {
-            for (width, place) in widths {
-                for scheme in [ColorScheme.light, ColorScheme.dark] {
-                    let panel = InstrumentPanelView(snapshot: snapshot, runRecord: shared)
-                    let renderer = ImageRenderer(
-                        content: panel.sections
-                            .padding(MRSpace.s4)
-                            .frame(width: width)
-                            .background(MRColor.abyss)
-                            .environment(\.colorScheme, scheme))
-                    renderer.scale = 2
-                    let name = "share-run-record-\(state)-\(place)-\(scheme)"
-                    #if os(iOS)
-                        let png = try XCTUnwrap(renderer.uiImage?.pngData(), name)
-                    #else
-                        let image = try XCTUnwrap(renderer.nsImage, name)
-                        let png = try XCTUnwrap(
-                            image.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0) }?
-                                .representation(using: .png, properties: [:]), name)
-                    #endif
-                    let url = output.appendingPathComponent("\(name).png")
-                    try png.write(to: url)
-                    let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
-                    attachment.name = "\(name).png"
-                    attachment.lifetime = .keepAlways
-                    add(attachment)
-                    print("rendered \(name).png at \(url.path)")
-                    drawn += 1
-                }
-            }
-        }
-        XCTAssertEqual(drawn, 12)
-        XCTAssertNotEqual(
-            try png(InstrumentPanelView(snapshot: finished, runRecord: record)),
-            try png(InstrumentPanelView(snapshot: finished, runRecord: withIDs)),
-            "a record with ids says so on its action")
-
-        // While a turn runs, its record is still being written: no action.
+        XCTAssertTrue(InstrumentPanelView.offersRunRecord(finished, record))
+        XCTAssertFalse(InstrumentPanelView.offersRunRecord(finished, nil))
         var running = finished
         running.state = .running
-        XCTAssertNotEqual(
-            try png(InstrumentPanelView(snapshot: finished, runRecord: record)),
-            try png(InstrumentPanelView(snapshot: finished, runRecord: nil)),
-            "the action draws")
-        XCTAssertEqual(
-            try png(InstrumentPanelView(snapshot: running, runRecord: record)),
-            try png(InstrumentPanelView(snapshot: running, runRecord: nil)),
-            "a running turn offers no record")
-    }
+        XCTAssertFalse(
+            InstrumentPanelView.offersRunRecord(running, record), "a running reply offers no record")
+        XCTAssertEqual(InstrumentPanelView.shareTitle(record), "Share Run Record…")
+        XCTAssertEqual(InstrumentPanelView.shareTitle(withIDs), "Share Run Record with Token IDs…")
 
-    @MainActor
-    private func png(_ panel: InstrumentPanelView) throws -> Data {
-        let renderer = ImageRenderer(content: panel.sections.frame(width: 372))
-        #if os(iOS)
-            return try XCTUnwrap(renderer.uiImage?.pngData())
-        #else
-            return try XCTUnwrap(renderer.nsImage?.tiffRepresentation)
-        #endif
+        func share(_ snapshot: RunSnapshot, _ live: RunRecordFile?) -> InstrumentShare {
+            InstrumentPanelView.share(
+                for: InstrumentReply.shown(chosen: nil, snapshot: snapshot, saved: []),
+                snapshot: snapshot, liveRecord: live, savedRecord: { _ in nil })
+        }
+        XCTAssertEqual(share(finished, record), .record(record))
+        XCTAssertEqual(share(finished, record).title, "Share Run Record")
+        XCTAssertEqual(share(finished, withIDs).title, "Share Run Record with Token IDs")
+        XCTAssertEqual(share(running, record), .writing)
+        XCTAssertEqual(share(finished, nil), .notOnDevice)
+        XCTAssertEqual(share(RunSnapshot(), record), .noReply)
+
+        var drawn = 0
+        for (width, place) in InstrumentRender.widths.prefix(2) {
+            for dark in [false, true] {
+                let picture = try await InstrumentRender.draw(
+                    InstrumentPanelView(snapshot: finished, messages: [], allRuns: []),
+                    width: width, dark: dark)
+                let url = try InstrumentRender.keep(
+                    picture, named: "share-run-record-finished-\(place)-\(dark ? "dark" : "light")",
+                    in: self)
+                XCTAssertGreaterThan(picture.size.height, 300, url.path)
+                drawn += 1
+            }
+        }
+        XCTAssertEqual(drawn, 4)
     }
 
     /// A format 1 trace, written before the record fields, still decodes and

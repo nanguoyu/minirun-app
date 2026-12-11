@@ -13,8 +13,8 @@ Weights stream from your SSD through a memory budget you set. Free, local, on Ma
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
   <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone and iPad on TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="Version 0.7.1" src="https://img.shields.io/badge/version-0.7.1-3b8cf5"></a>
-  <img alt="macOS 15+ and iOS 18+" src="https://img.shields.io/badge/platform-macOS%2015%2B%20and%20iOS%2018%2B-555555?logo=apple&logoColor=white">
+  <a href="CHANGELOG.md"><img alt="Version 0.7.2" src="https://img.shields.io/badge/version-0.7.2-3b8cf5"></a>
+  <img alt="macOS 26+ and iOS 26+" src="https://img.shields.io/badge/platform-macOS%2026%2B%20and%20iOS%2026%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20and%20MLX-F05138?logo=swift&logoColor=white">
   <a href="LICENSE"><img alt="License Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2f8f5b"></a>
@@ -79,9 +79,9 @@ as chat ready on a device only where a run on that device has been timed.
 
 ## What you need
 
-- **Mac:** Apple silicon, macOS 15 or later.
-- **iPhone:** iPhone 15 Pro or later (a USB 3 port), iOS 18 or later.
-- **iPad:** an iPad with a USB-C port, iPadOS 18 or later.
+- **Mac:** Apple silicon, macOS 26 or later.
+- **iPhone:** iPhone 15 Pro or later (a USB 3 port), iOS 26 or later.
+- **iPad:** an iPad with a USB-C port, iPadOS 26 or later.
 - **An external NVMe SSD** with room for the model — 2 TB for Kimi K3, 256 GB
   for DeepSeek V4 Flash. The enclosure and cable decide your speed more than
   the SSD does: use a USB4/Thunderbolt-rated cable, plug straight into the Mac,
@@ -102,8 +102,8 @@ checks for updates itself (Sparkle).
 **iPhone and iPad.** Install [TestFlight](https://apps.apple.com/app/testflight/id899247664)
 from the App Store, then open the public link on the device:
 [testflight.apple.com/join/QuYTybjV](https://testflight.apple.com/join/QuYTybjV).
-iPhone 15 Pro or later with iOS 18 or later, or an iPad with a USB-C port and
-iPadOS 18 or later. Builds expire after 90 days; TestFlight updates them.
+iPhone 15 Pro or later with iOS 26 or later, or an iPad with a USB-C port and
+iPadOS 26 or later. Builds expire after 90 days; TestFlight updates them.
 
 <details>
 <summary>Or build the iPhone app yourself with Xcode</summary>
@@ -131,7 +131,7 @@ iPadOS 18 or later. Builds expire after 90 days; TestFlight updates them.
 1. **Add storage.** *Settings → Storage → Add a folder…* and pick a folder on
    the external drive (on iPhone, through the Files app). Minirun assesses the
    drive and lists the containers it finds.
-2. **Get a model.** *Settings → Models → Find Models* shows the published
+2. **Get a model.** *Settings → Models → Download Models* shows the published
    containers; download one, or point at a copy you already have. Pick the
    folder — or the whole drive — you want it kept in: Minirun creates a folder
    named after the model inside it and shows you that path before it starts.
@@ -144,7 +144,7 @@ The full guide is at [minirun.dev/docs](https://minirun.dev/docs).
 
 ## Build and test from source
 
-Requirements: an Apple-silicon Mac, macOS 15 or later, Xcode 26 or newer.
+Requirements: an Apple-silicon Mac, macOS 26 or later, Xcode 26 or newer.
 
 ```sh
 # Mac app, no signing team needed

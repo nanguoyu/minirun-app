@@ -6,15 +6,13 @@
 
     @testable import MinirunApp
 
-    /// The whole Instruments panel, live and finished, on both budget bases, and
-    /// the footer under a finished reply.
+    /// The whole Instruments panel from replies run through the controller and
+    /// the preview engine, live and finished, on both memory bases, and the
+    /// footer under a finished reply.
     ///
-    /// These are the surfaces whose figure rows carry three or four numbers each,
-    /// so they are the ones a change to how figures sit beside each other can
-    /// break without any value test noticing: a row that wraps mid-figure at the
-    /// inspector's width, or a caption that runs off the edge, is only visible
-    /// in a picture. The PNGs land where a reviewer can look at them, in both
-    /// appearances, at the Mac inspector's width and at the phone's.
+    /// A figure row that wraps mid-figure at the inspector's width is only
+    /// visible in a picture. The PNGs land where a reviewer can look at them,
+    /// in both appearances, at the Mac inspector's width and at the phone's.
     @MainActor
     final class InstrumentPanelStatesRenderTests: XCTestCase {
 
@@ -79,7 +77,7 @@
                 content: content
                     .padding(MRSpace.s4)
                     .frame(width: width)
-                    .background(MRColor.abyss)
+                    .background(MRColor.background)
                     .environment(\.colorScheme, scheme))
             renderer.scale = 2
             return try XCTUnwrap(renderer.nsImage)
@@ -117,14 +115,17 @@
             for (name, stage, entry) in states {
                 var snapshot = finished
                 snapshot.telemetry = restaged(sample, stage: stage, entryFootprintBytes: entry)
-                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "phone")] {
-                    for scheme in [ColorScheme.light, ColorScheme.dark] {
-                        let drawn = try render(
-                            InstrumentPanelView(snapshot: snapshot).sections,
-                            width: width, scheme: scheme)
-                        let url = try write(drawn, named: "panel-\(name)-\(device)-\(scheme)")
+                if stage != .terminal { snapshot.state = .running }
+                for (width, device) in [(CGFloat(360), "mac"), (CGFloat(402), "phone")] {
+                    for dark in [false, true] {
+                        let look = dark ? "dark" : "light"
+                        let drawn = try await InstrumentRender.draw(
+                            InstrumentPanelView(snapshot: snapshot, messages: [], allRuns: []),
+                            width: width, dark: dark)
+                        let url = try InstrumentRender.keep(
+                            drawn, named: "panel-\(name)-\(device)-\(look)", in: self)
                         XCTAssertGreaterThan(drawn.size.height, 400, "\(name) \(url.path)")
-                        heights["\(name)-\(device)-\(scheme)"] = drawn.size.height
+                        heights["\(name)-\(device)-\(look)"] = drawn.size.height
                     }
                 }
             }
@@ -168,26 +169,28 @@
             let finished = controller.snapshot
             controller.clear()
             let running = try XCTUnwrap(live, "no snapshot in the middle of a decode pass")
-            XCTAssertTrue(
-                LayerLadderAccessibility.visibleSummary(for: running.ladder).hasPrefix("layer "))
-            XCTAssertEqual(
-                LayerLadderAccessibility.visibleSummary(for: finished.ladder), "40 of 40 layers done")
+            XCTAssertNotNil(InstrumentStatus(snapshot: running).layerCaption)
+            XCTAssertEqual(InstrumentStatus(snapshot: running).word, "Writing")
+            XCTAssertEqual(InstrumentStatus(snapshot: finished).word, "Done")
+            XCTAssertEqual(InstrumentStatus(snapshot: finished).spokenValue, "Done, 40 of 40 layers")
             for (name, snapshot) in [("running", running), ("finished", finished)] {
-                for (width, device) in [(CGFloat(372), "mac"), (CGFloat(390), "phone")] {
-                    for scheme in [ColorScheme.light, ColorScheme.dark] {
-                        let drawn = try render(
-                            InstrumentPanelView(snapshot: snapshot).sections,
-                            width: width, scheme: scheme)
-                        let url = try write(drawn, named: "qwen4-panel-\(name)-\(device)-\(scheme)")
+                for (width, device) in [(CGFloat(360), "mac"), (CGFloat(402), "phone")] {
+                    for dark in [false, true] {
+                        let drawn = try await InstrumentRender.draw(
+                            InstrumentPanelView(snapshot: snapshot, messages: [], allRuns: []),
+                            width: width, dark: dark)
+                        let url = try InstrumentRender.keep(
+                            drawn, named: "qwen4-panel-\(name)-\(device)-\(dark ? "dark" : "light")",
+                            in: self)
                         XCTAssertGreaterThan(drawn.size.height, 400, "\(name) \(url.path)")
                     }
                 }
             }
         }
 
-        /// "Where the time went" for a Qwen4 pass and a V4.1 pass, drawn: the
-        /// bar's slices and the legend's rows are counted against each other,
-        /// and the rows sum to the pass.
+        /// Time for a Qwen4 pass and a V4.1 pass, drawn: the bar's slices and
+        /// the table's rows are counted against each other, and the rows sum to
+        /// the pass.
         func testEverySliceOfWhereTheTimeWentHasARow() throws {
             let splits = [
                 ("qwen4", InstrumentEvidenceTests.qwen4DecodeSplit),
@@ -208,7 +211,10 @@
             }
         }
 
-        func testAFinishedReplyDrawsItsFooter() throws {
+        /// A finished reply carries no figures: the text, and for the reply
+        /// over its limit one notice under it. The figures are in the
+        /// status line and in Instruments.
+        func testAFinishedReplyDrawsNoFooter() throws {
             var reply = Message(
                 role: .assistant, text: "The capital of Austria is **Vienna**.")
             reply.telemetry = MessageTelemetry(
@@ -221,13 +227,16 @@
             breached.telemetry?.budgetRespected = false
             let turn = VStack(alignment: .leading, spacing: MRSpace.s5) {
                 MessageBlock(message: reply, modelName: "DeepSeek V4.1")
-                MessageBlock(message: breached, modelName: "DeepSeek V4.1")
+                MessageBlock(
+                    message: breached, modelName: "DeepSeek V4.1",
+                    notice: ConversationNotices.reply(
+                        breached, modelName: "DeepSeek V4.1", device: "Mac", isLatest: true))
             }
             for (width, device) in [(CGFloat(620), "mac"), (CGFloat(390), "phone")] {
                 for scheme in [ColorScheme.light, ColorScheme.dark] {
                     let drawn = try render(turn, width: width, scheme: scheme)
-                    let url = try write(drawn, named: "reply-footer-\(device)-\(scheme)")
-                    XCTAssertGreaterThan(drawn.size.height, 120, "\(device) \(url.path)")
+                    let url = try write(drawn, named: "reply-no-footer-\(device)-\(scheme)")
+                    XCTAssertGreaterThan(drawn.size.height, 40, "\(device) \(url.path)")
                 }
             }
         }

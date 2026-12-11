@@ -867,7 +867,17 @@ final class Qwen4StatedRunTests: XCTestCase {
                 + "\(plan.expertPoolSlots) expert slots, \(plan.readBytesPerToken) B read a decode token, "
                 + "head windows of \(plan.headWindowTiles) tiles, read-ahead depth \(plan.readAheadDepth) "
                 + "(\(plan.readAheadBytes) B)")
-        print("qwen4-plan-required-bytes \(plan.requiredBytes)")
+        var required = plan.requiredBytes
+        if let arms = try Qwen4MTPArm.load(defaultTokens: configuration.newTokens) {
+            let container = try Qwen4Container(directory: configuration.containerDirectory)
+            let terms = Qwen4MTPPlan.terms(
+                depth: Swift.max(1, arms.maximumDepth), plan: plan,
+                census: try Qwen4ByteCensus(manifest: container.manifest, config: container.config),
+                config: container.config)
+            print("Qwen4 plan with MTP at depth \(terms.depth): \(terms.bytes) B more")
+            required += terms.bytes
+        }
+        print("qwen4-plan-required-bytes \(required)")
     }
 
     /// The first real-container arm. Skips unless the environment names one.
@@ -876,6 +886,13 @@ final class Qwen4StatedRunTests: XCTestCase {
         // entry over the same container instead (`Qwen4ProductChatArm`).
         if let chat = try Qwen4ProductChatArm.load() {
             try Qwen4ProductChatArm.run(chat)
+            return
+        }
+        // `MINIRUN_QWEN4_RESIDUE=<n>`: n new chats one after another through
+        // the App's entry, and what each released one leaves
+        // (`Qwen4ResidueArm`).
+        if let residue = try Qwen4ResidueArm.load() {
+            try Qwen4ResidueArm.run(residue)
             return
         }
         guard let configuration = try Qwen4StatedRun.Configuration.load() else {
@@ -889,6 +906,21 @@ final class Qwen4StatedRunTests: XCTestCase {
             if let matches = turn.matchesExpected {
                 XCTAssertTrue(matches, "turn \(turn.index + 1) generated \(turn.generatedTokenIDs)")
             }
+        }
+        // `MINIRUN_QWEN4_VERIFY=1`: stage 1 of the MTP design after the
+        // stated run, on a model of its own (`Qwen4VerifyArm`).
+        if let verify = try Qwen4VerifyArm.load(defaultTokens: configuration.newTokens) {
+            let arm = try Qwen4VerifyArm.run(
+                verify, stated: configuration, statedRunTokenIDs: record.generatedTokenIDs)
+            for (mode, identical) in arm.identical.sorted(by: { $0.key < $1.key }) {
+                XCTAssertTrue(identical, "verify \(mode): not identical to the decode loop")
+            }
+        }
+        // `MINIRUN_QWEN4_MTP_ARMS`: MTP off and on in alternation on one model
+        // after the stated run (`Qwen4MTPArm`).
+        if let arms = try Qwen4MTPArm.load(defaultTokens: configuration.newTokens) {
+            let result = try Qwen4MTPArm.run(arms, stated: configuration)
+            XCTAssertTrue(result.identical, "MTP arms: ids or step scores differ from MTP off")
         }
     }
 }

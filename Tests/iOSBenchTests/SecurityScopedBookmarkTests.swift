@@ -1,4 +1,5 @@
 import Foundation
+import SecurityScopedBookmarkProbe
 import XCTest
 
 @testable import iOSBench
@@ -210,7 +211,16 @@ final class SecurityScopedBookmarkTests: XCTestCase {
 /// directory hint, even after standardizing. The claim is "the same filesystem
 /// item", so ``assertSameItem(_:_:_:file:line:)`` compares exactly that: the
 /// standardized path, and the volume's own file identifier.
+///
+/// A process whose user has no login session cannot create these bookmarks
+/// at all (``SecurityScopedBookmarkProbe``), so there every test here is
+/// skipped: even the missing-path test would pass there for the wrong reason.
 final class SystemSecurityScopedURLCodingTests: XCTestCase {
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        if let reason = SecurityScopedBookmarkProbe.skipReason(for: name) { throw XCTSkip(reason) }
+    }
 
     private func assertSameItem(
         _ resolved: URL, _ expected: URL, _ message: String = "",
@@ -283,6 +293,22 @@ final class SystemSecurityScopedURLCodingTests: XCTestCase {
                 return XCTFail("expected bookmarkCreationFailed, got \(error)")
             }
         }
+    }
+}
+
+/// The guard that keeps the skips above from hiding a regression on a
+/// developer's Mac: wherever this process's user is the one logged in at the
+/// console, the probe must find that security-scoped bookmarks work. Only a
+/// user with no login session, such as the M1 Max runner's, may skip.
+final class SecurityScopedBookmarkProbeTests: XCTestCase {
+
+    func testBookmarksWorkWhereThisUserIsLoggedInAtTheConsole() {
+        let outcome = SecurityScopedBookmarkProbe.outcome
+        guard SecurityScopedBookmarkProbe.consoleUserIsThisProcess == true else { return }
+        XCTAssertTrue(
+            outcome.canBookmark,
+            "this user is logged in at the console, so its tests must not skip: "
+                + outcome.summary)
     }
 }
 

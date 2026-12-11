@@ -1,10 +1,12 @@
 #if os(macOS)
     import Darwin
+    import AppKit
     import Foundation
     import MinirunKit
     import MinirunRunners
     import ModelAdapters
     import StorageCore
+    import SwiftUI
     import XCTest
     import iOSBench
 
@@ -88,7 +90,7 @@
             }
             let repository = try XCTUnwrap(entry.descriptor.source.repo)
             XCTAssertTrue(Qwen4Publication.isPinnedPublication(repository))
-            XCTAssertEqual(entry.descriptor.totalBytes, 34_390_043_665)
+            XCTAssertEqual(entry.descriptor.totalBytes, 34_390_043_669)
             XCTAssertEqual(entry.descriptor.totalFileCount, 175)
             note("hub.entrySeconds", Date().timeIntervalSince(launchedAt))
             note("hub.revision", repository.revision)
@@ -413,7 +415,7 @@
 
             let record = try XCTUnwrap(model.latestRunRecord(for: id), "\(name) left no run record")
             XCTAssertTrue(FileManager.default.fileExists(atPath: record.url.path))
-            XCTAssertEqual(record.shareTitle, "Share run record")
+            XCTAssertEqual(record.shareTitle, "Share Run Record…")
             XCTAssertEqual(RunTraceRecorder.contents(of: record.url), .noTokenIDs, name)
             let traceText = try String(contentsOf: record.url, encoding: .utf8)
             XCTAssertTrue(traceText.contains("\"kind\":\"start\""), name)
@@ -603,6 +605,294 @@
                     }, options: [.prettyPrinted, .sortedKeys])
             else { return }
             try? data.write(to: reportURL)
+        }
+    }
+
+    // MARK: The four thinking levels, from the composer
+
+    extension Qwen4EndToEndTests {
+
+        /// One new chat over the verified copy, the same short question sent
+        /// four times, each after the composer's control chose Off, Low, High
+        /// and Extra High, each reply to its end or to 200 tokens. Writes
+        /// `thinking-levels-report.json` beside the state, and asks for a
+        /// light window picture of the chat after Off and after High: it
+        /// writes `<state>/capture-<name>.request` with the window's number and
+        /// waits for `<state>/<name>.png`.
+        ///
+        /// Skipped unless `MINIRUN_QWEN4_THINKING=1`; the folder and state are
+        /// `MINIRUN_QWEN4_E2E_DIR` and `MINIRUN_QWEN4_E2E_STATE`, so the copy
+        /// is fetched once by either test.
+        func testTheFourThinkingLevelsFromTheComposer() async throws {
+            let environment = ProcessInfo.processInfo.environment
+            try XCTSkipUnless(
+                environment["MINIRUN_QWEN4_THINKING"] == "1",
+                "set MINIRUN_QWEN4_THINKING=1 and MINIRUN_QWEN4_E2E_DIR to run the four levels")
+            let picked = URL(
+                fileURLWithPath: try XCTUnwrap(
+                    environment["MINIRUN_QWEN4_E2E_DIR"], "MINIRUN_QWEN4_E2E_DIR is not set"),
+                isDirectory: true
+            ).standardizedFileURL
+            let state = URL(
+                fileURLWithPath: environment["MINIRUN_QWEN4_E2E_STATE"]
+                    ?? picked.deletingLastPathComponent().appendingPathComponent("app-state").path,
+                isDirectory: true
+            ).standardizedFileURL
+            try FileManager.default.createDirectory(at: picked, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+            reportURL = state.appendingPathComponent("thinking-levels-report.json")
+            defer { writeReport() }
+
+            let model = Self.launch(state: state)
+            let entry = try await Self.wait("the Qwen4 entry from the Hub", seconds: 120) {
+                model.entry(.qwen4_35BA3B)
+            }
+            note("hub.revision", entry.descriptor.source.repo?.revision ?? "none")
+            await model.restoreDownloads()
+            if Self.verifiedCopy(in: model) == nil {
+                try await download(with: model, into: picked)
+            } else {
+                note("download.outcome", "already verified at launch; nothing fetched")
+            }
+            let artifact = try await Self.wait("the verified copy", seconds: 600) {
+                Self.verifiedCopy(in: model)
+            }
+            note("copy.path", artifact.rootPath)
+            let reference = try XCTUnwrap(
+                try model.installed.runnableArtifactReference(
+                    for: .qwen4_35BA3B, matching: { _ in true }))
+            let authority = try XCTUnwrap(reference.runtimeAuthority, "no runtime authority")
+            reference.scope?.release()
+            let tokenizer = try Qwen4ProductArtifact.loadTokenizer(authority)
+            let question = environment["MINIRUN_QWEN4_THINKING_QUESTION"]
+                ?? "Why is the sky blue? Answer in two sentences."
+            // At Off the prompt closes the think block itself: its last two
+            // ids are `<think>` and `</think>`.
+            let off = try Qwen4ChatEncoding(messages: [.user(question)], reasoningEffort: .off)
+                .encode(using: tokenizer)
+            let thinkClose = try XCTUnwrap(off.last)
+            note("ids.thinkOpen", off[off.count - 2])
+            note("ids.thinkClose", thinkClose)
+
+            _ = try await Self.wait("the dial read off the copy", seconds: 120) {
+                model.defaultBudgetPlan(for: .qwen4_35BA3B)
+            }
+            let id = try XCTUnwrap(model.newConversation(modelID: .qwen4_35BA3B))
+            model.update(id) { $0.settings.maximumNewTokens = 200 }
+            let conversation = try XCTUnwrap(model.conversation(id))
+            note("chat.budgetBytes", conversation.settings.memoryBudgetBytes)
+            note("chat.maximumNewTokens", conversation.settings.maximumNewTokens)
+            note("chat.rung", model.budgetPlan(for: conversation)?.qwen4Plan?.rung.rawValue ?? "none")
+            note("question", question)
+
+            let window = Self.chatWindow(model: model, id: id)
+            defer { window.close() }
+
+            for raw in ["off", "low", "high", "xhigh"] {
+                let levels = model.thinkingLevels(for: .qwen4_35BA3B)
+                let level = try XCTUnwrap(levels.first { $0.rawValue == raw })
+                let control = ComposerThinking(
+                    levels: levels,
+                    current: try XCTUnwrap(model.thinkingLevel(in: try XCTUnwrap(model.conversation(id)))),
+                    isEnabled: !model.isRunning(id),
+                    choose: { model.setThinkingLevel($0, in: id) })
+                control.choose(level)
+                let shown = try XCTUnwrap(model.thinkingLevel(in: try XCTUnwrap(model.conversation(id))))
+                note("\(raw).controlShows", shown.title)
+                XCTAssertEqual(shown, level)
+
+                try await assertMemoryIsAvailable(
+                    for: try XCTUnwrap(model.conversation(id)).settings.memoryBudgetBytes)
+                let sent = Date()
+                model.send(question, in: id)
+                if let refusal = model.runPreparationError(for: id) {
+                    XCTFail("\(raw) was refused: \(refusal)")
+                    throw XCTSkip("refused")
+                }
+                while model.isRunning(id) { try await Task.sleep(for: .milliseconds(100)) }
+                let wall = Date().timeIntervalSince(sent)
+                let snapshot = model.runSnapshot(for: id)
+                let summary = try XCTUnwrap(snapshot.summary, "\(raw) ended without a summary")
+                let ids = summary.tokenIDs
+                let closeAt = ids.firstIndex(of: thinkClose)
+                let stopped = Qwen4Conversation.endOfTurnTokenIDs.contains(ids.last ?? -1)
+                let answerIDs = closeAt.map { Array(ids[($0 + 1)...]) } ?? ids
+                let decodeTokens = max(0, ids.count - 1)
+                let decodeSeconds = summary.finalTelemetry.decodeSeconds ?? 0
+                note("\(raw).state", "\(snapshot.state)")
+                note("\(raw).generated", ids.count)
+                note("\(raw).closesThinkBlock", closeAt != nil)
+                note("\(raw).thinkingTokens", closeAt ?? (raw == "off" ? 0 : ids.count))
+                note("\(raw).answerTokens", closeAt == nil && raw != "off" ? 0 : answerIDs.filter {
+                    !Qwen4Conversation.endOfTurnTokenIDs.contains($0)
+                }.count)
+                note("\(raw).endedAtStopID", stopped)
+                note("\(raw).tokenIDs", ids)
+                note("\(raw).replyText", model.conversation(id)?.messages.last?.text ?? "")
+                note("\(raw).wallSeconds", wall)
+                note("\(raw).prefillSeconds", summary.finalTelemetry.prefillSeconds ?? -1)
+                note("\(raw).decodeSeconds", decodeSeconds)
+                note("\(raw).decodeTokensPerSecond",
+                     decodeSeconds > 0 ? Double(decodeTokens) / decodeSeconds : -1)
+                note("\(raw).peakAddedBytes", summary.peakFootprintBytes)
+                note("\(raw).budgetBytes", summary.finalTelemetry.declaredBudgetBytes)
+                note("\(raw).budgetRespected", summary.budgetRespected)
+                note("\(raw).lines", summary.lines)
+                XCTAssertEqual(snapshot.state, .finished, raw)
+                XCTAssertTrue(summary.budgetRespected, "\(raw) did not respect its budget")
+
+                if raw == "off" || raw == "high" {
+                    try await capture(window, name: "chat-after-\(raw)", state: state)
+                }
+            }
+            Qwen4HeldConversations.releaseAll()
+        }
+
+        /// A real reply at High and one at Extra High, each to its end or to
+        /// 200 tokens, in one chat over the verified copy, and the chat page
+        /// drawing each reply's answer apart from its reasoning. Asks for
+        /// window pictures (as the four-levels test does): the High reply
+        /// while it still thinks, then the finished chat closed and open,
+        /// light and dark. Writes `thinking-apart-report.json` beside the
+        /// state.
+        ///
+        /// Skipped unless `MINIRUN_QWEN4_APART=1`; the folder and state are
+        /// `MINIRUN_QWEN4_E2E_DIR` and `MINIRUN_QWEN4_E2E_STATE`.
+        func testARealReplyThatThoughtIsDrawnApart() async throws {
+            let environment = ProcessInfo.processInfo.environment
+            try XCTSkipUnless(
+                environment["MINIRUN_QWEN4_APART"] == "1",
+                "set MINIRUN_QWEN4_APART=1 and MINIRUN_QWEN4_E2E_DIR to run a real reply apart")
+            let picked = URL(
+                fileURLWithPath: try XCTUnwrap(
+                    environment["MINIRUN_QWEN4_E2E_DIR"], "MINIRUN_QWEN4_E2E_DIR is not set"),
+                isDirectory: true
+            ).standardizedFileURL
+            let state = URL(
+                fileURLWithPath: environment["MINIRUN_QWEN4_E2E_STATE"]
+                    ?? picked.deletingLastPathComponent().appendingPathComponent("app-state").path,
+                isDirectory: true
+            ).standardizedFileURL
+            try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+            reportURL = state.appendingPathComponent("thinking-apart-report.json")
+            defer { writeReport() }
+
+            let model = Self.launch(state: state)
+            _ = try await Self.wait("the Qwen4 entry from the Hub", seconds: 120) {
+                model.entry(.qwen4_35BA3B)
+            }
+            await model.restoreDownloads()
+            let artifact = try await Self.wait("the verified copy", seconds: 600) {
+                Self.verifiedCopy(in: model)
+            }
+            note("copy.path", artifact.rootPath)
+            _ = try await Self.wait("the dial read off the copy", seconds: 120) {
+                model.defaultBudgetPlan(for: .qwen4_35BA3B)
+            }
+            let markers = try XCTUnwrap(
+                model.thinkingMarkers(for: .qwen4_35BA3B), "the runtime declares no markers")
+            note("markers", "\(markers.open) \(markers.close)")
+            let id = try XCTUnwrap(model.newConversation(modelID: .qwen4_35BA3B))
+            model.update(id) { $0.settings.maximumNewTokens = 200 }
+            note("chat.budgetBytes", try XCTUnwrap(model.conversation(id)).settings.memoryBudgetBytes)
+            let question = environment["MINIRUN_QWEN4_THINKING_QUESTION"]
+                ?? "Why is the sky blue? Answer in two sentences."
+            note("question", question)
+
+            let window = Self.chatWindow(model: model, id: id)
+            defer { window.close() }
+
+            for raw in ["high", "xhigh"] {
+                let level = try XCTUnwrap(
+                    model.thinkingLevels(for: .qwen4_35BA3B).first { $0.rawValue == raw })
+                XCTAssertTrue(model.setThinkingLevel(level, in: id))
+                try await assertMemoryIsAvailable(
+                    for: try XCTUnwrap(model.conversation(id)).settings.memoryBudgetBytes)
+                let sent = Date()
+                model.send(question, in: id)
+                if let refusal = model.runPreparationError(for: id) {
+                    XCTFail("\(raw) was refused: \(refusal)")
+                    throw XCTSkip("refused")
+                }
+                var capturedThinking = raw != "high"
+                while model.isRunning(id) {
+                    if !capturedThinking {
+                        let written = model.runSnapshot(for: id).generatedText
+                            ?? model.runSnapshot(for: id).tokens.compactMap(\.text).joined()
+                        if written.count > 60, !written.contains(markers.close) {
+                            capturedThinking = true
+                            try await capture(window, name: "apart-high-thinking", state: state)
+                        }
+                    }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                note("\(raw).wallSeconds", Date().timeIntervalSince(sent))
+                let reply = try XCTUnwrap(model.conversation(id)?.messages.last)
+                let parts = ReplyParts(reply.text, markers: markers, thought: reply.thought)
+                note("\(raw).state", "\(model.runSnapshot(for: id).state)")
+                note("\(raw).generated", reply.tokenIDs.count)
+                note("\(raw).thought", reply.thought == true)
+                note("\(raw).storedTextKeepsCloseMarker", reply.text.contains(markers.close))
+                note("\(raw).reasoningClosed", parts.reasoningClosed)
+                note("\(raw).endedBeforeAnswer", parts.endedBeforeAnswer)
+                note("\(raw).reasoning", parts.reasoning ?? "")
+                note("\(raw).answer", parts.answer)
+                note("\(raw).storedText", reply.text)
+                XCTAssertEqual(reply.thought, true, raw)
+                XCTAssertNotNil(parts.reasoning, "\(raw) has no reasoning")
+                for text in [parts.answer, parts.reasoning ?? ""] {
+                    XCTAssertFalse(text.contains(markers.open), raw)
+                    XCTAssertFalse(text.contains(markers.close), raw)
+                }
+            }
+            Qwen4HeldConversations.releaseAll()
+
+            try await capture(window, name: "apart-closed-light", state: state)
+            UserDefaults.standard.set(true, forKey: "MinirunReviewThinkingRowOpen")
+            defer { UserDefaults.standard.removeObject(forKey: "MinirunReviewThinkingRowOpen") }
+            let open = Self.chatWindow(model: model, id: id)
+            defer { open.close() }
+            try await capture(open, name: "apart-open-light", state: state)
+            open.appearance = NSAppearance(named: .darkAqua)
+            try await capture(open, name: "apart-open-dark", state: state)
+            UserDefaults.standard.removeObject(forKey: "MinirunReviewThinkingRowOpen")
+            let closed = Self.chatWindow(model: model, id: id)
+            defer { closed.close() }
+            closed.appearance = NSAppearance(named: .darkAqua)
+            try await capture(closed, name: "apart-closed-dark", state: state)
+        }
+
+        /// The chat page in a light window of the App's default size.
+        static func chatWindow(model: AppModel, id: UUID) -> NSWindow {
+            let host = NSHostingView(
+                rootView: ConversationView(conversationID: id)
+                    .environment(model)
+                    .frame(width: 1120, height: 720))
+            let window = NSWindow(
+                contentRect: NSRect(x: 80, y: 80, width: 1120, height: 720),
+                styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.title = "Minirun"
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView = host
+            window.isReleasedWhenClosed = false
+            window.makeKeyAndOrderFront(nil)
+            return window
+        }
+
+        /// Asks the operator's shell for a capture of `window` by its number.
+        private func capture(_ window: NSWindow, name: String, state: URL) async throws {
+            window.orderFrontRegardless()
+            try await Task.sleep(for: .seconds(2))
+            let picture = state.appendingPathComponent("\(name).png")
+            try? FileManager.default.removeItem(at: picture)
+            try "\(window.windowNumber)\n".write(
+                to: state.appendingPathComponent("capture-\(name).request"),
+                atomically: true, encoding: .utf8)
+            let deadline = Date().addingTimeInterval(120)
+            while !FileManager.default.fileExists(atPath: picture.path), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            note("\(name).picture", FileManager.default.fileExists(atPath: picture.path) ? picture.path : "none")
         }
     }
 #endif

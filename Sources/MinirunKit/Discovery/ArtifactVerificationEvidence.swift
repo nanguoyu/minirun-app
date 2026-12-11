@@ -76,7 +76,8 @@ public struct ArtifactVerifiedFile: Codable, Sendable, Equatable {
         self.filesystem = filesystem
     }
 
-    var repoFile: RepoFile {
+    /// The published entry this file was verified against.
+    public var repoFile: RepoFile {
         RepoFile(
             path: path, sizeBytes: expectedSizeBytes, digest: digest,
             isPayload: isPayload)

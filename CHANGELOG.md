@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.2 (2026121104), 2026-12-11
+
+- Qwen4 35B-A3B now publishes container v2 (`EXPB` co-located expert bundles,
+  pinned at `6426c575` on `nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun`), cutting
+  per-expert storage reads from 3 separate tiles to 1 contiguous read while
+  keeping full backward compatibility with earlier v1 copies.
+- Faster Qwen4 decode and prefill with lower physical memory use: zero-copy
+  stacked expert operands, merged QKV and gate-up projections, custom Metal
+  kernels for register-resident Gated DeltaNet recurrence, grouped RMSNorm, and
+  partial RoPE with SDPA, scan-resistant Segmented LRU (SLRU) held-expert
+  caching, inter-layer `asyncEval` pipelining, GPU `argMax` with deferred host
+  logits, `F_NOCACHE` expert reads on iOS, clean file-backed `mmap` for pinned
+  dense weights on internal storage, and memory-locked held pools sized to leave
+  a quarter of device memory on iPhone and iPad.
+- Draft ahead (Qwen4 MTP) is now a per-chat switch in Chat Settings, on by
+  default for new chats, and in-app development switches live in
+  Settings -> Development.
+- Unified Chats interface: Chats is the single home screen with Models in
+  Settings, a thinking-level slider (Off, Low, High, Extra High) in the composer
+  with collapsed reasoning above replies, an iPad swipe-anywhere sidebar on
+  compact widths, dark-mode composer contrast and calm stop-ring animation,
+  responsive Stop handling when Instruments is open, and automatic Instruments
+  presentation when a reply finishes or stops (configurable in General) with
+  Share Run Record in its bar.
+- Download and update reliability: existing earlier Qwen4 copies can chat as-is
+  or update in place, interrupted updates resume cleanly, and a fresh download
+  can be started even when a previous saved download cannot resume.
+
 ## 0.7.1 (2026120603), 2026-12-06
 
 - Qwen4 Floor now issues up to four concurrent stream reads inside the stated

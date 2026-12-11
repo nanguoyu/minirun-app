@@ -200,6 +200,7 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     public var holdsWholeTiles: Bool { verifiesTileDigests }
 
     private let read: Read
+    private let fileCache: OpenTileFileCache?
     private let verifiesTileDigests: Bool
     /// Reads that can hold a buffer at once: `queueDepth` workers and the
     /// gather's own thread.
@@ -222,6 +223,14 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     /// Tiles read since the pool was opened, and tiles a caller found resident.
     public private(set) var tileReads = 0
     public private(set) var tileHits = 0
+    /// Underlying tile files opened through the pool's descriptor cache.
+    public var fileOpens: Int { fileCache?.fileOpens ?? 0 }
+    /// Whether the pool opens tile descriptors with `F_NOCACHE`.
+    public var bypassesFileCache: Bool { fileCache?.bypassesFileCache ?? false }
+    /// Descriptors on which `fcntl(F_NOCACHE, 1)` succeeded.
+    var fileCacheBypassedDescriptors: Int { fileCache?.bypassedDescriptors ?? 0 }
+    /// Descriptors currently cached by the pool.
+    var openDescriptorCount: Int { fileCache?.cachedDescriptorCount ?? 0 }
     /// The same two counts, split by the phase in force when each moved.
     private var phaseCounts = [DeepSeekV41ExpertTileCounts](
         repeating: DeepSeekV41ExpertTileCounts(),
@@ -362,16 +371,22 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         spareTileBufferLimit: Int? = nil,
         stackScratchLimitBytes: Int = .max,
-        readTimings: DeepSeekV41ExpertReadTimings? = nil
+        readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        maxOpenDescriptors: Int? = nil,
+        bypassesFileCache: Bool = false
     ) throws {
+        let cache = OpenTileFileCache(
+            fileAccess: fileAccess, maxOpenDescriptors: maxOpenDescriptors,
+            bypassesFileCache: bypassesFileCache)
         try self.init(
             slots: slots, queueDepth: queueDepth, verifiesTileDigests: verifiesTileDigests,
             readAccounting: readAccounting, phaseAccounting: phaseAccounting,
             spareTileBufferLimit: spareTileBufferLimit,
-            stackScratchLimitBytes: stackScratchLimitBytes, readTimings: readTimings
+            stackScratchLimitBytes: stackScratchLimitBytes, readTimings: readTimings,
+            fileCache: cache
         ) { request, wholeTile, destination in
             try DeepSeekV41ExpertTilePool.readFromContainer(
-                fileAccess: fileAccess, request: request, wholeTile: wholeTile,
+                fileCache: cache, request: request, wholeTile: wholeTile,
                 destination: destination, timings: readTimings)
         }
     }
@@ -387,6 +402,7 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         spareTileBufferLimit: Int? = nil,
         stackScratchLimitBytes: Int = .max,
         readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        fileCache: OpenTileFileCache? = nil,
         read: @escaping Read
     ) throws {
         guard slots >= 1, queueDepth >= 1 else {
@@ -405,6 +421,7 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         self.stackScratchLimitBytes = stackScratchLimitBytes
         self.slots = slots
         self.read = read
+        self.fileCache = fileCache
         self.verifiesTileDigests = verifiesTileDigests
         self.readConcurrency = queueDepth + 1
         self.readAccounting = readAccounting
@@ -558,6 +575,7 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         spareOperandBytes = 0
         condition.broadcast()
         condition.unlock()
+        fileCache?.closeAll()
     }
 
     // MARK: - Copied-stack scratch
@@ -681,16 +699,64 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
     /// geometry against the 150,405,120 B four of the widest cost.
     public static let operandSpareCap = 4
 
+    /// Gather-operand buffers freshly allocated vs reused from the free list.
+    public private(set) var operandBufferAllocations = 0
+    public private(set) var operandBufferReuses = 0
+
     /// An allocation of `count` page-aligned bytes, reused when one is spare.
     func takeOperandBuffer(count: Int) throws -> AlignedBuffer {
         condition.lock()
         if var spares = spareOperandBuffers[count], let buffer = spares.popLast() {
-            spareOperandBuffers[count] = spares
+            if spares.isEmpty {
+                spareOperandBuffers.removeValue(forKey: count)
+            } else {
+                spareOperandBuffers[count] = spares
+            }
             spareOperandCount -= 1
             spareOperandBytes -= buffer.count
+            operandBufferReuses += 1
+            let poison = poisonsReusedBuffers
             condition.unlock()
+            if poison { _ = memset(buffer.pointer, Int32(Self.poisonByte), buffer.count) }
             return buffer
         }
+        operandBufferAllocations += 1
+        condition.unlock()
+        return try AlignedBuffer(count: count)
+    }
+
+    /// An allocation of at least `count` page-aligned bytes, reusing an exact
+    /// match first or otherwise the smallest spare within `count ... 2 * count`.
+    /// Lets verify passes whose union width varies per layer reuse pre-faulted
+    /// buffers without growing the retained cap.
+    func takeOperandBuffer(atLeast count: Int) throws -> AlignedBuffer {
+        condition.lock()
+        var chosenKey: Int?
+        if let spares = spareOperandBuffers[count], !spares.isEmpty {
+            chosenKey = count
+        } else {
+            let maxReusable = count.multipliedReportingOverflow(by: 2).overflow ? Int.max : count * 2
+            var best: Int?
+            for (key, spares) in spareOperandBuffers where !spares.isEmpty && key >= count && key <= maxReusable {
+                if best == nil || key < best! { best = key }
+            }
+            chosenKey = best
+        }
+        if let key = chosenKey, var spares = spareOperandBuffers[key], let buffer = spares.popLast() {
+            if spares.isEmpty {
+                spareOperandBuffers.removeValue(forKey: key)
+            } else {
+                spareOperandBuffers[key] = spares
+            }
+            spareOperandCount -= 1
+            spareOperandBytes -= buffer.count
+            operandBufferReuses += 1
+            let poison = poisonsReusedBuffers
+            condition.unlock()
+            if poison { _ = memset(buffer.pointer, Int32(Self.poisonByte), buffer.count) }
+            return buffer
+        }
+        operandBufferAllocations += 1
         condition.unlock()
         return try AlignedBuffer(count: count)
     }
@@ -816,6 +882,166 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         return buffer
     }
 
+    /// Cached open tile files (descriptor + parsed container layout), bounded
+    /// below `RLIMIT_NOFILE` with ref-counted descriptors so eviction or
+    /// `shutdown()` never closes a descriptor while an in-flight `pread` uses it.
+    final class OpenTileFileCache: @unchecked Sendable {
+        final class OpenFile {
+            let descriptor: Int32
+            let layout: QuantizedTileContainer.Layout
+
+            init(descriptor: Int32, layout: QuantizedTileContainer.Layout) {
+                self.descriptor = descriptor
+                self.layout = layout
+            }
+
+            deinit { Darwin.close(descriptor) }
+        }
+
+        private let fileAccess: ModelFileAccess
+        private let maxOpenDescriptors: Int
+        let bypassesFileCache: Bool
+        private let lock = NSLock()
+        private var entries: [String: (file: OpenFile, stamp: UInt64)] = [:]
+        private var clock: UInt64 = 0
+        private var closed = false
+        private var openCount = 0
+        private var bypassedCount = 0
+
+        init(
+            fileAccess: ModelFileAccess, maxOpenDescriptors: Int? = nil,
+            bypassesFileCache: Bool = false
+        ) {
+            self.fileAccess = fileAccess
+            self.bypassesFileCache = bypassesFileCache
+            if let maxOpenDescriptors {
+                self.maxOpenDescriptors = Swift.max(1, maxOpenDescriptors)
+            } else {
+                var limit = rlimit()
+                if getrlimit(RLIMIT_NOFILE, &limit) == 0, limit.rlim_cur < rlim_t(Int64.max) {
+                    let soft = Int(clamping: limit.rlim_cur)
+                    self.maxOpenDescriptors = Swift.max(16, Swift.min(256, soft - 64))
+                } else {
+                    self.maxOpenDescriptors = 256
+                }
+            }
+        }
+
+        deinit { closeAll() }
+
+        func file(for reference: String) throws -> OpenFile {
+            lock.lock()
+            if !closed, let existing = entries[reference] {
+                clock &+= 1
+                entries[reference] = (existing.file, clock)
+                lock.unlock()
+                return existing.file
+            }
+            lock.unlock()
+
+            let fd = try fileAccess.open(reference)
+            var didBypass = false
+            if bypassesFileCache {
+                if fcntl(fd, F_NOCACHE, 1) == -1 {
+                    let code = errno
+                    if code != ENOTSUP && code != EINVAL {
+                        Darwin.close(fd)
+                        throw StorageCoreError.posix(
+                            operation: "fcntl(F_NOCACHE)", path: reference, code: code)
+                    }
+                } else {
+                    didBypass = true
+                }
+            }
+            let layout: QuantizedTileContainer.Layout
+            do {
+                layout = try QuantizedTileContainer.open(fileDescriptor: fd, path: reference)
+            } catch {
+                Darwin.close(fd)
+                throw error
+            }
+            let opened = OpenFile(descriptor: fd, layout: layout)
+
+            lock.lock()
+            openCount += 1
+            if didBypass { bypassedCount += 1 }
+            if closed {
+                lock.unlock()
+                return opened
+            }
+            if let existing = entries[reference] {
+                clock &+= 1
+                entries[reference] = (existing.file, clock)
+                lock.unlock()
+                return existing.file
+            }
+            var evicted = [OpenFile]()
+            while entries.count >= maxOpenDescriptors {
+                guard let victim = entries.min(by: { $0.value.stamp < $1.value.stamp })?.key else {
+                    break
+                }
+                if let removed = entries.removeValue(forKey: victim) {
+                    evicted.append(removed.file)
+                }
+            }
+            clock &+= 1
+            entries[reference] = (opened, clock)
+            lock.unlock()
+            _ = evicted
+            return opened
+        }
+
+        var cachedDescriptorCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries.count
+        }
+
+        var fileOpens: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return openCount
+        }
+
+        var bypassedDescriptors: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return bypassedCount
+        }
+
+        func closeAll() {
+            lock.lock()
+            closed = true
+            let dropped = entries
+            entries.removeAll(keepingCapacity: false)
+            lock.unlock()
+            _ = dropped
+        }
+    }
+
+    /// The pool's own read using cached descriptors and parsed container layouts:
+    /// avoids `open`, header `pread`, digest-table parse, and `close` on every
+    /// tile read.
+    static func readFromContainer(
+        fileCache: OpenTileFileCache, request: Request, wholeTile: Bool,
+        destination: UnsafeMutableRawBufferPointer,
+        timings: DeepSeekV41ExpertReadTimings? = nil
+    ) throws {
+        guard let base = destination.baseAddress,
+            destination.count == request.byteCount(wholeTile: wholeTile)
+        else {
+            throw DeepSeekV41Error.experts(
+                "expert pool: a read of \(request.byteCount(wholeTile: wholeTile)) bytes was "
+                    + "given a \(destination.count)-byte buffer")
+        }
+        let opened = timings == nil ? 0 : MonotonicClock.now()
+        let openFile = try fileCache.file(for: request.fileReference)
+        try readFromOpenFile(
+            descriptor: openFile.descriptor, layout: openFile.layout, request: request,
+            wholeTile: wholeTile, destination: destination, base: base, opened: opened,
+            timings: timings)
+    }
+
     /// The pool's own read: the pair tile, digest-checked, or the half's two
     /// byte runs, straight into `destination` with `pread`.
     static func readFromContainer(
@@ -834,25 +1060,44 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         try fileAccess.withDescriptor(request.fileReference) { descriptor in
             let layout = try QuantizedTileContainer.open(
                 fileDescriptor: descriptor, path: request.fileReference)
-            guard layout.tileStride == request.tileStride else {
-                throw DeepSeekV41Error.experts(
-                    "\(request.fileReference) no longer describes the tiles the manifest "
-                        + "was reconciled against")
+            try readFromOpenFile(
+                descriptor: descriptor, layout: layout, request: request, wholeTile: wholeTile,
+                destination: destination, base: base, opened: opened, timings: timings)
+        }
+    }
+
+    private static func readFromOpenFile(
+        descriptor: Int32, layout: QuantizedTileContainer.Layout, request: Request,
+        wholeTile: Bool, destination: UnsafeMutableRawBufferPointer,
+        base: UnsafeMutableRawPointer, opened: UInt64,
+        timings: DeepSeekV41ExpertReadTimings?
+    ) throws {
+        guard layout.tileStride == request.tileStride else {
+            throw DeepSeekV41Error.experts(
+                "\(request.fileReference) no longer describes the tiles the manifest "
+                    + "was reconciled against")
+        }
+        let headerRead = timings == nil ? 0 : MonotonicClock.now()
+        if wholeTile {
+            try Self.readExactly(
+                descriptor: descriptor, reference: request.fileReference,
+                offset: request.tileOffset, length: request.tileStride,
+                destination: base)
+            let tileRead = timings == nil ? 0 : MonotonicClock.now()
+            try TileDigestCheck.verify(
+                UnsafeRawBufferPointer(destination), layout: layout, tile: request.key.tile)
+            if let timings {
+                timings.recordPhases(
+                    header: headerRead &- opened, pread: tileRead &- headerRead,
+                    digest: MonotonicClock.now() &- tileRead)
             }
-            let headerRead = timings == nil ? 0 : MonotonicClock.now()
-            if wholeTile {
+        } else {
+            if request.packedOffsetInTile + request.packedBytes == request.scaleOffsetInTile {
                 try Self.readExactly(
                     descriptor: descriptor, reference: request.fileReference,
-                    offset: request.tileOffset, length: request.tileStride,
+                    offset: request.tileOffset + UInt64(request.packedOffsetInTile),
+                    length: request.packedBytes + request.scaleBytes,
                     destination: base)
-                let tileRead = timings == nil ? 0 : MonotonicClock.now()
-                try TileDigestCheck.verify(
-                    UnsafeRawBufferPointer(destination), layout: layout, tile: request.key.tile)
-                if let timings {
-                    timings.recordPhases(
-                        header: headerRead &- opened, pread: tileRead &- headerRead,
-                        digest: MonotonicClock.now() &- tileRead)
-                }
             } else {
                 try Self.readExactly(
                     descriptor: descriptor, reference: request.fileReference,
@@ -863,11 +1108,11 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
                     offset: request.tileOffset + UInt64(request.scaleOffsetInTile),
                     length: request.scaleBytes,
                     destination: base + request.packedBytes)
-                if let timings {
-                    timings.recordPhases(
-                        header: headerRead &- opened, pread: MonotonicClock.now() &- headerRead,
-                        digest: 0)
-                }
+            }
+            if let timings {
+                timings.recordPhases(
+                    header: headerRead &- opened, pread: MonotonicClock.now() &- headerRead,
+                    digest: 0)
             }
         }
     }

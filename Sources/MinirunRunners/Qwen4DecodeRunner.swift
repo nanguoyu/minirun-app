@@ -29,17 +29,27 @@ public struct Qwen4ChatContext: Sendable {
     /// The text the chat will record for an answer of these ids: what the
     /// held state's history key is computed over.
     public let decodeAnswer: @Sendable ([Int]) -> String
+    /// The chat's reasoning effort: whether the turn thinks, which decides
+    /// the MTP evidence its depth is chosen from (``Qwen4MTPEvidence``).
+    /// Nil when the caller does not say; the turn is then planned as one
+    /// that does not think.
+    public let reasoningEffort: Qwen4ReasoningEffort?
 
     public init(
         conversationID: String, historyKeyBeforeUser: String, historyKeyThroughUser: String,
-        continuationTokenIDs: [Int], decodeAnswer: @escaping @Sendable ([Int]) -> String
+        continuationTokenIDs: [Int], decodeAnswer: @escaping @Sendable ([Int]) -> String,
+        reasoningEffort: Qwen4ReasoningEffort? = nil
     ) {
         self.conversationID = conversationID
         self.historyKeyBeforeUser = historyKeyBeforeUser
         self.historyKeyThroughUser = historyKeyThroughUser
         self.continuationTokenIDs = continuationTokenIDs
         self.decodeAnswer = decodeAnswer
+        self.reasoningEffort = reasoningEffort
     }
+
+    /// Whether the turn thinks: any effort but `off`.
+    public var thinks: Bool { reasoningEffort.map { $0 != .off } ?? false }
 }
 
 /// A chain digest over a conversation's messages: what a held state stands
@@ -132,6 +142,18 @@ public enum Qwen4HeldConversations {
         lock.withLock { held?.conversationID }
     }
 
+    /// The held conversation itself, for a suite that follows what a release
+    /// lets go; nil when nothing is held.
+    static var heldForInspection: Held? {
+        lock.withLock { held }
+    }
+
+    /// The footprint the held conversation's turns are measured from; nil
+    /// when nothing is held.
+    public static var heldEntryFootprintBytes: UInt64? {
+        lock.withLock { held?.entryFootprintBytes }
+    }
+
     /// Release whatever is held.
     public static func releaseAll() {
         release(except: nil)
@@ -150,6 +172,53 @@ public enum Qwen4HeldConversations {
         lock.unlock()
         if dropped { MLX.Memory.clearCache() }
     }
+}
+
+/// The footprint a turn that opens its model starts from, once what a
+/// release just let go has left the process.
+///
+/// Right after a conversation is released (``Qwen4HeldConversations``), the
+/// footprint still counts the GPU memory MLX gave back: on the M1 Max 0.40 GB
+/// of the graphics ledger with MLX holding nothing, gone 0.1 s later
+/// (`docs/experiments/2026-12-08-qwen4-new-chat-residue/`). A new chat's
+/// entry read at once stood that much above the first chat's, and the held
+/// expert rule's margin took it for the floor. This samples until the
+/// footprint has not fallen for ``quietSeconds``, at most ``limitSeconds``.
+enum Qwen4EntryFootprint {
+    /// How long the footprint must not fall before it is taken.
+    static let quietSeconds = 0.15
+    /// The longest a turn waits.
+    static let limitSeconds = 2.0
+    /// Between two samples.
+    static let stepSeconds = 0.01
+    /// A fall smaller than this is noise, not memory leaving.
+    static let fallBytes: UInt64 = 1 << 20
+
+    /// The settled sample and the seconds it took; nil when the platform
+    /// gives no footprint.
+    static func settled(
+        sample: () -> ProcessFootprint? = { ProcessFootprint.current() },
+        now: () -> Double = { MonotonicClock.seconds(since: Self.origin) },
+        sleep: (Double) -> Void = { Thread.sleep(forTimeInterval: $0) }
+    ) -> (footprint: ProcessFootprint, seconds: Double)? {
+        let start = now()
+        guard var lowest = sample() else { return nil }
+        var lastFall = start
+        while true {
+            let elapsed = now()
+            if elapsed - lastFall >= quietSeconds || elapsed - start >= limitSeconds {
+                return (lowest, elapsed - start)
+            }
+            sleep(stepSeconds)
+            guard let next = sample() else { return (lowest, now() - start) }
+            if next.footprintBytes + fallBytes <= lowest.footprintBytes {
+                lastFall = now()
+            }
+            if next.footprintBytes <= lowest.footprintBytes { lowest = next }
+        }
+    }
+
+    private static let origin = MonotonicClock.now()
 }
 
 /// What protects a Qwen4 run's budget while it runs.
@@ -212,22 +281,95 @@ final class Qwen4BudgetSentry: @unchecked Sendable {
     }
 }
 
-/// TestFlight and development toggle for holding routed experts in Qwen4's
-/// per-layer LRU pool when spare memory sits above ``Qwen4MemoryRung/layerDenseAndHead``.
-/// Defaults to off on macOS (where M1 Max warm-cache timing showed holding 8-16
-/// experts/layer slows decode) and on on iOS (where iPhone 16 Pro and iPad mini
-/// put idle headroom to work).
+/// Whether Qwen4 holds routed experts in its per-layer pool with the budget
+/// left at ``Qwen4MemoryRung/layerDenseAndHead``, as wide as the budget and
+/// the device's rule allow (``Qwen4HeldExpertRule``); **Hold routed experts
+/// (Qwen4)** on the App's Development page overrides it. On by default on an
+/// iPhone and an iPad, where the 8 GB iPhone 16 Pro ran fastest with a pool
+/// once its dense weights were locked and the rule keeps the margin it ran
+/// with (`docs/experiments/2026-12-07-qwen4-iphone-lock-and-pool/`); off on a
+/// Mac, where the M1 Max was slower with a pool at every width and the plan
+/// has no term for a drive's read rate to say so by rule.
 public enum Qwen4ExpertPoolSetting {
     public static let defaultsKey = "minirun.development.holdQwen4Experts"
-    #if os(macOS)
-        public static let defaultValue = false
-    #else
+    #if os(iOS)
         public static let defaultValue = true
+    #else
+        public static let defaultValue = false
     #endif
 
     public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         guard defaults.object(forKey: defaultsKey) != nil else { return defaultValue }
         return defaults.bool(forKey: defaultsKey)
+    }
+}
+
+/// Whether Qwen4 keeps its resident dense weights and head in physical memory
+/// (`mlock`), so the system does not compress them
+/// (``Qwen4ModelOptions/locksResidentWeights``); **Keep Qwen4 weights from
+/// being compressed** on the Development page overrides it. On by default on
+/// an iPhone and an iPad: on the 8 GB iPhone 16 Pro every allocation was
+/// granted and the token at the same setting went from 3.28 s to 0.46 s.
+/// Off on a Mac, as before.
+public enum Qwen4WeightLockSetting {
+    public static let defaultsKey = "minirun.development.lockQwen4Weights"
+    #if os(iOS)
+        public static let defaultValue = true
+    #else
+        public static let defaultValue = false
+    #endif
+
+    public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: defaultsKey) != nil else { return defaultValue }
+        return defaults.bool(forKey: defaultsKey)
+    }
+}
+
+/// Whether Qwen4 keeps the held pool's slabs in physical memory too
+/// (``Qwen4ModelOptions/locksHeldExperts``; **Keep held experts uncompressed
+/// (Qwen4)** on the Development page overrides it). On by default on an
+/// iPhone and an iPad: the 8 GB iPhone 16 Pro ran its widths of 20, 24 and
+/// 33 a layer with the pool locked, 20 the fastest
+/// (`docs/experiments/2026-12-08-iphone-held-width-and-mtp.md`, section 3),
+/// and the iPad mini ran its 74 a layer with it locked
+/// (`docs/experiments/2026-12-09-qwen4-ipad-run.md`, `heldExperts` among the
+/// locked kinds). Off on a Mac, as before.
+public enum Qwen4HeldExpertLockSetting {
+    public static let defaultsKey = "minirun.development.lockQwen4HeldExperts"
+    #if os(iOS)
+        public static let defaultValue = true
+    #else
+        public static let defaultValue = false
+    #endif
+
+    public static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: defaultsKey) != nil else { return defaultValue }
+        return defaults.bool(forKey: defaultsKey)
+    }
+}
+
+/// Qwen4's held width set by hand, for an experiment (**Experts held per
+/// layer** on the Development page): nil, the default, is the rule's width
+/// (``Qwen4HeldExpertRule``); a number replaces the rule, still no wider than
+/// the budget and the device allow.
+public enum Qwen4HeldWidthSetting {
+    public static let defaultsKey = "minirun.development.qwen4HeldExpertsPerLayer"
+    /// The widths the page offers: the owner's sweep and the doublings.
+    public static let choices = [8, 12, 16, 20, 24, 28, 33, 48, 64, 96, 128]
+
+    /// The width set, or nil for the rule's.
+    public static func width(in defaults: UserDefaults = .standard) -> Int? {
+        let value = defaults.integer(forKey: defaultsKey)
+        return value > 0 ? value : nil
+    }
+
+    /// Sets the width, or the rule's with nil.
+    public static func set(_ width: Int?, in defaults: UserDefaults = .standard) {
+        if let width, width > 0 {
+            defaults.set(width, forKey: defaultsKey)
+        } else {
+            defaults.removeObject(forKey: defaultsKey)
+        }
     }
 }
 
@@ -250,7 +392,11 @@ public enum Qwen4ExpertPoolSetting {
 ///   continues the state its conversation's previous turn left, when that is
 ///   held (``Qwen4HeldConversations``); otherwise it prefills the whole
 ///   conversation from the request's ids and holds the state it leaves.
-/// - **No MTP.** There is no drafter; the runner states no control for one.
+/// - **MTP where it gains.** With ``draftsWithMTP`` the plan prices
+///   drafting with the model's MTP head in what the turn's plan leaves of the
+///   budget (``Qwen4MTPPlan``), at the depth the measurements give for the
+///   rung, and the turn runs MTP cycles in place of decode steps: the same
+///   ids, streamed as each cycle's verify pass confirms them.
 public struct Qwen4DecodeRunner: RunnerFacade {
     /// The model's own position limit (`max_position_embeddings`), checked
     /// against the opened configuration.
@@ -275,6 +421,31 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     /// Whether spare budget at ``Qwen4MemoryRung/layerDenseAndHead`` buys an
     /// elastic held-expert pool across tokens.
     public let holdsRoutedExperts: Bool
+    /// Whether a turn drafts with the MTP head where its plan holds it: the
+    /// chat's own in the App, ``Qwen4MTPSetting`` by default.
+    public let draftsWithMTP: Bool
+    /// Whether the run asks the system to keep its resident dense weights
+    /// and head in memory (``Qwen4ModelOptions/locksResidentWeights``).
+    public let locksResidentWeights: Bool
+    /// Whether it asks the same for the held pool's slabs
+    /// (``Qwen4ModelOptions/locksHeldExperts``).
+    public let locksHeldExperts: Bool
+    /// A held width set by hand in place of the rule's; nil for the rule's.
+    public let heldExpertsByHand: Int?
+    /// The device terms of the held-expert rule (``Qwen4HeldExpertRule``),
+    /// the running device's in the product; nil sizes the pool by the budget
+    /// and the GPU's ceilings alone.
+    public let heldExpertDevice: Qwen4HeldExpertRule.Device?
+    /// The calls that lock: the system's in the product.
+    let memoryLockCalls: Qwen4MemoryLockCalls
+    /// The MTP evidence for a container's head and a turn that thinks or
+    /// not (``Qwen4MTPEvidence/forHead(sourceRevision:thinking:)`` in the
+    /// product; a fixture's suite states its own).
+    let mtpEvidence: @Sendable (String, Bool) -> Qwen4MTPEvidence
+    /// Tests only: a head installed on the turn's model and the depth its
+    /// turn drafts at, for a container that carries no head the plan prices
+    /// (the fixture's). Nil in the product.
+    var mtpHeadForTesting: Qwen4MTPHeadForTesting? = nil
 
     public init(
         chat: Qwen4ChatContext? = nil,
@@ -282,8 +453,24 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         policy: Qwen4MemoryPolicy = .current, source: Qwen4ContainerSource = .artifactA,
         publication: HuggingFaceRepoRef = Qwen4ProductArtifact.pinnedPublication,
         stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs,
-        holdsRoutedExperts: Bool = Qwen4ExpertPoolSetting.isEnabled()
+        holdsRoutedExperts: Bool = Qwen4ExpertPoolSetting.isEnabled(),
+        draftsWithMTP: Bool = Qwen4MTPSetting.isEnabled(),
+        locksResidentWeights: Bool = Qwen4WeightLockSetting.isEnabled(),
+        locksHeldExperts: Bool = Qwen4HeldExpertLockSetting.isEnabled(),
+        heldExpertsByHand: Int? = Qwen4HeldWidthSetting.width(),
+        heldExpertDevice: Qwen4HeldExpertRule.Device? = .running,
+        memoryLockCalls: Qwen4MemoryLockCalls = .system,
+        mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
+            Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
+        }
     ) {
+        self.locksHeldExperts = locksHeldExperts
+        self.heldExpertsByHand = heldExpertsByHand
+        self.heldExpertDevice = heldExpertDevice
+        self.mtpEvidence = mtpEvidence
+        self.draftsWithMTP = draftsWithMTP
+        self.locksResidentWeights = locksResidentWeights
+        self.memoryLockCalls = memoryLockCalls
         self.chat = chat
         self.residencyCeilingBytes = residencyCeilingBytes
         self.policy = policy
@@ -305,8 +492,28 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             defaultNewTokens: Self.defaultNewTokens,
             acceptsTextPrompts: false,
             requiresMLX: true,
-            tokenEventGranularity: .perToken)
+            tokenEventGranularity: .perToken,
+            thinkingLevels: Self.thinkingLevels.map(\.rawValue),
+            thinkingMarkers: Self.thinkingMarkers,
+            // The MTP head: the published container carries it, and the
+            // plan drafts with it only where it holds (``Qwen4MTPPlan``).
+            hasDraftHead: true)
     }
+
+    /// The reasoning efforts a chat may choose, the one that answers at once
+    /// first. Each renders as the publisher's encoder renders it:
+    /// `Qwen4TokenizerTests.testChatEncodingsMatchThePublisher` pins one
+    /// conversation at every level, and `testContinuedChatsExtendThePreviousTurn`
+    /// the turns after the first at `off` and at the default, `high`; a turn
+    /// after the first differs between the thinking levels in nothing but the
+    /// system line the history starts with.
+    public static let thinkingLevels: [Qwen4ReasoningEffort] = [.off, .low, .high, .xhigh]
+
+    /// What the chat template puts around an assistant turn's reasoning
+    /// (`Qwen4ChatEncoding`): the generation prompt ends in the opening tag,
+    /// so a reply that thinks writes its reasoning, then the closing tag,
+    /// then its answer.
+    public static let thinkingMarkers = ThinkingMarkers(open: "<think>", close: "</think>")
 
     public func validate(_ request: RunRequest) throws {
         #if !arch(arm64)
@@ -346,8 +553,12 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             request: request, handle: handle, chat: chat, policy: policy, source: source,
             publication: publication, stopTokenIDs: stopTokenIDs,
             residencyCeilingBytes: residencyCeilingBytes,
-            holdsRoutedExperts: holdsRoutedExperts, latch: latch, reads: reads,
-            payloadFlow: payloadFlow, continuation: continuation)
+            holdsRoutedExperts: holdsRoutedExperts, draftsWithMTP: draftsWithMTP,
+            locksResidentWeights: locksResidentWeights, locksHeldExperts: locksHeldExperts,
+            heldExpertsByHand: heldExpertsByHand, heldExpertDevice: heldExpertDevice,
+            memoryLockCalls: memoryLockCalls, mtpEvidence: mtpEvidence, latch: latch,
+            reads: reads, payloadFlow: payloadFlow, continuation: continuation)
+        engine.mtpHeadForTesting = mtpHeadForTesting
         continuation.onTermination = { _ in latch.cancel() }
         let thread = Thread { engine.run() }
         thread.name = "minirun.qwen4-decode"
@@ -392,6 +603,14 @@ final class Qwen4RunEngine: @unchecked Sendable {
     let stopTokenIDs: [Int]
     let residencyCeilingBytes: UInt64?
     let holdsRoutedExperts: Bool
+    let draftsWithMTP: Bool
+    let locksResidentWeights: Bool
+    let locksHeldExperts: Bool
+    let heldExpertsByHand: Int?
+    let heldExpertDevice: Qwen4HeldExpertRule.Device?
+    let memoryLockCalls: Qwen4MemoryLockCalls
+    let mtpEvidence: @Sendable (String, Bool) -> Qwen4MTPEvidence
+    var mtpHeadForTesting: Qwen4MTPHeadForTesting?
     let latch: RunCancellationLatch
     let continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
     let runReads: Qwen4RunReads
@@ -418,14 +637,27 @@ final class Qwen4RunEngine: @unchecked Sendable {
     private var passStage = RunGenerationStage.prefill
     private var passPrompt: RunPromptPassProgress?
     /// The last step's logits, for the run's digest; the step's own array.
-    private var lastLogits = [Float]()
+    private var lastLogitsProvider: (() -> [Float])?
     private var finishReason: String?
+    /// The MTP cycle whose verify pass is reported next: drafts, accepted.
+    private var pendingCycle: (drafted: Int, accepted: Int)?
+    /// The turn's MTP cycles and the ids they emitted.
+    private var mtpCycles = 0
+    private var mtpEmitted = 0
+    private var mtpDrafted = 0
+    private var mtpAccepted = 0
 
     init(
         request: RunRequest, handle: RunHandleID, chat: Qwen4ChatContext?,
         policy: Qwen4MemoryPolicy, source: Qwen4ContainerSource,
         publication: HuggingFaceRepoRef, stopTokenIDs: [Int],
-        residencyCeilingBytes: UInt64?, holdsRoutedExperts: Bool,
+        residencyCeilingBytes: UInt64?, holdsRoutedExperts: Bool, draftsWithMTP: Bool = false,
+        locksResidentWeights: Bool = false, locksHeldExperts: Bool = false,
+        heldExpertsByHand: Int? = nil, heldExpertDevice: Qwen4HeldExpertRule.Device? = nil,
+        memoryLockCalls: Qwen4MemoryLockCalls = .system,
+        mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
+            Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
+        },
         latch: RunCancellationLatch,
         reads: Qwen4RunReads = Qwen4RunReads(), payloadFlow: RunPayloadFlowMeter? = nil,
         continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
@@ -441,6 +673,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
         self.stopTokenIDs = stopTokenIDs
         self.residencyCeilingBytes = residencyCeilingBytes
         self.holdsRoutedExperts = holdsRoutedExperts
+        self.draftsWithMTP = draftsWithMTP
+        self.locksResidentWeights = locksResidentWeights
+        self.locksHeldExperts = locksHeldExperts
+        self.heldExpertsByHand = heldExpertsByHand
+        self.heldExpertDevice = heldExpertDevice
+        self.memoryLockCalls = memoryLockCalls
+        self.mtpEvidence = mtpEvidence
         self.latch = latch
         self.continuation = continuation
     }
@@ -563,13 +802,30 @@ final class Qwen4RunEngine: @unchecked Sendable {
             held = nil
             MLX.Memory.clearCache()
         }
-        let entryFootprint = held?.entryFootprintBytes
-            ?? ProcessFootprint.current()?.footprintBytes ?? 0
+        // A turn that opens its model is measured once what a release let go
+        // has left (``Qwen4EntryFootprint``); a held one keeps its entry.
+        let atStart: ProcessFootprint?
+        if held == nil, let settled = Qwen4EntryFootprint.settled() {
+            atStart = settled.footprint
+            lines.append(
+                "entry: \(settled.footprint.footprintBytes) B after "
+                    + String(format: "%.2f", settled.seconds) + " s settling")
+        } else {
+            atStart = ProcessFootprint.current()
+        }
+        let entryFootprint = held?.entryFootprintBytes ?? atStart?.footprintBytes ?? 0
         let container = try held?.container
             ?? Qwen4ProductArtifact.openContainer(
                 authority, source: source, publication: publication)
+        // How much the device may hold: its terms and this turn's floor.
+        let heldRule = heldExpertDevice.map {
+            Qwen4HeldExpertRule(
+                device: $0, entryFootprintBytes: entryFootprint,
+                availableAtStartBytes: atStart?.availableBytes)
+        }
         let ladder = try Qwen4DialLadder(
-            container: container, policy: policy, residencyCeilingBytes: residencyCeilingBytes)
+            container: container, policy: policy, residencyCeilingBytes: residencyCeilingBytes,
+            heldExpertRule: heldRule, heldExpertsByHand: heldExpertsByHand)
 
         // The turn's input and the positions the conversation reaches.
         let continued = held != nil
@@ -588,9 +844,12 @@ final class Qwen4RunEngine: @unchecked Sendable {
         let previousHeld =
             held?.rung == .layerDenseAndHead ? (held?.model.experts.held?.width ?? 0) : 0
         guard
-            let plan = ladder.choice(
+            let chosen = ladder.mtpChoice(
                 budgetBytes: budget, positions: positions, blockTokens: block,
-                holdsExperts: holdsRoutedExperts, previousHeldExpertsPerLayer: previousHeld)
+                holdsExperts: holdsRoutedExperts, previousHeldExpertsPerLayer: previousHeld,
+                enabled: draftsWithMTP,
+                evidence: mtpEvidence(
+                    container.manifest.sourceRevision, chat?.thinks ?? false))
         else {
             // Refused before anything changed: the held state stays for a
             // budget that holds this turn.
@@ -604,6 +863,8 @@ final class Qwen4RunEngine: @unchecked Sendable {
             throw RunError.budgetBelowMinimum(
                 declared: budget, minimum: floor.requiredBytes, model: .qwen4_35BA3B)
         }
+        let plan = chosen.plan
+        let mtp = chosen.mtp
         let heldNote =
             plan.heldExpertsPerLayer > 0
             ? ", holds \(plan.heldExpertsPerLayer)/\(container.config.routedExpertCount) experts/layer"
@@ -613,6 +874,16 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 + "\(plan.passTokens)\(heldNote), requires \(plan.requiredBytes) B of \(budget) B; "
                 + (continued ? "continued from the held state" : "prefilled from the conversation"))
         continuation.yield(.log(lines.last!))
+        if holdsRoutedExperts, let choice = plan.heldWidthChoice {
+            lines.append(Self.heldWidthLine(choice, total: container.config.routedExpertCount))
+            continuation.yield(.log(lines.last!))
+        }
+        lines.append(Self.mtpLine(mtp))
+        continuation.yield(.log(lines.last!))
+        // The pool a streaming turn takes: room for a verify pass's union.
+        let streamingSlots =
+            mtp.expertPoolSlots > 0
+            ? mtp.expertPoolSlots : (plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil)
         try checkCancelled()
 
         // The model at the plan's rung: the held one when it is at that rung.
@@ -627,8 +898,15 @@ final class Qwen4RunEngine: @unchecked Sendable {
             if model.streamSchedule != plan.streamSchedule {
                 try model.setStreamSchedule(plan.streamSchedule)
             }
+            if (model.mtpHead != nil) != (mtp.depth > 0) {
+                try model.setLoadsMTPHead(mtp.depth > 0)
+            }
             let currentHeld = model.experts.held?.width ?? 0
-            if currentHeld != plan.heldExpertsPerLayer {
+            let currentSlots = model.experts.streamingPoolSlots
+            if currentHeld != plan.heldExpertsPerLayer
+                || (plan.heldExpertsPerLayer == 0 && streamingSlots != nil
+                    && currentSlots != streamingSlots)
+            {
                 MLX.Memory.clearCache()
                 if currentHeld > 0, plan.heldExpertsPerLayer > 0 {
                     let liveWithOldAndNewLayer =
@@ -642,8 +920,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
                     }
                 }
                 try model.setHeldExpertsPerLayer(
-                    plan.heldExpertsPerLayer,
-                    streamingSlots: plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil)
+                    plan.heldExpertsPerLayer, streamingSlots: streamingSlots)
                 lines.append(
                     Self.heldPoolLine(
                         previous: currentHeld, next: model.experts.held?.width ?? 0,
@@ -663,8 +940,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
             }
             var options = Qwen4ModelOptions()
             options.residency = residency
-            options.expertPoolSlots = plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil
+            options.expertPoolSlots = streamingSlots
             options.heldExpertsPerLayer = plan.heldExpertsPerLayer
+            // MTP: the head when the plan drafts, and room in every state for
+            // a verify pass's rollback whenever the container has a head, so
+            // a later turn of the conversation may draft.
+            options.loadsMTPHead = mtp.depth > 0
+            options.verifyRows = container.mtpExpertUnits.isEmpty ? 0 : Qwen4MTPPlan.verifyRows
             // ADR 0013: complete verification hashed every one of these bytes
             // and the rooted authority rechecks each file's identity on open,
             // so a tile is not hashed again on every read.
@@ -672,10 +954,50 @@ final class Qwen4RunEngine: @unchecked Sendable {
             // The plan prices the head window and the read-ahead it states;
             // the model reads by them (design section 18).
             options.streamSchedule = plan.streamSchedule
+            options.locksResidentWeights = locksResidentWeights
+            options.locksHeldExperts = locksHeldExperts
+            options.memoryLockCalls = memoryLockCalls
+            options.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache
+            options.mapsCleanResidentTensors = container.isOnInternalNonRemovableStorage
             model = try Qwen4Model(container: container, options: options)
         }
+        // A held model takes this turn's switches: its resident weights and
+        // its pool are locked or let go without being read again.
+        if model.options.locksResidentWeights != locksResidentWeights {
+            model.setLocksResidentWeights(locksResidentWeights)
+        }
+        if model.options.locksHeldExperts != locksHeldExperts {
+            try model.setLocksHeldExperts(locksHeldExperts)
+        }
+        let wiredLimitTarget = Qwen4WiredMemory.recommendedLimitBytes(
+            pinnedBytes: plan.pinnedBytes + (mtp.depth > 0 ? mtp.headDenseBytes : 0),
+            heldExpertBytes: plan.heldExpertBytes,
+            mlxCacheBytes: plan.mlxCacheBytes,
+            holdsRoutedExperts: plan.heldExpertsPerLayer > 0,
+            residencyCeilingBytes: residencyCeilingBytes
+                ?? GPUResidencyLimits.current().residencyCeilingBytes,
+            budgetBytes: budget,
+            isGPU: Device.defaultDevice().deviceType == .gpu)
+        let wiredLease = Qwen4WiredMemoryLease.acquire(bytes: wiredLimitTarget)
+        defer { wiredLease?.release() }
+        if locksResidentWeights {
+            lines.append(Self.weightLockLine(model.weightLock))
+            continuation.yield(.log(lines.last!))
+        }
+        if locksHeldExperts, model.experts.held != nil {
+            lines.append(Self.heldExpertLockLine(model.experts.heldExpertLock))
+            continuation.yield(.log(lines.last!))
+        }
+        lines.append(
+            "storage: expert F_NOCACHE \(model.experts.expertsBypassFileCache ? "on" : "off"), "
+                + "clean mmap \(model.mappedResidentBytes) B, "
+                + "wired limit \(wiredLease?.appliedBytes ?? 0) B")
+        continuation.yield(.log(lines.last!))
+        if let head = mtpHeadForTesting, model.mtpHead == nil {
+            try head.install(model)
+        }
         expertStore = model.experts
-        routedLayerCount = container.expertLayouts.count
+        routedLayerCount = container.config.numberOfLayers
         prefillTileStart = model.experts.tileCounts(.prefill) ?? DeepSeekV41ExpertTileCounts()
         decodeTileStart = model.experts.tileCounts(.decode) ?? DeepSeekV41ExpertTileCounts()
         evictionsStart = model.experts.tileEvictions
@@ -690,7 +1012,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
                         request.knobs, plan: plan, schedule: model.streamSchedule,
                         headTileRows: container.headLayout.geometry.rows),
                     artifactRoot: request.artifact.root.path, startedAt: startedAt,
-                    residency: Self.residency(plan: plan, model: model))))
+                    residency: Self.residency(plan: plan, model: model, mtp: mtp))))
         let session = try heldSession
             ?? Qwen4ChatSession(model: model, stopTokenIDs: stopTokenIDs)
         let sentry = Qwen4BudgetSentry(declaredBudgetBytes: budget, floorBytes: entryFootprint)
@@ -785,20 +1107,31 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 passPrompt = nil
                 phase(passName, stage: .decode, fraction: 0, detail: "reading layers")
             },
-            passCompleted: { [self] prefill, passes, seconds, timings, logits in
-                lastLogits = logits
+            passCompletedLazy: { [self] prefill, passes, seconds, timings, logitsProvider in
+                lastLogitsProvider = logitsProvider
+                let cycle = prefill ? nil : pendingCycle
+                pendingCycle = nil
                 if let summary = Self.phaseSummary(
                     prefill: prefill, passIndex: prefill ? 0 : generated.count, passes: passes,
-                    seconds: seconds, timings: timings)
+                    seconds: seconds, timings: timings, drafted: cycle?.drafted,
+                    accepted: cycle?.accepted)
                 {
                     continuation.yield(.phaseSummary(summary))
                 }
+            },
+            cycle: { [self] drafted, accepted, emitted in
+                pendingCycle = (drafted, accepted)
+                mtpCycles += 1
+                mtpEmitted += emitted
+                mtpDrafted += drafted
+                mtpAccepted += accepted
             })
         let turn: Qwen4ChatSession.Turn
         do {
             turn = try session.respond(
                 model: model, to: input, maxNewTokens: request.maximumNewTokens,
-                passTokens: plan.passTokens, observer: observer)
+                passTokens: plan.passTokens, mtpDepth: mtpHeadForTesting?.depth ?? mtp.depth,
+                observer: observer)
         } catch let stopped as Qwen4ChatSession.Stopped {
             // Stopped between two steps the state is whole, and the chat will
             // record what was generated; keep it for the next turn.
@@ -819,6 +1152,12 @@ final class Qwen4RunEngine: @unchecked Sendable {
             "turn \(turn.index + 1): fed \(turn.fedTokenIDs.count) ids in passes \(turn.passes), "
                 + "generated \(turn.generatedTokenIDs.count) (\(turn.finishReason)), positions "
                 + "\(turn.startPosition) to \(turn.endPosition)")
+        if mtpCycles > 0 {
+            lines.append(
+                "mtp: \(mtpCycles) main passes emitted \(mtpEmitted) ids, "
+                    + String(format: "%.2f", Double(mtpEmitted) / Double(mtpCycles))
+                    + " a pass; accepted \(mtpAccepted) of \(mtpDrafted) drafts")
+        }
         guard let chat, let decode else { return nil }
         return Qwen4HeldConversations.Held(
             conversationID: chat.conversationID, artifactKey: artifactKey, container: container,
@@ -844,13 +1183,16 @@ final class Qwen4RunEngine: @unchecked Sendable {
 
     /// What the budget bought: the rung, the bytes each resident kind
     /// holds, and what streams.
-    static func residency(plan: Qwen4MemoryPlan, model: Qwen4Model) -> RunResidency {
+    static func residency(
+        plan: Qwen4MemoryPlan, model: Qwen4Model, mtp: Qwen4MTPPlan = .off("")
+    ) -> RunResidency {
         let resident = model.residentBytes
         var bytes = [String: UInt64]()
         if resident.layerDense > 0 { bytes["layerDense"] = UInt64(resident.layerDense) }
         if resident.finalMixer > 0 { bytes["finalMixer"] = UInt64(resident.finalMixer) }
         if resident.head > 0 { bytes["head"] = UInt64(resident.head) }
         if resident.experts > 0 { bytes["experts"] = UInt64(resident.experts) }
+        if model.mtpHeadBytes > 0 { bytes["mtpHead"] = UInt64(model.mtpHeadBytes) }
         let residency = plan.rung.residency
         var streams = [String]()
         if residency?.pinsLayerDense != true { streams += ["layerDense", "finalMixer"] }
@@ -861,14 +1203,76 @@ final class Qwen4RunEngine: @unchecked Sendable {
             requiredBytes: plan.requiredBytes,
             heldExpertsPerLayer: residency?.pinsExperts == true
                 ? nil : model.experts.heldExpertsPerLayer,
-            heldExpertBytes: residency?.pinsExperts == true ? nil : plan.heldExpertBytes)
+            heldExpertBytes: residency?.pinsExperts == true ? nil : plan.heldExpertBytes,
+            mtpDepth: mtp.depth, mtpBytes: mtp.depth > 0 ? mtp.bytes : nil,
+            weightLock: model.memoryLock.map(Self.runWeightLock),
+            heldExpertRule: plan.heldWidthChoice?.record)
+    }
+
+    /// The run log's line for the held width: what it is, the bound that set
+    /// it, and what each bound allowed.
+    static func heldWidthLine(_ choice: Qwen4HeldWidthChoice, total: Int) -> String {
+        var line = "experts: \(choice.width)/\(total) a layer, set by \(choice.bound.rawValue); "
+            + "budget allows \(choice.budgetWidth), device \(choice.deviceWidth)"
+        if let margin = choice.marginWidth, let rule = choice.rule {
+            line += ", margin \(margin) (\(rule.marginBytes) B kept of \(rule.deviceBytes) B "
+                + "above an entry of \(rule.entryFootprintBytes) B)"
+        }
+        if let stated = choice.statedWidth { line += ", by hand \(stated)" }
+        return line
+    }
+
+    /// The run log's line for drafting.
+    static func mtpLine(_ mtp: Qwen4MTPPlan) -> String {
+        mtp.depth > 0
+            ? "mtp: depth \(mtp.depth), \(mtp.bytes) B priced (head \(mtp.headDenseBytes) B); "
+                + mtp.reason
+            : "mtp: off; " + mtp.reason
+    }
+
+    /// The record's form of a lock's outcome.
+    static func runWeightLock(_ outcome: Qwen4WeightLockOutcome) -> RunWeightLock {
+        RunWeightLock(
+            kinds: outcome.kinds, requestedBytes: UInt64(outcome.requestedBytes),
+            requestedRegions: outcome.requestedRegions, lockedBytes: UInt64(outcome.lockedBytes),
+            lockedRegions: outcome.lockedRegions, error: outcome.error,
+            memlockLimitBytes: outcome.memlockLimitBytes,
+            lockedBytesByKind: outcome.lockedBytesByKind.mapValues { UInt64($0) })
+    }
+
+    /// The run log's line for the held pool's lock.
+    static func heldExpertLockLine(_ outcome: Qwen4WeightLockOutcome?) -> String {
+        guard let outcome, outcome.requestedRegions > 0 else {
+            return "lock: no held expert slab to keep in memory"
+        }
+        if outcome.isComplete {
+            return "lock: mlock kept \(outcome.lockedBytes) B of held experts "
+                + "(\(outcome.lockedRegions) allocations)"
+        }
+        return "lock: mlock kept \(outcome.lockedBytes) of \(outcome.requestedBytes) B of held "
+            + "experts; \(outcome.error ?? "refused"); the pool goes on without it"
+    }
+
+    /// The run log's line for a lock asked for: what the system kept, or that
+    /// the run goes on without it.
+    static func weightLockLine(_ outcome: Qwen4WeightLockOutcome?) -> String {
+        guard let outcome else {
+            return "lock: nothing resident to keep in memory at this rung"
+        }
+        if outcome.isComplete {
+            return "lock: mlock kept \(outcome.lockedBytes) B of resident weights "
+                + "(\(outcome.lockedRegions) allocations)"
+        }
+        return "lock: mlock kept \(outcome.lockedBytes) of \(outcome.requestedBytes) B; "
+            + "\(outcome.error ?? "refused"); the run goes on without it"
     }
 
     /// Where a pass's time went, from ``Qwen4PassTimings``: the brackets the
     /// pass has without profiling, each its own term, and the rest left as
     /// the residual. Nil when no bracket measured anything.
     static func phaseSummary(
-        prefill: Bool, passIndex: Int, passes: Int, seconds: Double, timings: Qwen4PassTimings
+        prefill: Bool, passIndex: Int, passes: Int, seconds: Double, timings: Qwen4PassTimings,
+        drafted: Int? = nil, accepted: Int? = nil
     ) -> RunPhaseSummary? {
         guard seconds.isFinite, seconds > 0 else { return nil }
         let layers = timings.layers > 0 ? timings.layers : nil
@@ -881,6 +1285,9 @@ final class Qwen4RunEngine: @unchecked Sendable {
             (RunPhaseTermName.expertIOWait, timings.expertWaitSeconds, nil),
             (RunPhaseTermName.expertStackCopy, timings.expertCopySeconds, nil),
             (RunPhaseTermName.gpuWait, timings.layerEvalSeconds, layers),
+            (RunPhaseTermName.outputHeadCompute, timings.headComputeSeconds, nil),
+            (RunPhaseTermName.mtpDraft, timings.mtpDraftSeconds, nil),
+            (RunPhaseTermName.mtpRollback, timings.mtpRollbackSeconds, nil),
         ]
         let terms = candidates.filter { $0.1.isFinite && $0.1 > 0 }.map {
             RunPhaseTerm(name: $0.0, seconds: $0.1, count: $0.2)
@@ -888,7 +1295,8 @@ final class Qwen4RunEngine: @unchecked Sendable {
         guard !terms.isEmpty else { return nil }
         return RunPhaseSummary(
             passKind: prefill ? .prefill : .decode, passIndex: passIndex,
-            passCount: max(1, passes), passSeconds: seconds, terms: terms)
+            passCount: max(1, passes), passSeconds: seconds, terms: terms,
+            draftedTokens: drafted, acceptedDrafts: accepted)
     }
 
     /// SHA-256 over the float32 logits, little-endian, in vocabulary order:
@@ -928,7 +1336,8 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 phaseSeconds: 0,
                 ioWaitSeconds: 0,
                 bytesRead: accounting.expertBytesRead ?? 0,
-                cachePolicy: heldWidth > 0 ? "per-layer-lru" : "no-cache",
+                cachePolicy: store.heldCachePolicy?.rawValue
+                    ?? (heldWidth > 0 ? Qwen4ExpertCachePolicy.slru.rawValue : "no-cache"),
                 cacheHits: prefillHits + decodeHits,
                 cacheMisses: prefillMisses + decodeMisses,
                 cacheEvictions: evictions,
@@ -971,6 +1380,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             peakFootprintBytes: sentry?.addedBytes ?? footprint?.peakFootprintBytes ?? 0,
             entryFootprintBytes: sentry?.floorBytes,
             residentBytes: usage?.residentBytes ?? 0,
+            compressedBytes: footprint?.compressedBytes,
             availableBytes: footprint?.availableBytes,
             mlxActiveBytes: UInt64(max(0, MLX.Memory.activeMemory)),
             mlxCacheBytes: UInt64(max(0, MLX.Memory.cacheMemory)),
@@ -993,8 +1403,10 @@ final class Qwen4RunEngine: @unchecked Sendable {
         }
         // The digest of the logits the last id was chosen from, computed once
         // here from the array the pass already read back.
-        let digest = !cancelled && !lastLogits.isEmpty && !generated.isEmpty
-            ? RunLogitsDigest(tokenIndex: generated.count - 1, hex: Self.logitsDigest(lastLogits))
+        let finalLogits = cancelled ? [] : (lastLogitsProvider?() ?? [])
+        lastLogitsProvider = nil
+        let digest = !cancelled && !finalLogits.isEmpty && !generated.isEmpty
+            ? RunLogitsDigest(tokenIndex: generated.count - 1, hex: Self.logitsDigest(finalLogits))
             : nil
         return RunSummary(
             handle: handle, model: .qwen4_35BA3B, tokenIDs: generated, text: nil,
@@ -1014,4 +1426,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
             gitRevision: BuildInfo.gitRevision,
             finishReason: cancelled ? nil : finishReason)
     }
+}
+
+/// A test's MTP head for a container without one the plan prices: installed
+/// on the turn's model, and the depth the turn drafts at.
+struct Qwen4MTPHeadForTesting: Sendable {
+    var depth: Int
+    var install: @Sendable (Qwen4Model) throws -> Void
 }

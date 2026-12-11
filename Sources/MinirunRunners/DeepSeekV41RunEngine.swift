@@ -1784,6 +1784,7 @@ final class DeepSeekV41RunEngine {
             // `RunTelemetry` stores that as "no declaration".
             entryFootprintBytes: sentry.floor,
             residentBytes: harness.residentBytes,
+            compressedBytes: harness.compressedBytes,
             availableBytes: harness.availableBytes,
             mlxActiveBytes: UInt64(max(0, MLX.Memory.activeMemory)),
             mlxCacheBytes: UInt64(max(0, MLX.Memory.cacheMemory)),

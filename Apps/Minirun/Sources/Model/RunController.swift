@@ -33,6 +33,9 @@ final class RunController {
     private var traceBlock: (block: Int, count: Int)?
 
     private var session: RunSession?
+    /// What the current run's runner has delivered and the main actor has
+    /// not yet applied. Nil once the run has ended or been replaced.
+    private var inbox: RunEventInbox?
     private var eventTask: Task<Void, Never>?
     private var instrumentTask: Task<Void, Never>?
     private var payloadFlowTask: Task<Void, Never>?
@@ -162,17 +165,45 @@ final class RunController {
             }
         }
 
-        eventTask = Task { [weak self] in
+        // The stream is read off the main actor, and what has arrived is
+        // applied there in one turn. Read on the main actor, each event was a
+        // turn of its own and a drawing of every screen that shows the run:
+        // with Instruments open on the iPhone 18 Pro Max simulator that was
+        // about 25 ms an event, a token's forty layer events took 1.1 s
+        // against the runner's 0.55 s, and Stop found five tokens written but
+        // not yet shown, which then appeared after it.
+        let inbox = RunEventInbox()
+        self.inbox = inbox
+        let events = session.events
+        eventTask = Task.detached(priority: .userInitiated) { [weak self] in
+            func deliver(_ item: RunEventInbox.Item) {
+                guard inbox.deliver(item) else { return }
+                Task { @MainActor [weak self] in self?.drain(inbox) }
+            }
             do {
-                for try await event in session.events {
-                    self?.apply(event)
+                for try await event in events {
+                    deliver(.event(event))
                 }
-            } catch let error as StorageCoreError {
-                self?.halt(with: error)
-            } catch let error as RunError {
-                self?.halt(with: error)
             } catch {
-                self?.halt(with: .underlying("\(error)"))
+                deliver(.failure(error))
+            }
+        }
+    }
+
+    /// Applies, in order, everything the runner has delivered since the last
+    /// drain. Nothing of a run that was replaced or torn down is applied.
+    private func drain(_ delivered: RunEventInbox) {
+        for item in delivered.take() {
+            guard inbox === delivered else { return }
+            switch item {
+            case .event(let event):
+                apply(event)
+            case .failure(let error as StorageCoreError):
+                halt(with: error)
+            case .failure(let error as RunError):
+                halt(with: error)
+            case .failure(let error):
+                halt(with: .underlying("\(error)"))
             }
         }
     }
@@ -209,6 +240,7 @@ final class RunController {
         eventTask?.cancel()
         instrumentTask?.cancel()
         payloadFlowTask?.cancel()
+        inbox = nil
         eventTask = nil
         instrumentTask = nil
         payloadFlowTask = nil
@@ -228,6 +260,7 @@ final class RunController {
         closeTrace()
         instrumentTask?.cancel()
         instrumentTask = nil
+        inbox = nil
         eventTask = nil
         session = nil
         decodeTokens = nil
@@ -492,6 +525,16 @@ final class RunController {
         {
             end.expertBytesPerToken = decodeExpertBytes / UInt64(decodeTokens)
         }
+        // Drafting: the decode ids over the decode passes that produced them.
+        let drafting = snapshot.phaseSummaries.filter {
+            $0.passKind == .decode && $0.draftedTokens != nil
+        }
+        if !drafting.isEmpty, let decodeTokens = telemetry?.decodeTokensCompleted {
+            let passes = snapshot.phaseSummaries.filter { $0.passKind == .decode }.count
+            end.tokensPerMainPass = passes > 0 ? Double(decodeTokens) / Double(passes) : nil
+            end.draftedTokens = drafting.reduce(0) { $0 + ($1.draftedTokens ?? 0) }
+            end.acceptedDrafts = drafting.reduce(0) { $0 + ($1.acceptedDrafts ?? 0) }
+        }
         return end
     }
 
@@ -539,5 +582,39 @@ final class RunController {
         snapshot.state = .halted(fault)
         releaseCompletedSessionResources()
         onTurnEnded?(snapshot)
+    }
+}
+
+/// The events a run's runner has delivered, held for the main actor in the
+/// order they came. The reader off the main actor delivers; the main actor
+/// takes everything that is there in one turn. One drain is asked for at a
+/// time: a delivery asks for one only when none is waiting.
+final class RunEventInbox: @unchecked Sendable {
+    enum Item: Sendable {
+        case event(RunEvent)
+        case failure(any Error)
+    }
+
+    private let lock = NSLock()
+    private var items: [Item] = []
+    private var drainRequested = false
+
+    /// Keeps `item`, and says whether the caller has to ask for a drain.
+    func deliver(_ item: Item) -> Bool {
+        lock.withLock {
+            items.append(item)
+            guard !drainRequested else { return false }
+            drainRequested = true
+            return true
+        }
+    }
+
+    /// Everything delivered since the last take, in order.
+    func take() -> [Item] {
+        lock.withLock {
+            drainRequested = false
+            defer { items = [] }
+            return items
+        }
     }
 }

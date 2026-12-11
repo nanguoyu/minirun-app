@@ -463,6 +463,7 @@ public actor ArtifactVerifier {
         var wrongSize: [SizeMismatch] = []
         var wrongDigest: [DigestMismatch] = []
         var unreadable: [String: String] = [:]
+        var documentIDNotes: [String: String] = [:]
         var bytesChecked: UInt64 = 0
         var verifiedFiles: [ArtifactVerifiedFile] = []
         var seenObjects: [ArtifactFilesystemObjectKey: String] = [:]
@@ -488,7 +489,7 @@ public actor ArtifactVerifier {
             }
             defer { _ = close(descriptor) }
 
-            let before: ArtifactFilesystemIdentity
+            var before: ArtifactFilesystemIdentity
             do {
                 before = try ArtifactFilesystemEvidence.identity(
                     of: descriptor, path: file.path, expectedDirectory: false)
@@ -560,6 +561,19 @@ public actor ArtifactVerifier {
                 continue
             }
 
+            // This file is about to be read and recorded from what is found.
+            // Its document ID is asked for first, so the identity recorded is
+            // the one the file keeps (``ArtifactDocumentIDs``). Not before the
+            // offers above: those compare against identities earlier records
+            // hold, and asking first would move what they compare.
+            do {
+                before = try ArtifactFilesystemEvidence.identityForRecord(
+                    of: descriptor, path: file.path, documentIDNotes: &documentIDNotes)
+            } catch {
+                unreadable[file.path] = String(describing: error)
+                continue
+            }
+
             do {
                 digestedCount += 1
                 let digest: FileDigest
@@ -625,7 +639,8 @@ public actor ArtifactVerifier {
                 paths: missing + wrongSize.map(\.path) + wrongDigest.map(\.path)
                     + Array(unreadable.keys)),
             carryForward: carryForward?.summary(
-                carriedForward: carriedForwardCount, reread: digestedCount))
+                carriedForward: carriedForwardCount, reread: digestedCount),
+            documentIDNotes: documentIDNotes)
 
         // A failed check does not become a verified state, and it does not
         // silently leave the old one standing either: whatever was believed
@@ -1159,7 +1174,9 @@ public actor ArtifactVerifier {
         // three files and stood on evidence for six hundred should say so in
         // both directions: it is the answer to "why was that so fast", and to
         // "what did you actually check just now".
-        let carried = report.carryForward?.sentence.map { " " + $0 } ?? ""
+        let carried =
+            (report.carryForward?.sentence.map { " " + $0 } ?? "")
+            + (report.documentIDSentence.map { " " + $0 } ?? "")
         if report.isComplete {
             return "\(scope) matched the digests \(report.model) publishes." + carried
         }

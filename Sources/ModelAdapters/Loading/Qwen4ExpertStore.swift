@@ -24,21 +24,40 @@ import StorageCore
 /// ``DeepSeekV41PooledExpertSource``.
 public final class Qwen4ExpertStore: @unchecked Sendable {
     public let container: Qwen4Container
-    /// The streaming pool; nil when experts are held or every expert is
-    /// resident.
+    /// The streaming tile pool (legacy v1 containers); nil when using v2
+    /// co-located bundles, held slabs, or resident experts.
     public private(set) var pool: DeepSeekV41ExpertTilePool?
+    /// The streaming bundle reader (v2 `EXPB` containers); nil otherwise.
+    public private(set) var bundleStreamer: Qwen4BundledExpertStreamer?
     /// The pool that holds experts across tokens; nil otherwise.
     public private(set) var held: Qwen4ExpertSlabPool?
     private var layerOfUnit: [String: Int] = [:]
     private let streamingSlots: Int
     private let queueDepth: Int
     private let verifiesTileDigests: Bool
+    /// Whether expert tile descriptors bypass the OS file cache (`F_NOCACHE`).
+    public let expertsBypassFileCache: Bool
+    /// Eviction policy used by held slabs created by this store.
+    public let expertCachePolicy: Qwen4ExpertCachePolicy
     /// The pool's own count of expert bytes read.
     public let readAccounting: DeepSeekV4ReadAccounting
     /// The pool's read timings, when a profile asked for them.
     public let readTimings: DeepSeekV41ExpertReadTimings?
     /// `[unit]` stacks of every expert, when pinned.
     private var resident: [String: Qwen4MoE.ExpertStacks] = [:]
+    /// Whether a held pool's slabs are kept in memory, and how.
+    private var locksHeld = false
+    private var lockCalls: Qwen4MemoryLockCalls = .system
+    private var alongsideLockedBytes = 0
+
+    /// Reader threads of a held pool: at least one layer's tiles, so every
+    /// miss of a decode token's layer is read at once (three tiles an
+    /// expert, `num_experts_per_tok` experts), and never fewer than
+    /// `queueDepth`. The reads land in the slots, so more of them in flight
+    /// holds no more memory.
+    static func heldReaderCount(queueDepth: Int, config: Qwen4Config) -> Int {
+        Swift.max(queueDepth, Qwen4ExpertProjection.allCases.count * config.expertsPerToken)
+    }
 
     /// - Parameters:
     ///   - slots: pool slots, in tiles; at least three, one projection each.
@@ -46,7 +65,9 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     ///   - readTimings: time the pool's reads (profiling only).
     public init(
         container: Qwen4Container, slots: Int, queueDepth: Int, verifiesTileDigests: Bool,
-        readTimings: DeepSeekV41ExpertReadTimings? = nil
+        readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        expertsBypassFileCache: Bool = false,
+        cachePolicy: Qwen4ExpertCachePolicy = .slru
     ) throws {
         guard slots >= 3 else {
             throw Qwen4Error.configuration("an expert pool needs at least three slots, got \(slots)")
@@ -56,15 +77,29 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         self.streamingSlots = slots
         self.queueDepth = queueDepth
         self.verifiesTileDigests = verifiesTileDigests
+        self.expertsBypassFileCache = expertsBypassFileCache
+        self.expertCachePolicy = cachePolicy
         readAccounting = accounting
         self.readTimings = readTimings
-        pool = try DeepSeekV41ExpertTilePool(
-            slots: slots, queueDepth: queueDepth, fileAccess: container.fileAccess,
-            verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
-            readTimings: readTimings)
+        if !container.expertBundles.isEmpty {
+            bundleStreamer = Qwen4BundledExpertStreamer(
+                container: container, slots: slots, queueDepth: queueDepth,
+                verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
+                readTimings: readTimings, bypassesFileCache: expertsBypassFileCache)
+        } else {
+            bundleStreamer = nil
+        }
+        if !container.expertLayouts.isEmpty {
+            pool = try DeepSeekV41ExpertTilePool(
+                slots: slots, queueDepth: queueDepth, fileAccess: container.fileAccess,
+                verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
+                readTimings: readTimings, bypassesFileCache: expertsBypassFileCache)
+        } else {
+            pool = nil
+        }
         held = nil
-        for layer in 0..<container.config.numberOfLayers {
-            layerOfUnit[Qwen4Manifest.layerUnit(layer)] = layer
+        for (layer, unit) in container.routedExpertUnits.enumerated() {
+            layerOfUnit[unit] = layer
         }
     }
 
@@ -72,43 +107,56 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     /// across tokens, in slabs a gather reads in place.
     public init(
         container: Qwen4Container, heldExpertsPerLayer: Int, streamingSlots: Int? = nil,
-        queueDepth: Int, verifiesTileDigests: Bool, readTimings: DeepSeekV41ExpertReadTimings? = nil
+        queueDepth: Int, verifiesTileDigests: Bool, readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        expertsBypassFileCache: Bool = false,
+        cachePolicy: Qwen4ExpertCachePolicy = .slru
     ) throws {
         let accounting = DeepSeekV4ReadAccounting()
         self.container = container
         self.streamingSlots = streamingSlots ?? 3 * container.config.expertsPerToken
         self.queueDepth = queueDepth
         self.verifiesTileDigests = verifiesTileDigests
+        self.expertsBypassFileCache = expertsBypassFileCache
+        self.expertCachePolicy = cachePolicy
         readAccounting = accounting
         self.readTimings = readTimings
         pool = nil
+        bundleStreamer = nil
         held = try Qwen4ExpertSlabPool(
-            container: container, width: heldExpertsPerLayer, queueDepth: queueDepth,
+            container: container, width: heldExpertsPerLayer,
+            queueDepth: Self.heldReaderCount(queueDepth: queueDepth, config: container.config),
             verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
-            readTimings: readTimings)
-        for layer in 0..<container.config.numberOfLayers {
-            layerOfUnit[Qwen4Manifest.layerUnit(layer)] = layer
+            readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
+            cachePolicy: cachePolicy)
+        for (layer, unit) in container.routedExpertUnits.enumerated() {
+            layerOfUnit[unit] = layer
         }
     }
 
-    /// Every routed expert of every layer resident, read once now.
-    public init(residentFrom container: Qwen4Container) throws {
+    /// Every routed expert of every layer resident, read once now, and the
+    /// MTP head's when `includingMTP` asks and the container carries them.
+    public init(residentFrom container: Qwen4Container, includingMTP: Bool = false) throws {
         self.container = container
         self.streamingSlots = 0
         self.queueDepth = 0
         self.verifiesTileDigests = true
+        self.expertsBypassFileCache = false
+        self.expertCachePolicy = .slru
         readAccounting = DeepSeekV4ReadAccounting()
         readTimings = nil
         pool = nil
+        bundleStreamer = nil
         held = nil
-        for layer in 0..<container.config.numberOfLayers {
-            let unit = Qwen4Manifest.layerUnit(layer)
+        for unit in includingMTP
+            ? container.routedExpertUnits : Array(container.routedExpertUnits.prefix(container.config.numberOfLayers))
+        {
             resident[unit] = try Self.wholeStacks(container: container, unit: unit)
         }
     }
 
     deinit {
         pool?.shutdown()
+        bundleStreamer?.shutdown()
         held?.shutdown()
     }
 
@@ -121,19 +169,35 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         }
     }
 
-    public var isResident: Bool { pool == nil && held == nil }
+    public var isResident: Bool { pool == nil && bundleStreamer == nil && held == nil }
+
+    /// Stated slot capacity of whichever streaming backend is active (`pool` or
+    /// `bundleStreamer`), or `nil` when held or resident.
+    public var streamingPoolSlots: Int? { pool?.slots ?? bundleStreamer?.slots }
+
+    /// Read `unit`'s every routed expert into the resident stacks, when
+    /// every expert is resident and the unit is not yet (the MTP head's,
+    /// for a model that starts drafting).
+    func makeResident(unit: String) throws {
+        guard isResident, resident[unit] == nil else { return }
+        resident[unit] = try Self.wholeStacks(container: container, unit: unit)
+    }
 
     /// Experts each layer holds across tokens; 0 without a held pool.
     public var heldExpertsPerLayer: Int { held?.width ?? 0 }
+
+    /// Active eviction policy of the held pool; nil without a held pool.
+    public var heldCachePolicy: Qwen4ExpertCachePolicy? { held?.cachePolicy }
 
     /// What the held pool's slabs reserve so far.
     public var heldBytes: UInt64 { held?.allocatedBytes ?? 0 }
 
     /// The phase the pool counts reads and hits against.
     public var countingPhase: DeepSeekV41ExpertCountingPhase {
-        get { held?.countingPhase ?? pool?.countingPhase ?? .prefill }
+        get { held?.countingPhase ?? bundleStreamer?.countingPhase ?? pool?.countingPhase ?? .prefill }
         set {
             pool?.countingPhase = newValue
+            bundleStreamer?.countingPhase = newValue
             held?.countingPhase = newValue
         }
     }
@@ -141,7 +205,19 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     /// Tiles read and found resident in `phase`; nil when every expert is
     /// resident.
     public func tileCounts(_ phase: DeepSeekV41ExpertCountingPhase) -> DeepSeekV41ExpertTileCounts? {
-        held?.tileCounts(phase) ?? pool?.tileCounts(phase)
+        if let held { return held.tileCounts(phase) }
+        switch (bundleStreamer, pool) {
+        case let (b?, p?):
+            let bc = b.tileCounts(phase)
+            let pc = p.tileCounts(phase)
+            return DeepSeekV41ExpertTileCounts(reads: bc.reads + pc.reads, hits: bc.hits + pc.hits)
+        case let (b?, nil):
+            return b.tileCounts(phase)
+        case let (nil, p?):
+            return p.tileCounts(phase)
+        case (nil, nil):
+            return nil
+        }
     }
 
     /// Tiles evicted from the held pool so far; 0 without one.
@@ -173,20 +249,32 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
                 throw Qwen4Error.configuration(
                     "an expert pool needs at least three slots, got \(slots)")
             }
-            if held == nil, let existingPool = pool, existingPool.slots == slots {
+            if held == nil, streamingPoolSlots == slots {
                 return
             }
             held?.shutdown()
             held = nil
             pool?.shutdown()
             pool = nil
+            bundleStreamer?.shutdown()
+            bundleStreamer = nil
             MLX.Memory.clearCache()
-            let made = try DeepSeekV41ExpertTilePool(
-                slots: slots, queueDepth: queueDepth, fileAccess: container.fileAccess,
-                verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
-                readTimings: readTimings)
-            made.countingPhase = phase
-            pool = made
+            if !container.expertBundles.isEmpty {
+                let made = Qwen4BundledExpertStreamer(
+                    container: container, slots: slots, queueDepth: queueDepth,
+                    verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
+                    readTimings: readTimings, bypassesFileCache: expertsBypassFileCache)
+                made.countingPhase = phase
+                bundleStreamer = made
+            }
+            if !container.expertLayouts.isEmpty {
+                let made = try DeepSeekV41ExpertTilePool(
+                    slots: slots, queueDepth: queueDepth, fileAccess: container.fileAccess,
+                    verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
+                    readTimings: readTimings, bypassesFileCache: expertsBypassFileCache)
+                made.countingPhase = phase
+                pool = made
+            }
             return
         }
         if let existingHeld = held {
@@ -195,14 +283,41 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         }
         pool?.shutdown()
         pool = nil
+        bundleStreamer?.shutdown()
+        bundleStreamer = nil
         MLX.Memory.clearCache()
         let made = try Qwen4ExpertSlabPool(
-            container: container, width: newWidth, queueDepth: queueDepth,
+            container: container, width: newWidth,
+            queueDepth: Self.heldReaderCount(queueDepth: queueDepth, config: config),
             verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
-            readTimings: readTimings)
+            readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
+            cachePolicy: expertCachePolicy)
         made.countingPhase = phase
         held = made
+        if locksHeld {
+            try made.setLocksSlabs(
+                true, calls: lockCalls, alongsideLockedBytes: alongsideLockedBytes)
+        }
     }
+
+    /// Keeps the held pool's slabs in physical memory from now on, a pool
+    /// made later included, or lets them go
+    /// (``Qwen4ExpertSlabPool/setLocksSlabs(_:calls:alongsideLockedBytes:)``).
+    /// Without a held pool it only records the request.
+    @discardableResult
+    public func setLocksHeldExperts(
+        _ locks: Bool, calls: Qwen4MemoryLockCalls = .system, alongsideLockedBytes: Int = 0
+    ) throws -> Qwen4WeightLockOutcome? {
+        locksHeld = locks
+        lockCalls = calls
+        self.alongsideLockedBytes = alongsideLockedBytes
+        return try held?.setLocksSlabs(
+            locks, calls: calls, alongsideLockedBytes: alongsideLockedBytes)
+    }
+
+    /// What keeping the held pool in memory asked and holds now; nil when
+    /// not asked or without a held pool.
+    public var heldExpertLock: Qwen4WeightLockOutcome? { held?.lockOutcome }
 
     /// One expert's projection as the pool addresses it.
     func request(
@@ -237,6 +352,10 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             try held.prefetch(layer: try layer(of: unit), experts: experts)
             return
         }
+        if let bundleStreamer, container.expertBundles[unit] != nil {
+            try bundleStreamer.prefetch(unit: unit, experts: experts)
+            return
+        }
         guard let pool else { return }
         var requests = [DeepSeekV41ExpertTilePool.Request]()
         for projection in Qwen4ExpertProjection.allCases {
@@ -249,10 +368,11 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
 
     /// The three stacks a gather multiplies, and each expert's slot in them.
     ///
-    /// Pooled: a stack of exactly `experts`, in the order given, copied out of
-    /// the pool's entries into arrays MLX owns, so the pool may evict the
-    /// tiles as soon as this returns. Resident: the unit's whole stacks, where
-    /// an expert's slot is its id.
+    /// Pooled: a stack of exactly `experts`, in the order given, assembled into
+    /// a reusable page-aligned buffer adopted by MLX without an extra copy, so
+    /// the pool may evict the tiles as soon as this returns and reclaims the
+    /// stack buffer when MLX finalizes its arrays. Resident: the unit's whole
+    /// stacks, where an expert's slot is its id.
     ///
     /// `clock`, when given, takes the tiles' waits and copies: the same
     /// brackets the profile takes, without its forcing points.
@@ -297,6 +417,10 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         if let whole = resident[unit] {
             return (whole, Dictionary(uniqueKeysWithValues: experts.map { ($0, Int32($0)) }))
         }
+        if let bundleStreamer, container.expertBundles[unit] != nil {
+            return try bundleStreamer.stacks(
+                unit: unit, experts: experts, profile: profile, clock: clock)
+        }
         var projections = [Qwen4ExpertProjection: AffineWeights]()
         for projection in Qwen4ExpertProjection.allCases {
             projections[projection] = try stack(
@@ -321,7 +445,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
 
     func operand(
         unit: String, experts: [Int], profile: Qwen4DecodeProfile? = nil,
-        clock: Qwen4PassClock?
+        clock: Qwen4PassClock?, prefetched: Bool = false
     ) throws -> Qwen4ExpertOperand {
         guard let held else {
             let built = try stacks(unit: unit, experts: experts, profile: profile, clock: clock)
@@ -329,7 +453,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         }
         let timed = profile != nil || clock != nil
         let asked = timed ? MonotonicClock.now() : 0
-        let lease = try held.acquire(layer: try layer(of: unit), experts: experts)
+        let lease = try held.acquire(
+            layer: try layer(of: unit), experts: experts, prefetched: prefetched)
         let waitNanoseconds = timed ? MonotonicClock.now() &- asked : 0
         if let profile {
             profile.countTileRequests(Qwen4ExpertProjection.allCases.count * experts.count)
@@ -346,6 +471,60 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         return layer
     }
 
+    /// Page-aligned layout of one Qwen4 gather operand (`packed | scales | biases`)
+    /// inside a single reusable ``AlignedBuffer``.
+    struct StackLayout {
+        let packedStride: Int
+        let scaleStride: Int
+        let biasStride: Int
+        let scaleOffset: Int
+        let biasOffset: Int
+        let totalBytes: Int
+
+        init(experts: Int, geometry g: TileGeometry) throws {
+            guard experts >= 1, g.packedBytes > 0, g.scaleBytes > 0, g.biasBytes > 0,
+                (g.cols * g.bits) % 32 == 0
+            else {
+                throw Qwen4Error.artifact(
+                    "invalid Qwen4 expert stack geometry: \(experts) experts, "
+                        + "\(g.rows)x\(g.cols) at \(g.bits) bits")
+            }
+            packedStride = g.packedBytes
+            scaleStride = g.scaleBytes
+            biasStride = g.biasBytes
+            let page = AlignedBuffer.pageSize
+            func roundUp(_ value: Int) -> Int { (value + page - 1) / page * page }
+            scaleOffset = roundUp(experts * packedStride)
+            biasOffset = scaleOffset + roundUp(experts * scaleStride)
+            totalBytes = biasOffset + roundUp(experts * biasStride)
+        }
+    }
+
+    /// One page-aligned allocation shared by three adopted `MLXArray`s
+    /// (`packed`, `scales`, `biases`), returned to the pool when all three
+    /// finalizers have run.
+    private final class AdoptedStack: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer: AlignedBuffer?
+        private var holds: Int
+        private let pool: DeepSeekV41ExpertTilePool
+
+        init(buffer: AlignedBuffer, holds: Int, pool: DeepSeekV41ExpertTilePool) {
+            self.buffer = buffer
+            self.holds = holds
+            self.pool = pool
+        }
+
+        func release() {
+            lock.lock()
+            holds -= 1
+            let spare = holds <= 0 ? buffer : nil
+            if holds <= 0 { buffer = nil }
+            lock.unlock()
+            if let spare { pool.returnOperandBuffer(spare) }
+        }
+    }
+
     private func stack(
         unit: String, projection: Qwen4ExpertProjection, experts: [Int],
         profile: Qwen4DecodeProfile? = nil, clock: Qwen4PassClock? = nil
@@ -356,14 +535,29 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         }
         let g = layout.geometry
         let count = experts.count
+        let stackLayout = try StackLayout(experts: count, geometry: g)
         let allocated = timed ? MonotonicClock.now() : 0
-        var packed = [UInt8](repeating: 0, count: count * g.packedBytes)
-        var scales = [UInt8](repeating: 0, count: count * g.scaleBytes)
-        var biases = [UInt8](repeating: 0, count: count * g.scaleBytes)
+        let buffer = try pool.takeOperandBuffer(atLeast: stackLayout.totalBytes)
+        var ownedBuffer: AlignedBuffer? = buffer
+        defer {
+            if let unowned = ownedBuffer {
+                pool.returnOperandBuffer(unowned)
+            }
+        }
+        let base = buffer.pointer
+        let scaleBase = base + stackLayout.scaleOffset
+        let biasBase = base + stackLayout.biasOffset
         var copyNanoseconds: UInt64 = 0
         var waitNanoseconds: UInt64 = 0
         if timed { copyNanoseconds = MonotonicClock.now() &- allocated }
         profile?.countTileRequests(count)
+        let whole = pool.holdsWholeTiles
+        let expectedBytes = whole ? layout.tileStride : g.packedBytes + g.scaleBytes + g.biasBytes
+        let scaleSourceOffset = whole ? layout.scaleOffsetInTile : g.packedBytes
+        let biasSourceOffset =
+            whole
+            ? (layout.biasOffsetInTile ?? (layout.scaleOffsetInTile + g.scaleBytes))
+            : (g.packedBytes + g.scaleBytes)
         // Ascending by tile, so the reads walk the file forward.
         for slot in experts.indices.sorted(by: { experts[$0] < experts[$1] }) {
             let asked = timed ? MonotonicClock.now() : 0
@@ -379,22 +573,19 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
                 bytes in
                 if timed { bodyStart = MonotonicClock.now() }
                 defer { if timed { bodyEnd = MonotonicClock.now() } }
-                guard let base = bytes.baseAddress, bytes.count == layout.tileStride else {
+                guard let source = bytes.baseAddress, bytes.count == expectedBytes,
+                    scaleSourceOffset + g.scaleBytes <= bytes.count,
+                    biasSourceOffset + g.biasBytes <= bytes.count
+                else {
                     throw Qwen4Error.artifact(
-                        "the pool handed \(bytes.count) bytes for a \(layout.tileStride)-byte tile")
+                        "the pool handed \(bytes.count) bytes for a \(expectedBytes)-byte tile")
                 }
-                packed.withUnsafeMutableBytes {
-                    ($0.baseAddress! + slot * g.packedBytes).copyMemory(
-                        from: base, byteCount: g.packedBytes)
-                }
-                scales.withUnsafeMutableBytes {
-                    ($0.baseAddress! + slot * g.scaleBytes).copyMemory(
-                        from: base + g.packedBytes, byteCount: g.scaleBytes)
-                }
-                biases.withUnsafeMutableBytes {
-                    ($0.baseAddress! + slot * g.scaleBytes).copyMemory(
-                        from: base + g.packedBytes + g.scaleBytes, byteCount: g.scaleBytes)
-                }
+                (base + slot * stackLayout.packedStride).copyMemory(
+                    from: source, byteCount: g.packedBytes)
+                (scaleBase + slot * stackLayout.scaleStride).copyMemory(
+                    from: source + scaleSourceOffset, byteCount: g.scaleBytes)
+                (biasBase + slot * stackLayout.biasStride).copyMemory(
+                    from: source + biasSourceOffset, byteCount: g.biasBytes)
             }
         }
         if let profile {
@@ -402,12 +593,22 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             profile.carve(.expertCopy, nanoseconds: copyNanoseconds)
         }
         clock?.add(\.expertWaitSeconds, nanoseconds: waitNanoseconds)
-        // The arrays MLX owns are one more copy of the same bytes; the clock
-        // counts it with the copies above (the profile charges it as its own
-        // phase).
         let arrays = clock == nil ? 0 : MonotonicClock.now()
-        let weights = try Self.affine(
-            packed: packed, scales: scales, biases: biases, count: count, g)
+        ownedBuffer = nil
+        let holder = AdoptedStack(buffer: buffer, holds: 3, pool: pool)
+        let weights = try AffineWeights.adopting(
+            packedPointer: base,
+            scalesPointer: scaleBase,
+            biasesPointer: biasBase,
+            scaleDType: .bfloat16,
+            experts: count,
+            outFeatures: g.rows,
+            inFeatures: g.cols,
+            groupSize: g.groupSize,
+            bits: g.bits,
+            packedFinalizer: { holder.release() },
+            scalesFinalizer: { holder.release() },
+            biasesFinalizer: { holder.release() })
         clock?.add(
             \.expertCopySeconds,
             nanoseconds: copyNanoseconds &+ (clock == nil ? 0 : MonotonicClock.now() &- arrays))
@@ -426,10 +627,104 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             groupSize: g.groupSize, bits: g.bits)
     }
 
-    /// A unit's three tile files read whole and laid out as stacks.
+    /// A unit's routed experts read whole and laid out as stacks (v2 bundle or
+    /// legacy v1 three tile files).
     private static func wholeStacks(container: Qwen4Container, unit: String) throws
         -> Qwen4MoE.ExpertStacks
     {
+        if let bundleLayout = container.expertBundles[unit],
+            let bundleFile = container.manifest.bundleFile(unit: unit)
+        {
+            let count = bundleLayout.expertCount
+            let gateG = bundleLayout.gate.geometry
+            let upG = bundleLayout.up.geometry
+            let downG = bundleLayout.down.geometry
+            var gP = [UInt8](repeating: 0, count: count * gateG.packedBytes)
+            var gS = [UInt8](repeating: 0, count: count * gateG.scaleBytes)
+            var gB = [UInt8](repeating: 0, count: count * gateG.biasBytes)
+            var uP = [UInt8](repeating: 0, count: count * upG.packedBytes)
+            var uS = [UInt8](repeating: 0, count: count * upG.scaleBytes)
+            var uB = [UInt8](repeating: 0, count: count * upG.biasBytes)
+            var dP = [UInt8](repeating: 0, count: count * downG.packedBytes)
+            var dS = [UInt8](repeating: 0, count: count * downG.scaleBytes)
+            var dB = [UInt8](repeating: 0, count: count * downG.biasBytes)
+
+            try container.fileAccess.withDescriptor(container.reference(bundleFile.path)) {
+                descriptor in
+                try gP.withUnsafeMutableBytes { gPBuf in
+                    try gS.withUnsafeMutableBytes { gSBuf in
+                        try gB.withUnsafeMutableBytes { gBBuf in
+                            try uP.withUnsafeMutableBytes { uPBuf in
+                                try uS.withUnsafeMutableBytes { uSBuf in
+                                    try uB.withUnsafeMutableBytes { uBBuf in
+                                        try dP.withUnsafeMutableBytes { dPBuf in
+                                            try dS.withUnsafeMutableBytes { dSBuf in
+                                                try dB.withUnsafeMutableBytes { dBBuf in
+                                                    for expert in 0..<count {
+                                                        let regions: [UnsafeMutableRawBufferPointer] = [
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: gPBuf.baseAddress! + expert * gateG.packedBytes,
+                                                                count: gateG.packedBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: gSBuf.baseAddress! + expert * gateG.scaleBytes,
+                                                                count: gateG.scaleBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: gBBuf.baseAddress! + expert * gateG.biasBytes,
+                                                                count: gateG.biasBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: uPBuf.baseAddress! + expert * upG.packedBytes,
+                                                                count: upG.packedBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: uSBuf.baseAddress! + expert * upG.scaleBytes,
+                                                                count: upG.scaleBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: uBBuf.baseAddress! + expert * upG.biasBytes,
+                                                                count: upG.biasBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: dPBuf.baseAddress! + expert * downG.packedBytes,
+                                                                count: downG.packedBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: dSBuf.baseAddress! + expert * downG.scaleBytes,
+                                                                count: downG.scaleBytes),
+                                                            UnsafeMutableRawBufferPointer(
+                                                                start: dBBuf.baseAddress! + expert * downG.biasBytes,
+                                                                count: downG.biasBytes),
+                                                        ]
+                                                        try Qwen4ExpertSlabPool.readExactly(
+                                                            descriptor: descriptor,
+                                                            reference: bundleFile.path,
+                                                            offset: bundleLayout.bundleOffset(expert),
+                                                            into: regions)
+                                                        if bundleLayout.expertDigests != nil {
+                                                            try ExpertBundleContainer.verifyExpertDigest(
+                                                                segments: regions.map {
+                                                                    UnsafeRawBufferPointer($0)
+                                                                },
+                                                                layout: bundleLayout,
+                                                                expert: expert)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let stacks = try Qwen4MoE.ExpertStacks(
+                gate: try affine(packed: gP, scales: gS, biases: gB, count: count, gateG),
+                up: try affine(packed: uP, scales: uS, biases: uB, count: count, upG),
+                down: try affine(packed: dP, scales: dS, biases: dB, count: count, downG))
+            eval(
+                stacks.gate.packed, stacks.gate.scales, stacks.gate.biases, stacks.up.packed,
+                stacks.up.scales, stacks.up.biases, stacks.down.packed, stacks.down.scales,
+                stacks.down.biases)
+            return stacks
+        }
+
         var projections = [Qwen4ExpertProjection: AffineWeights]()
         for projection in Qwen4ExpertProjection.allCases {
             guard let layout = container.expertLayouts[unit]?[projection] else {

@@ -1,1339 +1,1036 @@
 import MinirunKit
-import MinirunRunners
 import SwiftUI
 
 #if canImport(AppKit)
     import AppKit
 #endif
 
-/// The model's product page.
+/// One model: get it, use it, remove it.
 ///
-/// One surface, hairline separators, read top to bottom: what this is and what
-/// state it is in, then the transfer as the single focal block, then the facts
-/// as a quiet definition list, then the copies, the memory default, the run
-/// receipts and the earlier attempts.
-///
-/// It used to be six bordered cards of equal weight under six ALL-CAPS labels —
-/// Readiness, Artifact, On this device, Budget, Recent runs — and the eye had
-/// nowhere to land. Nothing was removed to fix that; the same facts are here,
-/// arranged by how much they matter. Receipts still disappear entirely when
-/// there are none, rather than turning an empty database count into a feature.
+/// The mark, the name once, the publisher and the size; under them what the
+/// model's state needs said and exactly one button; then a short Details
+/// group and Technical Details. Everything else the state allows is in the
+/// More menu.
 struct ModelDetailView: View {
     let modelID: ModelID
 
     @Environment(AppModel.self) private var model
-    @Environment(\.dismiss) private var dismiss
     @State private var showingDestination = false
-    @State private var pendingFullVerification: DiscoveredArtifact?
-    @State private var pendingDownloadVerification = false
-    @State private var pendingRemoval: DiscoveredArtifact?
-    @State private var pendingForget: DownloadJobID?
-    @State private var forgetWarning: String?
+    @State private var showingFiles = false
+    @State private var pendingCheck: DiscoveredArtifact?
+    @State private var pendingRemoval: DownloadRemovalTarget?
+    @State private var showsTitle = false
 
-    private var entry: CatalogEntry? { model.entry(modelID) }
-    private var download: DownloadController? { model.download(modelID) }
+    private var name: String { model.entry(modelID)?.descriptor.displayName ?? modelID.rawValue }
 
     var body: some View {
-        Group {
-            #if os(macOS)
-                VStack(spacing: 0) {
-                    MacColumnHeader(
-                        title: entry?.descriptor.displayName ?? modelID.rawValue,
-                        backAction: { dismiss() })
-                    MRHairline()
-                    detailContent
-                }
-            #else
-                detailContent
-            #endif
+        ModelDetailPage(
+            modelID: modelID, showingDestination: $showingDestination,
+            showingFiles: $showingFiles, pendingCheck: $pendingCheck,
+            pendingRemoval: $pendingRemoval
+        )
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top > ModelDetailPage.titleThreshold
+        } action: { _, scrolledPastName in
+            showsTitle = scrolledPastName
         }
-        .mrProductPage()
-        .mrPhoneNavigationTitle(entry?.descriptor.displayName ?? modelID.rawValue)
-        .sheet(isPresented: $showingDestination) {
-            DestinationPicker(modelID: modelID, onStarted: { showingDestination = false })
-        }
-        #if os(macOS)
-            .navigationBarBackButtonHidden(true)
-        #endif
+        // The name is in the header; the bar takes it once the header has
+        // scrolled away.
+        .navigationTitle(showsTitle ? name : "")
         #if os(iOS)
-        .alert(
-            "Verify every file?",
-            isPresented: fullVerificationConfirmationPresented
-        ) {
-            if let artifact = pendingFullVerification {
-                Button(FullVerificationConfirmation.actionTitle) {
-                    pendingFullVerification = nil
-                    Task { await model.installed.verify(artifact, .full) }
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingFullVerification = nil }
-        } message: {
-            if let artifact = pendingFullVerification {
-                Text(FullVerificationConfirmation.message(for: artifact))
-            }
-        }
-        .alert(
-            "Re-verify downloaded files?",
-            isPresented: $pendingDownloadVerification
-        ) {
-            Button(DownloadVerificationConfirmation.actionTitle) {
-                pendingDownloadVerification = false
-                download?.verify()
-            }
-            Button("Cancel", role: .cancel) { pendingDownloadVerification = false }
-        } message: {
-            Text(
-                DownloadVerificationConfirmation.message(
-                    readBytes: download?.plan?.totalBytes
-                        ?? entry?.descriptor.totalBytes ?? 0))
-        }
-        .alert(
-            "Permanently remove this copy?",
-            isPresented: removalConfirmationPresented
-        ) {
-            if let artifact = pendingRemoval {
-                Button(LocalCopyRemovalConfirmation.actionTitle, role: .destructive) {
-                    pendingRemoval = nil
-                    Task { await model.removeLocalCopy(artifact) }
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingRemoval = nil }
-        } message: {
-            if let artifact = pendingRemoval {
-                Text(
-                    LocalCopyRemovalConfirmation.message(
-                        modelName: entry?.descriptor.displayName ?? artifact.displayName,
-                        artifact: artifact))
-            }
-        }
-        .alert(
-            ForgetTransferConfirmation.title,
-            isPresented: forgetConfirmationPresented
-        ) {
-            forgetConfirmationActions
-        } message: {
-            Text(
-                ForgetTransferConfirmation.message(
-                    destinationPath: forgetDestinationPath))
-        }
-        #else
-        .confirmationDialog(
-            "Verify every file?",
-            isPresented: fullVerificationConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            if let artifact = pendingFullVerification {
-                Button(FullVerificationConfirmation.actionTitle) {
-                    pendingFullVerification = nil
-                    Task { await model.installed.verify(artifact, .full) }
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingFullVerification = nil }
-        } message: {
-            if let artifact = pendingFullVerification {
-                Text(FullVerificationConfirmation.message(for: artifact))
-            }
-        }
-        .confirmationDialog(
-            "Re-verify downloaded files?",
-            isPresented: $pendingDownloadVerification,
-            titleVisibility: .visible
-        ) {
-            Button(DownloadVerificationConfirmation.actionTitle) {
-                pendingDownloadVerification = false
-                download?.verify()
-            }
-            Button("Cancel", role: .cancel) { pendingDownloadVerification = false }
-        } message: {
-            Text(
-                DownloadVerificationConfirmation.message(
-                    readBytes: download?.plan?.totalBytes
-                        ?? entry?.descriptor.totalBytes ?? 0))
-        }
-        .confirmationDialog(
-            "Permanently remove this copy?",
-            isPresented: removalConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            if let artifact = pendingRemoval {
-                Button(LocalCopyRemovalConfirmation.actionTitle, role: .destructive) {
-                    pendingRemoval = nil
-                    Task { await model.removeLocalCopy(artifact) }
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingRemoval = nil }
-        } message: {
-            if let artifact = pendingRemoval {
-                Text(
-                    LocalCopyRemovalConfirmation.message(
-                        modelName: entry?.descriptor.displayName ?? artifact.displayName,
-                        artifact: artifact))
-            }
-        }
-        .confirmationDialog(
-            ForgetTransferConfirmation.title,
-            isPresented: forgetConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            forgetConfirmationActions
-        } message: {
-            Text(
-                ForgetTransferConfirmation.message(
-                    destinationPath: forgetDestinationPath))
-        }
+            .navigationBarTitleDisplayMode(.inline)
         #endif
-    }
-
-    // MARK: - Confirmations
-
-    private var forgetConfirmationPresented: Binding<Bool> {
-        Binding(get: { pendingForget != nil }, set: { if !$0 { pendingForget = nil } })
-    }
-
-    @ViewBuilder private var forgetConfirmationActions: some View {
-        if let job = pendingForget {
-            Button(ForgetTransferConfirmation.actionTitle, role: .destructive) {
-                pendingForget = nil
-                forgetWarning = model.forgetDownloadJob(job)
+        .toolbar {
+            if ModelDetailPage.hasMoreMenu(modelID: modelID, in: model) {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        ModelPageMenuItems(
+                            modelID: modelID, showingFiles: $showingFiles,
+                            pendingCheck: $pendingCheck, pendingRemoval: $pendingRemoval)
+                    } label: {
+                        Label("More", systemImage: "ellipsis")
+                    }
+                    .accessibilityIdentifier("model-page-more")
+                }
             }
         }
-        Button("Cancel", role: .cancel) { pendingForget = nil }
-    }
-
-    /// The destination the confirmation names. It is the pending record's own
-    /// path, not the screen's current transfer: *Earlier transfers* can offer
-    /// to forget a record the block above is not showing.
-    private var forgetDestinationPath: String? {
-        guard let job = pendingForget else { return nil }
-        return model.downloadController(for: job)?.destinationPath
-    }
-
-    private var fullVerificationConfirmationPresented: Binding<Bool> {
-        Binding(
-            get: { pendingFullVerification != nil },
-            set: { presented in
-                if !presented { pendingFullVerification = nil }
-            })
-    }
-
-    private var removalConfirmationPresented: Binding<Bool> {
-        Binding(
-            get: { pendingRemoval != nil },
-            set: { presented in
-                if !presented { pendingRemoval = nil }
-            })
-    }
-
-    // MARK: - The page
-
-    /// The scrolling half of the screen. The page itself is a separate view so
-    /// it can be laid out — and rendered to a PNG in the suite — without a
-    /// scroll view around it: `ImageRenderer` draws nothing at all for a macOS
-    /// `ScrollView`, and a redesign nobody can look at offscreen is a redesign
-    /// that gets reviewed by launching the app.
-    private var detailContent: some View {
-        ScrollView {
-            ModelDetailPage(
+        .sheet(isPresented: $showingDestination) {
+            DestinationPicker(
                 modelID: modelID,
-                showingDestination: $showingDestination,
-                pendingFullVerification: $pendingFullVerification,
-                pendingDownloadVerification: $pendingDownloadVerification,
-                pendingRemoval: $pendingRemoval,
-                pendingForget: $pendingForget,
-                forgetWarning: $forgetWarning)
+                preferredStartingDirectory: startingDirectory,
+                onStarted: { showingDestination = false })
         }
-        .frame(maxWidth: .infinity)
-        .accessibilityIdentifier("model-page")
+        .navigationDestination(isPresented: $showingFiles) {
+            DownloadFilesView(modelID: modelID)
+        }
+        .removeDownloadConfirmation($pendingRemoval, modelName: name)
+        .checkFilesConfirmation($pendingCheck, modelName: name)
+        // The update check of the copy a chat reads, asked from the page
+        // itself, which is always drawn, and asked again when anything its
+        // answer depends on changes (`updateCheckKey`).
+        .task(id: model.installed.preferredArtifact(for: modelID).map(model.updateCheckKey(of:))) {
+            if let copy = model.installed.preferredArtifact(for: modelID) {
+                await model.checkForUpdate(of: copy)
+            }
+        }
+    }
+
+    /// Where the destination sheet opens: the download's folder, or the
+    /// folder that holds an incomplete copy.
+    private var startingDirectory: URL? {
+        if let path = model.download(modelID)?.destinationPath {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        return model.installed.installations(of: modelID).first.map {
+            URL(fileURLWithPath: $0.locationPath, isDirectory: true)
+        }
     }
 }
 
-/// Everything below the title bar: header, transfer, facts, copies, memory,
-/// receipts, earlier transfers.
-///
-/// It owns no confirmation of its own — every destructive or expensive action
-/// sets one of the bindings above and the screen presents the dialog — so this
-/// view is a pure function of the app model plus those pending values, which is
-/// what makes it renderable in isolation.
+/// Everything under the bar, without the toolbar and the dialogs, so a render
+/// test can draw it.
 struct ModelDetailPage: View {
     let modelID: ModelID
     @Binding var showingDestination: Bool
-    @Binding var pendingFullVerification: DiscoveredArtifact?
-    @Binding var pendingDownloadVerification: Bool
-    @Binding var pendingRemoval: DiscoveredArtifact?
-    @Binding var pendingForget: DownloadJobID?
-    @Binding var forgetWarning: String?
+    @Binding var showingFiles: Bool
+    @Binding var pendingCheck: DiscoveredArtifact?
+    @Binding var pendingRemoval: DownloadRemovalTarget?
 
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
-    @State private var sourceDetailsExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var width: CGFloat = 0
 
-    private var entry: CatalogEntry? { model.entry(modelID) }
-    private var download: DownloadController? { model.download(modelID) }
+    /// How far the page scrolls before the bar shows the name: about where
+    /// the name in the header leaves the screen.
+    static let titleThreshold: CGFloat = 100
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let entry {
-                productHeader(entry)
-                if entry.descriptor.layout == .unrecognized {
-                    unsupportedArtifact
-                } else {
-                    transferSection(entry)
+        if let entry = model.entry(modelID) {
+            page(entry)
+        } else {
+            ContentUnavailableView("Model not found", systemImage: "questionmark.square.dashed")
+                .accessibilityIdentifier("model-page")
+        }
+    }
+
+    private func page(_ entry: CatalogEntry) -> some View {
+        let state = ModelPagePresentation.state(of: modelID, in: model)
+        return Form {
+            Section {
+                details(entry)
+            } header: {
+                header(entry, state: state)
+                    .textCase(nil)
+            }
+            Section {
+                NavigationLink {
+                    ModelTechnicalDetailsView(modelID: modelID)
+                } label: {
+                    Text("Technical Details")
                 }
-                // The copies come before About, and on both platforms. They are
-                // the actionable state of this page — where the bytes are,
-                // whether they have been checked, and the controls that check or
-                // remove them — and they used to sit below a column of facts and
-                // a column of readiness sentences, which on the Mac put them
-                // under the fold on the day a 517 GB transfer finished.
-                copiesSection(entry)
-                aboutSection(entry)
-                if model.hasVerifiedRuntime(for: entry.id) {
-                    budget(entry)
-                    let records = model.history(for: entry.id)
-                    if !records.isEmpty { history(records) }
-                }
-                earlierTransfers
-            } else {
-                EmptyStateView(
-                    headline: "Unknown model.",
-                    message: "This build has no descriptor for \(modelID.rawValue).")
+                .accessibilityIdentifier("model-page-technical")
             }
         }
-        .padding(pagePadding)
-        .frame(maxWidth: 860, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .task(id: keptFilesReconciliationKey) {
-            await download?.reconcileKeptFiles()
-        }
-    }
-
-    private var pagePadding: CGFloat {
+        .mrGroupedForm()
         #if os(macOS)
-            MRSpace.s5
-        #else
-            MRSpace.s4
+            .contentMargins(
+                .horizontal, max(0, (width - MRLayout.pageMaxWidth) / 2), for: .scrollContent)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         #endif
-    }
-
-    /// The job the transfer block is showing, and only while it has stopped. A
-    /// running, paused or verifying record is bookkeeping the app is still
-    /// using, and the page does not offer to drop it.
-    private var forgettableJob: DownloadJobID? {
-        guard let job = download?.jobID, model.canForgetDownloadJob(job) else { return nil }
-        return job
+        .animation(MRMotion.animation(.layout, reduceMotion: reduceMotion), value: state)
+        .accessibilityIdentifier("model-page")
     }
 
     // MARK: - Header
 
-    private func productHeader(_ entry: CatalogEntry) -> some View {
-        let status = status(entry)
-        return MRProductHeader(
-            title: entry.descriptor.displayName,
-            subtitle: ModelPurposePresentation.line(for: entry.descriptor),
-            status: (tone: status.tone, sentence: status.sentence)
-        ) {
-            MRProductTile {
+    private func header(_ entry: CatalogEntry, state: ModelPageState) -> some View {
+        VStack(spacing: MRSpace.s4) {
+            VStack(spacing: MRSpace.s2) {
                 ModelPublisherMark(
-                    identity: .resolve(
-                        modelID: entry.id,
-                        displayName: entry.descriptor.displayName,
-                        repositoryID: entry.descriptor.source.repo?.repoID),
-                    fallbackSystemName: "cube",
-                    fallbackColor: MRColor.tertiary,
-                    size: 40)
-            }
-        } actions: {
-            headerActions(entry)
-        }
-        .padding(.bottom, MRSpace.s2)
-    }
-
-    /// The one status sentence at the top of the page, resolved from the disk
-    /// first and the transfer record second.
-    private func status(_ entry: CatalogEntry) -> ModelPageStatus {
-        ModelPageStatusPresentation.resolve(
-            state: model.state(of: modelID),
-            remains: remains,
-            installations: model.installed.installations(of: entry.id),
-            mounted: mountedInstallations(entry),
-            transferDestinationName: transferDestinationName,
-            copyLocationName: describedArtifact.map { locationName(for: $0) })
-    }
-
-    /// Download, Pause and Cancel, or New chat and Verify again, and nothing else.
-    /// Every other control on this page is a text link.
-    @ViewBuilder private func headerActions(_ entry: CatalogEntry) -> some View {
-        switch model.state(of: modelID) {
-        case .active:
-            Button("Pause") { Task { await download?.pause() } }.mrOutlineAction()
-            Button("Cancel") { Task { await download?.cancel() } }.mrOutlineAction()
-        case .paused:
-            Button("Resume") { Task { await download?.resume() } }.mrFilledAction()
-            Button("Cancel") { Task { await download?.cancel() } }.mrOutlineAction()
-        case .verifying:
-            Button("Cancel verification") { download?.cancelVerification() }
-                .mrOutlineAction()
-        case .resolvingIndex:
-            EmptyView()
-        case .incomplete:
-            Button("Verify again") { pendingDownloadVerification = true }.mrFilledAction()
-        case .interrupted, .cancelled, .failed:
-            startAction
-        case .notStarted, .awaitingDestination, .ready:
-            if preferredArtifact != nil {
-                chatAction(entry)
-                Button("Verify again") { verifyPreferredCopy() }
-                    .mrOutlineAction()
-                    .disabled(model.installed.verificationInFlight != nil)
-            } else if describedArtifact != nil {
-                // The copy is on a drive that is not plugged in. There is
-                // nothing to press: a Download button here would offer to
-                // fetch 167 GB the operator already owns, and the status
-                // sentence above already says what to do — plug it in.
-                EmptyView()
-            } else if model.state(of: modelID).isReady {
-                // The transfer says the bytes are down and checked; the scan
-                // has not seen them yet. Offering another download here would
-                // ask for 517 GB the drive may already hold.
-                Button("Verify again") { pendingDownloadVerification = true }
-                    .mrOutlineAction()
-            } else {
-                startAction
-            }
-        }
-    }
-
-    /// The one button that begins, or continues, a transfer. A stopped one may
-    /// not offer to continue with files nobody found, so its title and its
-    /// enabled state both come from the reconciliation.
-    private var startAction: some View {
-        let state = model.state(of: modelID)
-        let title = state.hasStopped
-            ? TransferRemainsPresentation.actionTitle(remains)
-            : "Download…"
-        return Button(title) { showingDestination = true }
-            .mrFilledAction()
-            .accessibilityIdentifier("model-page-download")
-            .disabled(
-                model.downloadStartRefusal(for: modelID) != nil
-                    || (state.hasStopped
-                        && !TransferRemainsPresentation.actionIsEnabled(remains)))
-    }
-
-    @ViewBuilder private func chatAction(_ entry: CatalogEntry) -> some View {
-        if model.hasVerifiedRuntime(for: entry.id) {
-            Button("New chat") { _ = model.newConversation(modelID: entry.id) }
-                .mrFilledAction()
-                .accessibilityIdentifier("model-page-new-chat")
-                .disabled(!model.modelAvailability(for: entry.id).isAvailable)
-        }
-    }
-
-    private func verifyPreferredCopy() {
-        guard let artifact = preferredArtifact else { return }
-        pendingFullVerification = artifact
-    }
-
-    private var unsupportedArtifact: some View {
-        MRInlineNote(
-            message:
-                "Minirun found this repository in the live catalog, but this version does not "
-                + "recognize its artifact layout or architecture. Download and run actions "
-                + "stay unavailable until support is explicit.",
-            title: "Not supported in this version",
-            tone: .attention
-        )
-        .padding(.top, MRSpace.s4)
-    }
-
-    // MARK: - The transfer
-
-    /// What a re-check of the destination found. `.checking` until one has been
-    /// done — the block never derives this from the progress snapshot it holds.
-    private var remains: TransferRemains {
-        TransferRemains.resolve(
-            download?.keptFiles, destinationPath: download?.destinationPath)
-    }
-
-    /// The transfer block appears while there is a transfer to talk about: one
-    /// in motion, one that stopped, or none at all with nothing on the drive
-    /// yet. A model that is simply installed and quiet has no transfer, and
-    /// this section is then absent rather than empty.
-    private var showsTransfer: Bool {
-        let state = model.state(of: modelID)
-        if state.isBusy || state.hasStopped { return true }
-        switch state {
-        case .paused, .incomplete: return true
-        case .ready: return model.installed.installations(of: modelID).isEmpty
-        case .notStarted, .awaitingDestination:
-            return model.installed.installations(of: modelID).isEmpty
-        default: return false
-        }
-    }
-
-    @ViewBuilder private func transferSection(_ entry: CatalogEntry) -> some View {
-        if showsTransfer {
-            MRPageSection {
-                transferBlock(entry)
-                // The named condition a stopped transfer is in, and what to do
-                // about it — a drive to reconnect, a folder to re-grant. Only
-                // the states that have one produce this.
-                if model.state(of: modelID).hasStopped,
-                    let detail = TransferRemainsPresentation.detail(remains)
-                {
-                    MRInlineNote(message: detail)
-                }
-                if let error = download?.operationError {
-                    NamedErrorCard(
-                        headline: "The last action did not finish.",
-                        message: "The transfer state was kept unchanged.",
-                        namedError: error,
-                        tone: .caution)
-                }
-                if let forgetWarning {
-                    MRInlineNote(message: forgetWarning)
-                }
-                // Only while the page offers a start. A running transfer's own
-                // existence is not a warning to print under it, and a refusal
-                // is only a note when there is a disabled button it explains.
-                if model.state(of: modelID).offersStart,
-                    let refusal = model.downloadStartRefusal(for: modelID)
-                {
-                    MRInlineNote(message: refusal)
-                }
-            }
-        }
-    }
-
-    @ViewBuilder private func transferBlock(_ entry: CatalogEntry) -> some View {
-        let state = model.state(of: modelID)
-        switch state {
-        case .active(let progress), .paused(let progress):
-            MRTransferBlock(
-                headline: MRFormat.bytesDecimal(progress.bytesOnDisk),
-                headlineDetail: "of \(MRFormat.bytesDecimal(progress.totalBytes))",
-                meta: TransferPacePresentation.line(progress, isMoving: state.isBusy),
-                fraction: progress.fraction,
-                path: download?.destinationPath
-            ) {
-                transferLinks
-            }
-        case .verifying(let phase, let progress):
-            MRTransferBlock(
-                headline: MRFormat.bytesDecimal(phase.bytesChecked ?? progress.totalBytes),
-                headlineDetail: phase.bytesChecked == nil
-                    ? "to check" : "of \(MRFormat.bytesDecimal(progress.totalBytes)) checked",
-                meta: phase.filesLine,
-                fraction: phase.fraction,
-                sentence: phase.sentence,
-                path: download?.destinationPath
-            ) {
-                transferLinks
-            }
-        case .resolvingIndex:
-            MRTransferBlock(
-                sentence: "Resolving the index and walking the tree…",
-                path: download?.destinationPath
-            ) {
-                transferLinks
-            }
-        case .cancelled(let progress):
-            stoppedBlock(totalBytes: progress.totalBytes, snapshot: progress)
-        case .interrupted(let progress, let reason):
-            VStack(alignment: .leading, spacing: MRSpace.s3) {
-                MRInlineNote(
-                    message: reason.recoverySentence,
-                    title: "Interrupted — \(reason.sentence)")
-                stoppedBlock(totalBytes: progress.totalBytes, snapshot: progress)
-            }
-        case .failed(let error):
-            VStack(alignment: .leading, spacing: MRSpace.s3) {
-                NamedErrorCard(
-                    headline: "The transfer failed.",
-                    message: "What it left on the drive is stated below.",
-                    namedError: error.description)
-                stoppedBlock(totalBytes: entry.descriptor.totalBytes, snapshot: nil)
-            }
-        case .incomplete(let files, let bytes):
-            NamedErrorCard(
-                headline: "\(files) file\(files == 1 ? "" : "s") did not verify.",
-                message:
-                    "Those bytes are not trusted and will be re-fetched from zero. A byte that "
-                    + "failed a digest is not a byte to resume from.",
-                namedError: "verificationIncomplete(pathsToRefetch: \(files))",
-                tone: .caution,
-                numbers: [("data to re-fetch", MRFormat.measuredBytes(bytes))])
-        case .ready(let measured, let fileCount):
-            MRTransferBlock(
-                headline: MRFormat.bytesDecimal(measured),
-                headlineDetail: "on the drive",
-                meta:
-                    "\(MRFormat.grouped(fileCount)) planned files checked",
-                fraction: 1,
-                sentence: "Every planned file was checked against its published digest.",
-                path: download?.destinationPath
-            ) {
-                transferLinks
-            }
-        case .notStarted, .awaitingDestination:
-            MRTransferBlock(
-                headline: MRFormat.publishedBytes(entry.descriptor.totalBytes),
-                headlineDetail: "to download",
-                meta: publishedFileCount(entry.descriptor.totalFileCount),
-                fraction: nil,
-                sentence: "Nothing has been transferred yet."
-            ) {
-                transferLinks
-            }
-        }
-    }
-
-    /// A stopped transfer, drawn entirely from a re-check of the destination.
-    /// No rate, no estimate and no resume offset: a cancelled job has no speed,
-    /// and the offset it stopped at is not a fact about the drive.
-    ///
-    /// The kept-files sentence is the page's status line, above — it is the
-    /// whole state of this model right now — so the block holds the numbers and
-    /// the destination and does not print it twice. When nothing was kept there
-    /// is no number and no bar either: `0 GB` under an empty rail is a claim
-    /// about a drive that has nothing on it.
-    private func stoppedBlock(
-        totalBytes: UInt64, snapshot: ProgressSnapshot?
-    ) -> some View {
-        MRTransferBlock(
-            headline: keptHeadline,
-            headlineDetail: keptHeadline == nil
-                ? nil : "of \(MRFormat.bytesDecimal(totalBytes))",
-            meta: TransferRemainsPresentation.progressLine(remains, snapshot: snapshot),
-            fraction: keptHeadline == nil
-                ? nil
-                : TransferRemainsPresentation.keptFraction(remains, totalBytes: totalBytes),
-            sentence: nil,
-            path: download?.destinationPath,
-            accessibilitySummary: TransferRemainsPresentation.sentence(remains)
-        ) {
-            transferLinks
-        }
-    }
-
-    /// The kept bytes, and only when a look at the drive found some. Nothing
-    /// kept gets no big number at all: `0 GB` is a number, and this block's
-    /// number is reserved for something that is there.
-    private var keptHeadline: String? {
-        guard case .kept(_, _, let bytes) = remains else { return nil }
-        return MRFormat.bytesDecimal(bytes)
-    }
-
-    @ViewBuilder private var transferLinks: some View {
-        NavigationLink {
-            DownloadDetailView(modelID: modelID)
-        } label: {
-            Text("Transfer details")
-        }
-        .mrTextLink()
-
-        #if os(macOS)
-            if let path = download?.destinationPath {
-                Button("Show in Finder") {
-                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
-                }
-                .mrTextLink()
-            }
-        #endif
-
-        if let job = forgettableJob {
-            Button(ForgetTransferConfirmation.cardActionTitle) { pendingForget = job }
-                .mrTextLink(.quiet)
-        }
-    }
-
-    private var transferDestinationName: String? {
-        if let volume = download?.volumeName, !volume.isEmpty { return volume }
-        guard let path = download?.destinationPath else { return nil }
-        return URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent
-    }
-
-    /// Re-check the drive when this screen appears, when the transfer's state
-    /// changes, and when a storage scan has looked at the volumes again. Each
-    /// of those is a moment when what is on disk may differ from what the last
-    /// download event said, and the check is size-only and cheap.
-    private var keptFilesReconciliationKey: KeptFilesReconciliationKey {
-        KeptFilesReconciliationKey(
-            state: model.state(of: modelID).phrase,
-            destinationPath: download?.destinationPath,
-            scannedAt: model.installed.report.scannedAt)
-    }
-
-    // MARK: - About
-
-    private func aboutSection(_ entry: CatalogEntry) -> some View {
-        MRPageSection(title: "About") {
-            facts(entry)
-            assessmentWarnings
-        }
-    }
-
-    private func facts(_ entry: CatalogEntry) -> some View {
-        MRFactList {
-            readinessFacts(entry)
-            sizeFact(entry)
-            if let precision = ArtifactPrecisionPresentation.sentence(for: entry.descriptor.layout)
-            {
-                MRFact("Precision", precision, provenance: .declared)
-            }
-            MRFact("License", entry.descriptor.licenseName, provenance: .declared)
-            sourceFact(entry)
-            revisionFact(entry)
-            if let artifact = describedArtifact {
-                MRFact(label: "Location") {
-                    MRPathLabel(path: artifact.rootPath)
-                }
-                if let verifiedAt = artifact.verifiedAt {
-                    MRFact("Last verified", MRFormat.timestamp(verifiedAt))
-                }
-            }
-            lastRunFact
-            assessedSpeedFact
-            if sourceDetailsExpanded { moreFacts(entry) }
-            Button(sourceDetailsExpanded ? "Fewer details" : "More details") {
-                withAnimation(.easeInOut(duration: MRMotion.quick)) {
-                    sourceDetailsExpanded.toggle()
-                }
-            }
-            .mrTextLink()
-            .accessibilityLabel(
-                sourceDetailsExpanded ? "hide source details" : "show source details")
-        }
-    }
-
-    /// Measured where a copy or a finished transfer has been counted, published
-    /// otherwise — and the type says which, upright versus italic.
-    @ViewBuilder private func sizeFact(_ entry: CatalogEntry) -> some View {
-        let measured = describedArtifact?.bytesOnDisk ?? download?.measuredBytes
-        if let measured, let artifact = describedArtifact {
-            MRFact(
-                "Size on disk",
-                "\(MRFormat.measuredBytes(measured)) in "
-                    + "\(MRFormat.grouped(artifact.fileCount)) files")
-        } else if let measured {
-            MRFact("Size on disk", MRFormat.measuredBytes(measured))
-        } else {
-            MRFact(
-                "Published size",
-                "\(MRFormat.publishedBytes(entry.descriptor.totalBytes))"
-                    + inPublishedFiles(entry.descriptor.totalFileCount),
-                provenance: .declared)
-        }
-    }
-
-    @ViewBuilder private func sourceFact(_ entry: CatalogEntry) -> some View {
-        switch entry.descriptor.source {
-        case .huggingFaceRepo(let repo):
-            MRFact(label: "Source") {
-                // A `Button` and not a `Link`: `Link` is AppKit-backed on macOS
-                // and draws as an unrenderable placeholder in `ImageRenderer`,
-                // which is where this page is reviewed. `openURL` is what
-                // `Link` calls anyway.
-                Button(repo.repoID) { openURL(ModelSourceLink.url(for: repo)) }
-                    .mrTextLink()
-                    .accessibilityLabel("open \(repo.repoID) on Hugging Face")
-            }
-        case .locallyBuilt(let tool):
-            MRFact("Created with", tool, provenance: .declared)
-        }
-    }
-
-    @ViewBuilder private func revisionFact(_ entry: CatalogEntry) -> some View {
-        if case .huggingFaceRepo(let repo) = entry.descriptor.source {
-            MRFact(label: "Revision") {
-                VStack(alignment: .leading, spacing: 1) {
-                    DigestLabel(digest: repo.revision)
-                    if !repo.isPinnedCommit {
-                        Text("moving version — cannot be verified")
-                            .font(MRType.prose)
-                            .foregroundStyle(MRColor.caution)
-                    }
-                }
-            }
-        }
-    }
-
-    /// The last receipt this model produced on this machine, and nothing when
-    /// it has produced none.
-    @ViewBuilder private var lastRunFact: some View {
-        if let record = model.history(for: modelID).first {
-            MRFact(
-                "Last run",
-                String(format: "%.1f s per token", record.secondsPerToken)
-                    + ", peak \(MRFormat.bytesDecimal(record.peakFootprintBytes))")
-        }
-    }
-
-    /// What a token would cost on the volume this model is actually installed
-    /// on, at the rate that volume measured. Shown only when both halves are
-    /// true — installed somewhere, and that somewhere assessed. Without a
-    /// measurement there is no line at all, which is the rule the dial's own
-    /// projection keeps.
-    @ViewBuilder private var assessedSpeedFact: some View {
-        if let report = model.assessment(for: modelID),
-            let verdict = model.assessedProjection(for: modelID),
-            let projection = verdict.projection
-        {
-            MRFact(
-                "Speed here",
-                AssessmentFormat.range(projection)
-                    + " on \(report.volumeName ?? "this volume")",
-                provenance: .projected)
-        }
-    }
-
-    /// The two things that make a measured rate worth doubting, and only when
-    /// there is a rate on the page to doubt.
-    @ViewBuilder private var assessmentWarnings: some View {
-        if let report = model.assessment(for: modelID),
-            let verdict = model.assessedProjection(for: modelID),
-            verdict.projection != nil
-        {
-            if report.isStale() {
-                MRInlineNote(
-                    message: "That measurement is more than a week old — re-assess the volume.")
-            }
-            if let degraded = StorageAssessmentPresentation.fasterLinkSentence(report) {
-                MRInlineNote(message: degraded)
-            }
-        }
-    }
-
-    /// The source details the artifact panel used to hide behind a chevron.
-    /// Same facts, same disclosure, now in the page's own list.
-    @ViewBuilder private func moreFacts(_ entry: CatalogEntry) -> some View {
-        MRFact(
-            "Payload",
-            "\(MRFormat.publishedBytes(entry.descriptor.payloadBytes))"
-                + inPublishedFiles(entry.descriptor.payloadFileCount),
-            provenance: .declared)
-        MRFact(
-            "Metadata",
-            "\(MRFormat.publishedBytes(entry.descriptor.metadataBytes))"
-                + inPublishedFiles(entry.descriptor.metadataFileCount),
-            provenance: .declared)
-        MRFact(
-            "Largest file", MRFormat.publishedBytes(entry.descriptor.largestFileBytes),
-            provenance: .declared)
-        if let layers = entry.index.layers {
-            MRFact("Layers", "\(layers)", provenance: .declared)
-        }
-    }
-
-    private func publishedFileCount(_ count: Int) -> String {
-        count > 0 ? "\(MRFormat.grouped(count)) files" : "file count not published"
-    }
-
-    /// The tail of a published size: "517 GB in 624 files".
-    private func inPublishedFiles(_ count: Int) -> String {
-        count > 0 ? " in \(MRFormat.grouped(count)) files" : ", file count not published"
-    }
-
-    /// Two lines, each a dot and a phrase: whether this build can chat with the
-    /// model, and what has been established about the bytes. They are separate
-    /// facts and never collapse into one badge — a perfectly verified copy can
-    /// still target an unsupported layout.
-    ///
-    /// They are the first two rows of the About list rather than a column of
-    /// their own. Two short phrases do not need a third of the page's width,
-    /// and spending it on them is what pushed the copies on the drive below the
-    /// fold.
-    @ViewBuilder private func readinessFacts(_ entry: CatalogEntry) -> some View {
-        let fitness = model.effectiveProductFitness(for: entry)
-        let availability = model.modelAvailability(for: entry.id)
-        let compatibility = ModelCompatibilityPresentation.resolve(
-            modelName: entry.descriptor.displayName,
-            fitness: fitness, availability: availability)
-        let integrity = ModelIntegrityPresentation.resolve(
-            installations: model.installed.installations(of: entry.id),
-            mounted: mountedInstallations(entry))
-        let files = filesReadiness(integrity)
-        MRFact(label: "Chat") {
-            MRReadinessLine(tone: .from(compatibility.tone), phrase: compatibility.line)
-        }
-        MRFact(label: "Files") {
-            MRReadinessLine(tone: files.tone, phrase: files.sentence)
-        }
-    }
-
-    /// While a transfer is running there is nothing on the drive yet, and
-    /// `ModelIntegrityPresentation` says so — *not on this device*, under a
-    /// progress bar that is doing something about exactly that. The transfer is
-    /// the answer to "what about the files", so while it runs it is what this
-    /// line says.
-    private func filesReadiness(
-        _ integrity: ModelReadinessPresentationValue
-    ) -> ModelPageStatus {
-        let state = model.state(of: modelID)
-        guard model.installed.installations(of: modelID).isEmpty, state.isBusy else {
-            return ModelPageStatus(tone: .from(integrity.tone), sentence: integrity.line)
-        }
-        return ModelPageStatus(
-            tone: .moving, sentence: "checked as each file lands")
-    }
-
-    // MARK: - Copies
-
-    /// The mounted copy a run would read.
-    private var preferredArtifact: DiscoveredArtifact? {
-        model.installed.preferredArtifact(for: modelID)
-    }
-
-    /// The copy this page describes, mounted or not.
-    ///
-    /// `preferredArtifact` is deliberately mounted-only — it answers "what
-    /// would a run open" — and a page that used it for its facts said
-    /// *published size* about a model whose bytes it had measured, because the
-    /// drive was in a drawer. What the last scan measured is still what is on
-    /// that drive.
-    private var describedArtifact: DiscoveredArtifact? {
-        preferredArtifact ?? model.installed.installations(of: modelID)
-            .max { $0.bytesOnDisk < $1.bytesOnDisk }
-    }
-
-    /// Whether the location holding this copy is plugged in right now.
-    private func isMounted(_ artifact: DiscoveredArtifact) -> Bool {
-        model.installed.report.locations
-            .first { $0.rootPath == artifact.locationPath }?.isMounted ?? false
-    }
-
-    private func mountedInstallations(_ entry: CatalogEntry) -> [DiscoveredArtifact] {
-        model.installed.report.mountedInstallations(of: entry.id)
-    }
-
-    @ViewBuilder private func copiesSection(_ entry: CatalogEntry) -> some View {
-        let installations = model.installed.installations(of: entry.id)
-        if !installations.isEmpty {
-            MRPageSection(
-                title: installations.count == 1 ? "This copy" : "Copies on this device"
-            ) {
-                ForEach(installations) { artifact in
-                    copyRow(artifact, showsPath: installations.count > 1)
-                    if artifact.rootPath != installations.last?.rootPath { MRHairline() }
-                }
-            }
-        }
-    }
-
-    private func copyRow(_ artifact: DiscoveredArtifact, showsPath: Bool) -> some View {
-        VStack(alignment: .leading, spacing: MRSpace.s2) {
-            MRQuietRow {
-                VStack(alignment: .leading, spacing: MRSpace.s1) {
-                    MRStatusLine(
-                        tone: isMounted(artifact)
-                            ? ModelPageStatusPresentation.tone(for: artifact) : .attention,
-                        sentence: ModelArtifactPresentation.copyLine(
-                            artifact, locationName: locationName(for: artifact),
-                            isMounted: isMounted(artifact)))
-                    // Only where there is more than one copy. With a single
-                    // copy the facts above already carry its path and its last
-                    // verification, and a row that repeats them is furniture.
-                    if showsPath {
-                        MRPathLabel(path: artifact.rootPath)
-                        if let verifiedAt = artifact.verifiedAt {
-                            Text("Last verified \(MRFormat.timestamp(verifiedAt))")
-                                .font(MRType.prose)
-                                .foregroundStyle(MRColor.tertiary)
-                        }
-                    }
-                }
-            } trailing: {
-                ValueText(
-                    text: MRFormat.measuredBytes(artifact.bytesOnDisk),
-                    provenance: .measured, font: MRType.figure)
-            }
-            copyControls(artifact)
-        }
-    }
-
-    @ViewBuilder private func copyControls(_ artifact: DiscoveredArtifact) -> some View {
-        if model.installed.verificationInFlight == artifact.rootPath {
-            VStack(alignment: .leading, spacing: MRSpace.s2) {
-                if let progress = model.installed.verificationProgress {
-                    MRProgressBar(fraction: progress.fraction)
-                        .frame(maxWidth: 320)
-                    Text(progress.currentPath)
-                        .font(MRType.path)
-                        .foregroundStyle(MRColor.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                } else {
-                    Text("Starting verification…")
-                        .font(MRType.prose)
-                        .foregroundStyle(MRColor.secondary)
-                }
-                // A running pass needs a control that reads as one; a grey
-                // caption-coloured link did not, and the owner could not find
-                // how to stop a verification he had started by mistake.
-                Button("Cancel verification") { model.installed.cancelVerification() }
-                    .mrOutlineAction()
-            }
-        } else {
-            HStack(spacing: MRSpace.s4) {
-                Button("Verify all files") { pendingFullVerification = artifact }
-                    .mrTextLink()
-                    .help(
-                        "Check every published digest. This reads about "
-                            + MRFormat.measuredBytes(
-                                artifact.expectedBytes ?? artifact.bytesOnDisk)
-                            + " and writes nothing.")
-                    .disabled(model.installed.verificationInFlight != nil)
-                Button("Spot-check") {
-                    Task { await model.installed.verify(artifact, .spotCheck()) }
-                }
-                .mrTextLink(.quiet)
-                .help("Check a bounded sample of the largest files. It does not enable chat.")
-                .disabled(model.installed.verificationInFlight != nil)
-                #if os(macOS)
-                    Button("Show in Finder") {
-                        NSWorkspace.shared.selectFile(
-                            nil, inFileViewerRootedAtPath: artifact.rootPath)
-                    }
-                    .mrTextLink(.quiet)
-                #endif
-                removalControl(artifact)
-                Spacer(minLength: 0)
-            }
-        }
-        if let outcome = model.installed.verificationOutcome[artifact.rootPath] {
-            Text(outcome)
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        if let outcome = model.localCopyRemovalMessage(for: artifact) {
-            MRInlineNote(message: outcome, tone: .idle)
-        }
-    }
-
-    @ViewBuilder private func removalControl(_ artifact: DiscoveredArtifact) -> some View {
-        let refusal = model.localCopyRemovalRefusal(for: artifact)
-        if model.localCopyRemovalInFlight?.rootPath == artifact.rootPath {
-            Text("Removing this copy…")
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.secondary)
-        } else {
-            Button("Remove local copy…") { pendingRemoval = artifact }
-                .mrTextLink(.destructive)
-                .disabled(refusal != nil)
-                .help(refusal ?? "Permanently remove this exact local model directory.")
-        }
-    }
-
-    private func locationName(for artifact: DiscoveredArtifact) -> String {
-        model.installed.report.locations
-            .first { $0.rootPath == artifact.locationPath }?.displayName
-            ?? URL(fileURLWithPath: artifact.locationPath).lastPathComponent
-    }
-
-    // MARK: - Memory default
-
-    /// The dial here states a **default**, not a run: this screen is about the
-    /// model, and a run belongs to a conversation. The role label on the dial
-    /// says which of the two it is, every time.
-    @ViewBuilder private func budget(_ entry: CatalogEntry) -> some View {
-        if model.capabilities(for: modelID) != nil {
-            MRPageSection(title: "Memory for new chats") {
-                if let plan = model.defaultBudgetPlan(for: modelID) {
-                    MemoryDialView(
-                        plan: plan,
-                        entry: entry,
-                        role: .defaultForNewChats,
-                        onChange: { model.setDefaultBudget($0, for: modelID) })
-                }
-            }
-        } else {
-            MRPageSection(title: "Memory for new chats") {
+                    identity: identity(entry), fallbackSystemName: "cube",
+                    fallbackColor: .secondary, size: MRLayout.pageMarkSize)
+                Text(entry.descriptor.displayName)
+                    .font(MRTextStyle.title.font)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .accessibilityAddTraits(.isHeader)
                 Text(
-                    "No verified runner and tokenizer ship for \(entry.descriptor.displayName) "
-                        + "in this build, so it is unavailable for chats and there is no run "
-                        + "budget to state."
+                    ModelPagePresentation.subtitle(
+                        publisher: identity(entry).publisherName, size: size(entry),
+                        architecture: entry.descriptor.architecture)
                 )
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .font(MRTextStyle.secondary.font)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
             }
+            .frame(maxWidth: .infinity)
+            // A section header draws its text in the secondary colour; the name
+            // and the figures are the page's primary text.
+            .foregroundStyle(Color.primary)
+            ModelPageStateBlock(
+                modelID: modelID, state: state, pendingCheck: $pendingCheck
+            )
+            .foregroundStyle(Color.primary)
+            // The button keeps the system's label colour: in light, primary
+            // text on the accent fill was black on blue.
+            ModelPagePrimaryButton(
+                modelID: modelID, state: state, showingDestination: $showingDestination,
+                pendingCheck: $pendingCheck)
+        }
+        .padding(.top, MRSpace.s2)
+        .padding(.bottom, MRSpace.s3)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func identity(_ entry: CatalogEntry) -> ModelPublisherIdentity {
+        .resolve(
+            modelID: entry.id, displayName: entry.descriptor.displayName,
+            repositoryID: entry.descriptor.source.repo?.repoID)
+    }
+
+    /// What the copy measured, or the published size.
+    private func size(_ entry: CatalogEntry) -> UInt64 {
+        described?.bytesOnDisk ?? entry.descriptor.totalBytes
+    }
+
+    // MARK: - Details
+
+    @ViewBuilder private func details(_ entry: CatalogEntry) -> some View {
+        if model.hasVerifiedRuntime(for: modelID), model.capabilities(for: modelID) != nil,
+            let plan = model.defaultBudgetPlan(for: modelID)
+        {
+            NavigationLink {
+                DefaultBudgetPage(plan: plan, entry: entry)
+            } label: {
+                MRValueRow(
+                    "Memory for new chats", value: MRFormat.size(plan.budgetBytes),
+                    spokenValue: MRFormat.spokenSize(plan.budgetBytes))
+            }
+            .accessibilityIdentifier("model-page-memory")
+        }
+        location
+        if let license = ModelLicensePresentation.shortName(entry.descriptor.licenseName) {
+            MRValueRow("License", value: license)
+        }
+        if let repo = entry.descriptor.source.repo {
+            Button {
+                openURL(ModelSourceLink.url(for: repo))
+            } label: {
+                LabeledContent("Source") {
+                    HStack(spacing: MRSpace.s1) {
+                        Text("Hugging Face")
+                        Image(systemName: "arrow.up.right")
+                            .imageScale(.small)
+                            .accessibilityHidden(true)
+                    }
+                    .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("model-page-source")
+        }
+        if let checkedAt = described?.verifiedAt {
+            MRValueRow("Last checked", value: MRFormat.relativeDate(checkedAt))
         }
     }
 
-    // MARK: - Receipts
+    @ViewBuilder private var location: some View {
+        let installations = model.installed.installations(of: modelID)
+        if installations.count > 1 {
+            NavigationLink {
+                ModelLocationsView(modelID: modelID)
+            } label: {
+                MRValueRow("Locations", value: MRFormat.grouped(installations.count))
+            }
+        } else if let copy = installations.first {
+            MRValueRow("Location", value: placeName(copy))
+        } else if model.downloadPhase(of: modelID) != nil,
+            let drive = model.downloadDriveName(for: modelID)
+        {
+            MRValueRow("Location", value: drive)
+        }
+    }
 
-    private func history(_ records: [RunRecord]) -> some View {
-        MRPageSection(title: "Recent runs") {
-            #if os(macOS)
-                desktopHistoryTable(records)
-            #else
-                LazyVStack(spacing: 0) {
-                    ForEach(records) { record in
-                        compactHistoryCard(record)
+    private var described: DiscoveredArtifact? {
+        ModelCopyState.described(
+            model.installed.installations(of: modelID),
+            places: ModelCatalogPresentation.places(model.installed.report))
+    }
+
+    private func placeName(_ copy: DiscoveredArtifact) -> String {
+        model.installed.report.locations.first { $0.rootPath == copy.locationPath }?.displayName
+            ?? URL(fileURLWithPath: copy.locationPath).lastPathComponent
+    }
+
+    // MARK: - The More menu
+
+    static func hasMoreMenu(modelID: ModelID, in model: AppModel) -> Bool {
+        let items = ModelPagePresentation.menuItems(
+            for: ModelPagePresentation.state(of: modelID, in: model),
+            offersShowFiles: DownloadWords.offersShowFiles(model.downloadPhase(of: modelID)),
+            canRemove: model.downloadRemovalTarget(for: modelID) != nil)
+        return !ModelPageMenuItems.shown(items).isEmpty
+    }
+}
+
+// MARK: - The block under the header
+
+/// What the state needs said, between the header and the button: the
+/// download, the update or the check in progress, or one notice.
+struct ModelPageStateBlock: View {
+    let modelID: ModelID
+    let state: ModelPageState
+    @Binding var pendingCheck: DiscoveredArtifact?
+
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MRSpace.s3) {
+            progress
+            if let notice {
+                MRNotice(notice) { action in
+                    let copy = model.installed.preferredArtifact(for: modelID)
+                    switch action {
+                    case .checkFiles: pendingCheck = copy
+                    case .tryAgain:
+                        guard case .updateCheckFailed = state, let copy else { return }
+                        Task { await model.checkForUpdate(of: copy) }
+                    default: break
                     }
                 }
-            #endif
+                .accessibilityIdentifier("model-page-notice")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .foregroundStyle(.primary)
+    }
+
+    @ViewBuilder private var progress: some View {
+        switch state {
+        case .downloading:
+            ModelDownloadBlock(modelID: modelID)
+        case .notDownloaded where showsDownloadServiceBlock:
+            // The download service's own notice: it cannot open, or a saved
+            // download could not be restored.
+            ModelDownloadBlock(modelID: modelID)
+        case .notSupported where model.downloadRecoveryIssues.contains { $0.model == modelID }:
+            // A saved download of a model this version cannot chat with
+            // keeps what it needs to be dealt with.
+            ModelDownloadBlock(modelID: modelID)
+        case .removing:
+            Text("Removing…")
+                .mrTextStyle(.secondary)
+        case .updating(let bytes, let total):
+            updateProgress(bytes: bytes, total: total, caption: "Updating")
+        case .updatePaused(let bytes, let total):
+            updateProgress(bytes: bytes, total: total, caption: "Paused")
+        case .checking, .checkingUpdate:
+            let progress = model.installed.verificationProgress
+            VStack(alignment: .leading, spacing: MRSpace.s2) {
+                MRLinearProgress("Checking files", fraction: progress?.fraction ?? 0)
+                Text(
+                    DownloadWords.caption(
+                        .checking(
+                            checked: progress?.filesChecked, total: progress?.filesToCheck,
+                            fraction: progress?.fraction)) ?? "Checking files…"
+                )
+                .mrTextStyle(.secondary)
+                .monospacedDigit()
+            }
+            .accessibilityIdentifier("model-page-check-progress")
+        default:
+            EmptyView()
         }
     }
 
-    #if os(macOS)
-        private func desktopHistoryTable(_ records: [RunRecord]) -> some View {
-            VStack(spacing: 0) {
-                historyHeader
-                ForEach(records) { record in
-                    historyRow(record)
-                }
-            }
-        }
-    #endif
-
-    private func compactHistoryCard(_ record: RunRecord) -> some View {
+    /// The update's figure, bar and one word: "Updating" while it fetches,
+    /// "Paused" while it waits to continue.
+    private func updateProgress(bytes: UInt64, total: UInt64, caption: String) -> some View {
         VStack(alignment: .leading, spacing: MRSpace.s2) {
-            HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
-                Text(MRFormat.timestamp(record.at))
-                    .font(MRType.figure)
-                    .foregroundStyle(MRColor.primary)
-                Spacer(minLength: MRSpace.s2)
-                Text(record.thermalState.rawValue)
-                    .font(MRType.prose)
-                    .foregroundStyle(MRColor.secondary)
-            }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: MRSpace.s5) {
-                    historyMetric(
-                        label: "Budget",
-                        value: MRFormat.bytesDecimal(record.declaredBudgetBytes))
-                    historyMetric(
-                        label: "Time / token",
-                        value: String(format: "%.1f s", record.secondsPerToken))
-                    historyMetric(
-                        label: "Peak",
-                        value: MRFormat.bytesDecimal(record.peakFootprintBytes),
-                        color: record.budgetRespected ? MRColor.primary : MRColor.refuse)
-                }
-                VStack(alignment: .leading, spacing: MRSpace.s2) {
-                    historyMetric(
-                        label: "Budget",
-                        value: MRFormat.bytesDecimal(record.declaredBudgetBytes))
-                    historyMetric(
-                        label: "Time / token",
-                        value: String(format: "%.1f s", record.secondsPerToken))
-                    historyMetric(
-                        label: "Peak",
-                        value: MRFormat.bytesDecimal(record.peakFootprintBytes),
-                        color: record.budgetRespected ? MRColor.primary : MRColor.refuse)
-                }
-            }
-            DigestLabel(digest: record.logitsDigest, label: "logits", showsCopyButton: false)
+            MRDisplayFigure(
+                label: "Updated", value: MRFormat.size(bytes), numericValue: Double(bytes),
+                detail: "of \(MRFormat.size(total))",
+                spokenValue: "\(MRFormat.spokenSize(bytes)) of \(MRFormat.spokenSize(total))")
+            MRLinearProgress(
+                "Update", fraction: total > 0 ? min(1, Double(bytes) / Double(total)) : 0)
+            Text(caption)
+                .mrTextStyle(.secondary)
         }
-        .padding(.vertical, MRSpace.s3)
-        .overlay(alignment: .top) { MRHairline() }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(
-            "run at \(MRFormat.timestamp(record.at)), budget "
-                + "\(MRFormat.bytesDecimal(record.declaredBudgetBytes)), "
-                + "\(Int(record.secondsPerToken)) seconds per token, peak "
-                + "\(MRFormat.bytesDecimal(record.peakFootprintBytes)), thermal "
-                + "\(record.thermalState.rawValue)")
+        .accessibilityIdentifier("model-page-update-progress")
     }
 
-    private func historyMetric(
-        label: String, value: String, color: Color = MRColor.primary
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(MRType.prose)
-                .foregroundStyle(MRColor.tertiary)
-            Text(value)
-                .font(MRType.figure)
-                .foregroundStyle(color)
+    private var showsDownloadServiceBlock: Bool {
+        model.downloadSetupError != nil
+            || model.downloadRecoveryIssues.contains { $0.model == modelID }
+    }
+
+    /// The state's notice, then what the last check or removal of the copy
+    /// left to say.
+    private var notice: UserNotice? {
+        let name = model.entry(modelID)?.descriptor.displayName ?? modelID.rawValue
+        if let notice = ModelPagePresentation.notice(for: state, model: name) { return notice }
+        guard let copy = model.installed.preferredArtifact(for: modelID) else { return nil }
+        if let removal = model.localCopyRemovalNotice(for: copy) { return removal }
+        guard var check = model.installed.verificationNotices[copy.rootPath] else { return nil }
+        // The button under the block already offers Check Files.
+        if ModelPagePresentation.primary(for: state) == .checkFiles { check.action = nil }
+        return check
+    }
+}
+
+// MARK: - The button
+
+/// The one button the state allows.
+struct ModelPagePrimaryButton: View {
+    let modelID: ModelID
+    let state: ModelPageState
+    @Binding var showingDestination: Bool
+    @Binding var pendingCheck: DiscoveredArtifact?
+
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        if let action = ModelPagePresentation.primary(for: state) {
+            VStack(spacing: MRSpace.s3) {
+                button(action)
+                if let secondary = ModelPagePresentation.secondary(for: state) {
+                    // The copy chats as it is; the update waits under New Chat.
+                    MRActionButton(secondary.title, prominence: .secondary) { update() }
+                        .disabled(copy == nil || model.installed.verificationInFlight != nil)
+                        .accessibilityIdentifier("model-page-update")
+                }
+            }
+            .animation(MRMotion.quick, value: action)
         }
     }
 
-    #if os(macOS)
-        private var historyHeader: some View {
-            HStack {
-                Text("Date").frame(width: 110, alignment: .leading)
-                Text("Budget").frame(width: 80, alignment: .trailing)
-                Text("s/token").frame(width: 70, alignment: .trailing)
-                Text("Peak").frame(width: 80, alignment: .trailing)
-                Text("Thermal").frame(width: 70, alignment: .leading)
-                Text("Logits")
-                Spacer()
+    private func update() {
+        guard let copy else { return }
+        Task { await model.update(installedModel: copy) }
+    }
+
+    @ViewBuilder private func button(_ action: ModelPagePrimaryAction) -> some View {
+        switch action {
+        case .download(let prominent):
+            DownloadPrimaryButton(
+                modelID: modelID, chooseDestination: { showingDestination = true },
+                prominence: prominent ? .primary : .secondary)
+        case .downloadControl:
+            DownloadPrimaryButton(modelID: modelID, chooseDestination: { showingDestination = true })
+        case .newChat(let isEnabled):
+            MRActionButton(action.title) { _ = model.newConversation(modelID: modelID) }
+                .disabled(!isEnabled || !model.modelAvailability(for: modelID).isAvailable)
+                .accessibilityIdentifier("model-page-new-chat")
+        case .update, .tryUpdate, .continueUpdate, .finishUpdate:
+            MRActionButton(action.title) { update() }
+                .disabled(copy == nil || model.installed.verificationInFlight != nil)
+                .accessibilityIdentifier("model-page-update")
+        case .pauseUpdate:
+            MRActionButton(action.title) {
+                guard let copy else { return }
+                Task { await model.pauseUpdate(of: copy) }
             }
-            .font(MRType.prose)
-            .foregroundStyle(MRColor.tertiary)
-            .padding(.vertical, MRSpace.s2)
+            .accessibilityIdentifier("model-page-update")
+        case .stopChecking:
+            MRActionButton(action.title) { model.installed.cancelVerification() }
+                .accessibilityIdentifier("model-page-stop-checking")
+        case .checkFiles:
+            MRActionButton(action.title) { pendingCheck = copy }
+                .disabled(copy == nil || model.installed.verificationInFlight != nil)
+                .accessibilityIdentifier("model-page-check-files")
+        case .downloadMissing:
+            MRActionButton(action.title) { showingDestination = true }
+                .disabled(model.downloadStartRefusal(for: modelID) != nil)
+                .accessibilityIdentifier("model-page-download")
         }
+    }
 
-        private func historyRow(_ record: RunRecord) -> some View {
-            HStack {
-                Text(MRFormat.timestamp(record.at))
-                    .frame(width: 110, alignment: .leading)
-                Text(MRFormat.bytesDecimal(record.declaredBudgetBytes))
-                    .frame(width: 80, alignment: .trailing)
-                Text(String(format: "%.1f", record.secondsPerToken))
-                    .frame(width: 70, alignment: .trailing)
-                Text(MRFormat.bytesDecimal(record.peakFootprintBytes))
-                    .foregroundStyle(record.budgetRespected ? MRColor.primary : MRColor.refuse)
-                    .frame(width: 80, alignment: .trailing)
-                Text(record.thermalState.rawValue)
-                    .frame(width: 70, alignment: .leading)
-                DigestLabel(digest: record.logitsDigest, showsCopyButton: false)
-                Spacer()
-            }
-            .font(MRType.figure)
-            .foregroundStyle(MRColor.secondary)
-            .padding(.vertical, MRSpace.s2)
-            .overlay(alignment: .top) { MRHairline() }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(
-                "run at \(MRFormat.timestamp(record.at)), budget "
-                    + "\(MRFormat.bytesDecimal(record.declaredBudgetBytes)), "
-                    + "\(Int(record.secondsPerToken)) seconds per token, peak "
-                    + "\(MRFormat.bytesDecimal(record.peakFootprintBytes)), thermal "
-                    + "\(record.thermalState.rawValue)")
+    private var copy: DiscoveredArtifact? { model.installed.preferredArtifact(for: modelID) }
+}
+
+// MARK: - The More menu
+
+/// The More menu's items for the page's state.
+struct ModelPageMenuItems: View {
+    let modelID: ModelID
+    @Binding var showingFiles: Bool
+    @Binding var pendingCheck: DiscoveredArtifact?
+    @Binding var pendingRemoval: DownloadRemovalTarget?
+
+    @Environment(AppModel.self) private var model
+
+    /// The items this platform draws.
+    static func shown(_ items: [ModelPageMenuItem]) -> [ModelPageMenuItem] {
+        #if os(macOS)
+            items
+        #else
+            items.filter { $0 != .showInFinder }
+        #endif
+    }
+
+    var body: some View {
+        let state = ModelPagePresentation.state(of: modelID, in: model)
+        if case .downloading = state {
+            DownloadMenuItems(
+                modelID: modelID, showFiles: { showingFiles = true },
+                pendingRemoval: $pendingRemoval)
+        } else {
+            items(for: state)
         }
-    #endif
+    }
 
-    // MARK: - Earlier transfers
-
-    /// Every other record this model has, quietly, with the timestamp that
-    /// says which attempt it was and a Forget for the ones that have stopped.
-    /// Never the record the transfer block above is already showing.
-    @ViewBuilder private var earlierTransfers: some View {
-        let others = model.downloadJobs(for: modelID)
-            .filter { $0.jobID != nil && $0.jobID != download?.jobID }
-        if !others.isEmpty {
-            MRPageSection(title: "Earlier transfers") {
-                ForEach(others, id: \.jobID) { controller in
-                    MRQuietRow {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(controller.state.phrase.capitalizedSentence)
-                                .font(MRType.prose)
-                                .foregroundStyle(MRColor.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if let path = controller.destinationPath {
-                                MRPathLabel(path: path)
-                            }
-                        }
-                    } trailing: {
-                        Text(MRFormat.timestamp(controller.updatedAt))
-                            .font(MRType.figure)
-                            .foregroundStyle(MRColor.tertiary)
-                        if let job = controller.jobID, model.canForgetDownloadJob(job) {
-                            Button(ForgetTransferConfirmation.rowActionTitle) {
-                                pendingForget = job
-                            }
-                            .mrTextLink(.quiet)
+    private func items(for state: ModelPageState) -> some View {
+        let items = Self.shown(
+            ModelPagePresentation.menuItems(
+                for: state, offersShowFiles: false,
+                canRemove: model.downloadRemovalTarget(for: modelID) != nil))
+        return ForEach(items, id: \.self) { item in
+            switch item {
+            case .newChat:
+                Button(item.title, systemImage: "square.and.pencil") {
+                    _ = model.newConversation(modelID: modelID)
+                }
+                .disabled(!model.modelAvailability(for: modelID).isAvailable)
+            case .checkFiles:
+                Button(item.title, systemImage: "checkmark.shield") {
+                    pendingCheck = model.installed.preferredArtifact(for: modelID)
+                }
+                .disabled(model.installed.verificationInFlight != nil)
+            case .showFiles:
+                Button(item.title, systemImage: "doc.text.magnifyingglass") { showingFiles = true }
+            case .showInFinder:
+                #if os(macOS)
+                    Button(item.title, systemImage: "folder") {
+                        if let copy = model.installed.preferredArtifact(for: modelID) {
+                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: copy.rootPath)
                         }
                     }
-                    if controller.jobID != others.last?.jobID { MRHairline() }
+                #else
+                    EmptyView()
+                #endif
+            case .removeDownload:
+                if let target = model.downloadRemovalTarget(for: modelID) {
+                    Button(item.title, systemImage: "trash", role: .destructive) {
+                        pendingRemoval = target
+                    }
+                    .disabled(!model.canRemoveDownload(target) || model.isRemovingDownload(of: modelID))
                 }
             }
         }
     }
 }
 
-extension String {
-    /// A state phrase written as a sentence: the phrases are lowercase because
-    /// they were built for a chip, and this page has no chips.
-    fileprivate var capitalizedSentence: String {
-        guard let first = first else { return self }
-        return String(first).uppercased() + dropFirst()
+// MARK: - Locations
+
+/// Every copy of a model on this device: the drive, and one word when the
+/// copy needs something.
+struct ModelLocationsView: View {
+    let modelID: ModelID
+
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let places = ModelCatalogPresentation.places(model.installed.report)
+        Form {
+            ForEach(model.installed.installations(of: modelID)) { copy in
+                let place = places[copy.locationPath]
+                let state: ModelCopyState =
+                    place?.isMounted == true
+                    ? ModelCopyState.state(of: copy) : .driveAway(drive: place?.name ?? "")
+                MRValueRow(
+                    place?.name ?? URL(fileURLWithPath: copy.locationPath).lastPathComponent,
+                    value: state.word ?? MRFormat.size(copy.bytesOnDisk))
+            }
+        }
+        .mrGroupedForm()
+        .navigationTitle("Locations")
+    }
+}
+
+// MARK: - Technical Details
+
+/// The facts a person rarely needs: files, format, layers, architecture, the
+/// model's page on Hugging Face and its version.
+struct ModelTechnicalDetailsView: View {
+    let modelID: ModelID
+
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Form {
+            if let entry = model.entry(modelID) {
+                rows(entry)
+            }
+        }
+        .mrGroupedForm()
+        .navigationTitle("Technical Details")
+        #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .accessibilityIdentifier("model-technical-details")
+    }
+
+    @ViewBuilder private func rows(_ entry: CatalogEntry) -> some View {
+        let descriptor = entry.descriptor
+        let copy = model.installed.preferredArtifact(for: modelID)
+        let files = copy?.fileCount ?? descriptor.totalFileCount
+        if files > 0 {
+            MRValueRow("Files", value: MRFormat.grouped(files))
+                .contextMenu {
+                    // The last check's own words, among them which files were
+                    // recorded without a document ID: a diagnostic, never printed.
+                    if let details = copy.flatMap({ model.installed.lastCheckDetails(of: $0) }) {
+                        Button("Copy Details", systemImage: "doc.on.doc") { MRPasteboard.copy(details) }
+                    }
+                }
+                .accessibilityIdentifier("model-technical-files")
+        }
+        if let format = ArtifactPrecisionPresentation.sentence(for: descriptor.layout) {
+            MRValueRow("Format", value: format)
+        }
+        if let layers = entry.index.layers {
+            MRValueRow("Layers", value: MRFormat.grouped(layers))
+        }
+        if let architecture = ModelPagePresentation.architecture(descriptor.architecture) {
+            MRValueRow("Architecture", value: architecture)
+        }
+        switch descriptor.source {
+        case .huggingFaceRepo(let repo):
+            copyableRow("Hugging Face", value: repo.repoID, copied: repo.repoID)
+            // The commit the copy is checked at, where there is a checked
+            // copy: a copy of an earlier version holds, and runs, that one.
+            let version = copy.flatMap { model.installed.verifiedRevision(of: $0) } ?? repo.revision
+            copyableRow(
+                "Version", value: ModelPagePresentation.shortVersion(version), copied: version)
+        case .locallyBuilt(let tool):
+            MRValueRow("Created with", value: tool)
+        }
+    }
+
+    private func copyableRow(_ label: String, value: String, copied: String) -> some View {
+        LabeledContent(label) {
+            Text(value)
+                // copy-scan: allow monospace
+                .font(MRTextStyle.secondary.font.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+        }
+        .contextMenu {
+            Button("Copy", systemImage: "doc.on.doc") { MRPasteboard.copy(copied) }
+        }
+    }
+}
+
+// MARK: - Check Files
+
+extension View {
+    /// The system confirmation before a full check of a copy's files: "Check
+    /// {model}'s files?", "This reads {size}.", and Check Files.
+    func checkFilesConfirmation(
+        _ pending: Binding<DiscoveredArtifact?>, modelName: String
+    ) -> some View {
+        modifier(CheckFilesConfirmationModifier(pending: pending, modelName: modelName))
+    }
+}
+
+private struct CheckFilesConfirmationModifier: ViewModifier {
+    @Binding var pending: DiscoveredArtifact?
+    let modelName: String
+
+    @Environment(AppModel.self) private var model
+
+    private var isPresented: Binding<Bool> {
+        Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })
+    }
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+            content.confirmationDialog(
+                FullVerificationConfirmation.title(model: modelName), isPresented: isPresented,
+                titleVisibility: .visible
+            ) {
+                actions
+            } message: {
+                message
+            }
+        #else
+            content.alert(FullVerificationConfirmation.title(model: modelName), isPresented: isPresented) {
+                actions
+            } message: {
+                message
+            }
+        #endif
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button(FullVerificationConfirmation.actionTitle) {
+            guard let copy = pending else { return }
+            pending = nil
+            Task { await model.installed.verify(copy, .full) }
+        }
+        Button("Cancel", role: .cancel) { pending = nil }
+    }
+
+    @ViewBuilder private var message: some View {
+        if let pending { Text(FullVerificationConfirmation.message(for: pending)) }
     }
 }
 
 // MARK: - Presentation
 
-enum ModelFitnessPresentation {
-    static func status(_ verdict: PlatformFitness.Verdict) -> String {
-        switch verdict {
-        case .runnable: return "Ready"
-        case .runnableWithCaveats: return "Runs with limits"
-        case .refused: return "Can't run on this device"
-        case .noRunner: return "Can't run in this version"
+/// The model page's state, resolved once from the download, the update, the
+/// check in progress and the scan, in that order.
+enum ModelPageState: Equatable {
+    case notDownloaded(notice: UserNotice?)
+    /// Not on the device, and this version of Minirun cannot chat with it:
+    /// the notice says so, and there is nothing to download.
+    case notSupported(UserNotice)
+    case downloading(DownloadPhase)
+    case removing
+    /// A later version is out and the copy cannot chat until it has it.
+    case updateAvailable(bytes: UInt64)
+    /// A later version is out and the copy chats as it is: New Chat, with
+    /// the update offered under it.
+    case readyUpdateAvailable(bytes: UInt64)
+    case updating(bytes: UInt64, total: UInt64)
+    /// The update's transfer waits to continue, `bytes` of `total` fetched.
+    case updatePaused(bytes: UInt64, total: UInt64)
+    /// The copy holds neither version whole: an update stopped part way.
+    case updateUnfinished(bytes: UInt64)
+    case checkingUpdate
+    case updateFailed(details: String, reason: TransferFailureReason? = nil)
+    /// Hugging Face did not answer the look for an update of a checked copy.
+    /// `canChat` is whether the copy chats as it is.
+    case updateCheckFailed(canChat: Bool)
+    case checking
+    case needsCheck
+    case ready
+    /// On the device and checked, but this device or this version cannot
+    /// chat with it.
+    case readyCannotChat(UserNotice)
+    case driveAway(drive: String)
+    case incomplete
+    case unsupported
+}
+
+/// The page's one button.
+enum ModelPagePrimaryAction: Equatable {
+    /// Download, in the secondary style when the model cannot run here or
+    /// cannot be downloaded yet.
+    case download(prominent: Bool)
+    /// The download's own button: Cancel, Pause, Resume, Stop Checking,
+    /// Download Again, Try Again or Choose Folder….
+    case downloadControl
+    case update(bytes: UInt64)
+    case pauseUpdate
+    case continueUpdate
+    case finishUpdate
+    case tryUpdate
+    case stopChecking
+    case checkFiles
+    case newChat(isEnabled: Bool)
+    case downloadMissing
+
+    var title: String {
+        switch self {
+        case .download: return "Download"
+        case .downloadControl: return "Download"
+        case .update(let bytes): return "Update, \(MRFormat.size(bytes))"
+        case .pauseUpdate: return "Pause"
+        case .continueUpdate: return "Continue Update"
+        case .finishUpdate: return "Finish Update"
+        case .tryUpdate: return "Try Again"
+        case .stopChecking: return "Stop Checking"
+        case .checkFiles: return FullVerificationConfirmation.actionTitle
+        case .newChat: return "New Chat"
+        case .downloadMissing: return "Download Missing Files"
         }
     }
 }
 
-/// The one line under the model's name: what it is for, how it is built, and
-/// whose licence it carries.
-///
-/// Every term comes from the descriptor. A parameter count would belong here
-/// and is not published in any field this app has, so the line says what is
-/// known instead of rounding a number nobody measured.
-enum ModelPurposePresentation {
-    static func line(for descriptor: ModelDescriptor) -> String? {
-        let terms = [
-            purpose(descriptor.architecture),
-            family(descriptor.architecture),
-            ModelLicensePresentation.shortName(descriptor.licenseName),
-        ]
-        .compactMap { $0 }
-        return terms.isEmpty ? nil : terms.joined(separator: ", ")
+/// An item of the page's More menu.
+enum ModelPageMenuItem: Hashable {
+    case newChat
+    case checkFiles
+    case showFiles
+    case showInFinder
+    case removeDownload
+
+    var title: String {
+        switch self {
+        case .newChat: return "New Chat"
+        case .checkFiles: return FullVerificationConfirmation.actionTitle
+        case .showFiles: return "Show Files"
+        case .showInFinder: return "Show in Finder"
+        case .removeDownload: return RemoveDownloadConfirmation.menuTitle
+        }
+    }
+}
+
+enum ModelPagePresentation {
+    /// What resolves the page's state, gathered so the rule can be tested
+    /// without an app model.
+    struct Facts: Equatable {
+        var isUnsupported = false
+        var phase: DownloadPhase?
+        var isRemovingCopy = false
+        /// The update of the copy a chat would read, when one was looked for.
+        var update: ModelUpdateState?
+        /// Whether an update of that copy was started by the person, so a
+        /// failed look for one is not shown as a failed update.
+        var updateStarted = false
+        var isCheckingCopy = false
+        var copy: ModelCopyState?
+        /// The download finished and the scan has not found its folder yet.
+        var downloadFinished = false
+        /// Why this device or version cannot chat with the model, when it
+        /// cannot.
+        var cannotChat: UserNotice?
+        /// Whether that reason is this version of Minirun, which has no
+        /// engine for the model, rather than this device's memory. Only then
+        /// is the model not offered for download.
+        var versionCannotChat = false
+        /// Why the model cannot be downloaded, when it cannot.
+        var cannotDownload: UserNotice?
     }
 
-    static func purpose(_ architecture: ModelArchitecture) -> String? {
+    static func state(_ facts: Facts) -> ModelPageState {
+        if facts.isUnsupported { return .unsupported }
+        if facts.isRemovingCopy { return .removing }
+        if let phase = facts.phase {
+            return phase == .removing ? .removing : .downloading(phase)
+        }
+        if let update = updateState(facts) { return update }
+        if facts.isCheckingCopy { return .checking }
+        switch facts.copy {
+        case .driveAway(let drive)?: return .driveAway(drive: drive)
+        case .incomplete?: return .incomplete
+        case .needsCheck?: return .needsCheck
+        case .ready?:
+            if let notice = facts.cannotChat { return .readyCannotChat(notice) }
+            return .ready
+        case nil:
+            if facts.downloadFinished { return .ready }
+            if facts.versionCannotChat, let notice = facts.cannotChat {
+                return .notSupported(notice)
+            }
+            return .notDownloaded(notice: facts.cannotDownload ?? facts.cannotChat)
+        }
+    }
+
+    /// The state the copy's update puts the page in, or nil when the update
+    /// has nothing to say. An update in progress, paused, unfinished or
+    /// failed speaks for any copy that is plugged in; an offer only for a
+    /// whole copy.
+    private static func updateState(_ facts: Facts) -> ModelPageState? {
+        guard let copy = facts.copy else { return nil }
+        if case .driveAway = copy { return nil }
+        switch facts.update {
+        case .updating(let bytes, let total)?: return .updating(bytes: bytes, total: total)
+        case .paused(let bytes, let total)?: return .updatePaused(bytes: bytes, total: total)
+        case .verifying?: return .checkingUpdate
+        case .unfinished(let bytes, _)?: return .updateUnfinished(bytes: bytes)
+        case .failed(let details, let reason)? where facts.updateStarted:
+            return .updateFailed(details: details, reason: reason)
+        case .checkFailed? where copy == .ready:
+            return .updateCheckFailed(canChat: facts.cannotChat == nil)
+        case .available(let bytes, _)? where copy == .ready && facts.cannotChat == nil:
+            return .readyUpdateAvailable(bytes: bytes)
+        case .available(let bytes, _)? where copy == .ready || copy == .needsCheck:
+            return .updateAvailable(bytes: bytes)
+        default:
+            return nil
+        }
+    }
+
+    /// The facts of one model, read from the app model.
+    @MainActor
+    static func facts(of id: ModelID, in model: AppModel) -> Facts {
+        guard let entry = model.entry(id) else { return Facts() }
+        let installations = model.installed.installations(of: id)
+        let places = ModelCatalogPresentation.places(model.installed.report)
+        let preferred = model.installed.preferredArtifact(for: id)
+        let name = entry.descriptor.displayName
+        let fitness = model.effectiveProductFitness(for: entry)
+        var cannotChat: UserNotice?
+        switch fitness.verdict {
+        case .noRunner, .refused: cannotChat = UserNotice(fitness.reason)
+        case .runnable, .runnableWithCaveats:
+            if model.modelAvailability(for: id) == .runtimeFilesUnavailable {
+                cannotChat = UserNotice(outOfDate(model: name))
+            }
+        }
+        var cannotDownload: UserNotice?
+        if let repo = entry.descriptor.source.repo, !repo.isPinnedCommit {
+            cannotDownload = .cannotDownloadYet
+        }
+        return Facts(
+            isUnsupported: entry.descriptor.layout == .unrecognized,
+            phase: model.downloadPhase(of: id),
+            isRemovingCopy: installations.contains { model.localCopyRemovalInFlight?.rootPath == $0.rootPath },
+            update: preferred.flatMap { model.updateState(of: $0) },
+            updateStarted: preferred.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
+            isCheckingCopy: installations.contains { model.installed.verificationInFlight == $0.rootPath },
+            copy: ModelCopyState.resolve(installations, places: places),
+            downloadFinished: model.state(of: id).isReady,
+            cannotChat: cannotChat,
+            versionCannotChat: fitness.verdict == .noRunner,
+            cannotDownload: cannotDownload)
+    }
+
+    @MainActor
+    static func state(of id: ModelID, in model: AppModel) -> ModelPageState {
+        state(facts(of: id, in: model))
+    }
+
+    /// The notice under the header, when the state has one.
+    static func notice(for state: ModelPageState, model: String) -> UserNotice? {
+        switch state {
+        case .notDownloaded(let notice): return notice
+        case .notSupported(let notice), .readyCannotChat(let notice): return notice
+        case .needsCheck: return UserNotice("Check this model's files before the first chat.")
+        case .driveAway(let drive): return UserNotice("Connect \(drive) to use this model.")
+        case .incomplete: return UserNotice("Some files are missing.")
+        case .updateFailed(let details, let reason):
+            return UserNotice(
+                TransferFailureReason.sentence("Update", reason: reason), kind: .failure,
+                details: details)
+        case .updateUnfinished: return UserNotice(unfinishedUpdate)
+        case .updateCheckFailed: return UserNotice(checkFailedSentence, action: .tryAgain)
+        case .unsupported: return .cannotUse(model: model)
+        case .downloading, .removing, .updateAvailable, .readyUpdateAvailable, .updating,
+            .updatePaused, .checkingUpdate, .checking, .ready:
+            return nil
+        }
+    }
+
+    static let unfinishedUpdate = "This model's update didn't finish."
+
+    static let checkFailedSentence = "Couldn't reach Hugging Face to check for an update."
+
+    /// The notice of a copy this version cannot chat with until it is
+    /// downloaded again.
+    static func outOfDate(model: String) -> String { "This download of \(model) is out of date." }
+
+    /// The one button, or nil when the state has none.
+    static func primary(for state: ModelPageState) -> ModelPagePrimaryAction? {
+        switch state {
+        case .notDownloaded(let notice): return .download(prominent: notice == nil)
+        case .downloading(let phase):
+            return DownloadWords.action(phase) == nil ? nil : .downloadControl
+        case .removing, .notSupported, .readyCannotChat, .unsupported: return nil
+        case .updateAvailable(let bytes): return .update(bytes: bytes)
+        case .readyUpdateAvailable: return .newChat(isEnabled: true)
+        case .updating: return .pauseUpdate
+        case .updatePaused: return .continueUpdate
+        case .updateUnfinished: return .finishUpdate
+        case .checkingUpdate, .checking: return .stopChecking
+        case .updateFailed: return .tryUpdate
+        // The notice's Try Again asks again.
+        case .updateCheckFailed(let canChat): return canChat ? .newChat(isEnabled: true) : nil
+        case .needsCheck: return .checkFiles
+        case .ready: return .newChat(isEnabled: true)
+        case .driveAway: return .newChat(isEnabled: false)
+        case .incomplete: return .downloadMissing
+        }
+    }
+
+    /// The button under the primary one, in the secondary style: the update
+    /// of a copy that chats as it is. Nil for every other state.
+    static func secondary(for state: ModelPageState) -> ModelPagePrimaryAction? {
+        guard case .readyUpdateAvailable(let bytes) = state else { return nil }
+        return .update(bytes: bytes)
+    }
+
+    /// The More menu's items, in order. `offersShowFiles` and `canRemove`
+    /// say whether the download has files to show and whether there is
+    /// something to remove.
+    static func menuItems(
+        for state: ModelPageState, offersShowFiles: Bool, canRemove: Bool
+    ) -> [ModelPageMenuItem] {
+        var items: [ModelPageMenuItem]
+        switch state {
+        case .downloading:
+            items = offersShowFiles ? [.showFiles, .removeDownload] : [.removeDownload]
+        case .ready, .readyCannotChat, .readyUpdateAvailable, .updateAvailable,
+            .updateCheckFailed:
+            items = [.checkFiles, .showInFinder, .removeDownload]
+        case .needsCheck, .updateUnfinished:
+            items = [.showInFinder, .removeDownload]
+        case .updateFailed:
+            items = [.newChat, .checkFiles, .showInFinder, .removeDownload]
+        case .incomplete, .unsupported:
+            items = [.removeDownload]
+        case .notDownloaded, .notSupported, .removing, .updating, .updatePaused, .checkingUpdate,
+            .checking, .driveAway:
+            items = []
+        }
+        if !canRemove { items.removeAll { $0 == .removeDownload } }
+        return items
+    }
+
+    /// The line under the name: "Qwen, 34.4 GB". A model that is not for
+    /// chat says what it makes.
+    static func subtitle(
+        publisher: String?, size: UInt64, architecture: ModelArchitecture
+    ) -> String {
+        var parts = [publisher, MRFormat.size(size)].compactMap { $0 }
+        if case .minimaxH3Video = architecture { parts.append("text to video") }
+        return parts.joined(separator: ", ")
+    }
+
+    static func architecture(_ architecture: ModelArchitecture) -> String? {
         switch architecture {
         case .kimiK3MoE, .deepseekV4FlashMoE, .deepseekV41FlashMoE, .qwen4MoE, .qwen3MoE:
-            return "Text chat"
+            return "Mixture of experts"
         case .minimaxH3Video:
-            return "Video generation"
+            return "Diffusion transformer"
         case .unrecognized:
             return nil
         }
     }
 
-    static func family(_ architecture: ModelArchitecture) -> String? {
-        switch architecture {
-        case .kimiK3MoE, .deepseekV4FlashMoE, .deepseekV41FlashMoE, .qwen4MoE, .qwen3MoE:
-            return "mixture of experts"
-        case .minimaxH3Video:
-            return "diffusion transformer"
-        case .unrecognized:
-            return nil
-        }
+    /// A commit hash cut to the twelve characters people compare.
+    static func shortVersion(_ revision: String) -> String {
+        String(revision.prefix(12))
     }
 }
 
-/// A licence in a header line is an identifier, not the licence text. The
-/// catalog's own tag for K3 is a whole sentence — *other (repository tag
-/// license:other; see the repository LICENSE)* — and the full string still
-/// appears in the facts below, where there is room for it.
+/// A licence as the Details row shows it: the identifier, not the licence
+/// text. The catalog's tag for K3 is a whole sentence.
 enum ModelLicensePresentation {
     static func shortName(_ license: String) -> String? {
         let head = license.prefix { $0 != "(" && $0 != ";" && $0 != "," }
             .trimmingCharacters(in: .whitespaces)
-        return head.isEmpty ? nil : head
+        guard let first = head.first else { return nil }
+        return first.uppercased() + head.dropFirst()
     }
 }
 
-/// What the published layout says about how these weights are stored.
-///
-/// This is read off the declared `ArtifactLayout` and nothing else — it is the
-/// repository's own file shape, not an inspection of the bytes — so it is
-/// rendered in the declared face. Layouts whose tile formats do not name a
-/// numeric width state nothing rather than guessing one.
+/// How the published layout stores the weights, in plain bit widths.
 enum ArtifactPrecisionPresentation {
     static func sentence(for layout: ArtifactLayout) -> String? {
         switch layout {
         case .k3FlagshipLayerStreams:
-            return "FP4 experts, BF16 dense layers"
+            return "4-bit experts, 16-bit layers"
         case .v4FlashUnitBundle:
-            return "FP4 experts, FP8 matrices"
+            return "4-bit experts, 8-bit layers"
         case .v41FlashUnitBundle:
-            return "FP4 experts, FP8 matrices, FP8 memory tables"
+            return "4-bit experts, 8-bit layers, 8-bit memory tables"
         case .qwen4Container:
-            return "4-bit experts, 8-bit dense layers, 6-bit output head"
+            return "4-bit experts, 8-bit layers, 6-bit output head"
         case .h3UnitBundle, .qwenContainerSet, .unrecognized:
             return nil
         }
     }
 }
 
-/// The repository's page, for a person rather than for the API client.
+/// The model's page on Hugging Face, at the version this build lists.
 enum ModelSourceLink {
     static func url(for repo: HuggingFaceRepoRef) -> URL {
         HuggingFaceEndpoint.default
@@ -1343,385 +1040,17 @@ enum ModelSourceLink {
     }
 }
 
-/// One quiet line beside the big number: how fast, and which file.
-///
-/// A stopped transfer never reaches here. It has no rate and no estimate, and
-/// the line it would print would be a memory of a drive that has since changed.
-enum TransferPacePresentation {
-    static func line(_ progress: ProgressSnapshot, isMoving: Bool) -> String? {
-        var terms: [String] = []
-        if isMoving, progress.bytesPerSecond > 0 {
-            terms.append(MRFormat.throughput(progress.bytesPerSecond))
-        }
-        if progress.filesTotal > 0 {
-            terms.append(
-                "file \(min(progress.filesDone + 1, progress.filesTotal)) "
-                    + "of \(progress.filesTotal)")
-        }
-        // The estimate is the status sentence's, under the name; printing it
-        // twice on one screen would make the page argue with itself.
-        return terms.isEmpty ? nil : terms.joined(separator: ", ")
-    }
-}
-
-/// The page's one status sentence, and the colour of the dot beside it.
-///
-/// The order of authority is the product's existing one and the reason this is
-/// a value rather than a view: **the disk speaks last**. A transfer record that
-/// says `ready` cannot claim a copy the scan has not seen, and a scan that
-/// found nothing cannot silence a transfer that is running right now.
-struct ModelPageStatus: Equatable {
-    let tone: MRPageStatusTone
-    let sentence: String
-}
-
-enum ModelPageStatusPresentation {
-    static func resolve(
-        state: DownloadState,
-        remains: TransferRemains,
-        installations: [DiscoveredArtifact],
-        mounted: [DiscoveredArtifact],
-        transferDestinationName: String?,
-        copyLocationName: String?
-    ) -> ModelPageStatus {
-        // A transfer in motion, or one that stopped mid-flight, is what the
-        // page is about while it lasts. A finished or cancelled one speaks only
-        // while the scan has found nothing: after that the drive outranks it.
-        switch state {
-        case .notStarted, .awaitingDestination:
-            break
-        case .cancelled, .ready:
-            if installations.isEmpty,
-                let transfer = transferSentence(
-                    state: state, remains: remains,
-                    destinationName: transferDestinationName)
-            {
-                return transfer
-            }
-        default:
-            if let transfer = transferSentence(
-                state: state, remains: remains, destinationName: transferDestinationName)
-            {
-                return transfer
-            }
-        }
-
-        // Then the drive.
-        guard !installations.isEmpty else {
-            return ModelPageStatus(
-                tone: .idle,
-                sentence: "Not on this device. Download a copy, or add the folder that "
-                    + "already contains it.")
-        }
-        guard !mounted.isEmpty else {
-            let drive = copyLocationName.map { "\($0) is not connected." }
-                ?? "The drive holding this copy is not connected."
-            return ModelPageStatus(
-                tone: .attention,
-                sentence: drive + " Nothing needs to be downloaded again.")
-        }
-        let place = copyLocationName ?? "this device"
-        let complete = mounted.filter { $0.isComplete != false }
-        guard !complete.isEmpty else {
-            return ModelPageStatus(
-                tone: .attention,
-                sentence: "On \(place), but files published by the repository are missing.")
-        }
-        if complete.contains(where: { $0.verification == .fullyVerified }) {
-            return ModelPageStatus(
-                tone: .ready,
-                sentence: "Ready on \(place). Every file matches its published digest.")
-        }
-        if complete.contains(where: { $0.verification == .spotChecked }) {
-            return ModelPageStatus(
-                tone: .attention,
-                sentence: "On \(place), and a sample matched. Verify all files before using "
-                    + "this copy in a chat.")
-        }
-        return ModelPageStatus(
-            tone: .attention,
-            sentence: "On \(place). Verify all files before using this copy in a chat.")
-    }
-
-    /// What a transfer record alone has to say, with no drive consulted.
-    ///
-    /// Nil for the two states that are not a transfer at all — nothing has been
-    /// started, or a destination has not been chosen — because those are
-    /// questions only the drive can answer. Every screen that shows a transfer
-    /// says it in these words: the model page above, and each row of the
-    /// Downloads list. One sentence per state, written once.
-    static func transferSentence(
-        state: DownloadState, remains: TransferRemains, destinationName: String?
-    ) -> ModelPageStatus? {
-        switch state {
-        case .resolvingIndex:
-            return ModelPageStatus(
-                tone: .moving,
-                sentence: "Preparing the transfer — resolving the index and walking the tree.")
-        case .active(let progress):
-            return ModelPageStatus(
-                tone: .moving, sentence: downloading(progress, to: destinationName))
-        case .paused:
-            return ModelPageStatus(
-                tone: .attention,
-                sentence: to("Paused", destinationName) + ". Resume to continue.")
-        case .verifying(let phase, _):
-            if case .checking(let checked, let total, _, _) = phase {
-                return ModelPageStatus(
-                    tone: .moving,
-                    sentence: "Checked \(MRFormat.grouped(checked)) of \(MRFormat.grouped(total)) files on \(destinationName ?? "the drive") against the published digests.")
-            }
-            return ModelPageStatus(
-                tone: .moving,
-                sentence: "Checking every downloaded file against the published digests.")
-        case .interrupted(_, let reason):
-            return ModelPageStatus(tone: .attention, sentence: "Interrupted — \(reason.sentence)")
-        case .incomplete(let files, _):
-            return ModelPageStatus(
-                tone: .attention,
-                sentence: "\(files) file\(files == 1 ? "" : "s") did not verify. "
-                    + "Those bytes will be fetched again.")
-        case .failed(let error):
-            return ModelPageStatus(
-                tone: .attention, sentence: "The transfer failed — \(error.description)")
-        case .cancelled:
-            return ModelPageStatus(
-                tone: .idle,
-                sentence: "Cancelled. " + TransferRemainsPresentation.sentence(remains))
-        case .ready:
-            return ModelPageStatus(
-                tone: .ready,
-                sentence: "Downloaded and checked. Every planned file matched its "
-                    + "published digest.")
-        case .notStarted, .awaitingDestination:
-            return nil
-        }
-    }
-
-    /// The dot beside one discovered copy, from the same rules the page-wide
-    /// sentence uses.
-    static func tone(for artifact: DiscoveredArtifact) -> MRPageStatusTone {
-        if artifact.isComplete == false { return .attention }
-        switch artifact.verification {
-        case .unverified, .spotChecked: return .attention
-        case .fullyVerified: return .ready
-        }
-    }
-
-    private static func downloading(
-        _ progress: ProgressSnapshot, to destination: String?
-    ) -> String {
-        var sentence = to("Downloading", destination)
-        if let remaining = progress.estimatedTimeRemaining, remaining > 0 {
-            sentence += ", about \(MRFormat.duration(remaining)) left"
-        }
-        return sentence
-    }
-
-    private static func to(_ verb: String, _ destination: String?) -> String {
-        guard let destination, !destination.isEmpty else { return verb }
-        return "\(verb) to \(destination)"
-    }
-}
-
-/// The two model-detail readiness items share a small value type but never
-/// share their authority: compatibility comes from the linked product runtime
-/// and device, while integrity comes only from discovered local bytes.
-struct ModelReadinessPresentationValue: Equatable {
-    let status: String
-    let reason: String
-    let tone: StatusChip.Tone
-    /// The same fact in a phrase that fits on one line beside its dot, for the
-    /// readiness rows in the About list. It states the state in words rather
-    /// than repeating the model's name or explaining what to do — the sentence
-    /// that does that is ``reason``, and it is what the notes and the
-    /// conversation banner still use.
-    let line: String
-
-    init(status: String, reason: String, tone: StatusChip.Tone, line: String) {
-        self.status = status
-        self.reason = reason
-        self.tone = tone
-        self.line = line
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.status == rhs.status && lhs.reason == rhs.reason && lhs.tone == rhs.tone
-            && lhs.line == rhs.line
-    }
-}
-
-/// Whether this App and device can use the model family. File integrity is a
-/// separate item: a perfectly verified copy can still target an unsupported
-/// layout, and an unverified copy does not make a supported runtime disappear.
-enum ModelCompatibilityPresentation {
-    static func resolve(
-        modelName: String, fitness: PlatformFitness, availability: ModelRunAvailability
-    ) -> ModelReadinessPresentationValue {
-        switch fitness.verdict {
-        case .noRunner:
-            return ModelReadinessPresentationValue(
-                status: "Not supported by this version",
-                reason: "This version can manage \(modelName), but cannot use it in a chat.",
-                tone: .neutral, line: "not in this version")
-        case .refused:
-            return ModelReadinessPresentationValue(
-                status: "Not supported on this device",
-                reason: fitness.reason, tone: .refuse, line: "not on this device")
-        case .runnable, .runnableWithCaveats:
-            break
-        }
-
-        switch availability {
-        case .runtimeFilesUnavailable:
-            return ModelReadinessPresentationValue(
-                status: "Local version not supported",
-                reason: "This version supports \(modelName), but this local copy needs an update.",
-                tone: .caution, line: "this copy needs an update")
-        case .runtimeUnavailable:
-            return ModelReadinessPresentationValue(
-                status: "Not supported by this version",
-                reason: "This version can manage \(modelName), but cannot use it in a chat.",
-                tone: .neutral, line: "not in this version")
-        case .missingFromCatalog:
-            return ModelReadinessPresentationValue(
-                status: "Catalog entry unavailable",
-                reason: "Compatibility cannot be confirmed without current model information.",
-                tone: .neutral, line: "unknown without model information")
-        case .unrecognizedArtifact:
-            return ModelReadinessPresentationValue(
-                status: "Format not supported",
-                reason: "This version does not recognize the local artifact format.",
-                tone: .neutral, line: "format not supported")
-        case .available, .notFoundByScan, .storageUnavailable, .incompleteArtifact,
-            .unverifiedArtifact:
-            return ModelReadinessPresentationValue(
-                status: fitness.verdict == .runnable ? "Supported" : "Supported with limits",
-                reason: fitness.verdict == .runnable
-                    ? "This version supports \(modelName) on this device."
-                    : "This version supports \(modelName), with the device limit shown below.",
-                tone: fitness.verdict == .runnable ? .ok : .caution,
-                line: fitness.verdict == .runnable ? "supported here" : "supported, with limits")
-        }
-    }
-}
-
-/// What has been established about local bytes, independent of whether any
-/// runtime can consume them. A spot-check is visibly a sample and never reads
-/// as the full-verification gate used by chat.
-enum ModelIntegrityPresentation {
-    static func resolve(
-        installations: [DiscoveredArtifact], mounted: [DiscoveredArtifact]
-    ) -> ModelReadinessPresentationValue {
-        guard !installations.isEmpty else {
-            return ModelReadinessPresentationValue(
-                status: "Not on this device",
-                reason: "Download a copy or add the folder that already contains it.",
-                tone: .neutral, line: "not on this device")
-        }
-        guard !mounted.isEmpty else {
-            return ModelReadinessPresentationValue(
-                status: "Storage unavailable",
-                reason: "Reconnect the storage that contains this model.",
-                tone: .caution, line: "drive not connected")
-        }
-        let complete = mounted.filter { $0.isComplete != false }
-        guard !complete.isEmpty else {
-            return ModelReadinessPresentationValue(
-                status: "Files incomplete",
-                reason: "This local copy is missing files published by the model repository.",
-                tone: .caution, line: "files missing")
-        }
-        if complete.contains(where: { $0.verification == .fullyVerified }) {
-            return ModelReadinessPresentationValue(
-                status: "Fully verified",
-                reason: "Every published model file matched its recorded digest.",
-                tone: .ok, line: "fully verified")
-        }
-        if complete.contains(where: { $0.verification == .spotChecked }) {
-            return ModelReadinessPresentationValue(
-                status: "Spot-check only",
-                reason: "A sample matched. Verify all files before using this copy in a chat.",
-                tone: .verify, line: "spot-check only")
-        }
-        return ModelReadinessPresentationValue(
-            status: "Full verification required",
-            reason: "Verify all files before using this local copy in a chat.",
-            tone: .verify, line: "not verified")
-    }
-}
-
-/// The three facts that make a previous look at the drive stale: the transfer
-/// stopped or resumed, it points somewhere else, or the scanner has been over
-/// the volumes again.
-private struct KeptFilesReconciliationKey: Equatable {
-    let state: String
-    let destinationPath: String?
-    let scannedAt: Date
-}
-
-/// One honest, compact status line for a discovered copy. Completeness comes
-/// from directory metadata; verification comes from an explicit digest pass,
-/// and the two are never collapsed into a generic "installed" badge.
-enum ModelArtifactPresentation {
-    static func status(_ artifact: DiscoveredArtifact) -> String {
-        if let missing = artifact.missingFileCount, missing > 0 {
-            return "Incomplete — \(MRFormat.grouped(missing)) file\(missing == 1 ? "" : "s") missing"
-        }
-        let files = "\(MRFormat.grouped(artifact.fileCount)) file\(artifact.fileCount == 1 ? "" : "s")"
-        switch artifact.verification {
-        case .unverified: return "\(files), not verified"
-        case .spotChecked: return "\(files), spot-check passed"
-        case .fullyVerified: return "\(files), fully verified"
-        }
-    }
-
-    /// One copy's row: where it is, then what is known about its files. A
-    /// drive that is away says only that, whatever its last verification said.
-    static func copyLine(
-        _ artifact: DiscoveredArtifact, locationName: String, isMounted: Bool
-    ) -> String {
-        guard isMounted else { return "\(locationName) is not connected" }
-        if let missing = artifact.missingFileCount, missing > 0 {
-            return "On \(locationName), \(MRFormat.grouped(missing)) "
-                + "file\(missing == 1 ? "" : "s") missing"
-        }
-        return "On \(locationName), " + status(artifact)
-    }
-}
-
+/// The words of the Check Files confirmation.
 enum FullVerificationConfirmation {
-    static let actionTitle = "Start full verification"
+    static let actionTitle = "Check Files"
+
+    static func title(model: String) -> String { "Check \(model)'s files?" }
 
     static func bytes(for artifact: DiscoveredArtifact) -> UInt64 {
         artifact.expectedBytes ?? artifact.bytesOnDisk
     }
 
     static func message(for artifact: DiscoveredArtifact) -> String {
-        "This will read approximately \(MRFormat.publishedBytes(bytes(for: artifact))) and "
-            + "may take a long time. It checks published digests, does not modify model files, "
-            + "and can be cancelled."
-    }
-}
-
-enum DownloadVerificationConfirmation {
-    static let actionTitle = "Start re-verification"
-
-    static func message(readBytes: UInt64) -> String {
-        "This will read approximately \(MRFormat.publishedBytes(readBytes)) and may take a "
-            + "long time. It checks every downloaded file against the exact repository version, "
-            + "does not modify model files, and can be cancelled."
-    }
-}
-
-enum LocalCopyRemovalConfirmation {
-    static let actionTitle = "Remove local copy"
-
-    static func message(modelName: String, artifact: DiscoveredArtifact) -> String {
-        "Model: \(modelName)\n"
-            + "Location: \(artifact.rootPath)\n"
-            + "Measured size: \(MRFormat.measuredBytes(artifact.bytesOnDisk))\n\n"
-            + "This permanently deletes this exact model directory and cannot be undone. "
-            + "Other copies and the registered storage location are not removed."
+        "This reads \(MRFormat.size(bytes(for: artifact)))."
     }
 }

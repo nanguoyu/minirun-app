@@ -77,8 +77,16 @@ struct ConversationLengthRefusal: Error, Equatable, CustomStringConvertible {
     let promptTokens: Int
     let ceiling: Int
 
+    /// The numbers, for Copy Details.
     var description: String {
         "With this message the chat would be \(promptTokens) tokens, and \(modelName) "
-            + "reads at most \(ceiling) in one conversation. Start a new chat to keep going."
+            + "reads at most \(ceiling) in one conversation."
+    }
+
+    /// Above the composer. New Chat is the only way on.
+    var notice: UserNotice {
+        UserNotice(
+            "This chat has reached \(modelName)'s length limit.", action: .newChat,
+            details: description)
     }
 }

@@ -159,6 +159,10 @@ public enum Qwen4GatedDeltaNet {
         public let inProjB: AffineWeights
         /// `[valueHeads, hidden]`.
         public let inProjA: AffineWeights
+        /// Optional row-concatenated `[qkv | z | b | a]` sharing the same
+        /// underlying memory as the four slices above, so one `affineMM`
+        /// computes all four projections.
+        public let mergedInputProjection: AffineWeights?
         /// `[hidden, valueDim]`.
         public let outProj: AffineWeights
         /// `[convChannels, convKernel]`; the artifacts' `[C, K, 1]` is
@@ -177,7 +181,8 @@ public enum Qwen4GatedDeltaNet {
         public init(
             inProjQKV: AffineWeights, inProjZ: AffineWeights, inProjB: AffineWeights,
             inProjA: AffineWeights, outProj: AffineWeights, conv: MLXArray, aLog: MLXArray,
-            dtBias: MLXArray, normWeight: MLXArray, geometry: Geometry
+            dtBias: MLXArray, normWeight: MLXArray, geometry: Geometry,
+            mergedInputProjection: AffineWeights? = nil
         ) throws {
             try geometry.validate()
             let g = geometry
@@ -224,10 +229,21 @@ public enum Qwen4GatedDeltaNet {
                 throw Qwen4GatedDeltaNetError.weights(
                     "\(name) must be floating point, got \(array.dtype)")
             }
+            if let merged = mergedInputProjection {
+                let totalOut = g.convChannels + g.valueDim + 2 * g.valueHeads
+                guard merged.experts == nil, merged.outFeatures == totalOut,
+                    merged.inFeatures == g.hidden
+                else {
+                    throw Qwen4GatedDeltaNetError.weights(
+                        "merged input projection is \(merged.outFeatures) x \(merged.inFeatures), "
+                            + "the geometry needs \(totalOut) x \(g.hidden)")
+                }
+            }
             self.inProjQKV = inProjQKV
             self.inProjZ = inProjZ
             self.inProjB = inProjB
             self.inProjA = inProjA
+            self.mergedInputProjection = mergedInputProjection
             self.outProj = outProj
             self.conv = flatConv
             self.aLog = aLog

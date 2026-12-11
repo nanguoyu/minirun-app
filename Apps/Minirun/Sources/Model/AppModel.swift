@@ -123,7 +123,12 @@ struct DownloadRecoveryIssue: Equatable, Identifiable {
     let job: DownloadJobID
     let model: ModelID?
     let destinationPath: String
+    /// The restoration diagnostic. Never shown: it is the notice's detail.
     let reason: String
+
+    var notice: UserNotice {
+        .couldNotResumeDownload(details: "\(destinationPath): \(reason)")
+    }
 }
 
 /// Removes a `NotificationCenter` observer token automatically when its owner
@@ -190,6 +195,18 @@ struct TransferPresentation: Equatable, Identifiable {
     let reason: String?
 }
 
+/// A download on this device whose model the catalog does not list.
+struct UnlistedDownload: Equatable, Identifiable {
+    var id: DownloadJobID { job }
+    let job: DownloadJobID
+    let model: ModelID
+    let name: String
+    let state: String
+    let bytesOnDisk: UInt64?
+    let destinationPath: String?
+    let updatedAt: Date
+}
+
 private struct PendingRestoredDownload {
     let state: DownloadJobState
     let summary: DownloadJobSummary
@@ -206,8 +223,8 @@ enum ConversationPersistence {
             // usable for this launch but is not presented as durable storage.
             return (
                 .ephemeral(),
-                "Conversation storage could not be opened; chats from this launch will not "
-                    + "be saved: \(error)")
+                "conversation storage could not be opened, so chats from this launch stay "
+                    + "in memory: \(error)")
         }
     }
 }
@@ -357,22 +374,46 @@ enum ModelRunAvailability: Equatable, Sendable {
         }
     }
 
-    /// Product copy for ordinary surfaces. `reason` remains the diagnostic
-    /// value used by tests and named failures; this version says what the
-    /// person can act on without exposing registry or tokenizer plumbing.
+    /// The reason as a status word group, for a model menu item's subtitle
+    /// or a row. `reason` remains the diagnostic used by tests and Copy
+    /// Details.
     var productReason: String {
         switch self {
         case .available: return "Ready"
-        case .missingFromCatalog: return "Not in the current catalog"
-        case .notFoundByScan: return "Not found in scanned storage"
-        case .storageUnavailable: return "Its storage location is unavailable"
-        case .incompleteArtifact: return "The scanned files are incomplete"
-        case .unverifiedArtifact: return "The scanned files are not fully verified"
-        case .runtimeUnavailable: return "This version has no verified runtime for this model"
-        case .runtimeFilesUnavailable:
-            return "Update this model copy, then verify it again"
-        case .unrecognizedArtifact: return "This model format is not supported"
+        case .missingFromCatalog, .unrecognizedArtifact: return "Not supported"
+        case .notFoundByScan: return "Not downloaded"
+        case .storageUnavailable: return "Drive not connected"
+        case .incompleteArtifact: return "Incomplete"
+        case .unverifiedArtifact: return "Needs a file check"
+        case .runtimeUnavailable: return "Not supported yet"
+        case .runtimeFilesUnavailable: return "Needs an update"
         }
+    }
+
+    /// The notice above the composer of a chat whose model cannot answer.
+    /// `drive` names the drive holding the model, when known. Nil when the
+    /// model is available.
+    func notice(model: String, drive: String?) -> UserNotice? {
+        let notice: UserNotice
+        switch self {
+        case .available:
+            return nil
+        case .notFoundByScan:
+            notice = UserNotice("\(model) isn't on this device.", action: .openModels)
+        case .storageUnavailable:
+            notice = UserNotice("Connect \(drive ?? "the drive with \(model)") to continue.")
+        case .incompleteArtifact:
+            notice = UserNotice("\(model) is missing files.", action: .openModel)
+        case .unverifiedArtifact:
+            notice = UserNotice("\(model) needs a file check.", action: .checkFiles)
+        case .runtimeUnavailable:
+            notice = .cannotChatYet(model: model)
+        case .runtimeFilesUnavailable:
+            notice = UserNotice("\(model) needs an update.", action: .openModel)
+        case .missingFromCatalog, .unrecognizedArtifact:
+            notice = .cannotUse(model: model)
+        }
+        return notice.with(details: "\(model): \(reason)")
     }
 
     /// Secondary copy for a compact status card. A successful state already
@@ -408,16 +449,17 @@ struct ModelPickerChoice: Equatable, Identifiable, Sendable {
     let availability: ModelRunAvailability
 
     var isSelectable: Bool { modelID != nil && availability.isAvailable }
+    /// The name, and for a model that cannot be chosen its reason:
+    /// "Kimi K3, needs a file check".
     var label: String {
-        availability.isAvailable
-            ? displayName
-            : "\(displayName) — unavailable: \(availability.reason)"
+        guard !availability.isAvailable else { return displayName }
+        let reason = availability.productReason
+        return "\(displayName), \(reason.prefix(1).lowercased() + reason.dropFirst())"
     }
 }
 
-/// The operator's application-wide appearance. `system` deliberately stores
-/// no guessed light/dark value: a running window follows the platform again as
-/// soon as that option is selected.
+/// An appearance. Only `system` is used: the app follows the system (D7), and
+/// `AppModel.appearance` always answers `system`.
 enum AppAppearance: String, CaseIterable, Codable, Identifiable, Sendable {
     case system = "System"
     case light = "Light"
@@ -450,36 +492,31 @@ final class AppModel {
 
     // MARK: Navigation
 
-    /// What the detail pane shows. `chats` is the honest empty workspace used
-    /// before a runnable model exists; it does not create or persist a fake
-    /// conversation merely to give Settings somewhere to return to.
+    /// What the app shows: the chat list, or one chat. The list is the
+    /// app's one place; Settings, with Models in it, opens over it as a sheet
+    /// on iPhone and iPad and in the whole window on the Mac
+    /// (`isSettingsPresented`).
     ///
-    /// Models used to be a third case with its own sidebar row. It is now a
-    /// section *inside* Settings: a sidebar that mixes conversations with
-    /// anything else pushes the anything else off the bottom the moment the
-    /// chat list grows, which is exactly what happened.
+    /// `chats` is the empty workspace used before a runnable model exists;
+    /// it never creates a chat as a side effect.
     enum Destination: Hashable {
         case chats
         case conversation(UUID)
-        case settings
     }
 
-    /// A launch refusal is intentionally a whole-app state. It exists when a
-    /// visual-review switch was present but malformed or unavailable, before
-    /// the product is allowed to open any operator state.
+    /// A launch refusal is a whole-app state. It exists when a review switch
+    /// was present but malformed or unavailable, before the product opens any
+    /// of the person's state.
     struct LaunchRefusal: Equatable, Sendable {
-        let title = "Minirun did not open"
-        let message =
-            "The visual review option was invalid or is unavailable in this build. "
-            + "Quit and launch Minirun again without that option."
-        let privacyNote = "No conversations, defaults, or storage locations were opened."
+        let title = "Minirun can't open in review mode"
+        let message = "Quit and open Minirun again without the review option."
     }
 
     let launchRefusal: LaunchRefusal?
 
-    /// Non-nil only for the explicitly requested DEBUG visual fixture. The
-    /// banner prevents a sample catalog and deliberately disabled storage from
-    /// being mistaken for the live product during hands-on review.
+    /// Non-nil only for the explicitly requested DEBUG review fixture: the
+    /// label every screen shows so that sample data is never taken for the
+    /// person's own.
     private(set) var visualReviewNotice: String?
 
     #if DEBUG
@@ -488,16 +525,31 @@ final class AppModel {
         /// stand-ins, so without this the model page offers no **New chat** and
         /// the route an operator takes first could not be walked in review.
         private(set) var reviewOffersChatOnPreviewRuntime = false
+        /// Set only by the `-MinirunReviewState` fixtures that show the model
+        /// list still loading; a review launch otherwise never waits for it.
+        private(set) var reviewAwaitsCatalog = false
+        /// Set by `-MinirunReviewBand NO`: the review fixture without the
+        /// iPad's "Sample Data" band, laid out as a shipping build is.
+        private(set) var reviewHidesBand = false
+        /// Set by every review launch: Instruments does not open by itself
+        /// when a reply ends, so a walk does not depend on when its reply
+        /// ends. `-MinirunReviewInstrumentsAfterReply YES` lets it open as it
+        /// does for a person.
+        private(set) var reviewKeepsInstrumentsClosed = false
+
+        /// The label every screen of a review launch carries.
+        static let reviewNotice = "Sample Data"
     #endif
 
-    /// One page of the Settings surface. The order here is the order of its
-    /// left nav.
+    /// One page of Settings. Models is one: every route that names it (a
+    /// notice's button, the download notification, `-MinirunStart Models`)
+    /// opens Settings there.
     enum SettingsSection: String, Hashable, CaseIterable, Identifiable, Sendable {
         case general = "General"
         case storage = "Storage"
         case models = "Models"
-        case downloads = "Downloads"
         case about = "About"
+        case development = "Development"
 
         var id: String { rawValue }
 
@@ -506,8 +558,8 @@ final class AppModel {
             case .general: return "gearshape"
             case .storage: return "externaldrive"
             case .models: return "square.stack.3d.up"
-            case .downloads: return "arrow.down.circle"
             case .about: return "info.circle"
+            case .development: return "hammer"
             }
         }
     }
@@ -519,66 +571,81 @@ final class AppModel {
         enum Place: String, Sendable {
             case chats
             case conversation
-            case settings
         }
 
         let place: Place
         let conversationID: UUID?
-        let settingsSection: SettingsSection?
+
+        /// The record a scene stored, read back. An earlier build stored the
+        /// tab in front as well ("settings" in 0.7, "models" in the redesign's
+        /// builds): those come back as the chat they kept open, or the list.
+        init?(storedPlace: String, storedConversation: String) {
+            let conversationID = UUID(uuidString: storedConversation)
+            if let place = Place(rawValue: storedPlace) {
+                self.init(place: place, conversationID: conversationID)
+            } else if storedPlace == "settings" || storedPlace == "models" {
+                self.init(
+                    place: conversationID == nil ? .chats : .conversation,
+                    conversationID: conversationID)
+            } else {
+                return nil
+            }
+        }
+
+        init(place: Place, conversationID: UUID?) {
+            self.place = place
+            self.conversationID = conversationID
+        }
     }
 
     var destination: Destination = .chats
+    /// The Settings page on screen: the Mac window's selected pane, the page
+    /// a sheet opens on.
     var settingsSection: SettingsSection = .general
-    /// The Settings push path is part of application navigation, not view-local
-    /// state. Keeping it here lets a programmatic route and a restored SwiftUI
-    /// scene describe the same destination on iPhone and iPad.
+    /// Settings: a sheet on iPhone and iPad, the whole window on the Mac.
+    var isSettingsPresented = false
+    /// The Settings sheet's push path. Part of application navigation, not
+    /// view-local state, so a programmatic route and the sheet describe the
+    /// same page.
     private(set) var settingsNavigationPath: [SettingsSection] = []
-    /// A direct route can be written before iOS has constructed the lazily
-    /// hosted Settings navigation stack. SwiftUI initializes that new stack by
-    /// writing an empty path through its binding; without this short-lived
-    /// intent, that framework write erases a Find Models / Choose Storage tap.
-    /// The Settings root acknowledges the intent after its first render.
+    /// A direct route is written before SwiftUI has built the sheet's
+    /// navigation stack, and SwiftUI builds that stack by writing an empty
+    /// path through its binding. This short-lived intent stops that write
+    /// from erasing the page the route named. The sheet acknowledges it after
+    /// its first render.
     private var pendingSettingsNavigationSection: SettingsSection?
-    /// Gives a retained TabView child a new task identity every time a direct
-    /// Settings route crosses the tab boundary. A plain onAppear is not enough:
-    /// iOS may keep both tabs mounted after their first visit.
+    /// A new task identity for every direct Settings route, so the sheet
+    /// acknowledges the route even when SwiftUI keeps it alive.
     private(set) var settingsNavigationActivationID = UUID()
-    /// The same defence, for the route that goes the other way.
+    /// The same defence, for a route to a chat.
     ///
-    /// A conversation route is written while iOS may still be showing Settings,
-    /// so the Chats `NavigationStack` that has to display it does not exist yet.
-    /// SwiftUI creates that stack by writing its empty initial path back
-    /// through the binding, and that write used to land on
-    /// `setConversationNavigationPath([])`, which read it as a pop and sent the
-    /// App to the Chats root. The chat itself had already been created and
-    /// saved, so a **New chat** tap from Settings inserted a conversation, left
-    /// the screen where it was, and piled up another row for every tap.
+    /// A chat route can be written while Settings is open, so the Chats
+    /// `NavigationStack` that has to display it may not exist yet. SwiftUI
+    /// creates that stack by writing its empty initial path back through the
+    /// binding, and that write used to land on
+    /// `setConversationNavigationPath([])`, which read it as a pop: a **New
+    /// Chat** from a model page created the chat and left the screen where it
+    /// was.
     private var pendingConversationNavigationID: UUID?
-    /// New task identity for every programmatic conversation route, so a
-    /// retained Chats tab acknowledges the route even when iOS keeps both tabs
-    /// mounted after their first visit.
+    /// New task identity for every programmatic chat route, so a retained
+    /// Chats stack acknowledges the route.
     private(set) var conversationNavigationActivationID = UUID()
-    /// Settings is a detour, not a reset to the newest transcript. Remember
-    /// the exact workspace that opened it so Back returns without surprising
-    /// navigation or creating a conversation.
-    private var settingsReturnDestination: Destination = .chats
 
-    /// What the right-hand panel shows beside a conversation, or nil for no
-    /// panel at all.
+    /// What the inspector beside a chat shows, or nil for no inspector.
     ///
-    /// The Mac has one inspector, toggled from the conversation toolbar, with a
-    /// visible segmented control that switches its Settings and Instruments
-    /// faces. The phone maps the same two cases to sheets in its ellipsis menu.
+    /// The Mac and a wide iPad have one inspector with a two-segment control
+    /// at its top. Where there is no room for one, the same two cases open as
+    /// sheets.
     enum ConversationPanel: String, Hashable, CaseIterable, Identifiable {
-        case chatSettings = "Chat settings"
         case instruments = "Instruments"
+        case chatSettings = "Chat Settings"
 
         var id: String { rawValue }
 
         var systemImage: String {
             switch self {
-            case .chatSettings: return "slider.horizontal.3"
-            case .instruments: return "gauge.with.dots.needle.bottom.50percent"
+            case .instruments: return "gauge.with.needle"
+            case .chatSettings: return "memorychip"
             }
         }
     }
@@ -587,38 +654,62 @@ final class AppModel {
     /// never changes the outer window's size.
     var conversationPanel: ConversationPanel?
 
-    /// Opens the Settings surface at a named section. The one entry point, so a
-    /// banner that wants the Models page cannot land on General instead.
+    /// The earlier reply Instruments shows, chosen from that reply's own
+    /// button in the transcript. Nil shows the reply being written, or the
+    /// chat's last one.
+    var instrumentsReplyID: UUID?
+
+    /// Opens Instruments on one reply of the open chat.
+    func showReplyInInstruments(_ id: UUID) {
+        instrumentsReplyID = id
+        conversationPanel = .instruments
+    }
+
+    /// A reply that has ended, in which chat and how. Each end is its own
+    /// value, so two replies that end alike in one chat are two changes.
+    struct EndedReply: Equatable, Sendable {
+        let conversationID: UUID
+        let ending: InstrumentsAutoOpen.Ending
+        let id = UUID()
+    }
+
+    /// Opens Settings at a named page. The one entry point, so a notice that
+    /// wants Storage cannot land on General, and one that wants Models lands
+    /// on Models.
     func openSettings(_ section: SettingsSection = .general) {
-        if destination != .settings {
-            settingsReturnDestination = destination
+        if isSettingsPresented {
+            pendingSettingsNavigationSection = nil
+        } else {
             pendingSettingsNavigationSection = section
             settingsNavigationActivationID = UUID()
-        } else {
-            pendingSettingsNavigationSection = nil
         }
         settingsSection = section
         settingsNavigationPath = [section]
-        pendingConversationNavigationID = nil
-        destination = .settings
+        isSettingsPresented = true
     }
 
-    /// Opens the Settings index itself. A direct tab selection is not the same
-    /// route as a banner that names Models or Storage.
+    /// Opens Settings on its list of pages (iPhone and iPad).
     func openSettingsRoot() {
-        if destination != .settings { settingsReturnDestination = destination }
         pendingSettingsNavigationSection = nil
         settingsNavigationPath = []
-        pendingConversationNavigationID = nil
-        destination = .settings
+        isSettingsPresented = true
     }
 
-    /// Called by the iOS Settings root after its lazy NavigationStack or
-    /// NavigationSplitView exists. Reasserting the named section here makes a
-    /// direct route deterministic, then returns ordinary pop gestures to the
-    /// normal path setter.
+    /// Closes the Settings sheet. The place behind it is untouched.
+    func closeSettings() {
+        pendingSettingsNavigationSection = nil
+        settingsNavigationPath = []
+        isSettingsPresented = false
+    }
+
+    /// The previous name of `closeSettings()`.
+    func backToApp() { closeSettings() }
+
+    /// Called by the Settings sheet after its navigation stack exists.
+    /// Reasserting the named page here makes a direct route deterministic,
+    /// then returns ordinary pop gestures to the normal path setter.
     func activatePendingSettingsNavigation() {
-        guard destination == .settings,
+        guard isSettingsPresented,
             let section = pendingSettingsNavigationSection
         else { return }
         settingsSection = section
@@ -626,13 +717,12 @@ final class AppModel {
         pendingSettingsNavigationSection = nil
     }
 
-    /// Applies a user-driven Settings stack mutation without creating a second
-    /// navigation truth in the view. Settings has one level at this boundary;
-    /// feature-owned detail pushes below a section remain inside that feature.
+    /// Applies a push or pop in the Settings sheet. Settings has one level at
+    /// this boundary; a page's own pushes stay inside that page.
     func setSettingsNavigationPath(_ path: [SettingsSection]) {
-        guard destination == .settings else { return }
+        guard isSettingsPresented else { return }
         if path.isEmpty, pendingSettingsNavigationSection != nil {
-            // This is the lazy stack's initialization write, not a user pop.
+            // The lazy stack's initialization write, not a pop.
             return
         }
         pendingSettingsNavigationSection = nil
@@ -640,14 +730,11 @@ final class AppModel {
         if let section = settingsNavigationPath.last { settingsSection = section }
     }
 
-    /// Applies a user-driven Chats stack mutation. SwiftUI may clear an
-    /// inactive tab's stack while Settings is visible, so that write is ignored
-    /// instead of bouncing the App back to Chats.
+    /// Applies a push or pop in the Chats stack.
     func setConversationNavigationPath(_ path: [UUID]) {
-        guard destination != .settings else { return }
         guard let id = path.last, conversation(id) != nil else {
             // A lazily created stack writes its empty initial path before it
-            // renders the conversation this App has just routed to. That is the
+            // renders the chat this App has just routed to. That is the
             // framework introducing itself, not a person pressing Back.
             if pendingConversationNavigationID != nil { return }
             destination = .chats
@@ -662,15 +749,25 @@ final class AppModel {
         presentConversation(id)
     }
 
-    /// Routes to a conversation and keeps that route authoritative until the
-    /// Chats navigation stack has acknowledged it. Every programmatic route
-    /// goes through here, so no call site has to know whether the stack that
-    /// will show the chat exists yet.
-    private func presentConversation(_ id: UUID) {
+    /// Routes to a chat and keeps that route authoritative until the Chats
+    /// navigation stack has acknowledged it. Every programmatic route goes
+    /// through here, so no call site has to know whether the stack that will
+    /// show the chat exists yet. A chat the person opens comes to the front;
+    /// a chat chosen to replace a deleted one does not move them.
+    private func presentConversation(_ id: UUID, bringsChatsToFront: Bool = true) {
         pendingConversationNavigationID = id
         conversationNavigationActivationID = UUID()
         destination = .conversation(id)
+        guard bringsChatsToFront else { return }
+        chatBroughtToFrontID = UUID()
+        if isSettingsPresented { closeSettings() }
     }
+
+    /// A new identity each time a chat comes to the front because the person
+    /// chose it, started it or followed a route to it; not when a chat takes
+    /// the place of a deleted one. The iPad's list goes out of the way on it
+    /// where the window has no room for both.
+    private(set) var chatBroughtToFrontID = UUID()
 
     /// Called by the iOS Chats root once its navigation stack exists. It
     /// reasserts the route the App asked for, then hands ordinary pops back to
@@ -679,71 +776,32 @@ final class AppModel {
         guard let id = pendingConversationNavigationID else { return }
         pendingConversationNavigationID = nil
         // Acknowledging is usually all this does. The reassertion below repairs
-        // only the erased state, and only that: if the operator has gone
+        // only the erased state, and only that: if the person has gone
         // somewhere else in the meantime, where they went is the newer truth.
         guard destination == .chats, conversation(id) != nil else { return }
         destination = .conversation(id)
     }
 
     var sceneNavigationMirror: SceneNavigationMirror {
-        switch destination {
-        case .chats:
-            return SceneNavigationMirror(
-                place: .chats, conversationID: nil, settingsSection: nil)
-        case .conversation(let id):
-            return SceneNavigationMirror(
-                place: .conversation, conversationID: id, settingsSection: nil)
-        case .settings:
-            return SceneNavigationMirror(
-                place: .settings, conversationID: nil,
-                settingsSection: settingsNavigationPath.last)
+        let conversationID: UUID?
+        if case .conversation(let id) = destination {
+            conversationID = id
+        } else {
+            conversationID = nil
         }
+        return SceneNavigationMirror(
+            place: conversationID == nil ? .chats : .conversation,
+            conversationID: conversationID)
     }
 
     func restoreNavigation(from mirror: SceneNavigationMirror) {
         // A restore states the whole navigation truth, so no intent from the
         // navigation it replaces may survive it.
         pendingConversationNavigationID = nil
-        switch mirror.place {
-        case .chats:
-            pendingSettingsNavigationSection = nil
-            settingsNavigationPath = []
-            destination = .chats
-        case .conversation:
-            pendingSettingsNavigationSection = nil
-            settingsNavigationPath = []
-            if let id = mirror.conversationID, conversation(id) != nil {
-                presentConversation(id)
-            } else {
-                destination = .chats
-            }
-        case .settings:
-            settingsReturnDestination = .chats
-            if let section = mirror.settingsSection,
-                section != .downloads || showsDownloadsSection
-            {
-                settingsSection = section
-                settingsNavigationPath = [section]
-                pendingSettingsNavigationSection = section
-                settingsNavigationActivationID = UUID()
-            } else {
-                settingsNavigationPath = []
-                pendingSettingsNavigationSection = nil
-            }
-            destination = .settings
-        }
-    }
-
-    /// Leaves Settings for the exact workspace that opened it. This never
-    /// creates a chat as a navigation side effect.
-    func backToApp() {
-        pendingSettingsNavigationSection = nil
-        pendingConversationNavigationID = nil
-        settingsNavigationPath = []
-        switch settingsReturnDestination {
-        case .conversation(let id) where conversation(id) != nil:
+        closeSettings()
+        if mirror.place != .chats, let id = mirror.conversationID, conversation(id) != nil {
             presentConversation(id)
-        case .conversation, .chats, .settings:
+        } else {
             destination = .chats
         }
     }
@@ -776,6 +834,7 @@ final class AppModel {
             installed.refresh()
             installed.resumePausedVerification()
             resumeDownloadsPausedOnLeaving()
+            resumeUpdatesPausedOnLeaving()
             return
         }
         guard wasActive else { return }
@@ -793,6 +852,7 @@ final class AppModel {
         // and its next turn prefills the conversation from its text.
         if !run.isRunning { Qwen4HeldConversations.releaseAll() }
         installed.applicationWillLeaveForeground()
+        pauseUpdatesOnLeaving()
 
         var downloadsToPause: [DownloadController] = []
         for controller in downloadJobs.values {
@@ -848,6 +908,62 @@ final class AppModel {
         }
     }
 
+    /// The copies whose update this App paused because it left the screen,
+    /// by folder. An update's transfer has no row of its own on the model
+    /// page, so it is paused and resumed here, as a download is above: left
+    /// running, it lost its connections while the App was suspended and
+    /// stopped with a transfer error.
+    private var updatesPausedOnLeaving: Set<String> = []
+    private var updatePauseOnLeaving: Task<Void, Never>?
+
+    private func pauseUpdatesOnLeaving() {
+        let roots = Set(
+            installed.updates.compactMap { root, state -> String? in
+                if case .updating = state { return root }
+                return nil
+            })
+        guard !roots.isEmpty else { return }
+        updatesPausedOnLeaving.formUnion(roots)
+        let manager = downloadManager
+        let previous = updatePauseOnLeaving
+        updatePauseOnLeaving = Task {
+            await previous?.value
+            for job in await manager.updateJobs()
+            where job.state == .running
+                && roots.contains(where: { Self.isSameFolder(job.destinationPath, $0) })
+            {
+                try? await manager.pause(job.job)
+            }
+        }
+    }
+
+    /// Continue the updates leaving the screen paused, once each pause has
+    /// reached the copy's update (``ModelUpdateState/paused(bytes:total:)``).
+    /// One that finished its transfer meanwhile, or stopped for another
+    /// reason, is left to the copy's page.
+    private func resumeUpdatesPausedOnLeaving() {
+        let roots = updatesPausedOnLeaving
+        updatesPausedOnLeaving = []
+        guard !roots.isEmpty else { return }
+        let pausing = updatePauseOnLeaving
+        Task { @MainActor [weak self] in
+            await pausing?.value
+            for root in roots.sorted() {
+                guard let self, self.sceneState == .active else { return }
+                for _ in 0..<600 {
+                    guard case .updating? = self.installed.updates[root] else { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                guard case .paused? = self.installed.updates[root],
+                    let row = self.installed.report.locations.flatMap(\.artifacts).first(where: {
+                        Self.isSameFolder($0.rootPath, root)
+                    })
+                else { continue }
+                Task { await self.update(installedModel: row) }
+            }
+        }
+    }
+
     // MARK: Conversations
 
     private(set) var conversations: [Conversation] = []
@@ -869,6 +985,10 @@ final class AppModel {
 
     /// The conversation whose turn is in flight, if any.
     private(set) var runningConversationID: UUID?
+    /// The reply that ended last, and how: the chat on screen answers it
+    /// (``InstrumentsAutoOpen``). Set once a turn, after the turn is written
+    /// into its chat.
+    private(set) var endedReply: EndedReply?
     /// Which conversation owns the controller's current snapshot. Unlike
     /// `runningConversationID`, this remains set after a terminal event so the
     /// owner may inspect its final instruments. Every other conversation sees
@@ -883,6 +1003,8 @@ final class AppModel {
     /// The conversations whose entry in ``runPreparationErrors`` is a
     /// ``ConversationLengthRefusal``.
     private var conversationLengthRefusals: [UUID: String] = [:]
+    /// The notice for each entry of ``runPreparationErrors``.
+    private var runPreparationNotices: [UUID: UserNotice] = [:]
     /// The named budget required by a prompt-specific preparation refusal.
     /// Kept separately from generic storage/runtime failures so the UI can
     /// offer Chat settings instead of sending the user to an unrelated page.
@@ -896,29 +1018,95 @@ final class AppModel {
         didSet { persistDefaults() }
     }
 
-    var appearance: AppAppearance {
-        didSet { persistAppearance() }
-    }
+    /// The app follows the system appearance, as every Apple app does. The
+    /// Theme setting is gone (decision D7); a value an earlier build stored
+    /// under `retiredAppearanceKey` is removed at launch and never read.
+    var appearance: AppAppearance { .system }
 
     private let defaultsKey = "minirun.newChatDefaults"
-    private static let appearanceKey = "minirun.appearance"
+    static let retiredAppearanceKey = "minirun.appearance"
     private let userDefaults: UserDefaults
-    /// Observed mirror of ``Qwen4ExpertPoolSetting`` so toggling the setting in
-    /// iOS Settings while away refreshes the live memory dial when Minirun returns.
+    /// Observed mirror of Qwen4's pool setting (``Qwen4MemorySettings``), so
+    /// flipping the Mac's switch recomputes an open chat's memory dial at
+    /// once. Always the default on an iPhone and an iPad.
     private(set) var holdsQwen4RoutedExperts: Bool
+    /// The Development page's switches as they stand, by defaults key
+    /// (``DevelopmentSwitches``).
+    private(set) var developmentSwitchStates: [String: Bool]
+    /// What a preview or test instance's switches were set to: such an
+    /// instance never writes the product's defaults.
+    @ObservationIgnored
+    private var developmentSwitchOverrides: [String: Bool] = [:]
+    /// Observed mirror of Qwen4's held width set by hand
+    /// (``Qwen4MemorySettings``), nil for the rule's. Always nil on an iPhone
+    /// and an iPad.
+    private(set) var qwen4HeldExpertsByHand: Int?
+    /// A preview or test instance's held width, set without writing defaults
+    /// (`.some(nil)` is the rule's width set there).
+    @ObservationIgnored
+    private var heldWidthOverride: Int??
+
+    #if os(macOS)
+        /// Sets Qwen4's held width by hand, or back to the rule's with nil;
+        /// the next message's plan and run take it. The Mac's page only.
+        func setQwen4HeldExpertsByHand(_ width: Int?) {
+            if persistsDefaults {
+                Qwen4HeldWidthSetting.set(width, in: userDefaults)
+            } else {
+                heldWidthOverride = .some(width)
+            }
+            refreshDevelopmentSettings()
+        }
+    #endif
     @ObservationIgnored
     private var userDefaultsObserver: NotificationObserverToken?
     /// False only for explicit preview/test instances. It is part of the truth
     /// boundary: changing review controls must never rewrite product defaults.
     let persistsDefaults: Bool
 
-    /// Re-reads development switches backed by `UserDefaults` so live
-    /// `@Observable` screens recompute their dial and plans immediately.
-    func refreshDevelopmentSettings() {
-        let holds = Qwen4ExpertPoolSetting.isEnabled(in: userDefaults)
-        if holdsQwen4RoutedExperts != holds {
-            holdsQwen4RoutedExperts = holds
+    func isDevelopmentSwitchOn(_ item: DevelopmentSwitch) -> Bool {
+        developmentSwitchStates[item.id] ?? item.defaultValue
+    }
+
+    /// Sets a Development switch. It is stored where the runners read it
+    /// and applied at once: the next message's plan and run take it.
+    func setDevelopmentSwitch(_ item: DevelopmentSwitch, isOn: Bool) {
+        if persistsDefaults {
+            userDefaults.set(isOn, forKey: item.id)
+        } else {
+            developmentSwitchOverrides[item.id] = isOn
         }
+        refreshDevelopmentSettings()
+    }
+
+    /// Re-reads the Development switches so live `@Observable` screens
+    /// recompute their dial and plans immediately.
+    func refreshDevelopmentSettings() {
+        let states = Self.developmentSwitchStates(
+            in: userDefaults, overrides: developmentSwitchOverrides)
+        if developmentSwitchStates != states {
+            developmentSwitchStates = states
+        }
+        let qwen4 = Qwen4MemorySettings.read(
+            from: userDefaults, switchOverrides: developmentSwitchOverrides,
+            heldWidthOverride: heldWidthOverride)
+        if holdsQwen4RoutedExperts != qwen4.holdsRoutedExperts {
+            holdsQwen4RoutedExperts = qwen4.holdsRoutedExperts
+        }
+        if qwen4HeldExpertsByHand != qwen4.heldExpertsByHand {
+            qwen4HeldExpertsByHand = qwen4.heldExpertsByHand
+        }
+    }
+
+    /// Each switch's value: a test instance's own setting, else what
+    /// `defaults` holds, else its default.
+    static func developmentSwitchStates(
+        in defaults: UserDefaults, overrides: [String: Bool] = [:]
+    ) -> [String: Bool] {
+        Dictionary(
+            uniqueKeysWithValues: DevelopmentSwitches.all.map {
+                ($0.id, overrides[$0.id] ?? $0.isOn(in: defaults))
+            })
     }
 
     // MARK: Catalog
@@ -987,14 +1175,6 @@ final class AppModel {
     /// they are never promoted into product rows because the network failed.
     private let catalogCache: (any CatalogCache)?
 
-    var catalogSort: CatalogSort = .size
-
-    enum CatalogSort: String, CaseIterable, Identifiable {
-        case size = "Size"
-        case name = "Name"
-        var id: String { rawValue }
-    }
-
     // MARK: Device and storage
 
     let device: DeviceProfile
@@ -1025,13 +1205,24 @@ final class AppModel {
     /// A retryable problem restoring old jobs. The manager and store remain
     /// usable, so unrelated new transfers stay available.
     private(set) var downloadServiceError: String?
+    /// Why a finished download's folder could not be added, as a diagnostic.
+    /// The person sees ``artifactRegistrationNotice``.
     private(set) var artifactRegistrationError: String?
+    private var artifactRegistrationModel: ModelID?
     private(set) var localCopyRemovalInFlight: DiscoveredArtifact?
+    /// The model whose download's files are being removed through its job.
+    private(set) var downloadRemovalInFlight: ModelID?
     private(set) var localCopyRemovalOutcome: [String: String] = [:]
     private(set) var isRecoveringDownloads: Bool
     private var didCompleteDownloadRestore = false
     private var downloadRestoreTask: Task<Bool, Never>?
     var history: [RunRecord]
+    #if DEBUG
+        /// Where a launched review keeps its run records, in the app's
+        /// temporary directory, so Share in Instruments has a record to share.
+        /// Nil for every other store, and for a review a test builds.
+        var reviewRunTraceDirectory: URL?
+    #endif
 
     let run = RunController()
     /// Keeps a reply running after the app leaves the screen, where the device
@@ -1041,12 +1232,12 @@ final class AppModel {
     var replyContinuation: any ReplyBackgroundContinuation = UnavailableReplyContinuation()
     @ObservationIgnored
     private var replyContinuationProgressTask: Task<Void, Never>?
-    private let downloadManager: any DownloadManaging
+    let downloadManager: any DownloadManaging
     private let downloadStateStore: (any DownloadStateStore)?
     private let restoresPersistedDownloads: Bool
     /// The only authority for executable model support. Catalogue metadata is
     /// intentionally not consulted as a substitute for a complete binding.
-    private let runtimes: ModelRuntimeRegistry
+    private var runtimes: ModelRuntimeRegistry
     /// Qwen4's catalogue binding: the only path by which Qwen4 enters the
     /// catalogue. Every launch makes one; previews and tests that state their
     /// own catalogue leave it nil.
@@ -1099,6 +1290,9 @@ final class AppModel {
         /// on a 7 GB CI runner.
         device injectedDevice: DeviceProfile? = nil,
         seedRecordedRuns: Bool = false,
+        /// Whether this is an iPhone, an iPad or a Mac, for the defaults a
+        /// launch moves once. Nil means the device the process runs on.
+        deviceClass injectedDeviceClass: MinirunDeviceClass? = nil,
         /// Tests and previews can inject an already-scanned report and keep it
         /// stable. The product always watches and scans its registered folders.
         startDiscovery: Bool = true,
@@ -1157,12 +1351,14 @@ final class AppModel {
         self.conversationSessions = ConversationSessionStore(besideConversationsIn: store)
         self.conversationStorageError = conversationStorageError
         self.userDefaults = userDefaults
-        self.holdsQwen4RoutedExperts = Qwen4ExpertPoolSetting.isEnabled(in: userDefaults)
+        self.developmentSwitchStates = Self.developmentSwitchStates(in: userDefaults)
+        let qwen4Memory = Qwen4MemorySettings.read(from: userDefaults)
+        self.holdsQwen4RoutedExperts = qwen4Memory.holdsRoutedExperts
+        self.qwen4HeldExpertsByHand = qwen4Memory.heldExpertsByHand
         self.persistsDefaults = persistsDefaults
-        self.appearance = persistsDefaults
-            ? AppAppearance(
-                rawValue: userDefaults.string(forKey: Self.appearanceKey) ?? "") ?? .system
-            : .system
+        if persistsDefaults {
+            userDefaults.removeObject(forKey: Self.retiredAppearanceKey)
+        }
         self.downloadManager = downloadServices.manager
         self.downloadStateStore = downloadServices.stateStore
         self.restoresPersistedDownloads = downloadServices.restoresPersistedJobs
@@ -1183,11 +1379,13 @@ final class AppModel {
 
         var loaded = NewChatDefaults()
         var migratedDefaults = false
+        var decodedStoredDefaults = false
         if persistsDefaults,
             let data = userDefaults.data(forKey: defaultsKey),
             let decoded = try? JSONDecoder().decode(NewChatDefaults.self, from: data)
         {
             loaded = decoded
+            decodedStoredDefaults = true
         } else {
             // A default budget nobody has stated yet is the smallest budget the
             // model is on record under — the one number that is a measurement.
@@ -1299,24 +1497,25 @@ final class AppModel {
             loaded.budgetSchemaVersion = NewChatDefaults.currentBudgetSchemaVersion
             migratedDefaults = true
         }
-        if (loaded.instrumentPanelSchemaVersion ?? 0)
-            < NewChatDefaults.currentInstrumentPanelSchemaVersion
-        {
-            // The prior product default was manual and the stored value could
-            // not distinguish that inherited default from an operator choice.
-            // Migrate it once; after the marker is written, an explicit Off in
-            // General remains Off on every later launch.
-            loaded.telemetryDensity = .cockpit
+        let deviceClass = injectedDeviceClass ?? MinirunDeviceClass.current
+        let storedInstrumentSchema = loaded.instrumentPanelSchemaVersion ?? 0
+        if !decodedStoredDefaults {
+            loaded.telemetryDensity = Self.instrumentDensity(
+                stored: nil, storedSchema: storedInstrumentSchema, on: deviceClass)
+        } else if storedInstrumentSchema < NewChatDefaults.currentInstrumentPanelSchemaVersion {
+            // Once per schema step; after the marker is written, the person's
+            // own choice in General stays on every later launch.
+            loaded.telemetryDensity = Self.instrumentDensity(
+                stored: loaded.telemetryDensity, storedSchema: storedInstrumentSchema,
+                on: deviceClass)
             loaded.instrumentPanelSchemaVersion =
                 NewChatDefaults.currentInstrumentPanelSchemaVersion
             migratedDefaults = true
         }
+        let turnsChatsInstrumentsOn = Self.turnsStoredChatsInstrumentsOn(
+            decodedStoredDefaults: decodedStoredDefaults, storedSchema: storedInstrumentSchema,
+            on: deviceClass)
         self.defaults = loaded
-        if persistsDefaults, migratedDefaults,
-            let data = try? JSONEncoder().encode(loaded)
-        {
-            userDefaults.set(data, forKey: defaultsKey)
-        }
 
         for entry in entries { ensureDownloadDraft(for: entry) }
         refreshVolumes()
@@ -1337,7 +1536,14 @@ final class AppModel {
         // still worth showing today, labelled with the date it was taken.
         assessments.load(
             locationPaths: installed.locationKeys.compactMap { installed.recordedPath(of: $0) })
-        loadConversations(recoveredAt: now)
+        loadConversations(recoveredAt: now, turnsInstrumentsOn: turnsChatsInstrumentsOn)
+        // After the chats: the marker that ends a schema step is written once
+        // the chats that step changes are saved.
+        if persistsDefaults, migratedDefaults,
+            let data = try? JSONEncoder().encode(loaded)
+        {
+            userDefaults.set(data, forKey: defaultsKey)
+        }
         run.onTurnEnded = { [weak self] snapshot in
             self?.recordTurn(from: snapshot)
         }
@@ -1643,7 +1849,7 @@ final class AppModel {
             persistsDefaults: false,
             storage: storage,
             downloadServices: .unavailable(
-                "downloads are disabled in the launch-refusal state"),
+                "downloads are disabled while review mode cannot open"),
             launchRefusal: LaunchRefusal(),
             installed: installed,
             assessments: assessments,
@@ -1653,8 +1859,8 @@ final class AppModel {
 
     /// Where a launch may be told to start, for review.
     ///
-    /// `-MinirunStart Models` on the command line lands the app on the Models
-    /// page; `-MinirunPanel none` opens a conversation with no side panel, and
+    /// `-MinirunStart Settings` on the command line opens Settings on its
+    /// list and a page's name (`Models`, `Storage`) opens that page; `-MinirunPanel none` opens a conversation with no side panel, and
     /// any other value names one. It exists because this project's rule is that
     /// a screen is verified
     /// by looking at it, and a reviewer capturing four sections should not have
@@ -1691,6 +1897,10 @@ final class AppModel {
             destination = .chats
             return
         }
+        if raw.caseInsensitiveCompare("Settings") == .orderedSame {
+            openSettingsRoot()
+            return
+        }
         guard
             let section = SettingsSection.allCases.first(where: {
                 $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame
@@ -1716,6 +1926,16 @@ final class AppModel {
                 storage: storage, ledger: InMemoryAssessmentLedger())
             let entries = CatalogFixtures.productPreview
             let snapshot = CatalogFixtures.productPreviewSnapshot
+            // `-MinirunReviewPace 1` writes the sample reply at the phone's
+            // pace (half of it otherwise), for a test that watches a reply
+            // it sent itself: the screen is not behind the runner, and the
+            // faster reply is over before a test has opened a panel.
+            var shape = Qwen4ReviewRun()
+            if let pace = userDefaults.object(forKey: "MinirunReviewPace") as? String,
+                let scale = Double(pace), scale > 0
+            {
+                shape.wallScale = scale
+            }
             let model = AppModel(
                 entries: entries,
                 catalogSnapshot: snapshot,
@@ -1723,7 +1943,7 @@ final class AppModel {
                     live: MockCatalogSource(latency: .zero),
                     bundled: snapshot, cache: nil),
                 allowsLiveCatalogRefresh: false,
-                runtimes: .preview(entries: entries),
+                runtimes: .preview(entries: entries, qwen4Shape: shape),
                 store: .ephemeral(),
                 userDefaults: userDefaults,
                 persistsDefaults: false,
@@ -1751,6 +1971,17 @@ final class AppModel {
         static func visualReviewPreview(
             arguments: [String], userDefaults: UserDefaults = .standard
         ) -> AppModel {
+            if let raw = MinirunLaunchArguments.value(for: "-MinirunReviewState", in: arguments) {
+                // A state the fixture does not know is a malformed review
+                // request, refused like any other.
+                guard let state = ReviewState(rawValue: raw) else {
+                    return refusingUnsafeReviewLaunch(userDefaults: userDefaults)
+                }
+                let model = reviewFixture(
+                    state, arguments: arguments, userDefaults: userDefaults, keepsRunRecords: true)
+                model.reviewKeepsInstrumentsClosed = !Self.reviewOpensInstrumentsAfterReply(arguments)
+                return model
+            }
             // `-MinirunReviewModel deepseek-v41-flash` installs that model
             // instead of K3, starts with no chats (a first launch) and lets the
             // model page offer New chat; `-MinirunReviewProcessLimit 6442450944`
@@ -1767,10 +1998,22 @@ final class AppModel {
                 userDefaults: userDefaults, model: reviewModel ?? .kimiK3,
                 device: reviewDevice, opensAChat: reviewModel == nil)
             model.reviewOffersChatOnPreviewRuntime = reviewModel != nil
-            model.visualReviewNotice =
-                "Review preview — sample data; storage access and persistence are disabled."
+            model.visualReviewNotice = reviewNotice
+            model.reviewHidesBand = Self.reviewHidesBand(arguments)
+            model.reviewKeepsInstrumentsClosed = !Self.reviewOpensInstrumentsAfterReply(arguments)
             model.applyStartOverride(arguments: arguments, allowsStorageOverride: false)
             return model
+        }
+
+        static func reviewHidesBand(_ arguments: [String]) -> Bool {
+            MinirunLaunchArguments.value(for: "-MinirunReviewBand", in: arguments)?
+                .caseInsensitiveCompare("NO") == .orderedSame
+        }
+
+        /// `-MinirunReviewInstrumentsAfterReply YES`.
+        static func reviewOpensInstrumentsAfterReply(_ arguments: [String]) -> Bool {
+            MinirunLaunchArguments.value(for: "-MinirunReviewInstrumentsAfterReply", in: arguments)?
+                .caseInsensitiveCompare("YES") == .orderedSame
         }
 
         /// The profile of an iPhone or iPad whose system reports
@@ -1848,17 +2091,26 @@ final class AppModel {
 
     // MARK: - Conversations
 
-    private func loadConversations(recoveredAt: Date) {
+    /// `turnsInstrumentsOn`: this launch takes the schema step that turns
+    /// Show Instruments on in an iPhone's chats
+    /// (``turnsStoredChatsInstrumentsOn(decodedStoredDefaults:storedSchema:on:)``).
+    private func loadConversations(recoveredAt: Date, turnsInstrumentsOn: Bool) {
         let result = conversationStore.load()
         var restored = result.conversations
+        let legacyDraftSwitch = Qwen4MTPSetting.isEnabled(in: userDefaults)
         for index in restored.indices {
             var recovered = restored[index]
             let migrated = Self.migrateK3Conversation(
                 &recovered, to: K3ProductMemoryBudget.currentPolicy)
             let migratedV41 = Self.migrateDeepSeekV41Conversation(
                 &recovered, to: DeepSeekV41ProductMemoryBudget.currentPolicy)
+            let migratedDraft = Self.migrateDraftAhead(
+                &recovered, legacySwitch: legacyDraftSwitch)
+            let migratedInstruments =
+                turnsInstrumentsOn && Self.migrateInstrumentsAfterReply(&recovered)
             let interrupted = recovered.recordInterruptedReplyIfNeeded(at: recoveredAt)
-            guard migrated || migratedV41 || interrupted else { continue }
+            guard migrated || migratedV41 || migratedDraft || migratedInstruments || interrupted
+            else { continue }
 
             if conversationStore.isPersistent {
                 do {
@@ -1869,7 +2121,7 @@ final class AppModel {
                     restored[index] = recovered
                 } catch {
                     conversationWriteError =
-                        "The recovered conversation could not be saved: \(error)"
+                        "The recovered chat could not be saved: \(error)"
                 }
             } else {
                 restored[index] = recovered
@@ -1890,6 +2142,20 @@ final class AppModel {
             RunTraceRecorder.removeOrphans(in: runTraceDirectory, keeping: kept)
             RunTraceRecorder.removeUnrequestedTokenIDs(in: runTraceDirectory)
         }
+    }
+
+    /// A chat stored before it kept its own Draft ahead ran under the
+    /// Development page's switch (``Qwen4MTPSetting``, read for every turn:
+    /// on unless it was turned off). It keeps what it had: the switch's value
+    /// at this load is written into the chat, which owns it from then on.
+    /// Returns whether the chat changed.
+    @discardableResult
+    static func migrateDraftAhead(
+        _ conversation: inout Conversation, legacySwitch: Bool
+    ) -> Bool {
+        guard conversation.settings.draftsAhead == nil else { return false }
+        conversation.settings.draftsAhead = legacySwitch
+        return true
     }
 
     /// One-time compatibility for conversations created before the iOS K3
@@ -2023,7 +2289,8 @@ final class AppModel {
             // token. The runner states the default; where its real ceiling is
             // what the budget holds, the default is a modest reply and the
             // operator can raise it up to that ceiling.
-            maximumNewTokens: capabilities.defaultNewTokens)
+            maximumNewTokens: capabilities.defaultNewTokens,
+            draftsAhead: DraftAheadDefault.isOn(on: .current))
         Self.constrain(&settings, to: capabilities)
         // A second New chat lands in the first one rather than beside it.
         if let reusable = reusableEmptyConversationID {
@@ -2059,7 +2326,7 @@ final class AppModel {
 
     private func isUnusedNewConversation(_ conversation: Conversation) -> Bool {
         guard conversation.messages.isEmpty, !conversation.titleIsCustom,
-            conversation.title == Conversation.untitled,
+            Conversation.isUntitled(conversation.title),
             runningConversationID != conversation.id
         else {
             return false
@@ -2113,7 +2380,7 @@ final class AppModel {
         }
         if case .conversation(let selected) = destination, selected == id {
             if let next = conversations.first {
-                presentConversation(next.id)
+                presentConversation(next.id, bringsChatsToFront: false)
             } else {
                 pendingConversationNavigationID = nil
                 destination = .chats
@@ -2168,9 +2435,16 @@ final class AppModel {
     /// single runner. The owner's title is the only cross-chat fact exposed;
     /// no token, fault or telemetry crosses with it.
     func runBusyReason(for id: UUID) -> String? {
+        runBusyNotice(for: id)?.text
+    }
+
+    /// Above the composer while another chat writes its reply. Show opens it.
+    func runBusyNotice(for id: UUID) -> UserNotice? {
         guard run.isRunning, runningConversationID != id else { return nil }
-        let title = runningConversation?.title ?? "another conversation"
-        return "A turn is already running in “\(title)”."
+        guard let title = runningConversation?.title else {
+            return UserNotice("Another chat is still writing a reply.", action: .show)
+        }
+        return UserNotice("“\(title)” is still writing a reply.", action: .show)
     }
 
     func openRunningConversation() {
@@ -2182,6 +2456,39 @@ final class AppModel {
         runPreparationErrors[id]
     }
 
+    /// Above the composer after Send could not start a reply. The error is
+    /// the detail.
+    func runPreparationNotice(for id: UUID) -> UserNotice? {
+        guard runPreparationErrors[id] != nil else { return nil }
+        return runPreparationNotices[id]
+    }
+
+    /// Records why a reply could not start: the notice, and in
+    /// ``runPreparationErrors`` its text, or the error itself when the notice
+    /// is the generic one.
+    private func noteRunPreparationFailure(_ error: Error, in conversation: Conversation) {
+        let id = conversation.id
+        let notice: UserNotice
+        if let target = runPreparationBudgetTargets[id] {
+            notice = UserNotice(
+                "This message needs \(MRFormat.size(target)) of memory.",
+                action: .useMemory(target),
+                details: "needs \(MRFormat.exactBytes(target)); the chat has "
+                    + "\(MRFormat.exactBytes(conversation.settings.memoryBudgetBytes)): \(error)")
+            runPreparationErrors[id] = notice.text
+        } else if let refusal = error as? ConversationLengthRefusal {
+            notice = refusal.notice
+            runPreparationErrors[id] = notice.text
+            conversationLengthRefusals[id] = notice.text
+        } else {
+            notice = UserNotice(
+                "The reply couldn't start.", kind: .failure, action: .tryAgain,
+                details: "\(error)")
+            runPreparationErrors[id] = "\(error)"
+        }
+        runPreparationNotices[id] = notice
+    }
+
     func runPreparationBudgetTarget(for id: UUID) -> UInt64? {
         runPreparationBudgetTargets[id]
     }
@@ -2190,6 +2497,14 @@ final class AppModel {
     /// length, which a new chat answers and nothing in this one does.
     func runPreparationReachedLength(for id: UUID) -> Bool {
         runPreparationErrors[id] != nil && runPreparationErrors[id] == conversationLengthRefusals[id]
+    }
+
+    /// The ids of this chat's last prepared prompt: the whole conversation up
+    /// to its latest message, as the model read it. Nil until a reply has
+    /// been prepared in this launch. The chat's status line counts context
+    /// from it.
+    func preparedPromptTokenCount(for id: UUID) -> Int? {
+        preparedPromptTokenCounts[id]
     }
 
     func setDraft(_ text: String, in id: UUID) {
@@ -2220,16 +2535,7 @@ final class AppModel {
             guard let value = try prepareTurn(for: prospective, previousDigest: nil) else { return }
             prepared = value
         } catch {
-            if let target = runPreparationBudgetTargets[id] {
-                runPreparationErrors[id] =
-                    "This prompt needs \(MRFormat.bytesDecimal(target)); this chat states "
-                    + "\(MRFormat.bytesDecimal(prospective.settings.memoryBudgetBytes))."
-            } else if let refusal = error as? ConversationLengthRefusal {
-                runPreparationErrors[id] = refusal.description
-                conversationLengthRefusals[id] = refusal.description
-            } else {
-                runPreparationErrors[id] = "\(error)"
-            }
+            noteRunPreparationFailure(error, in: prospective)
             return
         }
 
@@ -2263,16 +2569,7 @@ final class AppModel {
             else { return }
             prepared = value
         } catch {
-            if let target = runPreparationBudgetTargets[id] {
-                runPreparationErrors[id] =
-                    "This prompt needs \(MRFormat.bytesDecimal(target)); this chat states "
-                    + "\(MRFormat.bytesDecimal(prospective.settings.memoryBudgetBytes))."
-            } else if let refusal = error as? ConversationLengthRefusal {
-                runPreparationErrors[id] = refusal.description
-                conversationLengthRefusals[id] = refusal.description
-            } else {
-                runPreparationErrors[id] = "\(error)"
-            }
+            noteRunPreparationFailure(error, in: prospective)
             return
         }
 
@@ -2491,6 +2788,9 @@ final class AppModel {
     /// Nil for a non-persistent store, so a visual review or a test host writes
     /// no files anywhere.
     private var runTraceDirectory: URL? {
+        #if DEBUG
+            if let reviewRunTraceDirectory { return reviewRunTraceDirectory }
+        #endif
         guard conversationStore.isPersistent else { return nil }
         return conversationStore.directory
             .deletingLastPathComponent()
@@ -2504,6 +2804,8 @@ final class AppModel {
             except: prepared.entry.id == .qwen4_35BA3B ? id.uuidString : nil)
         runningConversationID = id
         runSnapshotConversationID = id
+        // Instruments follows the reply that starts now.
+        instrumentsReplyID = nil
         let startedAt = Date()
         runningTurnStartedAt = startedAt
         let trace = runTraceDirectory.flatMap {
@@ -2559,7 +2861,7 @@ final class AppModel {
                 passLayers: snapshot.passLayerProgress)
         }
         let accepted = replyContinuation.begin(
-            title: conversation(id)?.title ?? "Chat", progress: progress(),
+            title: conversation(id)?.title ?? Conversation.untitled, progress: progress(),
             onExpiration: { [weak self] in
                 guard let self, self.run.isRunning else { return }
                 self.stopTurn()
@@ -2680,6 +2982,16 @@ final class AppModel {
         return RunRecordFile(url: url, containsTokenIDs: RunTraceRecorder.containsTokenIDs(url))
     }
 
+    /// The run record of one reply of a chat, while its file is still on the
+    /// device (the recorder keeps the latest `Retention.keep`).
+    func runRecord(forReply replyID: UUID, in id: UUID) -> RunRecordFile? {
+        guard let directory = runTraceDirectory, let messages = conversation(id)?.messages,
+            let url = RunTraceRecorder.trace(
+                forReply: replyID, in: messages, directory: directory, conversationID: id)
+        else { return nil }
+        return RunRecordFile(url: url, containsTokenIDs: RunTraceRecorder.containsTokenIDs(url))
+    }
+
     /// Writes the finished turn into the transcript.
     ///
     /// Every terminal state lands here, including the ones that produced no
@@ -2691,14 +3003,19 @@ final class AppModel {
         defer {
             runningConversationID = nil
             runningTurnStartedAt = nil
+            endedReply = EndedReply(
+                conversationID: id,
+                ending: InstrumentsAutoOpen.Ending(
+                    snapshot.state, wasAccepted: snapshot.acceptance != nil))
         }
         // Deleted while its turn was stopping: the runner wrote its state at
         // release, after the conversation and its file were removed.
         if conversation(id) == nil { conversationSessions.delete(id) }
-        let text = snapshot.generatedText
-            ?? snapshot.tokens.map { $0.text ?? "‹\($0.tokenID)›" }.joined()
+        // Words only: a token with no text adds nothing to the transcript.
+        let text = snapshot.generatedText ?? snapshot.tokens.compactMap(\.text).joined()
         var namedError: String?
         var failure: MessageFailure?
+        var failureDrive: String?
         switch snapshot.state {
         case .refused(let error):
             namedError = error.description
@@ -2706,8 +3023,9 @@ final class AppModel {
         case .halted(let fault):
             namedError = fault.namedError
             failure = fault.messageFailure
+            failureDrive = fault.disconnectedDrive
         case .cancelled:
-            namedError = "cancelled — stopped at a layer boundary"
+            namedError = "cancelled: stopped at a layer boundary"
             failure = .stopped
         default: break
         }
@@ -2736,9 +3054,13 @@ final class AppModel {
                 prefillPhase: snapshot.prefillPhaseSummary,
                 decodePhaseAggregate: snapshot.decodePhaseAggregate)
         }
+        // The level cannot change while a reply is written, so the chat's
+        // level now is the one this reply was written at.
+        let thought = conversation(id).flatMap { thinkingLevel(in: $0) }?.thinks == true
         let message = Message(
             role: .assistant, text: text, telemetry: telemetry, namedError: namedError,
-            failure: failure, tokenIDs: snapshot.tokens.map { $0.tokenID })
+            failure: failure, failureDrive: failureDrive,
+            tokenIDs: snapshot.tokens.map { $0.tokenID }, thought: thought ? true : nil)
         update(id) { $0.append(message) }
         if snapshot.summary != nil { recordFinishedRun(snapshot) }
     }
@@ -2747,11 +3069,17 @@ final class AppModel {
 
     func entry(_ id: ModelID) -> CatalogEntry? { entries.first { $0.id == id } }
 
+    /// The model's download, as its page shows it. A job that updates a copy
+    /// in place is not one: the page speaks of it through the copy's update
+    /// (``ModelUpdateState``), and a restored update shown here read as the
+    /// model's own paused download, with a Resume that never finished it.
     func download(_ id: ModelID) -> DownloadController? {
-        if let selected = selectedDownloadJob[id], let controller = downloadJobs[selected] {
+        if let selected = selectedDownloadJob[id], let controller = downloadJobs[selected],
+            !controller.isUpdate
+        {
             return controller
         }
-        if let newest = downloadJobs(for: id).first { return newest }
+        if let newest = downloadJobs(for: id).first(where: { !$0.isUpdate }) { return newest }
         return downloadDrafts[id]
     }
 
@@ -2784,7 +3112,7 @@ final class AppModel {
                     from: pending.summary, plan: state.plan),
                 updatedAt: state.updatedAt,
                 hasCatalogEntry: entry(state.plan.model) != nil,
-                reason: "Waiting for current model information.")
+                reason: "Loading…")
         }
         for (job, controller) in downloadJobs {
             let currentEntry = entry(controller.model)
@@ -2792,31 +3120,18 @@ final class AppModel {
                 job: job,
                 model: controller.model,
                 displayName: currentEntry?.descriptor.displayName ?? controller.model.rawValue,
-                destinationPath: controller.destinationPath ?? "Destination unavailable",
+                destinationPath: controller.destinationPath ?? "Not connected",
                 declaredBytes: controller.plan?.totalBytes
                     ?? currentEntry?.descriptor.totalBytes ?? 0,
                 state: controller.state,
                 updatedAt: controller.updatedAt,
                 hasCatalogEntry: currentEntry != nil,
-                reason: currentEntry == nil
-                    ? "This download is not in the current model list." : nil)
+                reason: currentEntry == nil ? UserNotice.modelNoLongerAvailable.text : nil)
         }
         return transfers.values.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.job.rawValue.uuidString < $1.job.rawValue.uuidString
         }
-    }
-
-    /// Downloads is an operational surface, not permanent settings chrome.
-    /// Keep it out of navigation until there is a durable transfer or a
-    /// recovery condition that needs the operator's attention.
-    var showsDownloadsSection: Bool {
-        !transfersForPresentation.isEmpty
-            || isRecoveringDownloads
-            || downloadSetupError != nil
-            || downloadServiceError != nil
-            || !downloadRecoveryIssues.isEmpty
-            || canRetryDownloadRecovery
     }
 
     func downloadController(for job: DownloadJobID) -> DownloadController? {
@@ -2834,17 +3149,19 @@ final class AppModel {
                 job: state.job,
                 model: state.plan.model,
                 destinationPath: state.destinationPath,
-                state: pending.summary.state.rawValue,
-                reason: "Waiting for catalog metadata.",
+                state: DownloadController.stoppedState(
+                    from: pending.summary, plan: state.plan
+                ).phrase,
+                reason: "Loading…",
                 updatedAt: state.updatedAt)
         }
         for (job, controller) in downloadJobs where entry(controller.model) == nil {
             transfers[job] = SavedTransferPresentation(
                 job: job,
                 model: controller.model,
-                destinationPath: controller.destinationPath ?? "Destination unavailable",
+                destinationPath: controller.destinationPath ?? "Not connected",
                 state: controller.state.phrase,
-                reason: "This saved transfer is not in the current catalog.",
+                reason: UserNotice.modelNoLongerAvailable.text,
                 updatedAt: controller.updatedAt)
         }
         return transfers.values
@@ -2883,11 +3200,10 @@ final class AppModel {
     @discardableResult
     func forgetDownloadJob(_ job: DownloadJobID) -> String? {
         guard let controller = downloadJobs[job] else {
-            return "This transfer is no longer listed."
+            return UserNotice.modelNoLongerAvailable.text
         }
         guard controller.state.hasStopped else {
-            return "Only a cancelled, interrupted or failed transfer can be forgotten. "
-                + "This one is \(controller.state.phrase)."
+            return "Cancel the download first."
         }
         let id = controller.model
 
@@ -2910,11 +3226,186 @@ final class AppModel {
         return warning
     }
 
+    // MARK: Remove Download
+
+    /// The controller that owns `job`: a durable one, or a draft that a review
+    /// fixture placed in a state.
+    func controller(forJob job: DownloadJobID) -> DownloadController? {
+        downloadJobs[job] ?? downloadDrafts.values.first { $0.jobID == job }
+    }
+
+    /// What Remove Download… deletes for this model, or nil when nothing of it
+    /// is on a drive Minirun can reach.
+    ///
+    /// A download that has not finished is removed through its own job, which
+    /// holds the grant for the folder it wrote; a finished, scanned model is
+    /// removed as the exact folder the scan found. Either way only that
+    /// model's files go (ADR 0008 for the folder, `removeFiles(of:)` for the
+    /// job).
+    func downloadRemovalTarget(for id: ModelID) -> DownloadRemovalTarget? {
+        if let controller = download(id), let job = controller.jobID {
+            switch controller.state {
+            case .active, .paused, .interrupted, .cancelled, .failed, .incomplete:
+                return .job(job)
+            case .ready:
+                if installed.installations(of: id).isEmpty { return .job(job) }
+            case .notStarted, .resolvingIndex, .awaitingDestination, .verifying:
+                break
+            }
+        }
+        let installations = installed.installations(of: id)
+        let mounted = installations.filter { artifact in
+            installed.report.locations.first { $0.rootPath == artifact.locationPath }?
+                .isMounted ?? false
+        }
+        guard let artifact = mounted.max(by: { $0.bytesOnDisk < $1.bytesOnDisk }) else {
+            return nil
+        }
+        return .installation(artifact)
+    }
+
+    /// Whether Remove Download… can act now. While the files are being
+    /// checked or read by a reply, or another removal runs, it cannot; the
+    /// button is disabled and says nothing more.
+    func canRemoveDownload(_ target: DownloadRemovalTarget) -> Bool {
+        switch target {
+        case .installation(let artifact):
+            return localCopyRemovalRefusal(for: artifact) == nil
+        case .job(let job):
+            guard let controller = controller(forJob: job) else {
+                // A restored job whose model has no catalog entry: no
+                // controller, and nothing of it is moving.
+                guard pendingRestoredDownloads[job] != nil else { return false }
+                return localCopyRemovalInFlight == nil && downloadRemovalInFlight == nil
+                    && installed.verificationInFlight == nil && !isRecoveringDownloads
+            }
+            if localCopyRemovalInFlight != nil || downloadRemovalInFlight != nil { return false }
+            if installed.verificationInFlight != nil { return false }
+            if run.isRunning, runningConversation?.settings.model == controller.model {
+                return false
+            }
+            if isRecoveringDownloads || controller.isRepairing { return false }
+            switch controller.state {
+            case .verifying, .resolvingIndex, .awaitingDestination, .notStarted: return false
+            default: return true
+            }
+        }
+    }
+
+    /// Whether this model's files are being removed right now.
+    func isRemovingDownload(of id: ModelID) -> Bool {
+        downloadRemovalInFlight == id || localCopyRemovalInFlight?.model == id
+    }
+
+    /// Delete what Remove Download… names, after the person confirmed it.
+    ///
+    /// A running download is paused first, so nothing writes while its files
+    /// go. On success the job's record goes with its files and the model is
+    /// simply not downloaded.
+    @discardableResult
+    func removeDownload(_ target: DownloadRemovalTarget) async -> Bool {
+        guard canRemoveDownload(target) else { return false }
+        switch target {
+        case .installation(let artifact):
+            return await removeLocalCopy(artifact)
+        case .job(let job):
+            guard let controller = controller(forJob: job) else {
+                return await removeUnlistedDownload(job)
+            }
+            let id = controller.model
+            downloadRemovalInFlight = id
+            defer { downloadRemovalInFlight = nil }
+            guard await controller.removeFiles() else { return false }
+            downloadJobs.removeValue(forKey: job)
+            pendingRestoredDownloads.removeValue(forKey: job)
+            downloadRecoveryIssues.removeAll { $0.job == job }
+            if selectedDownloadJob[id] == job {
+                selectedDownloadJob[id] = downloadJobs(for: id).first { !$0.isUpdate }?.jobID
+            }
+            if let entry = entry(id) { ensureDownloadDraft(for: entry) }
+            installed.refresh()
+            return true
+        }
+    }
+
+    /// Delete the files of a restored job whose model has no catalog entry,
+    /// through the manager, which holds the job's grant. The job is stopped:
+    /// restoration never resumes one.
+    private func removeUnlistedDownload(_ job: DownloadJobID) async -> Bool {
+        guard let pending = pendingRestoredDownloads[job] else { return false }
+        downloadRemovalInFlight = pending.state.plan.model
+        defer { downloadRemovalInFlight = nil }
+        do {
+            _ = try await downloadManager.removeFiles(of: job)
+        } catch {
+            downloadServiceError = "the download could not be removed: \(error)"
+            return false
+        }
+        try? downloadStateStore?.remove(job)
+        pendingRestoredDownloads.removeValue(forKey: job)
+        downloadRecoveryIssues.removeAll { $0.job == job }
+        installed.refresh()
+        return true
+    }
+
+    /// Downloads on this device whose model the catalog does not list:
+    /// shown under "On This …" with Remove Download…, so files a download
+    /// left on a drive are never out of reach.
+    var unlistedDownloads: [UnlistedDownload] {
+        var rows: [DownloadJobID: UnlistedDownload] = [:]
+        for pending in pendingRestoredDownloads.values {
+            let state = pending.state
+            let stopped = DownloadController.stoppedState(from: pending.summary, plan: state.plan)
+            rows[state.job] = UnlistedDownload(
+                job: state.job, model: state.plan.model,
+                name: entry(state.plan.model)?.descriptor.displayName ?? state.plan.model.rawValue,
+                state: stopped.phrase, bytesOnDisk: stopped.progress?.bytesOnDisk,
+                destinationPath: state.destinationPath, updatedAt: state.updatedAt)
+        }
+        for (job, controller) in downloadJobs where entry(controller.model) == nil {
+            rows[job] = UnlistedDownload(
+                job: job, model: controller.model, name: controller.model.rawValue,
+                state: controller.state.phrase,
+                bytesOnDisk: controller.state.progress?.bytesOnDisk,
+                destinationPath: controller.destinationPath, updatedAt: controller.updatedAt)
+        }
+        return rows.values.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.job.rawValue.uuidString < $1.job.rawValue.uuidString
+        }
+    }
+
+    /// The per-file states a job last saved, for Show Files. Empty when the
+    /// job has no saved record.
+    func savedFileStates(for job: DownloadJobID) -> [String: FileState] {
+        guard let downloadStateStore, let state = try? downloadStateStore.load(job) else {
+            return [:]
+        }
+        return state.fileStates
+    }
+
+    /// Retire the record and row of an update transfer whose copy is
+    /// verified at the commit it moved to (``retireUpdateJobs(of:)``). Like
+    /// ``forgetDownloadJob(_:)``, nothing on the drive is touched.
+    func forgetUpdateJobRecord(_ job: DownloadJobID) {
+        try? downloadStateStore?.remove(job)
+        let model = downloadJobs[job]?.model ?? pendingRestoredDownloads[job]?.state.plan.model
+        downloadJobs.removeValue(forKey: job)
+        pendingRestoredDownloads.removeValue(forKey: job)
+        downloadRecoveryIssues.removeAll { $0.job == job }
+        if let model, selectedDownloadJob[model] == job {
+            selectedDownloadJob[model] = downloadJobs(for: model).first { !$0.isUpdate }?.jobID
+        }
+        if let model, let entry = entry(model) { ensureDownloadDraft(for: entry) }
+    }
+
+    /// Why no download can start now, or nil. Download is disabled while
+    /// this is set; the text is for Copy Details and VoiceOver, and
+    /// ``downloadStartNotice(for:)`` is the notice.
     var downloadStartRefusal: String? {
-        if isRecoveringDownloads { return "Restoring saved transfers. Try again when this finishes." }
-        if let downloadSetupError {
-            return "Downloads are unavailable because durable job storage could not be opened: "
-                + downloadSetupError
+        if isRecoveringDownloads { return "Restoring downloads…" }
+        if downloadSetupError != nil {
+            return UserNotice.downloadsUnavailable(details: nil).text
         }
         return nil
     }
@@ -2922,13 +3413,32 @@ final class AppModel {
     func downloadStartRefusal(for id: ModelID) -> String? {
         if let downloadStartRefusal { return downloadStartRefusal }
         if localCopyRemovalInFlight?.model == id {
-            return "Wait for this model copy to finish being removed."
+            return "Removing…"
         }
-        if downloadRecoveryIssues.contains(where: { $0.model == id }) {
-            return "Resolve this model's saved transfer before starting another copy."
+        if downloadRemovalInFlight == id {
+            return "Removing…"
         }
         if downloadJobs.values.contains(where: { $0.model == id && $0.blocksNewTransfer }) {
-            return "Finish, cancel, or resolve the existing transfer before starting another copy."
+            return "Cancel the download first."
+        }
+        return nil
+    }
+
+    /// The notice beside Download, or nil when nothing needs saying: while
+    /// downloads restore or a removal runs, the disabled button and the row's
+    /// progress say it. An unresumable saved download still surfaces its
+    /// notice and Try Again without locking out a fresh Download.
+    func downloadStartNotice(for id: ModelID) -> UserNotice? {
+        if isRecoveringDownloads { return nil }
+        if let downloadSetupError {
+            return .downloadsUnavailable(details: downloadSetupError)
+        }
+        if localCopyRemovalInFlight?.model == id { return nil }
+        if let issue = downloadRecoveryIssues.first(where: { $0.model == id }) {
+            return issue.notice
+        }
+        if downloadJobs.values.contains(where: { $0.model == id && $0.blocksNewTransfer }) {
+            return UserNotice("Cancel the download first.")
         }
         return nil
     }
@@ -2938,26 +3448,26 @@ final class AppModel {
     /// the filesystem capability is opened.
     func localCopyRemovalRefusal(for artifact: DiscoveredArtifact) -> String? {
         guard let id = artifact.model else {
-            return "This folder is not identified as a supported model copy."
+            return "Minirun can't remove this folder. Use Finder."
         }
         if let active = localCopyRemovalInFlight {
             return active.rootPath == artifact.rootPath
-                ? "This copy is being removed."
-                : "Wait for the current model removal to finish."
+                ? "Removing…"
+                : "Wait for the other removal to finish."
         }
         if let verification = installed.verificationInFlight {
             return verification == artifact.rootPath
-                ? "Cancel or finish verification before removing this copy."
-                : "Wait for the current verification to finish."
+                ? "Stop the file check first."
+                : "Wait for the file check to finish."
         }
         if run.isRunning, runningConversation?.settings.model == id {
-            return "Stop the response before removing the model files it may be reading."
+            return "Stop the reply first."
         }
         if isRecoveringDownloads {
-            return "Wait for saved downloads to finish restoring."
+            return "Restoring downloads…"
         }
         if downloadRecoveryIssues.contains(where: { $0.model == id }) {
-            return "Resolve this model's saved download before removing a local copy."
+            return "Couldn't resume this download."
         }
         if downloadDrafts[id]?.protectsLocalCopyRemoval == true
             || downloadJobs.values.contains(where: {
@@ -2967,10 +3477,10 @@ final class AppModel {
                 $0.state.plan.model == id && Self.savedTransferProtectsLocalFiles($0.summary.state)
             })
         {
-            return "Pause is resumable; cancel or finish this model's transfer before removing its files."
+            return "Cancel the download first."
         }
         if installed.removalAccessRefusal(for: artifact) != nil {
-            return "Reconnect or re-add the storage location before removing this copy."
+            return "Connect \(installed.driveName(of: artifact) ?? "the drive") first."
         }
         return nil
     }
@@ -2996,14 +3506,14 @@ final class AppModel {
         do {
             let receipt = try await installed.remove(artifact)
             let cleanupWarning = forgetDownloadRecords(boundTo: artifact)
-            var sentence =
-                "Removed \(MRFormat.measuredBytes(receipt.removedRegularFileBytes)) in "
-                + "\(MRFormat.grouped(Int(clamping: receipt.removedEntryCount))) items."
-            if let cleanupWarning {
-                sentence += " The files are gone, but saved download cleanup needs attention: "
-                    + cleanupWarning
-            }
-            localCopyRemovalOutcome[artifact.rootPath] = sentence
+            // The row leaves the list; that is the confirmation. What was
+            // removed, and any record that could not be retired, stays as a
+            // diagnostic.
+            var record =
+                "removed \(MRFormat.exactBytes(receipt.removedRegularFileBytes)) in "
+                + "\(receipt.removedEntryCount) items"
+            if let cleanupWarning { record += "; download records: \(cleanupWarning)" }
+            localCopyRemovalOutcome[artifact.rootPath] = record
             return true
         } catch {
             localCopyRemovalOutcome[artifact.rootPath] = String(describing: error)
@@ -3076,6 +3586,32 @@ final class AppModel {
         await restoreDownloads()
     }
 
+    /// Drop the records of downloads that finished in an earlier launch.
+    ///
+    /// The manager restores every saved job paused, a finished one included,
+    /// so that a Resume reads its files again before it claims them. A
+    /// finished download has nothing left to resume: what it proved went to
+    /// the verification ledger when it finished (ADR 0019), and the copy's
+    /// row says what the drive holds now. Kept, it came back after every
+    /// launch as the model's paused download, "34.4 GB of 34.4 GB" with
+    /// Resume and Cancel, above a copy that was ready, and its Resume read the
+    /// whole copy again to end where it started. No byte is touched here.
+    ///
+    /// An update that finished is kept: verifying the copy at the new commit
+    /// may not have happened before the App stopped, and its record is how
+    /// the copy's page finds the update to finish (``InstalledModels/checkForUpdate(_:updateJobs:)``).
+    ///
+    /// Returns what is left of `saved` for the restore to account for: a
+    /// record that could not be removed stays, and is restored as before.
+    static func retireFinishedDownloads(
+        _ saved: [DownloadJobState], in store: any DownloadStateStore
+    ) -> [DownloadJobState] {
+        saved.filter { state in
+            guard state.runState == .finished, state.update == nil else { return true }
+            return (try? store.remove(state.job)) == nil
+        }
+    }
+
     private func performDownloadRestore() async -> Bool {
         guard let downloadStateStore else {
             downloadServiceError = "the persistent download state store was not configured"
@@ -3086,7 +3622,8 @@ final class AppModel {
 
         let savedBefore: [DownloadJobState]
         do {
-            savedBefore = try downloadStateStore.all()
+            savedBefore = Self.retireFinishedDownloads(
+                try downloadStateStore.all(), in: downloadStateStore)
         } catch {
             downloadServiceError = "saved transfers could not be read: \(error)"
             return false
@@ -3476,6 +4013,19 @@ final class AppModel {
         }
     #endif
 
+    private func retireDownloadRecoveryIssues(for model: ModelID) {
+        let matching = downloadRecoveryIssues.filter { $0.model == model }
+        guard !matching.isEmpty else { return }
+        for issue in matching {
+            try? downloadStateStore?.remove(issue.job)
+        }
+        downloadRecoveryIssues.removeAll { $0.model == model }
+        if downloadRecoveryIssues.isEmpty {
+            downloadServiceError = nil
+            didCompleteDownloadRestore = true
+        }
+    }
+
     private func makeDownloadController(entry: CatalogEntry) -> DownloadController {
         let controller = DownloadController(entry: entry, manager: downloadManager)
         controller.onJobRegistered = { [weak self, weak controller] job in
@@ -3483,6 +4033,7 @@ final class AppModel {
             self.downloadDrafts[controller.model] = nil
             self.downloadJobs[job] = controller
             self.selectedDownloadJob[controller.model] = job
+            self.retireDownloadRecoveryIssues(for: controller.model)
         }
         if downloadStateStore != nil {
             controller.onArtifactVerified = { [weak self] job, destination, proof in
@@ -3494,7 +4045,7 @@ final class AppModel {
 
     private func ensureDownloadDraft(for entry: CatalogEntry) {
         guard downloadDrafts[entry.id] == nil,
-            !downloadJobs.values.contains(where: { $0.model == entry.id })
+            !downloadJobs.values.contains(where: { $0.model == entry.id && !$0.isUpdate })
         else { return }
         downloadDrafts[entry.id] = makeDownloadController(entry: entry)
     }
@@ -3509,6 +4060,10 @@ final class AppModel {
             self?.registerDownloadedArtifact(job: job, at: destination, proof: proof)
         }
         downloadJobs[state.job] = controller
+        guard !controller.isUpdate else {
+            ensureDownloadDraft(for: entry)
+            return
+        }
         downloadDrafts[entry.id] = nil
         if let selected = selectedDownloadJob[entry.id],
             let existing = downloadJobs[selected], existing.updatedAt >= controller.updatedAt
@@ -3563,21 +4118,33 @@ final class AppModel {
                 // The transfer read every published file against the published
                 // digests. Hand that over so the copy reads verified without a
                 // third pass over the drive (ADR 0019).
-                if let proof { installed.recordDownloadVerification(proof) }
+                if state.update != nil {
+                    // An update's transfer holds only what changed; the copy
+                    // moves to the new commit by the verifier's carry-forward.
+                    let installed = self.installed
+                    Task { [weak self] in
+                        await installed.finishUpdate(at: destination)
+                        await self?.retireUpdateJobsIfCurrent(at: destination)
+                    }
+                } else if let proof {
+                    installed.recordDownloadVerification(proof)
+                }
             case .failed(let reason):
                 artifactRegistrationError =
-                    "The verified download could not be added to storage: \(reason)"
+                    "the finished download could not be registered as a folder: \(reason)"
             case .cancelled:
                 artifactRegistrationError =
-                    "The verified download could not be added to storage."
+                    "the finished download could not be registered as a folder"
             case nil:
                 artifactRegistrationError =
-                    "The verified download did not produce a storage registration result."
+                    "the finished download produced no folder registration result"
             }
         } catch {
             artifactRegistrationError =
-                "The verified download could not be added to storage: \(error)"
+                "the finished download could not be registered as a folder: \(error)"
         }
+        artifactRegistrationModel =
+            artifactRegistrationError == nil ? nil : downloadJobs[job]?.model
     }
 
     /// The runner's own capabilities, so a settings screen can offer exactly the
@@ -3610,17 +4177,14 @@ final class AppModel {
         else {
             return PlatformFitness(
                 verdict: .noRunner,
-                reason:
-                    "This version of Minirun can find, verify, and download "
-                    + "\(descriptor.displayName), but cannot run it yet.",
+                reason: UserNotice.cannotChatYet(model: descriptor.displayName).text,
                 requiredFreeBytes: descriptor.totalBytes,
                 headroomBytes: nil)
         }
         guard runtime.capabilities.layout == descriptor.layout else {
             return PlatformFitness(
                 verdict: .noRunner,
-                reason:
-                    "The verified runtime does not support this catalog artifact layout.",
+                reason: UserNotice.cannotUse(model: descriptor.displayName).text,
                 requiredFreeBytes: descriptor.totalBytes,
                 headroomBytes: nil)
         }
@@ -3631,25 +4195,24 @@ final class AppModel {
         guard device.processMemoryBudgetBytes >= minimum else {
             return PlatformFitness(
                 verdict: .refused,
-                reason:
-                    "\(descriptor.displayName) requires a verified runtime budget of "
-                    + "\(MRFormat.bytesDecimal(minimum)); this device offers "
-                    + "\(MRFormat.bytesDecimal(device.processMemoryBudgetBytes)).",
+                reason: UserNotice.cannotRunHere(
+                    model: descriptor.displayName, minimum: minimum,
+                    available: device.processMemoryBudgetBytes,
+                    device: MinirunDeviceClass.current.displayName
+                ).text,
                 requiredFreeBytes: descriptor.totalBytes,
                 headroomBytes: headroom)
         }
         if device.platform == .iOS && !device.hasIncreasedMemoryLimitEntitlement {
             return PlatformFitness(
                 verdict: .runnableWithCaveats,
-                reason:
-                    "The verified runtime fits the reported budget, but iOS may lower the "
-                    + "available memory without the increased-memory-limit entitlement.",
+                reason: "",
                 requiredFreeBytes: descriptor.totalBytes,
                 headroomBytes: headroom)
         }
         return PlatformFitness(
             verdict: .runnable,
-            reason: "A verified runtime is available and fits this device's reported budget.",
+            reason: "",
             requiredFreeBytes: descriptor.totalBytes,
             headroomBytes: headroom)
     }
@@ -3661,6 +4224,19 @@ final class AppModel {
         }
         let difference = rhs - lhs
         return difference > UInt64(Int64.max) ? .min : -Int64(difference)
+    }
+
+    /// Whether the chat's next reply drafts ahead, where its model has a
+    /// draft head (Draft ahead in Chat Settings).
+    func draftsAhead(in conversation: Conversation) -> Bool {
+        conversation.settings.resolvedDraftsAhead(
+            legacySwitch: Qwen4MTPSetting.isEnabled(in: userDefaults))
+    }
+
+    /// Sets Draft ahead for one chat; its next reply takes it.
+    func setDraftsAhead(_ isOn: Bool, in conversationID: UUID) {
+        guard !isRunning(conversationID) else { return }
+        update(conversationID) { $0.settings.draftsAhead = isOn }
     }
 
     /// Change the model for an existing chat as one state transition. Values
@@ -3872,14 +4448,9 @@ final class AppModel {
         }
     }
 
-    /// The published catalog ordered for the remote model browser.
-    var visibleEntries: [CatalogEntry] {
-        switch catalogSort {
-        case .size:
-            return entries.sorted { $0.descriptor.totalBytes > $1.descriptor.totalBytes }
-        case .name:
-            return entries.sorted { $0.descriptor.displayName < $1.descriptor.displayName }
-        }
+    /// The published catalog, largest model first.
+    private var entriesBySize: [CatalogEntry] {
+        entries.sorted { $0.descriptor.totalBytes > $1.descriptor.totalBytes }
     }
 
     /// A bundled descriptor can recognize a scanned artifact, but cannot prove
@@ -3887,7 +4458,7 @@ final class AppModel {
     /// DEBUG review fixture may render bundled sample rows.
     var catalogEntriesForPresentation: [CatalogEntry] {
         guard snapshot.origin != .bundled || visualReviewNotice != nil else { return [] }
-        return visibleEntries
+        return entriesBySize
     }
 
     /// Lightweight remote rows. Unlike `catalogEntriesForPresentation`, these
@@ -3915,9 +4486,8 @@ final class AppModel {
         return entry
     }
 
-    /// The Models settings page is an inventory of local artifacts, not a
-    /// storefront. Hugging Face discovery has its own explicit browser sheet.
-    /// Keep unverified and unsupported local containers visible: both are
+    /// The models with files on this device: the first section of Models.
+    /// Unverified and unsupported local containers stay visible: both are
     /// storage facts a person may need to inspect or repair.
     var localEntriesForPresentation: [CatalogEntry] {
         let localIDs = Set(
@@ -3928,14 +4498,18 @@ final class AppModel {
         // local row has stronger evidence of its own: discovery found bytes
         // whose index matches this descriptor. Keep that row available when
         // offline even if the only recognition table in memory is bundled.
-        return visibleEntries.filter { localIDs.contains($0.id) }
+        return entriesBySize.filter { localIDs.contains($0.id) }
     }
 
     /// Before the first live response there is no catalog evidence yet. That
     /// is a loading state, not proof that a persisted conversation's model has
     /// disappeared from Hugging Face.
     var isAwaitingInitialCatalog: Bool {
-        visualReviewNotice == nil && !hasCompletedPublishedModelLoad && catalogError == nil
+        #if DEBUG
+            if reviewAwaitsCatalog { return true }
+        #endif
+        return visualReviewNotice == nil && !hasCompletedPublishedModelLoad
+            && catalogError == nil
     }
 
     /// Refresh the fast Hugging Face repository index. This operation never
@@ -4392,7 +4966,10 @@ final class AppModel {
         }
         let preset = defaultPreset(for: id)
         guard preset == .balanced else { return preset }
-        return plan.budget(for: .balanced) <= plan.balancedShareBytes ? .balanced : .floor
+        // Qwen4's Balanced above the share is the smallest budget that funds
+        // the pool the device's rule allows (owner's decision, 2026-12-07).
+        return plan.budget(for: .balanced) <= plan.balancedShareBytes
+            || plan.balancedFundsTheRulesPool ? .balanced : .floor
     }
 
     /// The dial for the DEFAULT a new chat with this model would start from.
@@ -4471,10 +5048,13 @@ final class AppModel {
     /// until a copy is verified.
     private func qwen4DeviceLadder() -> Qwen4DialLadder? {
         guard let read = preparedQwen4Ladders[.qwen4_35BA3B] else { return nil }
+        // The run's rule for how much the device may hold, and a width set
+        // by hand, so the dial shows the pool the run will take.
         return Qwen4DialLadder(
             census: read.census, config: read.config,
             policy: Self.qwen4Policy(for: device),
-            residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes)
+            residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes,
+            heldExpertRule: .running(), heldExpertsByHand: qwen4HeldExpertsByHand)
     }
 
     private static var qwen4ResidencyCeilingBytes: UInt64? {
@@ -4521,48 +5101,75 @@ final class AppModel {
         userDefaults.set(data, forKey: defaultsKey)
     }
 
-    private func persistAppearance() {
-        guard persistsDefaults else { return }
-        userDefaults.set(appearance.rawValue, forKey: Self.appearanceKey)
+    // MARK: Show Instruments when a reply finishes (owner, 2026-12-10)
+
+    /// Whether a new chat shows Instruments when a reply finishes, before
+    /// the person has chosen: yes, on every device. It opens after the reply,
+    /// so on an iPhone it covers nothing the person is waiting for.
+    static func showsInstrumentsByDefault(on device: MinirunDeviceClass) -> Bool {
+        true
     }
 
-    // MARK: - Calibration and projection
+    /// Whether Instruments opens by itself after a reply, in every chat:
+    /// General's switch as it stands now. A chat keeps the value it was made
+    /// with (`ConversationSettings.telemetryDensity`), which no screen can
+    /// change, so the rule does not read it: switching General off stops
+    /// Instruments in the chats that exist too.
+    var showsInstrumentsAfterReply: Bool {
+        #if DEBUG
+            if reviewKeepsInstrumentsClosed { return false }
+        #endif
+        return defaults.telemetryDensity == .cockpit
+    }
+
+    /// The setting a launch starts from. `stored` is nil when nothing is
+    /// stored yet. Schema 0 is the old manual default, which recorded no
+    /// choice, and becomes this device's default. Schemas 1 and 2 left an
+    /// iPhone off by D8's default, not by the person's choice, so an iPhone
+    /// is turned on once; on an iPad and a Mac D8's default was on, and a
+    /// stored off is the person's. From schema 3 on, the stored value is the
+    /// person's choice.
+    static func instrumentDensity(
+        stored: TelemetryDensity?, storedSchema: Int, on device: MinirunDeviceClass
+    ) -> TelemetryDensity {
+        let deviceDefault: TelemetryDensity =
+            showsInstrumentsByDefault(on: device) ? .cockpit : .strip
+        guard let stored else { return deviceDefault }
+        switch storedSchema {
+        case ..<1: return deviceDefault
+        case 1, 2: return device == .phone ? deviceDefault : stored
+        default: return stored
+        }
+    }
+
+    /// Whether this launch turns Show Instruments on in the chats stored on
+    /// this device: on an iPhone that has not yet taken schema 3, where D8
+    /// made every chat off. An iPhone on which General was never changed
+    /// stored no defaults, and its chats were made off all the same.
+    static func turnsStoredChatsInstrumentsOn(
+        decodedStoredDefaults: Bool, storedSchema: Int, on device: MinirunDeviceClass
+    ) -> Bool {
+        device == .phone && (!decodedStoredDefaults || storedSchema < 3)
+    }
+
+    /// A chat stored with Show Instruments off on an iPhone, before schema 3,
+    /// is turned on (``turnsStoredChatsInstrumentsOn``). Returns whether the
+    /// chat changed.
+    @discardableResult
+    static func migrateInstrumentsAfterReply(_ conversation: inout Conversation) -> Bool {
+        guard conversation.settings.telemetryDensity == .strip else { return false }
+        conversation.settings.telemetryDensity = .cockpit
+        return true
+    }
+
+    // MARK: - Calibration
 
     func calibration(for id: ModelID) -> VolumeCalibration? {
-        // A completed transfer is history, not proof that the same path is
-        // mounted now. Calibrations are projected only onto artifacts in the
-        // current storage scan.
+        // A completed download is history, not proof that the same path is
+        // mounted now. A calibration applies only to a model in the current
+        // storage scan.
         guard let path = installed.preferredArtifact(for: id)?.rootPath else { return nil }
         return calibrations.values.first { path.hasPrefix($0.volumeMountPath) }
-    }
-
-    func projection(for entry: CatalogEntry) -> SpeedProjection? {
-        guard hasVerifiedRuntime(for: entry.id) else { return nil }
-        guard let plan = defaultBudgetPlan(for: entry.id) else { return nil }
-        return SpeedProjector.project(
-            plan: plan, terms: entry.terms, link: calibration(for: entry.id))
-    }
-
-    /// The newest persisted assistant turn with a real token rate for this
-    /// model. This is deliberately labelled "last run" by the row: old chat
-    /// telemetry proves what Minirun measured on this machine at that time, but
-    /// it is not a projection for a newly published artifact revision.
-    func lastRunSecondsPerToken(for id: ModelID) -> Double? {
-        conversations
-            .flatMap { conversation in
-                conversation.messages.compactMap { message -> (Date, Double)? in
-                    guard message.role == .assistant,
-                        let telemetry = message.telemetry,
-                        (telemetry.model ?? conversation.settings.model) == id,
-                        telemetry.budgetRespected,
-                        let rate = telemetry.tokensPerSecond,
-                        rate.isFinite, rate > 0
-                    else { return nil }
-                    return (message.createdAt, 1 / rate)
-                }
-            }
-            .max { $0.0 < $1.0 }?
-            .1
     }
 
     // MARK: - Assessment
@@ -4635,7 +5242,8 @@ final class AppModel {
                 model: summary.model, at: Date(),
                 declaredBudgetBytes: summary.finalTelemetry.declaredBudgetBytes,
                 peakFootprintBytes: summary.peakFootprintBytes,
-                secondsPerToken: summary.wallSeconds,
+                // The rate the chat's status line shows for this reply.
+                tokensPerSecond: summary.tokensPerSecond,
                 thermalState: summary.finalTelemetry.thermalState,
                 // The depth the run used, not the knob's spelling: a record that
                 // said 0 for a run that prefetched would be a record of a
@@ -4651,12 +5259,970 @@ final class AppModel {
     func history(for id: ModelID) -> [RunRecord] {
         history.filter { $0.model == id }
     }
+}
 
-    func measuredPoints(for id: ModelID) -> [MeasuredPoint] {
-        history(for: id).map {
-            MeasuredPoint(
-                budgetBytes: $0.declaredBudgetBytes, secondsPerToken: $0.secondsPerToken,
-                at: $0.at, logitsDigest: $0.logitsDigest)
+// MARK: - Notices
+
+extension AppModel {
+    /// The notice for a chat that cannot be saved, the first that applies:
+    /// chats cannot be saved at all this launch, or the last save failed.
+    var conversationStorageNotice: UserNotice? {
+        if let conversationStorageError {
+            return .chatsCannotBeSaved(details: conversationStorageError)
         }
+        if let conversationWriteError {
+            return .chatCouldNotBeSaved(details: conversationWriteError)
+        }
+        return nil
+    }
+
+    /// The notice for the download service: it could not be opened, or saved
+    /// downloads could not be restored.
+    var downloadServiceNotice: UserNotice? {
+        if let downloadSetupError {
+            return .downloadsUnavailable(details: downloadSetupError)
+        }
+        if let downloadServiceError {
+            return .couldNotResumeDownload(details: downloadServiceError)
+        }
+        return nil
+    }
+
+    /// A finished download whose folder Minirun could not add.
+    var artifactRegistrationNotice: UserNotice? {
+        guard let artifactRegistrationError else { return nil }
+        let name = artifactRegistrationModel.flatMap { entry($0)?.descriptor.displayName }
+        return UserNotice(
+            "\(name ?? "The model") finished downloading, but Minirun can't open its folder.",
+            action: .addFolder, details: artifactRegistrationError)
+    }
+
+    /// The notice for the last removal of this folder, or nil when it
+    /// worked: the row leaving the list says that.
+    func localCopyRemovalNotice(for artifact: DiscoveredArtifact) -> UserNotice? {
+        guard let outcome = localCopyRemovalOutcome[artifact.rootPath],
+            !outcome.hasPrefix("removed ")
+        else { return nil }
+        return UserNotice("That didn't work. Try again.", details: outcome)
+    }
+
+    /// The notice above the composer of a chat whose model cannot answer.
+    func modelAvailabilityNotice(for id: ModelID) -> UserNotice? {
+        let name = entry(id)?.descriptor.displayName ?? id.rawValue
+        let drive = installed.installations(of: id).first.flatMap(installed.driveName(of:))
+        return modelAvailability(for: id).notice(model: name, drive: drive)
+    }
+
+    /// The one notice above the composer of this chat, the most blocking
+    /// first: the model list loading, the model unavailable, another chat
+    /// writing, Send refused, then saving. Nil when the chat can send.
+    func blockingNotice(for id: UUID) -> UserNotice? {
+        guard let conversation = conversation(id) else { return nil }
+        if isAwaitingInitialCatalog { return .loadingModels }
+        if let notice = modelAvailabilityNotice(for: conversation.settings.model) {
+            return notice
+        }
+        if let plan = budgetPlan(for: conversation) {
+            let device = MinirunDeviceClass.current.displayName
+            if let refusal = plan.refusal { return refusal.chatNotice(device: device) }
+            if let refusal = plan.readAheadRefusal { return refusal.notice }
+        }
+        if let notice = runBusyNotice(for: id) { return notice }
+        if let notice = runPreparationNotice(for: id) { return notice }
+        return conversationStorageNotice
     }
 }
+
+// MARK: - Review states for the screenshot walk
+
+#if DEBUG
+    extension AppModel {
+        /// One named state of the review fixture, chosen at launch with
+        /// `-MinirunReviewState <name>`. `ScreensWalkUITests` launches the app
+        /// in each of them and photographs what it shows, so every screen the
+        /// redesign changes can be looked at without driving the app into the
+        /// state by hand, without the network and without a clock that moves.
+        ///
+        /// Qwen4 35B-A3B on a drive called K3NVME is the model of every chat
+        /// state; DeepSeek V4.1 Flash is the one being downloaded. A run in a
+        /// state that shows one in progress stops at a fixed layer of a fixed
+        /// token (`Qwen4ReviewHold`) and waits there until Stop.
+        enum ReviewState: String, CaseIterable, Sendable {
+            // The library
+            case emptyLibrary = "empty-library"
+            case scanning
+            case catalogLoading = "catalog-loading"
+            case catalogFailed = "catalog-failed"
+            // Qwen4's copy on the drive
+            /// Checked, nothing in progress, with what its last check said
+            /// behind Copy Details on Technical Details.
+            case ready
+            case needsCheck = "needs-check"
+            case driveAway = "drive-away"
+            case incomplete
+            // DeepSeek V4.1 Flash's download, with Qwen4 ready beside it
+            case downloadStarting = "download-starting"
+            case downloading
+            case paused
+            case interrupted
+            case checking
+            case downloadAgain = "download-again"
+            case downloadFailed = "download-failed"
+            case downloadCancelled = "download-cancelled"
+            /// V4.1 Flash downloading, V4 Flash paused, K3 interrupted, H3
+            /// being checked (`activeDownloads`).
+            case downloadsActive = "downloads-active"
+            /// Files to fetch again, a failure, a cancelled one and one starting
+            /// (`stoppedDownloads`).
+            case downloadsStopped = "downloads-stopped"
+            /// Four failed downloads, each with the reason the engine gave
+            /// (`failedDownloads`).
+            case downloadsFailed = "downloads-failed"
+            // Qwen4's copy moving to a newer version
+            /// A newer version of Qwen4 is published and the copy needs a file
+            /// check before a chat; its update fetches 0.5 GB.
+            case updateAvailable = "update-available"
+            /// A copy of the earlier version, checked and chatting, with the
+            /// update offered under New Chat.
+            case updateEarlierCopy = "update-earlier-copy"
+            /// Qwen4's update, a fifth of the way through.
+            case updating
+            /// The update paused at a fifth, waiting to continue.
+            case updatePaused = "update-paused"
+            /// The update stopped part way: neither version is whole.
+            case updateUnfinished = "update-unfinished"
+            /// The update the person started failed: the server refused it.
+            case updateFailed = "update-failed"
+            /// Hugging Face did not answer the look for an update of the
+            /// checked copy, which chats as it is.
+            case updateCheckFailed = "update-check-failed"
+            // Chats
+            case chats
+            /// A new chat with Qwen4, opened with nothing sent: its field takes
+            /// focus, so on an iPhone the keyboard comes up under it.
+            case chatNew = "chat-new"
+            case chatFinished = "chat-finished"
+            case chatLong = "chat-long"
+            case chatReading = "chat-reading"
+            case chatWriting = "chat-writing"
+            /// A chat with one earlier reply whose second reply is written at
+            /// the iPhone's pace, about 30 seconds, and then finishes: the
+            /// state to record Instruments in while a reply is written.
+            case chatRunning = "chat-running"
+            /// The same reply at an iPad's pace, 8 tokens a second.
+            case chatRunningFast = "chat-running-fast"
+            /// A new chat with DeepSeek V4.1 Flash while its download runs.
+            case chatDownloading = "chat-downloading"
+            /// One chat for each notice on a reply, titled as in `replyGallery`.
+            case chatReplies = "chat-replies"
+            /// A finished reply in a chat whose model does not think
+            /// (DeepSeek V4.1 Flash): its composer has no thinking control.
+            case chatNoThinking = "chat-no-thinking"
+            /// A finished reply written at High: its reasoning in a closed
+            /// thinking row above its answer.
+            case chatThought = "chat-thought"
+            /// A reply at High held inside its reasoning: the row says
+            /// "Thinking".
+            case chatThinking = "chat-thinking"
+            /// A reply at High written at the review pace: "Thinking" until
+            /// its answer starts.
+            case chatThoughtStreaming = "chat-thought-streaming"
+            /// A reply at High that reached its length inside its reasoning.
+            case chatThoughtCut = "chat-thought-cut"
+            /// One chat for each notice of `blockedGallery` that belongs to a
+            /// single chat.
+            case chatBlocked = "chat-blocked"
+            // Notices that stop a message being sent
+            case noticeLoading = "chat-notice-loading"
+            case noticeNotOnDevice = "chat-notice-not-on-device"
+            case noticeDriveAway = "chat-notice-drive-away"
+            case noticeIncomplete = "chat-notice-incomplete"
+            case noticeUnchecked = "chat-notice-unchecked"
+            case noticeNoEngine = "chat-notice-no-engine"
+            case noticeBusy = "chat-notice-busy"
+            case noticeMinimum = "chat-notice-minimum"
+            case noticeDeviceLimit = "chat-notice-device-limit"
+            case noticePromptMemory = "chat-notice-prompt-memory"
+            case noticeLength = "chat-notice-length"
+            case noticeReadAhead = "chat-notice-read-ahead"
+            case noticeStartFailed = "chat-notice-start-failed"
+            case noticeChatsUnsaved = "chat-notice-chats-unsaved"
+            case noticeChatUnsaved = "chat-notice-chat-unsaved"
+            // Notices on a reply
+            case noticeHot = "chat-notice-hot"
+            case noticeStopped = "chat-notice-stopped"
+            case noticeInterrupted = "chat-notice-interrupted"
+            case noticeDrive = "chat-notice-drive"
+            case noticeReadFailed = "chat-notice-read-failed"
+            case noticeDamaged = "chat-notice-damaged"
+            case noticeChanged = "chat-notice-changed"
+            case noticeSettings = "chat-notice-settings"
+            case noticeOverLimit = "chat-notice-over-limit"
+            case noticeTooHot = "chat-notice-too-hot"
+            case noticeFailed = "chat-notice-failed"
+        }
+
+        /// The fixed instant the fixture's absolute dates use: 2026-12-07,
+        /// 08:41 UTC. Relative dates (a chat's "2 min ago") are offsets from
+        /// the launch, so they read the same on every run.
+        static let reviewClock = Date(timeIntervalSince1970: 1_796_632_860)
+
+        /// The drive every review copy and download is on.
+        private static let reviewDrive = "K3NVME"
+
+        private struct ReviewCopy {
+            var model: ModelID
+            var verification: ArtifactVerification = .fullyVerified
+            var mounted = true
+            var missingFiles = 0
+        }
+
+        /// `keepsRunRecords` is set by a launched review: it keeps run
+        /// records in a temporary directory (each earlier reply of the state
+        /// gets one, and the replies it writes record their own), and All
+        /// Runs has Qwen4's past runs. A test's fixture writes no files.
+        static func reviewFixture(
+            _ state: ReviewState, arguments: [String], userDefaults: UserDefaults,
+            keepsRunRecords: Bool = false
+        ) -> AppModel {
+            let entries = CatalogFixtures.productPreview
+            let snapshot = CatalogFixtures.productPreviewSnapshot
+            let storage = EphemeralPreviewStorage()
+            let report = reviewReport(copies: reviewCopies(for: state), snapshot: snapshot)
+            let scansForever = state == .scanning
+            let installed = InstalledModels(
+                storage: storage, catalog: snapshot, ledger: InMemoryVerificationLedger(),
+                initialReport: report,
+                scanOperation: { _, _, _ in
+                    // The scanning state's scan never finishes, as a folder on
+                    // a slow drive can take minutes.
+                    if scansForever {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(for: .seconds(3600))
+                        }
+                    }
+                    return report
+                })
+            var shape = Qwen4ReviewRun()
+            switch state {
+            case .chatReading:
+                shape.hold = Qwen4ReviewHold(tokens: 0, layer: 17)
+            case .chatWriting, .noticeBusy:
+                shape.hold = Qwen4ReviewHold(tokens: 6, layer: 17)
+            case .chatThinking:
+                shape.thinks = true
+                shape.decodeTokens = PreviewReplies.thought.count - 1
+                shape.hold = Qwen4ReviewHold(tokens: 12, layer: 17)
+            case .chatThoughtStreaming:
+                shape.thinks = true
+                shape.decodeTokens = PreviewReplies.thought.count - 1
+            case .chatThought:
+                shape.thinks = true
+                shape.wallScale = 0
+                shape.decodeTokens = PreviewReplies.thought.count - 1
+            case .noticeHot:
+                shape.hold = Qwen4ReviewHold(tokens: 6, layer: 17, thermal: .serious)
+            case .chatRunning:
+                // The first iPhone 16 Pro run's pace, every layer published.
+                shape.wallScale = 1
+                shape.decodeTokens = 40
+            case .chatRunningFast:
+                shape.wallScale = 1
+                shape.decodeSecondsPerToken = 0.125
+                shape.decodeTokens = 120
+            default:
+                // A finished reply is the whole sample sentence, written
+                // without waiting on a clock: each layer's sleep, however
+                // short, cost a Mac tens of milliseconds and kept the reply
+                // writing for about 20 s after launch.
+                shape.wallScale = 0
+                shape.decodeTokens = PreviewReplies.streamed.count - 1
+            }
+            let processLimit = MinirunLaunchArguments.value(
+                for: "-MinirunReviewProcessLimit", in: arguments
+            ).flatMap(UInt64.init) ?? 6_442_450_944
+            let model = AppModel(
+                entries: entries,
+                catalogSnapshot: snapshot,
+                catalogService: ModelCatalog(
+                    live: MockCatalogSource(latency: .zero), bundled: snapshot, cache: nil),
+                allowsLiveCatalogRefresh: false,
+                runtimes: .preview(entries: entries, qwen4Shape: shape),
+                store: .ephemeral(),
+                userDefaults: userDefaults,
+                persistsDefaults: false,
+                storage: storage,
+                downloadServices: .preview(entries: entries),
+                installed: installed,
+                assessments: VolumeAssessments(
+                    storage: storage, ledger: InMemoryAssessmentLedger()),
+                device: reviewDevice(processLimitBytes: processLimit),
+                seedRecordedRuns: false,
+                startDiscovery: false)
+            if let ladder = try? CatalogFixtures.qwen4PreviewLadder() {
+                model.previewQwen4Ladder(ladder)
+            }
+            model.reviewOffersChatOnPreviewRuntime = true
+            model.visualReviewNotice = reviewNotice
+            model.reviewHidesBand = Self.reviewHidesBand(arguments)
+            model.destination = .chats
+            if keepsRunRecords {
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ReviewRunRecords-\(UUID().uuidString)", isDirectory: true)
+                if (try? FileManager.default.createDirectory(
+                    at: directory, withIntermediateDirectories: true)) != nil
+                {
+                    model.reviewRunTraceDirectory = directory
+                }
+                model.history = reviewHistory(now: Date())
+            }
+            model.applyReviewState(state)
+            if keepsRunRecords { model.reviewRecordEarlierReplies() }
+            // `-MinirunReviewDraft <text>` leaves that text in the open chat's
+            // composer, after the state has sent what it sends.
+            if let draft = UserDefaults.standard.string(forKey: "MinirunReviewDraft"),
+                let id = model.conversations.first?.id
+            {
+                model.drafts[id] = draft
+            }
+            model.reviewCheckDetails()
+            model.applyStartOverride(arguments: arguments, allowsStorageOverride: false)
+            return model
+        }
+
+        private static func reviewCopies(for state: ReviewState) -> [ReviewCopy] {
+            switch state {
+            case .emptyLibrary, .catalogLoading, .catalogFailed, .scanning:
+                return []
+            case .needsCheck, .noticeUnchecked, .updateUnfinished:
+                return [ReviewCopy(model: .qwen4_35BA3B, verification: .unverified)]
+            case .updateAvailable:
+                return [ReviewCopy(model: .qwen4_35BA3B, verification: .spotChecked)]
+            case .driveAway, .noticeDriveAway:
+                return [ReviewCopy(model: .qwen4_35BA3B, mounted: false)]
+            case .incomplete, .noticeIncomplete:
+                return [ReviewCopy(model: .qwen4_35BA3B, missingFiles: 3)]
+            case .noticeNotOnDevice:
+                return []
+            case .chatNoThinking:
+                return [ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .deepseekV41Flash)]
+            case .noticeNoEngine:
+                return [ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .minimaxH3)]
+            case .noticeReadAhead:
+                return [ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .kimiK3)]
+            case .chatBlocked:
+                return [
+                    ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .minimaxH3),
+                    ReviewCopy(model: .kimiK3),
+                ]
+            default:
+                return [ReviewCopy(model: .qwen4_35BA3B)]
+            }
+        }
+
+        private static func reviewReport(
+            copies: [ReviewCopy], snapshot: ModelCatalogSnapshot
+        ) -> DiscoveryReport {
+            guard !copies.isEmpty else { return .empty }
+            let volume = "/Volumes/\(reviewDrive)"
+            let artifacts = copies.compactMap { copy -> DiscoveredArtifact? in
+                guard let descriptor = snapshot.descriptor(copy.model) else { return nil }
+                let files = max(0, descriptor.totalFileCount - copy.missingFiles)
+                let missingShare = copy.missingFiles == 0 ? 0 : descriptor.totalBytes / 40
+                return DiscoveredArtifact(
+                    rootPath: "\(volume)/\(copy.model.rawValue)",
+                    locationPath: volume,
+                    index: .unreadable,
+                    model: copy.model,
+                    displayName: descriptor.displayName,
+                    bytesOnDisk: descriptor.totalBytes - missingShare,
+                    fileCount: files,
+                    expectedFileCount: descriptor.totalFileCount,
+                    expectedBytes: descriptor.totalBytes,
+                    verification: copy.verification,
+                    verifiedAt: copy.verification == .unverified ? nil : reviewClock,
+                    scannedAt: reviewClock)
+            }
+            let mounted = copies.allSatisfy(\.mounted)
+            return DiscoveryReport(
+                locations: [
+                    LocationScan(
+                        rootPath: volume, displayName: reviewDrive, isMounted: mounted,
+                        storageKey: nil, artifacts: artifacts, unreadable: [:],
+                        scannedAt: reviewClock)
+                ],
+                scannedAt: reviewClock)
+        }
+
+        /// What one state changes after the fixture exists: downloads,
+        /// conversations, runs and errors.
+        ///
+        /// `title` and `opens` are for a gallery, which sets several chats up
+        /// side by side: each gets its own title and none is opened.
+        private func applyReviewState(
+            _ state: ReviewState, title: String? = nil, opens: Bool = true
+        ) {
+            switch state {
+            case .emptyLibrary, .ready, .needsCheck, .driveAway, .incomplete:
+                break
+            case .scanning:
+                installed.refresh()
+            case .catalogLoading:
+                entries = []
+                reviewAwaitsCatalog = true
+            case .catalogFailed:
+                entries = []
+                catalogError = .transport(status: 503, url: "https://huggingface.co/api/models")
+            case .downloadStarting, .downloading, .paused, .interrupted, .checking,
+                .downloadAgain, .downloadFailed, .downloadCancelled:
+                reviewDownload(state, of: .deepseekV41Flash)
+            case .downloadsActive:
+                for (state, model) in Self.activeDownloads { reviewDownload(state, of: model) }
+            case .downloadsStopped:
+                for (state, model) in Self.stoppedDownloads { reviewDownload(state, of: model) }
+            case .downloadsFailed:
+                for (reason, model) in Self.failedDownloads {
+                    reviewDownload(.downloadFailed, of: model, failure: reason)
+                }
+            case .updateAvailable, .updateEarlierCopy:
+                reviewUpdate(.available(bytes: 512_000_000, files: 3))
+            case .updating:
+                reviewUpdate(.updating(bytes: 102_400_000, total: 512_000_000))
+            case .updatePaused:
+                reviewUpdate(.paused(bytes: 102_400_000, total: 512_000_000))
+            case .updateUnfinished:
+                reviewUpdate(.unfinished(bytes: 409_600_000, files: 2))
+            case .updateCheckFailed:
+                reviewUpdate(.checkFailed)
+            case .updateFailed:
+                reviewUpdate(
+                    .failed(
+                        "HTTP 403 for 'manifest.json' on attempt 3",
+                        reason: .refusedByServer),
+                    started: true)
+            case .chats:
+                reviewChats()
+            case .chatReplies:
+                reviewGallery(Self.replyGallery)
+            case .chatBlocked:
+                reviewGallery(Self.blockedGallery)
+            case .chatFinished:
+                let id = reviewConversation(title: title, opens: opens)
+                send("Why is the sky blue?", in: id)
+            case .chatNoThinking:
+                let id = reviewConversation(title: title, opens: opens, forcing: .deepseekV41Flash)
+                send("Why is the sky blue?", in: id)
+            case .chatThought, .chatThinking, .chatThoughtStreaming:
+                let id = reviewConversation(title: title, opens: opens, level: "high")
+                send("Why is the sky blue?", in: id)
+            case .chatThoughtCut:
+                let reasoning = PreviewReplies.thought
+                    .prefix(PreviewReplies.thoughtAnswerStart - 1).map(\.text).joined()
+                reviewConversation(
+                    title: title ?? "Why is the sky blue?", opens: opens,
+                    messages: [
+                        Message(
+                            role: .user, text: title ?? "Why is the sky blue?",
+                            createdAt: Date().addingTimeInterval(-120)),
+                        Message(
+                            role: .assistant, text: reasoning,
+                            createdAt: Date().addingTimeInterval(-100),
+                            telemetry: reviewTelemetry(), thought: true),
+                    ], level: "xhigh")
+            case .chatLong:
+                reviewConversation(
+                    title: title ?? Self.reviewQuestion, opens: opens,
+                    messages: [
+                        Message(
+                            role: .user, text: title ?? Self.reviewQuestion,
+                            createdAt: Date().addingTimeInterval(-120)),
+                        Message(
+                            role: .assistant, text: Self.reviewLongReply,
+                            createdAt: Date().addingTimeInterval(-100),
+                            telemetry: reviewTelemetry()),
+                    ])
+            case .chatReading, .chatWriting, .noticeHot:
+                let id = reviewConversation(title: title, opens: opens)
+                send("Why is the sky blue?", in: id)
+            case .chatNew:
+                reviewConversation(title: title, opens: opens)
+            case .chatRunning, .chatRunningFast:
+                let id = reviewConversation(
+                    title: title, opens: opens,
+                    messages: [
+                        Message(
+                            role: .user, text: Self.reviewQuestion,
+                            createdAt: Date().addingTimeInterval(-120)),
+                        Message(
+                            role: .assistant, text: Self.reviewShortReply,
+                            createdAt: Date().addingTimeInterval(-100),
+                            telemetry: reviewTelemetry()),
+                    ])
+                send("And why is the sunset red?", in: id)
+            case .noticeBusy:
+                reviewChats()
+                let running = reviewConversation(title: title, opens: opens)
+                send("Why is the sky blue?", in: running)
+                if let other = conversations.first(where: { $0.id != running })?.id {
+                    presentConversation(other)
+                }
+            case .noticeLoading:
+                reviewConversation(title: title, opens: opens)
+                reviewAwaitsCatalog = true
+            case .noticeNotOnDevice:
+                reviewConversation(title: title, opens: opens, forcing: .deepseekV4Flash)
+            case .chatDownloading:
+                reviewDownload(.downloading, of: .deepseekV41Flash)
+                reviewConversation(title: title, opens: opens, forcing: .deepseekV41Flash)
+            case .noticeDriveAway, .noticeIncomplete, .noticeUnchecked:
+                reviewConversation(title: title, opens: opens, forcing: .qwen4_35BA3B)
+            case .noticeNoEngine:
+                reviewConversation(title: title, opens: opens, forcing: .minimaxH3)
+            case .noticeMinimum, .noticeDeviceLimit:
+                let id = reviewConversation(title: title, opens: opens)
+                guard let conversation = conversation(id),
+                    let plan = budgetPlan(for: conversation)
+                else { break }
+                let budget = state == .noticeMinimum
+                    ? plan.profile.refusalThresholdBytes - 300_000_000
+                    : plan.deviceCeilingBytes + 1_000_000_000
+                update(id) { $0.settings.memoryBudgetBytes = budget }
+            case .noticePromptMemory:
+                let id = reviewConversation(title: title, opens: opens)
+                guard let budget = conversation(id)?.settings.memoryBudgetBytes else { break }
+                let target = budget + 420_000_000
+                drafts[id] = Self.reviewQuestion
+                runPreparationBudgetTargets[id] = target
+                runPreparationErrors[id] =
+                    "This prompt needs \(MRFormat.bytesDecimal(target)); this chat states "
+                    + "\(MRFormat.bytesDecimal(budget))."
+            case .noticeLength:
+                let id = reviewConversation(title: title, opens: opens)
+                let refusal = ConversationLengthRefusal(
+                    modelName: "Qwen4 35B-A3B", promptTokens: 8_611, ceiling: 8_572)
+                drafts[id] = Self.reviewQuestion
+                runPreparationErrors[id] = refusal.description
+                conversationLengthRefusals[id] = refusal.description
+            case .noticeReadAhead:
+                let id = reviewConversation(title: title, opens: opens, forcing: .kimiK3)
+                update(id) { $0.settings.deterministicReadAheadLayers = 2 }
+            case .noticeStartFailed:
+                let id = reviewConversation(title: title, opens: opens)
+                drafts[id] = Self.reviewQuestion
+                runPreparationErrors[id] =
+                    "storage grant for /Volumes/\(Self.reviewDrive) could not be resolved"
+            case .noticeChatsUnsaved:
+                reviewConversation(title: title, opens: opens)
+                // The product's own sentence for a store that did not open.
+                conversationStorageError =
+                    ConversationPersistence.open { throw CocoaError(.fileNoSuchFile) }.error
+            case .noticeChatUnsaved:
+                reviewFailedReply(
+                    title: title, opens: opens, text: Self.reviewShortReply, failure: nil,
+                    namedError: nil)
+                conversationWriteError = "The disk is full."
+            case .noticeStopped:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "Sunlight is scattered by the air", failure: .stopped,
+                    namedError: "cancelled: stopped at a layer boundary after 0:06")
+            case .noticeInterrupted:
+                // The reply the product records when the app ended mid-reply.
+                var record = Conversation(
+                    settings: ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 0))
+                record.append(
+                    Message(
+                        role: .user, text: title ?? Self.reviewQuestion,
+                        createdAt: Date().addingTimeInterval(-120)))
+                record.recordInterruptedReplyIfNeeded(at: Date().addingTimeInterval(-100))
+                reviewConversation(
+                    title: title ?? Self.reviewQuestion, opens: opens,
+                    messages: record.messages)
+            case .noticeDrive:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "", failure: .retryAfterStorageReturns,
+                    namedError: StorageCoreError.posix(
+                        operation: "pread",
+                        path: "/Volumes/\(Self.reviewDrive)/qwen4-35b-a3b/layer17/experts.bin",
+                        code: EIO
+                    ).description)
+            case .noticeReadFailed:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "", failure: .unknown,
+                    namedError: StorageCoreError.posix(
+                        operation: "pread",
+                        path: "/Volumes/\(Self.reviewDrive)/qwen4-35b-a3b/layer17/experts.bin",
+                        code: EACCES
+                    ).description)
+            case .noticeDamaged:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "", failure: .verifyModelFiles,
+                    namedError: StorageCoreError.shortTransfer(
+                        operation: "pread",
+                        path: "/Volumes/\(Self.reviewDrive)/qwen4-35b-a3b/layer17/experts.bin",
+                        offset: 1_073_741_824, expected: 4_194_304, actual: 2_097_152
+                    ).description)
+            case .noticeChanged:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "", failure: .verifyModelFiles,
+                    namedError: "layer census changed since the files were checked")
+            case .noticeSettings:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "", failure: .adjustChatSettings,
+                    namedError: RunError.knobOutOfRange(
+                        name: "expertPoolSlots", value: "512", allowed: "1...256"
+                    ).description)
+            case .noticeOverLimit:
+                var telemetry = reviewTelemetry()
+                telemetry.peakFootprintBytes = telemetry.declaredBudgetBytes + 180_000_000
+                telemetry.budgetRespected = false
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: Self.reviewShortReply, failure: .informational,
+                    namedError: "peak footprint exceeded the stated budget by 180 MB",
+                    telemetry: telemetry)
+            case .noticeTooHot:
+                var telemetry = reviewTelemetry()
+                telemetry.thermalState = "critical"
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "Sunlight is scattered", failure: .informational,
+                    namedError: "thermal state critical at layer 23", telemetry: telemetry)
+            case .noticeFailed:
+                reviewFailedReply(
+                    title: title, opens: opens,
+                    text: "", failure: .unknown,
+                    namedError: "the runner ended without a terminal result")
+            }
+        }
+
+        // MARK: Pieces
+
+        private static let reviewQuestion = "Why is the sky blue?"
+
+        private static let reviewShortReply =
+            "Sunlight is scattered by the molecules in the air, and blue light, with its "
+            + "shorter wavelength, is scattered far more than red."
+
+        private static let reviewLongReply = """
+            Sunlight looks white, but it is a mix of every colour. When it reaches the \
+            atmosphere it meets molecules of nitrogen and oxygen that are much smaller than \
+            its wavelength.
+
+            ## Why blue wins
+
+            Small molecules scatter short wavelengths far more strongly than long ones. This \
+            is Rayleigh scattering, and its strength grows with the inverse fourth power of \
+            the wavelength:
+
+            - Violet and blue light scatter the most.
+            - Red and orange light pass through almost untouched.
+            - Our eyes are more sensitive to blue than to violet, so the sky reads as blue.
+
+            ## Sunsets
+
+            At sunrise and sunset the light crosses far more air before it reaches you. Most \
+            of the blue is scattered away along the path, and the reds and oranges that \
+            remain colour the clouds.
+
+            ```
+            intensity(wavelength) = k / wavelength^4   // k: the molecule's polarisability, the path through the air, the angle to the Sun
+            ```
+
+            ## Why not violet
+
+            Sunlight carries less violet than blue, and some of it is absorbed high in the \
+            atmosphere. The eye's cones answer weakly to violet, so the mix that reaches you \
+            reads as a pale blue rather than purple.
+
+            ## Clouds and haze
+
+            Water droplets and dust are far larger than the wavelength of light. They scatter \
+            every colour about equally, which is why clouds look white and a hazy sky fades \
+            towards grey near the horizon.
+
+            ## Seeing it for yourself
+
+            Look at the sky ninety degrees from the Sun through polarised sunglasses and tilt \
+            your head: the blue darkens and brightens, because light scattered at a right \
+            angle is strongly polarised.
+
+            On the Moon there is no air to scatter anything, so the sky stays black even in \
+            full daylight.
+            """
+
+        /// A new chat with the review model, opened. `forcing` gives it a
+        /// model that cannot start a chat in this state, which New Chat would
+        /// refuse to create.
+        @discardableResult
+        private func reviewConversation(
+            title: String?, opens: Bool = true, messages: [Message] = [],
+            forcing forced: ModelID? = nil, level: String? = nil
+        ) -> UUID {
+            let modelID = forced ?? .qwen4_35BA3B
+            let budget = defaultBudgetPlan(for: modelID)?.budgetBytes ?? 3_480_000_000
+            let tokens = capabilities(for: modelID)?.defaultNewTokens ?? 512
+            // The chat takes General's Show Instruments, on; the review
+            // launch keeps Instruments from opening by itself unless asked
+            // (`reviewKeepsInstrumentsClosed`).
+            var settings = defaults.settings(
+                for: modelID, fallbackBudget: budget, maximumNewTokens: tokens,
+                draftsAhead: DraftAheadDefault.isOn(on: .current))
+            // `-MinirunReviewThinkingLevel high` starts the chat at that level.
+            if let level = UserDefaults.standard.string(forKey: "MinirunReviewThinkingLevel") ?? level {
+                settings.reasoningEffort = level
+            }
+            var conversation = Conversation(
+                createdAt: Date().addingTimeInterval(-180), settings: settings)
+            for message in messages { conversation.append(message) }
+            if let title { conversation.title = title }
+            conversations.insert(conversation, at: 0)
+            if opens { presentConversation(conversation.id) }
+            return conversation.id
+        }
+
+        private func reviewFailedReply(
+            title: String?, opens: Bool, text: String, failure: MessageFailure?,
+            namedError: String?, telemetry: MessageTelemetry? = nil
+        ) {
+            reviewConversation(
+                title: title ?? Self.reviewQuestion, opens: opens,
+                messages: [
+                    Message(
+                        role: .user, text: title ?? Self.reviewQuestion,
+                        createdAt: Date().addingTimeInterval(-120)),
+                    Message(
+                        role: .assistant, text: text,
+                        createdAt: Date().addingTimeInterval(-100),
+                        telemetry: telemetry, namedError: namedError, failure: failure),
+                ])
+        }
+
+        /// Four chats of different ages, none open.
+        private func reviewChats() {
+            let chats: [(String, String, TimeInterval)] = [
+                ("Why is the sky blue?", Self.reviewShortReply, 120),
+                (
+                    "Plan a weekend in Vienna",
+                    "Start on Saturday morning at the Naschmarkt, then walk to the "
+                        + "Secession and the Karlskirche.", 3_600
+                ),
+                (
+                    "Summarise this article",
+                    "The article argues that small reading rooms in public libraries are "
+                        + "used more than large ones.", 86_400 + 1_800
+                ),
+                (
+                    "Explain mixture of experts",
+                    "A mixture of experts model sends each word to a few of its many "
+                        + "smaller networks, so it reads only part of itself for each word.",
+                    8 * 86_400
+                ),
+            ]
+            for (title, reply, age) in chats.reversed() {
+                let at = Date().addingTimeInterval(-age)
+                reviewConversation(
+                    title: title, opens: false,
+                    messages: [
+                        Message(role: .user, text: title, createdAt: at.addingTimeInterval(-20)),
+                        Message(
+                            role: .assistant, text: reply, createdAt: at,
+                            telemetry: reviewTelemetry()),
+                    ])
+                if let index = conversations.firstIndex(where: { $0.title == title }) {
+                    conversations[index].updatedAt = at
+                }
+            }
+            sortConversations()
+            destination = .chats
+        }
+
+        /// The chats of a gallery, newest first in the order given, none
+        /// open. `ScreensWalkUITests` opens each by its title.
+        static let replyGallery: [(ReviewState, String)] = [
+            (.noticeStopped, "Why is the sky blue?"),
+            (.noticeInterrupted, "Plan a weekend in Vienna"),
+            (.noticeDrive, "Summarise this article"),
+            (.noticeReadFailed, "Explain mixture of experts"),
+            (.noticeDamaged, "Write a haiku about rain"),
+            (.noticeChanged, "Translate this into German"),
+            (.noticeSettings, "Draft a reply to Anna"),
+            (.noticeOverLimit, "What is a prime number?"),
+            (.noticeTooHot, "Name three Austrian lakes"),
+            (.noticeFailed, "Fix this Swift error"),
+            (.chatLong, "Explain Rayleigh scattering"),
+        ]
+
+        static let blockedGallery: [(ReviewState, String)] = [
+            (.noticeNotOnDevice, "Compare two cameras"),
+            (.noticeNoEngine, "Outline a short talk"),
+            (.noticeMinimum, "Why is the sky blue?"),
+            (.noticeDeviceLimit, "Plan a weekend in Vienna"),
+            (.noticePromptMemory, "Summarise this article"),
+            (.noticeLength, "Explain mixture of experts"),
+            (.noticeReadAhead, "Write a haiku about rain"),
+            (.noticeStartFailed, "Translate this into German"),
+        ]
+
+        private func reviewGallery(_ gallery: [(ReviewState, String)]) {
+            for (state, title) in gallery {
+                applyReviewState(state, title: title, opens: false)
+            }
+            for (offset, item) in gallery.enumerated() {
+                if let index = conversations.firstIndex(where: { $0.title == item.1 }) {
+                    conversations[index].updatedAt = Date().addingTimeInterval(
+                        -Double(60 * (offset + 1)))
+                }
+            }
+            sortConversations()
+            destination = .chats
+        }
+
+        private func reviewTelemetry() -> MessageTelemetry {
+            let budget = defaultBudgetPlan(for: .qwen4_35BA3B)?.budgetBytes ?? 3_480_000_000
+            return MessageTelemetry(
+                model: .qwen4_35BA3B, wallSeconds: 14.2, tokensPerSecond: 1.7,
+                bytesPerToken: 566_000_000, peakFootprintBytes: 2_230_000_000,
+                declaredBudgetBytes: budget, budgetRespected: true,
+                logitsDigest: "afb7ac5e0c1d92b4e8f3a6d7c5b2e1f0a9d8c7b6e5f4a3b2c1d0e9f8a7bc3a0d")
+        }
+
+        /// Qwen4's past runs for All Runs in a launched review: four replies
+        /// over the last two days, one of them over its limit.
+        static func reviewHistory(now: Date) -> [RunRecord] {
+            let digest = "afb7ac5e0c1d92b4e8f3a6d7c5b2e1f0a9d8c7b6e5f4a3b2c1d0e9f8a7bc3a0d"
+            let runs: [(TimeInterval, UInt64, Double, ThermalStateName, Bool)] = [
+                (-600, 2_230_000_000, 1.7, .nominal, true),
+                (-3_600 * 3, 2_310_000_000, 1.6, .fair, true),
+                (-3_600 * 26, 3_590_000_000, 1.2, .serious, false),
+                (-3_600 * 49, 2_190_000_000, 1.8, .nominal, true),
+            ]
+            return runs.map { offset, peak, rate, thermal, respected in
+                RunRecord(
+                    model: .qwen4_35BA3B, at: now.addingTimeInterval(offset),
+                    declaredBudgetBytes: 3_480_000_000, peakFootprintBytes: peak,
+                    tokensPerSecond: rate, thermalState: thermal, readAheadDepth: 1,
+                    tokenID: 13, tokenText: ".", logitsDigest: digest, budgetRespected: respected)
+            }
+        }
+
+        /// A run record for every reply the state put in a chat with its
+        /// figures, named by a start between its question and itself, as the
+        /// recorder names a real one. A reply that has one already keeps it.
+        func reviewRecordEarlierReplies() {
+            guard let directory = reviewRunTraceDirectory else { return }
+            for conversation in conversations {
+                let messages = conversation.messages
+                for (index, reply) in messages.enumerated()
+                where reply.role == .assistant && reply.telemetry != nil {
+                    guard
+                        RunTraceRecorder.trace(
+                            forReply: reply.id, in: messages, directory: directory,
+                            conversationID: conversation.id) == nil,
+                        let asked = messages[..<index].last(where: { $0.role == .user })
+                    else { continue }
+                    let start = asked.createdAt.addingTimeInterval(1)
+                    let url = directory.appendingPathComponent(
+                        RunTraceRecorder.filename(conversationID: conversation.id, startedAt: start))
+                    let model = reply.telemetry?.model?.rawValue ?? "unknown"
+                    let line =
+                        #"{"kind":"start","format":2,"containsTokenIDs":false,"model":"\#(model)"}"#
+                        + "\n"
+                    try? Data(line.utf8).write(to: url)
+                }
+            }
+        }
+
+        /// DeepSeek V4.1 Flash's download in one exact state.
+        /// Two download galleries: one model in each state, four at a time.
+        static let activeDownloads: [(ReviewState, ModelID)] = [
+            (.downloading, .deepseekV41Flash), (.paused, .deepseekV4Flash),
+            (.interrupted, .kimiK3), (.checking, .minimaxH3),
+        ]
+        static let stoppedDownloads: [(ReviewState, ModelID)] = [
+            (.downloadAgain, .deepseekV41Flash), (.downloadFailed, .deepseekV4Flash),
+            (.downloadCancelled, .kimiK3), (.downloadStarting, .minimaxH3),
+        ]
+
+        static let failedDownloads: [(TransferFailureReason, ModelID)] = [
+            (.refusedByServer, .deepseekV41Flash), (.fileNotOnServer, .deepseekV4Flash),
+            (.notEnoughSpace(needed: 6_200_000_000), .kimiK3), (.folderGone, .minimaxH3),
+        ]
+
+        /// Qwen4's copy on the review drive with its update in `state`.
+        /// What the last check of Qwen4's checked copy said, with two files
+        /// recorded without a document ID: the text behind Copy Details on
+        /// Technical Details.
+        private func reviewCheckDetails() {
+            guard let copy = installed.installations(of: .qwen4_35BA3B).first,
+                copy.verification != .unverified
+            else { return }
+            let report = VerificationReport(
+                job: DownloadJobID(), model: .qwen4_35BA3B, depth: .digestEverything,
+                checkedAt: Self.reviewClock, ok: ["manifest.json"], missing: [], wrongSize: [],
+                wrongDigest: [], unreadable: [:], extraneous: [],
+                documentIDNotes: [
+                    "layer00/layer00-gate.tile": "no document ID: the open file has no path",
+                    "manifest.json": "no document ID: the open file has no path",
+                ])
+            installed.holdCheckDetailsForReview(
+                ArtifactVerifier.sentence(report, request: .full, selected: 1), at: copy.rootPath)
+        }
+
+        private func reviewUpdate(_ state: ModelUpdateState, started: Bool = false) {
+            guard let copy = installed.installations(of: .qwen4_35BA3B).first else { return }
+            installed.holdUpdateForReview(state, at: copy.rootPath, started: started)
+        }
+
+        /// One model's download in one exact state.
+        private func reviewDownload(
+            _ state: ReviewState, of id: ModelID, failure: TransferFailureReason? = nil
+        ) {
+            guard let descriptor = snapshot.descriptor(id) else { return }
+            let total = descriptor.totalBytes
+            let files = descriptor.totalFileCount
+            func progress(_ fraction: Double) -> ProgressSnapshot {
+                let done = UInt64(Double(total) * fraction)
+                return ProgressSnapshot(
+                    totalBytes: total, verifiedBytes: done,
+                    fetchedUnverifiedBytes: 0, inFlightBytes: 0,
+                    filesTotal: files, filesDone: Int(Double(files) * fraction),
+                    currentFilePath: "units/unit41/unit41-w3.fp8tile",
+                    currentFileBytes: 8_192_016_384, currentFileOffset: 1_073_741_824,
+                    bytesPerSecond: 35_000_000,
+                    estimatedTimeRemaining: Double(total - done) / 35_000_000,
+                    networkBytes: done, wastedBytes: 0)
+            }
+            let folder = "/Volumes/\(Self.reviewDrive)/\(descriptor.displayName)"
+            let value: DownloadState
+            switch state {
+            case .downloadStarting: value = .resolvingIndex
+            case .downloading: value = .active(progress(0.092))
+            case .paused: value = .paused(progress(0.51))
+            case .interrupted:
+                value = .interrupted(progress(0.51), reason: .volumeDisappeared(Self.reviewDrive))
+            case .checking:
+                value = .verifying(
+                    .checking(
+                        filesChecked: files / 3, filesTotal: files,
+                        bytesChecked: total / 3, bytesTotal: total),
+                    progress(1))
+            case .downloadAgain:
+                value = .incomplete(missingFiles: 3, missingBytes: total / 21)
+            case .downloadFailed:
+                value = .failed(.posix(operation: "write", path: folder, code: 28))
+            case .downloadCancelled: value = .cancelled(progress(0.51))
+            default: return
+            }
+            prepareDownload(for: id)?
+                .markStateForPreview(
+                    value, destinationPath: folder, volumeName: Self.reviewDrive,
+                    job: DownloadJobID(), failureReason: failure)
+        }
+    }
+#endif

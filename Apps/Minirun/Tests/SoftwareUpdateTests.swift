@@ -73,40 +73,28 @@ final class SoftwareUpdateTests: XCTestCase {
 
     // MARK: - What the screen says
 
-    /// Every state has a sentence, and none of them is blank. A disabled
-    /// toggle with no explanation is the failure this vocabulary prevents.
-    func testEveryUpdateStateHasASentence() {
-        for text in [
-            SoftwareUpdatePresentation.runningExplanation,
-            SoftwareUpdatePresentation.unsignedBuildExplanation,
-            SoftwareUpdatePresentation.reviewLaunchExplanation,
-        ] {
-            XCTAssertFalse(text.isEmpty)
-        }
+    /// The Updates group's words. It carries no explanation: the toggle
+    /// says what it does, and a build that cannot update hides the group.
+    func testTheUpdatesGroupUsesTheShortTitles() {
         XCTAssertEqual(SoftwareUpdatePresentation.menuItemTitle, "Check for Updates…")
         XCTAssertEqual(
-            SoftwareUpdatePresentation.automaticTitle, "Automatically check for updates")
-        XCTAssertEqual(SoftwareUpdatePresentation.checkNowTitle, "Check now")
+            SoftwareUpdatePresentation.automaticTitle, "Check for updates automatically")
+        XCTAssertEqual(SoftwareUpdatePresentation.checkNowTitle, "Check Now")
+        XCTAssertEqual(SoftwareUpdatePresentation.panelTitle, "Updates")
     }
 
-    /// The running sentence names the host it contacts and denies sending
-    /// anything, because that is the claim the product makes and the one a
-    /// reviewer will check against the code.
-    func testTheRunningSentenceNamesTheFeedHostAndDeniesTelemetry() {
-        let text = SoftwareUpdatePresentation.runningExplanation
-        XCTAssertTrue(text.contains("downloads.minirun.dev"))
-        XCTAssertTrue(text.localizedCaseInsensitiveContains("nothing about this mac"))
-    }
-
-    /// Never checked is a fact worth printing. A blank trailing value would be
-    /// a bug the reader has to diagnose.
-    func testAnUncheckedUpdaterSaysSoRatherThanShowingNothing() {
-        XCTAssertEqual(SoftwareUpdatePresentation.lastCheck(nil), "Never checked")
-        let now = Date()
+    /// Before the first check the row shows nothing; after it, when, as a
+    /// relative date inside the sentence.
+    func testTheLastCheckIsARelativeDateOrNothing() {
+        XCTAssertEqual(SoftwareUpdatePresentation.lastCheck(nil), "")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Vienna")!
+        calendar.locale = Locale(identifier: "en_GB")
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 7, hour: 18))!
         let recent = SoftwareUpdatePresentation.lastCheck(
-            now.addingTimeInterval(-3600), now: now)
-        XCTAssertTrue(recent.hasPrefix("Checked "))
-        XCTAssertGreaterThan(recent.count, "Checked ".count)
+            now.addingTimeInterval(-3600), now: now, calendar: calendar)
+        XCTAssertTrue(recent.hasPrefix("Last checked "), recent)
+        XCTAssertFalse(recent.contains("Today"), "today is a word inside the sentence: \(recent)")
     }
 
     // MARK: - What the shipped bundle declares

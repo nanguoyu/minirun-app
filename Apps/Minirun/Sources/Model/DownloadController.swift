@@ -12,11 +12,26 @@ import Observation
 final class DownloadController {
 
     let model: ModelID
-    private(set) var state: DownloadState = .notStarted
+    private(set) var state: DownloadState = .notStarted {
+        didSet {
+            if case .failed = state { return }
+            failureReason = nil
+        }
+    }
+    /// Why the download failed, when the engine said, while ``state`` is
+    /// failed. The page's notice says it in the failure's sentence.
+    private(set) var failureReason: TransferFailureReason?
     private(set) var plan: DownloadPlan?
     private(set) var report: VerificationReport?
     private(set) var lastError: DownloadError?
+    /// The raw description of the last failure, for Copy Details and logs.
+    /// The person sees ``actionNotice`` or the state's notice instead.
     private(set) var operationError: String?
+    /// The notice for an action that did not work (start, pause, resume,
+    /// cancel, download again), with ``operationError`` as its detail. Nil
+    /// when the last action worked, or when the failure is the state's own
+    /// (an interruption has its reason's notice).
+    private(set) var actionNotice: UserNotice?
     /// The measured size, once verification has made the files authoritative
     /// over the manifests. Nil before that — and the UI renders the declared
     /// number in italic until it is not nil.
@@ -30,6 +45,13 @@ final class DownloadController {
     /// already resolved. The job is preserved; the UI labels that its immutable
     /// plan belongs to the earlier snapshot.
     private(set) var catalogEntryIsStale = false
+    /// Whether this job updates a copy in place (``DownloadUpdateIntent``)
+    /// rather than downloading a model. Such a job is restored with the
+    /// others, so the Downloads list can show and resume it, but the model
+    /// page speaks of it through the copy's update (``ModelUpdateState``):
+    /// it is not the model's download, and its plan is a few changed files,
+    /// not the model.
+    private(set) var isUpdate = false
     /// What the destination directory holds *now*, for a job that has stopped.
     ///
     /// Nil means nobody has looked since the state last changed, and the UI
@@ -46,6 +68,12 @@ final class DownloadController {
     private var verificationToken: UUID?
     private var stateBeforeVerification: DownloadState?
     private(set) var isRepairing = false
+    /// Between Remove Download's confirmation and the manager's answer.
+    private(set) var isRemovingFiles = false
+    /// What the transfer has said about single files since this controller
+    /// subscribed, by planned path. Show Files lays it over the job's saved
+    /// record.
+    private(set) var fileActivity: [String: DownloadFileActivity] = [:]
 
     var onJobRegistered: ((DownloadJobID) -> Void)?
     /// A transfer whose closing verification passed, the folder it wrote into,
@@ -107,6 +135,7 @@ final class DownloadController {
         self.createdAt = restoredState.createdAt
         self.updatedAt = restoredState.updatedAt
         self.state = Self.stoppedState(from: summary, plan: restoredState.plan)
+        self.isUpdate = restoredState.update != nil
         // Restoration is deliberately zero-I/O and manager summaries are not
         // trusted to imply a running subscription. Attach to the event stream
         // only after the operator explicitly resumes; otherwise a stale or
@@ -134,13 +163,16 @@ final class DownloadController {
     func resolvePlan() async {
         guard plan == nil else { return }
         operationError = nil
+        actionNotice = nil
         state = .resolvingIndex
         do {
             plan = try await manager.plan(for: entry.descriptor)
             state = .awaitingDestination
         } catch {
             operationError = String(describing: error)
+            actionNotice = .downloadsUnavailable(details: operationError)
             state = .failed(.environmentUnavailable("\(error)"))
+            failureReason = TransferFailureReason(error: error)
         }
     }
 
@@ -173,6 +205,7 @@ final class DownloadController {
             scope?.release()
             operationError =
                 "\(plan.repo.repoID) is not a repository name Minirun can turn into a folder."
+            actionNotice = DestinationRefusal.noFolderName.notice.with(details: operationError)
             return false
         }
         if let refusal = layout.state.refusal {
@@ -180,6 +213,7 @@ final class DownloadController {
             // says which folder and why.
             scope?.release()
             operationError = refusal
+            actionNotice = DestinationRefusal.occupied(detail: refusal).notice
             return false
         }
         if layout.state == .absent {
@@ -195,6 +229,8 @@ final class DownloadController {
                 operationError =
                     "\(layout.directory.path) could not be created: "
                     + (error as NSError).localizedDescription
+                actionNotice = DestinationRefusal.cannotSave(detail: operationError ?? "")
+                    .notice
                 return false
             }
         }
@@ -203,6 +239,7 @@ final class DownloadController {
         destinationPath = destination.path
         volumeName = StorageManager().describe(destination).volumeName
         operationError = nil
+        actionNotice = nil
 
         do {
             // Ownership of the live grant transfers to the manager with this
@@ -224,12 +261,16 @@ final class DownloadController {
             scope?.release()
             lastError = error
             operationError = error.description
+            actionNotice = DestinationRefusal(startError: error).notice
             state = .failed(.invalidArgument(error.description))
+            failureReason = TransferFailureReason(error)
             return false
         } catch {
             scope?.release()
             operationError = String(describing: error)
+            actionNotice = DestinationRefusal.startFailed(detail: operationError ?? "").notice
             state = .failed(.environmentUnavailable("\(error)"))
+            failureReason = TransferFailureReason(error: error)
             return false
         }
     }
@@ -253,16 +294,19 @@ final class DownloadController {
     func pause() async {
         guard let jobID else { return }
         operationError = nil
+        actionNotice = nil
         do {
             try await manager.pause(jobID)
         } catch {
             operationError = String(describing: error)
+            actionNotice = .actionFailed(details: operationError)
         }
     }
 
     func resume() async {
         guard let jobID else { return }
         operationError = nil
+        actionNotice = nil
         do {
             // Restored jobs re-resolve their durable per-job bookmark. No
             // plain path or stale UI scope is offered as a fallback.
@@ -271,14 +315,17 @@ final class DownloadController {
         } catch let error as DownloadError {
             lastError = error
             operationError = error.description
+            actionNotice = .actionFailed(details: operationError)
         } catch {
             operationError = String(describing: error)
+            actionNotice = .actionFailed(details: operationError)
         }
     }
 
     func cancel() async {
         guard let jobID, let plan else { return }
         operationError = nil
+        actionNotice = nil
         do {
             try await manager.cancel(jobID, keepPartialFiles: true)
             // The event stream normally supplies this state. Set it here too
@@ -293,9 +340,53 @@ final class DownloadController {
         } catch let error as DownloadError {
             lastError = error
             operationError = error.description
+            actionNotice = .actionFailed(details: operationError)
         } catch {
             operationError = String(describing: error)
+            actionNotice = .actionFailed(details: operationError)
         }
+    }
+
+    // MARK: Removing the files
+
+    /// Delete this job's files through the manager and forget the job.
+    ///
+    /// A running transfer is paused first. The manager refuses removal until
+    /// the transfer has actually stopped writing, so the request is repeated
+    /// for a bounded time while the pause lands.
+    func removeFiles() async -> Bool {
+        guard let jobID else { return false }
+        isRemovingFiles = true
+        defer { isRemovingFiles = false }
+        operationError = nil
+        if case .active = state {
+            do {
+                try await manager.pause(jobID)
+            } catch {
+                operationError = String(describing: error)
+                return false
+            }
+        }
+        let deadline = Date().addingTimeInterval(30)
+        while true {
+            do {
+                try await manager.removeFiles(of: jobID)
+                break
+            } catch DownloadError.jobAlreadyRunning(_) where Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(100))
+            } catch let error as DownloadError {
+                lastError = error
+                operationError = error.description
+                return false
+            } catch {
+                operationError = String(describing: error)
+                return false
+            }
+        }
+        reset()
+        destinationPath = nil
+        volumeName = nil
+        return true
     }
 
     // MARK: What is still on the drive
@@ -347,6 +438,7 @@ final class DownloadController {
         verificationToken = token
         stateBeforeVerification = previousState
         operationError = nil
+        actionNotice = nil
         state = .verifying(.fileDigests, snapshot)
 
         verificationTask = Task { [weak self] in
@@ -397,6 +489,7 @@ final class DownloadController {
                 self.lastError = error
                 self.operationError = error.description
                 self.state = .failed(.environmentUnavailable(error.description))
+                self.failureReason = TransferFailureReason(error)
             } catch {
                 guard self.verificationToken == token else { return }
                 self.verificationTask = nil
@@ -404,6 +497,7 @@ final class DownloadController {
                 self.stateBeforeVerification = nil
                 self.operationError = String(describing: error)
                 self.state = .failed(.environmentUnavailable("\(error)"))
+                self.failureReason = TransferFailureReason(error: error)
             }
         }
     }
@@ -418,6 +512,7 @@ final class DownloadController {
         isRepairing = true
         defer { isRepairing = false }
         operationError = nil
+        actionNotice = nil
         do {
             let repaired = try await manager.repair(jobID, from: report)
             self.jobID = repaired
@@ -425,8 +520,10 @@ final class DownloadController {
         } catch let error as DownloadError {
             lastError = error
             operationError = error.description
+            actionNotice = .actionFailed(details: operationError)
         } catch {
             operationError = String(describing: error)
+            actionNotice = .actionFailed(details: operationError)
         }
     }
 
@@ -462,7 +559,7 @@ final class DownloadController {
         func markStateForPreview(
             _ state: DownloadState, destinationPath: String? = nil,
             volumeName: String? = nil, keptFiles: KeptFiles? = nil,
-            job: DownloadJobID? = nil
+            job: DownloadJobID? = nil, failureReason: TransferFailureReason? = nil
         ) {
             self.plan = self.plan ?? PlanBuilder.plan(for: entry)
             if let destinationPath { self.destinationPath = destinationPath }
@@ -470,6 +567,7 @@ final class DownloadController {
             if let keptFiles { self.keptFiles = keptFiles }
             if let job { self.jobID = job }
             self.state = state
+            self.failureReason = failureReason
         }
     #endif
 
@@ -485,8 +583,10 @@ final class DownloadController {
         jobID = nil
         plan = nil
         report = nil
+        fileActivity = [:]
         measuredBytes = nil
         operationError = nil
+        actionNotice = nil
         state = .notStarted
     }
 
@@ -541,6 +641,7 @@ final class DownloadController {
                 .digestUnavailable, .unknownJob, .jobNotPaused, .jobAlreadyRunning,
                 .statePersistenceFailed, .spaceUnknown:
                 state = .failed(.environmentUnavailable(error.description))
+                failureReason = TransferFailureReason(error)
             }
 
         case .finished(let summary):
@@ -622,11 +723,18 @@ final class DownloadController {
                 state = .failed(.environmentUnavailable(String(describing: error)))
             }
 
-        case .fileFailed(_, let error):
+        case .fileFailed(let path, let error):
             lastError = error
             operationError = error.description
+            fileActivity[path] = .failed
 
-        case .fileVerified, .fileStarted, .preflight:
+        case .fileStarted(let path, _, _):
+            fileActivity[path] = .downloading
+
+        case .fileVerified(let path, _, _):
+            fileActivity[path] = .done
+
+        case .preflight:
             break
         }
     }
@@ -784,5 +892,196 @@ final class DownloadController {
         default:
             return .transfer(error.description)
         }
+    }
+}
+
+/// Why a place cannot take a download, or why a download could not start
+/// there. Each case is one notice; the description that produced it is the
+/// detail. The destination sheet shows one under the row it concerns and
+/// keeps Download disabled; nothing is written before Download is pressed.
+enum DestinationRefusal: Equatable, Sendable {
+    /// The model publishes no folder name (no pinned repository).
+    case noFolderName
+    /// The folder already holds other files under the model's folder name.
+    case occupied(detail: String)
+    /// Too little space, counting the space the app keeps free.
+    case insufficientSpace(neededBytes: UInt64, detail: String)
+    case readOnly(detail: String)
+    /// The folder cannot be written or created.
+    case cannotSave(detail: String)
+    /// The drive does not report its free space.
+    case freeSpaceUnknown(detail: String)
+    /// The picked folder could not be used at all.
+    case pickFailed(detail: String)
+    /// The model left the published list.
+    case modelUnavailable
+    /// Any other reason the download did not start.
+    case startFailed(detail: String)
+
+    /// The refusal a capacity verdict states, or nil when the place fits.
+    init?(verdict: SpaceVerdict) {
+        switch verdict {
+        case .fits:
+            return nil
+        case .refused(let error):
+            self = DestinationRefusal(startError: error)
+        case .unknown(let reason):
+            self = .freeSpaceUnknown(detail: reason)
+        }
+    }
+
+    /// The refusal a folder's contents state, or nil when it can be written.
+    init?(folder: ArtifactFolderState) {
+        guard let refusal = folder.refusal else { return nil }
+        self = .occupied(detail: refusal)
+    }
+
+    init(startError error: DownloadError) {
+        switch error {
+        case .insufficientFreeSpace(let need, let headroom, _, _):
+            let (total, overflowed) = need.addingReportingOverflow(headroom)
+            self = .insufficientSpace(
+                neededBytes: overflowed ? .max : total, detail: error.description)
+        case .destinationIsReadOnlyVolume:
+            self = .readOnly(detail: error.description)
+        case .destinationNotWritable:
+            self = .cannotSave(detail: error.description)
+        case .spaceUnknown:
+            self = .freeSpaceUnknown(detail: error.description)
+        default:
+            self = .startFailed(detail: error.description)
+        }
+    }
+
+    var notice: UserNotice {
+        switch self {
+        case .noFolderName:
+            return .cannotDownloadYet
+        case .occupied(let detail):
+            return UserNotice(
+                "This folder already has other files under the model's name. Choose another.",
+                details: detail)
+        case .insufficientSpace(let needed, let detail):
+            return UserNotice(
+                "Not enough space. This download needs \(MRFormat.size(needed)).",
+                details: detail)
+        case .readOnly(let detail):
+            return UserNotice("This drive is read-only.", details: detail)
+        case .cannotSave(let detail):
+            return UserNotice(
+                "Minirun can't save to this folder. Choose another.", details: detail)
+        case .freeSpaceUnknown(let detail):
+            return UserNotice(
+                "Minirun can't read the free space here. Choose another folder.",
+                details: detail)
+        case .pickFailed(let detail):
+            return UserNotice("Minirun can't use that folder. Choose another.", details: detail)
+        case .modelUnavailable:
+            return .modelNoLongerAvailable
+        case .startFailed(let detail):
+            return UserNotice(
+                "The download couldn't start. Try another folder.", details: detail)
+        }
+    }
+}
+
+/// Why a download or an update failed, when the engine knows. The notice
+/// says it in the same sentence as the failure ("Download failed because the
+/// server refused it."); without one it says only that it failed. The
+/// description that produced it stays the notice's detail.
+enum TransferFailureReason: Equatable, Sendable {
+    /// The server has no such file at the pinned version.
+    case fileNotOnServer
+    /// The server refused the request.
+    case refusedByServer
+    /// The server answered with an error of its own.
+    case serverUnavailable
+    /// The connection ended before the file did.
+    case connectionLost
+    /// Too little space where the files go; `needed` when the engine said.
+    case notEnoughSpace(needed: UInt64?)
+    /// The folder the files go into was moved, deleted or disconnected.
+    case folderGone
+
+    init?(_ error: DownloadError) {
+        switch error {
+        case .transport(let status, _, _):
+            switch status {
+            case 404, 410: self = .fileNotOnServer
+            case 400..<500: self = .refusedByServer
+            case 500..<600: self = .serverUnavailable
+            default: self = .connectionLost
+            }
+        case .interrupted:
+            self = .connectionLost
+        case .insufficientFreeSpace(let need, let headroom, let available, _):
+            let (total, overflowed) = need.addingReportingOverflow(headroom)
+            let free = UInt64(max(0, available))
+            self = .notEnoughSpace(needed: overflowed || total <= free ? nil : total - free)
+        case .scopeLost:
+            self = .folderGone
+        case .destinationNotWritable(_, let reason):
+            guard Self.saysNoSuchFile(reason) else { return nil }
+            self = .folderGone
+        case .rangeNotSupported:
+            self = .refusedByServer
+        default:
+            return nil
+        }
+    }
+
+    /// The reason any error carries, when it is one this type names.
+    init?(error: any Error) {
+        if let download = error as? DownloadError {
+            self.init(download)
+            return
+        }
+        if case .responseRejected(let response, _)? = error as? HTTPTransportError {
+            self.init(DownloadError.transport(status: response.statusCode, path: "", attempt: 1))
+            return
+        }
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain {
+            switch Int32(ns.code) {
+            case ENOENT, ENOTDIR: self = .folderGone
+            case ENOSPC: self = .notEnoughSpace(needed: nil)
+            default: return nil
+            }
+            return
+        }
+        if ns.domain == NSCocoaErrorDomain,
+            ns.code == NSFileNoSuchFileError || ns.code == NSFileReadNoSuchFileError
+        {
+            self = .folderGone
+            return
+        }
+        if ns.domain == NSCocoaErrorDomain, ns.code == NSFileWriteOutOfSpaceError {
+            self = .notEnoughSpace(needed: nil)
+            return
+        }
+        return nil
+    }
+
+    /// The end of the sentence after "failed because".
+    var clause: String {
+        switch self {
+        case .fileNotOnServer: return "a file is missing from the server"
+        case .refusedByServer: return "the server refused it"
+        case .serverUnavailable: return "the server had a problem"
+        case .connectionLost: return "the connection was lost"
+        case .notEnoughSpace(let needed?): return "it needs \(MRFormat.size(needed)) more space"
+        case .notEnoughSpace(nil): return "there isn't enough space"
+        case .folderGone: return "its folder was moved or deleted"
+        }
+    }
+
+    /// "Download failed because …", or "Download failed." without a reason.
+    static func sentence(_ subject: String, reason: TransferFailureReason?) -> String {
+        guard let reason else { return "\(subject) failed." }
+        return "\(subject) failed because \(reason.clause)."
+    }
+
+    private static func saysNoSuchFile(_ text: String) -> Bool {
+        text.localizedCaseInsensitiveContains("no such file")
     }
 }

@@ -67,6 +67,45 @@ public enum Qwen4RMSNorm {
 
         switch convention {
         case .offsetOne:
+            if let fused = Qwen4MetalKernels.groupedRMSNorm(
+                x, weight: weight, groupSize: groupSize, eps: eps, mode: .offsetOne,
+                stream: stream)
+            {
+                return fused
+            }
+            return applyReference(
+                x, weight: weight, convention: convention, groupSize: groupSize, eps: eps,
+                stream: stream)
+
+        case .folded:
+            guard let groupSize else {
+                return MLXFast.rmsNorm(x, weight: weight, eps: eps, stream: stream)
+            }
+            if let fused = Qwen4MetalKernels.groupedRMSNorm(
+                x, weight: weight, groupSize: groupSize, eps: eps, mode: .foldedRounded,
+                stream: stream)
+            {
+                return fused
+            }
+            return applyReference(
+                x, weight: weight, convention: convention, groupSize: groupSize, eps: eps,
+                stream: stream)
+        }
+    }
+
+    static func applyReference(
+        _ x: MLXArray,
+        weight: MLXArray,
+        convention: Qwen4NormWeightConvention,
+        groupSize: Int? = nil,
+        eps: Float,
+        stream: StreamOrDevice = .default
+    ) -> MLXArray {
+        let shape = x.shape
+        let width = shape[shape.count - 1]
+        let grouped = Array(shape.dropLast()) + [-1, groupSize ?? width]
+        switch convention {
+        case .offsetOne:
             var y = x.asType(.float32, stream: stream)
             var w = weight
             if let groupSize {

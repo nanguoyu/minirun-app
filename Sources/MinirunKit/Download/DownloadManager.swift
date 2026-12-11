@@ -79,9 +79,62 @@ public protocol DownloadManaging: Sendable {
     /// it; a caller with a job id should prefer this. `nil` when the job is
     /// unknown.
     func keptFiles(ofJob job: DownloadJobID) async -> KeptFiles?
+    /// Delete the files a stopped job's plan names from the directory the job
+    /// registered, then forget the job. Files the plan does not name are left
+    /// where they are. Refused while the job is running or verifying.
+    @discardableResult
+    func removeFiles(of job: DownloadJobID) async throws -> DownloadRemovalReceipt
+    /// What updating a copy in place needs on its volume
+    /// (``PublicationUpdatePlan``).
+    func preflightUpdate(
+        _ update: PublicationUpdatePlan, into destination: DownloadDestination,
+        options: DownloadOptions
+    ) async throws -> DownloadPreflight
+    /// Update a copy in place: fetch what changed, remove what is no longer
+    /// published, keep the rest unread.
+    @discardableResult
+    func startUpdate(
+        _ update: PublicationUpdatePlan, into destination: DownloadDestination,
+        options: DownloadOptions
+    ) async throws -> DownloadJobID
+    /// Remove what an update's target no longer publishes, for an update
+    /// with nothing to fetch.
+    func removeUnpublished(
+        _ update: PublicationUpdatePlan, in destination: DownloadDestination
+    ) async throws
+    /// The update jobs this manager holds, running, paused or stopped: how a
+    /// model page finds an interrupted update of a copy to resume.
+    func updateJobs() async -> [DownloadUpdateJob]
 }
 
 extension DownloadManaging {
+    public func preflightUpdate(
+        _ update: PublicationUpdatePlan, into destination: DownloadDestination,
+        options: DownloadOptions
+    ) async throws -> DownloadPreflight {
+        throw DownloadError.destinationNotWritable(
+            path: destination.directory.path, reason: "this download service does not update")
+    }
+
+    @discardableResult
+    public func startUpdate(
+        _ update: PublicationUpdatePlan, into destination: DownloadDestination,
+        options: DownloadOptions
+    ) async throws -> DownloadJobID {
+        destination.scope?.release()
+        throw DownloadError.destinationNotWritable(
+            path: destination.directory.path, reason: "this download service does not update")
+    }
+
+    public func removeUnpublished(
+        _ update: PublicationUpdatePlan, in destination: DownloadDestination
+    ) async throws {
+        throw DownloadError.destinationNotWritable(
+            path: destination.directory.path, reason: "this download service does not update")
+    }
+
+    public func updateJobs() async -> [DownloadUpdateJob] { [] }
+
     public func restorePersistedJobs() async throws -> DownloadRestoreReport {
         DownloadRestoreReport()
     }
@@ -91,6 +144,32 @@ extension DownloadManaging {
     }
 
     public func keptFiles(ofJob job: DownloadJobID) async -> KeptFiles? { nil }
+
+    @discardableResult
+    public func removeFiles(of job: DownloadJobID) async throws -> DownloadRemovalReceipt {
+        throw DownloadError.unknownJob(job)
+    }
+}
+
+/// What removing one job's files reclaimed.
+public struct DownloadRemovalReceipt: Sendable, Equatable {
+    public let job: DownloadJobID
+    /// Complete and partial planned files that were unlinked.
+    public let removedFileCount: Int
+    /// The regular-file bytes those files held.
+    public let removedBytes: UInt64
+    /// Whether the job's own directory was empty afterwards and is gone too.
+    public let removedDirectory: Bool
+
+    public init(
+        job: DownloadJobID, removedFileCount: Int, removedBytes: UInt64,
+        removedDirectory: Bool
+    ) {
+        self.job = job
+        self.removedFileCount = removedFileCount
+        self.removedBytes = removedBytes
+        self.removedDirectory = removedDirectory
+    }
 }
 
 /// Fetches an artifact, resumably, and checks every byte it wrote.
@@ -259,13 +338,23 @@ public actor DownloadManager: DownloadManaging {
 
     private func makePreflight(
         _ plan: DownloadPlan, destination: DownloadDestination, options: DownloadOptions,
-        validated: ValidatedPlan
+        validated: ValidatedPlan, replacing: Set<String> = []
     ) throws -> DownloadPreflight {
         let info = storage.describe(destination.directory)
         var refusals: [DownloadError] = []
 
-        let present = keptFiles(plan, pathsByFile: validated.pathsByFile).completeBytes
-        let required = validated.totalBytes - present
+        let present = keptFiles(
+            plan, pathsByFile: validated.pathsByFile.filter { !replacing.contains($0.key) }
+        ).completeBytes
+        let required: UInt64
+        if replacing.isEmpty {
+            required = validated.totalBytes - present
+        } else {
+            required = Self.updateRequirement(
+                plan, pathsByFile: validated.pathsByFile, replacing: replacing,
+                presentElsewhere: present,
+                concurrentFiles: options.maximumConcurrentFiles)
+        }
         let headroom = options.freeSpaceHeadroomBytes(for: FreeSpace(info))
         try Self.validateCapacityArithmetic(requiredBytes: required, headroomBytes: headroom)
 
@@ -297,6 +386,36 @@ public actor DownloadManager: DownloadManaging {
             // No rate has been observed yet, and a duration extrapolated from a
             // nominal link speed is a number nobody measured.
             estimatedDuration: nil)
+    }
+
+    /// What an update needs free at once. A file it replaces is written
+    /// beside the earlier file and takes its place when checked, so at most
+    /// as many replaced files as are fetched at once stand beside their
+    /// earlier copies; a replaced file larger than its earlier copy keeps
+    /// the difference. A new file needs all of itself. The rest of the tree
+    /// is the copy's own and needs nothing.
+    private static func updateRequirement(
+        _ plan: DownloadPlan, pathsByFile: [String: ArtifactPaths], replacing: Set<String>,
+        presentElsewhere: UInt64, concurrentFiles: Int
+    ) -> UInt64 {
+        var fresh: UInt64 = 0
+        var growth: UInt64 = 0
+        var beside: [UInt64] = []
+        for file in plan.files {
+            if replacing.contains(file.path) {
+                let earlier = pathsByFile[file.path].flatMap {
+                    KeptFiles.regularFileSize($0.final)
+                } ?? 0
+                growth = saturatingSum(growth, file.sizeBytes > earlier ? file.sizeBytes - earlier : 0)
+                beside.append(min(file.sizeBytes, earlier))
+            } else {
+                fresh = saturatingSum(fresh, file.sizeBytes)
+            }
+        }
+        fresh = fresh > presentElsewhere ? fresh - presentElsewhere : 0
+        let atOnce = beside.sorted(by: >).prefix(max(1, concurrentFiles))
+            .reduce(UInt64(0)) { saturatingSum($0, $1) }
+        return saturatingSum(saturatingSum(fresh, growth), atOnce)
     }
 
     /// What the plan already has on disk, at the right size. Size only: this
@@ -426,9 +545,140 @@ public actor DownloadManager: DownloadManaging {
         return id
     }
 
+    // MARK: - Updating a copy in place
+
+    /// What an update needs on the volume, before anything is written.
+    public func preflightUpdate(
+        _ update: PublicationUpdatePlan, into destination: DownloadDestination,
+        options: DownloadOptions
+    ) async throws -> DownloadPreflight {
+        let options = try options.validated()
+        let plan = update.downloadPlan
+        try Self.validateUpdate(update)
+        let validated = try Self.validate(plan, at: destination.directory)
+        return try makePreflight(
+            plan, destination: destination, options: options, validated: validated,
+            replacing: Set(update.replacing))
+    }
+
+    /// Move a copy of ``PublicationUpdatePlan/from`` in `destination` to
+    /// ``PublicationUpdatePlan/to``: fetch the changed and new files, each
+    /// digested as it lands and put in place of the earlier file only then,
+    /// the copy's identity file first; check them in a closing pass; then
+    /// remove what the new commit no longer publishes, beneath the job's
+    /// rooted directory. The files the copy keeps are not read. The copy's
+    /// verification moves to the new commit through the verifier, which
+    /// carries the kept files' evidence forward (ADR 0014).
+    ///
+    /// Pause, resume, cancel and relaunch work as for any transfer; a resumed
+    /// update never adopts a replaced path's file unless this job placed it.
+    @discardableResult
+    public func startUpdate(
+        _ update: PublicationUpdatePlan, into destination: DownloadDestination,
+        options: DownloadOptions
+    ) async throws -> DownloadJobID {
+        var registered = false
+        defer {
+            if !registered { destination.scope?.release() }
+        }
+        let options = try options.validated()
+        try Self.validateUpdate(update)
+        let plan = update.downloadPlan
+        let replacing = Set(update.replacing)
+        // The copy exists: an update never creates the folder it updates.
+        let validated = try Self.validate(plan, at: destination.directory)
+        guard validated.rootIdentity != nil else {
+            throw Self.planRefusal(
+                "downloadDestination.root", validated.physicalRoot.path,
+                "the folder of the copy being updated")
+        }
+
+        let id = DownloadJobID()
+        hub.emit(.planned(plan), for: id)
+        let check = try makePreflight(
+            plan, destination: destination, options: options, validated: validated,
+            replacing: replacing)
+        hub.emit(.preflight(check), for: id)
+        if let refusal = check.refusals.first { throw refusal }
+
+        let rootIdentity = validated.rootIdentity!
+        // A part file under a replaced path was not written by this job: it is
+        // a prefix of the earlier commit's file, from a transfer of that
+        // commit, and resuming it would splice two files into one.
+        for path in update.replacing.sorted() {
+            try Self.unlinkArtifactLeafIfPresent(
+                path + Self.partSuffix, root: validated.physicalRoot,
+                rootIdentity: rootIdentity, requireSingleLink: true)
+        }
+        let registeredPlan = try Self.validate(
+            plan, at: destination.directory,
+            expectedPhysicalRoot: validated.physicalRoot, expectedRootIdentity: rootIdentity)
+        try register(
+            id: id, plan: plan, destination: destination, options: options,
+            validated: registeredPlan, update: update.intent)
+        registered = true
+        return id
+    }
+
+    /// Remove what an update's target commit no longer publishes, for an
+    /// update with nothing to fetch (``PublicationUpdatePlan/fetch`` empty).
+    /// Every path is unlinked beneath the copy's directory, opened and
+    /// identity-checked, never followed through a link; a path already gone
+    /// is not an error.
+    public func removeUnpublished(
+        _ update: PublicationUpdatePlan, in destination: DownloadDestination
+    ) async throws {
+        try Self.validateUpdate(update)
+        let physicalRoot = destination.directory.standardizedFileURL
+            .resolvingSymlinksInPath().standardizedFileURL
+        guard let rootIdentity = try Self.inspectArtifactRoot(physicalRoot) else {
+            throw Self.planRefusal(
+                "downloadDestination.root", physicalRoot.path,
+                "the folder of the copy being updated")
+        }
+        try Self.removeLeaves(update.removing, root: physicalRoot, rootIdentity: rootIdentity)
+    }
+
+    private static func removeLeaves(
+        _ paths: [String], root: URL, rootIdentity: ArtifactRootIdentity
+    ) throws {
+        for path in paths.sorted() {
+            guard HuggingFaceTreeClient.isSafeRepositoryPath(path) else {
+                throw planRefusal("update.removing", path, "a repository-relative path")
+            }
+            try unlinkArtifactLeafIfPresent(
+                path, root: root, rootIdentity: rootIdentity, requireSingleLink: false)
+        }
+    }
+
+    private static func validateUpdate(_ update: PublicationUpdatePlan) throws {
+        guard update.from.repoID.caseInsensitiveCompare(update.to.repoID) == .orderedSame,
+            update.from.isPinnedCommit, update.to.isPinnedCommit
+        else {
+            throw planRefusal(
+                "update.revisions", "\(update.from.repoID)@\(update.from.revision)",
+                "two pinned commits of one repository")
+        }
+        let target = Set(update.target.map(\.path))
+        let fetched = Set(update.fetch.map(\.path))
+        guard fetched.isSubset(of: target), Set(update.replacing).isSubset(of: fetched) else {
+            throw planRefusal(
+                "update.fetch", "\(update.fetch.count) files",
+                "files of the target tree, and replaced paths among them")
+        }
+        for path in update.removing {
+            guard HuggingFaceTreeClient.isSafeRepositoryPath(path), !target.contains(path) else {
+                throw planRefusal(
+                    "update.removing", path,
+                    "a repository-relative path the target commit does not publish")
+            }
+        }
+    }
+
     private func register(
         id: DownloadJobID, plan: DownloadPlan, destination: DownloadDestination,
-        options: DownloadOptions, validated: ValidatedPlan
+        options: DownloadOptions, validated: ValidatedPlan,
+        update: DownloadUpdateIntent? = nil
     ) throws {
         guard let rootIdentity = validated.rootIdentity else {
             throw Self.planRefusal(
@@ -451,9 +701,10 @@ public actor DownloadManager: DownloadManaging {
             artifactRootDevice: rootIdentity.device,
             artifactRootInode: rootIdentity.inode,
             options: options,
-            fileStates: adoptFileStates(plan: plan, pathsByFile: rebound.pathsByFile),
+            fileStates: adoptFileStates(
+                plan: plan, pathsByFile: rebound.pathsByFile, update: update),
             runState: .running,
-            createdAt: now, updatedAt: now)
+            createdAt: now, updatedAt: now, update: update)
         _ = try Self.validate(
             plan, at: destination.directory,
             expectedPhysicalRoot: validated.physicalRoot,
@@ -480,15 +731,29 @@ public actor DownloadManager: DownloadManaging {
     /// process death. A record can be stale in every way a file cannot, and
     /// resuming from a remembered offset into a shorter file writes a hole that
     /// no size check would catch.
+    ///
+    /// An update (``DownloadUpdateIntent``) is the one exception to adopting a
+    /// final file by its size: under a path it replaces, the file on disk was
+    /// the earlier commit's when the update began, and it often has the new
+    /// file's size too. It is adopted only when `recorded`, this job's own
+    /// record, says this job put it there.
     private func adoptFileStates(
-        plan: DownloadPlan, pathsByFile: [String: ArtifactPaths]
+        plan: DownloadPlan, pathsByFile: [String: ArtifactPaths],
+        update: DownloadUpdateIntent? = nil, recorded: [String: FileState] = [:]
     ) -> [String: FileState] {
+        let replacing = Set(update?.replacing ?? [])
         var out: [String: FileState] = [:]
         for file in plan.files {
             guard let paths = pathsByFile[file.path] else { continue }
             let final = paths.final
             let part = paths.part
-            if let size = try? FileDigestComputer.byteCount(ofFileAt: final), size == file.sizeBytes
+            let placedByThisJob: Bool
+            switch recorded[file.path] {
+            case .verified?, .fetched?: placedByThisJob = true
+            default: placedByThisJob = false
+            }
+            if !replacing.contains(file.path) || placedByThisJob,
+                let size = try? FileDigestComputer.byteCount(ofFileAt: final), size == file.sizeBytes
             {
                 // A durable record cannot prove that same-sized bytes were not
                 // replaced while this process was away. Carry the file, not
@@ -576,8 +841,10 @@ public actor DownloadManager: DownloadManaging {
                     artifactRootInode: rootIdentity.inode,
                     options: options,
                     fileStates: adoptFileStates(
-                        plan: saved.plan, pathsByFile: validated.pathsByFile),
-                    runState: durableState, createdAt: saved.createdAt, updatedAt: now)
+                        plan: saved.plan, pathsByFile: validated.pathsByFile,
+                        update: saved.update, recorded: saved.fileStates),
+                    runState: durableState, createdAt: saved.createdAt, updatedAt: now,
+                    update: saved.update)
                 // The rewritten bookmark, disk-derived file states and paused
                 // lifecycle become durable before this process advertises the
                 // restored job.
@@ -672,7 +939,8 @@ public actor DownloadManager: DownloadManaging {
             // the pause may have outlived the process, and part files may have
             // been touched by something else in between.
             let fileStates = adoptFileStates(
-                plan: job.state.plan, pathsByFile: validated.pathsByFile)
+                plan: job.state.plan, pathsByFile: validated.pathsByFile,
+                update: job.state.update, recorded: job.state.fileStates)
             job.state = DownloadJobState(
                 job: job.state.job, plan: job.state.plan,
                 destinationPath: resolvedPath, destinationBookmark: bookmark,
@@ -680,7 +948,8 @@ public actor DownloadManager: DownloadManaging {
                 artifactRootDevice: job.artifactRootIdentity.device,
                 artifactRootInode: job.artifactRootIdentity.inode,
                 options: job.state.options, fileStates: fileStates,
-                runState: .running, createdAt: job.state.createdAt, updatedAt: Date())
+                runState: .running, createdAt: job.state.createdAt, updatedAt: Date(),
+                update: job.state.update)
             // Persist the refreshed bookmark and disk truth before opening the
             // network. If saving fails, the job remains paused and the grant is
             // released rather than creating an unresumable in-flight transfer.
@@ -719,6 +988,127 @@ public actor DownloadManager: DownloadManaging {
         }
     }
 
+    // MARK: - Removing a stopped job's files
+
+    /// Delete exactly the files this job's plan names, under the directory
+    /// object registered for the job, then forget the job.
+    ///
+    /// The same authority repair uses before it deletes anything: the job's own
+    /// bookmark (or its live grant), bound back to the recorded path and to the
+    /// root's registered device and inode. Each planned path's partial and
+    /// complete leaves are unlinked relative to a parent opened from that root
+    /// with `O_NOFOLLOW`, so a symlink or a replaced root cannot redirect the
+    /// deletion. A file the plan does not name is never touched. Directories
+    /// the plan implies are removed only when they are empty, deepest first,
+    /// and the root itself only when nothing else is left in it.
+    ///
+    /// The cancelled state is made durable before the first unlink. If the
+    /// process stops part way, the record survives as a cancelled job whose
+    /// remaining files can be removed again; the record is dropped only after
+    /// every planned leaf is gone.
+    @discardableResult
+    public func removeFiles(of id: DownloadJobID) async throws -> DownloadRemovalReceipt {
+        guard let original = jobs[id] else { throw DownloadError.unknownJob(id) }
+        switch original.runState {
+        case .planned, .running, .verifying:
+            throw DownloadError.jobAlreadyRunning(id)
+        case .paused, .finished, .failed, .cancelled:
+            break
+        }
+
+        let liveScope = original.destination.scope.flatMap { $0.isReleased ? nil : $0 }
+        let resolved: ResolvedStorageBookmark? =
+            liveScope == nil ? try resolveSavedDestination(for: original) : nil
+        defer { resolved?.scope.release() }
+        let directory = resolved?.scope.url ?? original.destination.directory
+        let validated = try Self.validate(
+            original.state.plan, at: directory,
+            expectedPhysicalRoot: original.artifactRoot,
+            expectedRootIdentity: original.artifactRootIdentity)
+
+        jobs[id]?.runState = .cancelled
+        do {
+            try persist(id)
+        } catch {
+            jobs[id]?.runState = original.runState
+            throw persistenceFailure(error, job: id)
+        }
+
+        let root = original.artifactRoot
+        let identity = original.artifactRootIdentity
+        var removedFiles = 0
+        var removedBytes: UInt64 = 0
+        var directories = Set<String>()
+        for file in original.state.plan.files where validated.pathsByFile[file.path] != nil {
+            for (leaf, singleLink) in [(file.path + Self.partSuffix, true), (file.path, false)] {
+                if let bytes = try Self.unlinkArtifactLeafIfPresent(
+                    leaf, root: root, rootIdentity: identity, requireSingleLink: singleLink)
+                {
+                    removedFiles += 1
+                    removedBytes = Self.saturatingSum(removedBytes, bytes)
+                }
+            }
+            var components = file.path.split(separator: "/").map(String.init)
+            components.removeLast()
+            while !components.isEmpty {
+                directories.insert(components.joined(separator: "/"))
+                components.removeLast()
+            }
+        }
+
+        let deepestFirst = directories.sorted {
+            let depths = ($0.split(separator: "/").count, $1.split(separator: "/").count)
+            return depths.0 != depths.1 ? depths.0 > depths.1 : $0 > $1
+        }
+        for directoryPath in deepestFirst {
+            Self.removeEmptyDirectoryIfPresent(directoryPath, root: root, rootIdentity: identity)
+        }
+        let removedDirectory = Self.removeEmptyRoot(root, rootIdentity: identity)
+
+        jobs.removeValue(forKey: id)
+        do {
+            try stateStore.remove(id)
+        } catch {
+            throw DownloadError.statePersistenceFailed(
+                job: id, reason: String(describing: error))
+        }
+        return DownloadRemovalReceipt(
+            job: id, removedFileCount: removedFiles, removedBytes: removedBytes,
+            removedDirectory: removedDirectory)
+    }
+
+    /// `rmdir` one planned directory through its anchored parent. A directory
+    /// that still holds anything, or that is not there, stays as it is.
+    private static func removeEmptyDirectoryIfPresent(
+        _ relativePath: String, root: URL, rootIdentity: ArtifactRootIdentity
+    ) {
+        _ = try? withAnchoredParent(of: relativePath, root: root, rootIdentity: rootIdentity) {
+            parent, leaf in
+            var metadata = stat()
+            let inspected = leaf.withCString {
+                Darwin.fstatat(parent, $0, &metadata, AT_SYMLINK_NOFOLLOW)
+            }
+            guard inspected == 0, metadata.st_mode & S_IFMT == S_IFDIR,
+                UInt64(metadata.st_dev) == rootIdentity.device
+            else { return }
+            _ = leaf.withCString { Darwin.unlinkat(parent, $0, AT_REMOVEDIR) }
+        }
+    }
+
+    /// Remove the job's root directory when it is empty and is still the
+    /// directory object registered for the job. `rmdir` cannot remove a
+    /// directory that holds anything, so the worst a raced replacement can
+    /// cost is an empty directory.
+    private static func removeEmptyRoot(_ root: URL, rootIdentity: ArtifactRootIdentity) -> Bool {
+        var metadata = stat()
+        guard Darwin.lstat(root.path, &metadata) == 0,
+            metadata.st_mode & S_IFMT == S_IFDIR,
+            ArtifactRootIdentity(
+                device: UInt64(metadata.st_dev), inode: UInt64(metadata.st_ino)) == rootIdentity
+        else { return false }
+        return Darwin.rmdir(root.path) == 0
+    }
+
     public func jobs() async -> [DownloadJobSummary] {
         jobs.keys
             .map { id in
@@ -727,6 +1117,17 @@ public actor DownloadManager: DownloadManaging {
                     progress: progress(of: id))
             }
             .sorted { $0.job.rawValue.uuidString < $1.job.rawValue.uuidString }
+    }
+
+    public func updateJobs() async -> [DownloadUpdateJob] {
+        jobs.compactMap { id, job -> DownloadUpdateJob? in
+            guard let update = job.state.update else { return nil }
+            return DownloadUpdateJob(
+                job: id, model: job.state.plan.model, repository: job.state.plan.repo,
+                destinationPath: job.state.destinationPath, intent: update,
+                state: job.runState, progress: progress(of: id))
+        }
+        .sorted { $0.job.rawValue.uuidString < $1.job.rawValue.uuidString }
     }
 
     public nonisolated func events(for job: DownloadJobID) -> AsyncStream<DownloadEvent> {
@@ -770,42 +1171,57 @@ public actor DownloadManager: DownloadManaging {
         // an operator whether the destination is even the right shape.
         pending.sort { ($0.sizeBytes, $0.path) < ($1.sizeBytes, $1.path) }
 
-        var failure: DownloadError?
-        var iterator = pending.makeIterator()
-        let width = max(1, min(options.maximumConcurrentFiles, pending.count))
+        // An update puts the copy's identity file in place before any other
+        // file moves (``DownloadUpdateIntent/leading``): a phase of its own,
+        // finished before the next one starts.
+        let leading = Set(job.state.update?.leading ?? [])
+        let phases = [pending.filter { leading.contains($0.path) },
+                      pending.filter { !leading.contains($0.path) }]
+            .filter { !$0.isEmpty }
 
-        await withTaskGroup(of: DownloadError?.self) { group in
-            for _ in 0..<width {
-                guard let file = iterator.next() else { break }
-                group.addTask { [weak self] in await self?.fetch(file, in: id) ?? nil }
+        var failure: DownloadError?
+        for phase in phases {
+            if failure != nil || control.isCancelled || control.isPaused
+                || control.mustAbortForPersistenceFailure
+            {
+                break
             }
-            while let result = await group.next() {
-                if let result, result != .cancelled {
-                    // A durable-state failure is different from a bad remote
-                    // file. Once we can no longer record what landed, every
-                    // sibling is asked to stop and none may digest, promote or
-                    // persist after it observes the abort latch. Content
-                    // failures retain the established download contract:
-                    // finish the remaining independent files so a later repair
-                    // only has to fetch the paths that were actually bad.
-                    if result.isStatePersistenceFailure {
-                        // Persistence failure takes precedence even if a
-                        // content failure happened first: the durable record
-                        // is now the condition that makes continuation unsafe.
-                        failure = result
-                        group.cancelAll()
-                    } else if failure == nil {
-                        failure = result
+            var iterator = phase.makeIterator()
+            let width = max(1, min(options.maximumConcurrentFiles, phase.count))
+
+            await withTaskGroup(of: DownloadError?.self) { group in
+                for _ in 0..<width {
+                    guard let file = iterator.next() else { break }
+                    group.addTask { [weak self] in await self?.fetch(file, in: id) ?? nil }
+                }
+                while let result = await group.next() {
+                    if let result, result != .cancelled {
+                        // A durable-state failure is different from a bad remote
+                        // file. Once we can no longer record what landed, every
+                        // sibling is asked to stop and none may digest, promote or
+                        // persist after it observes the abort latch. Content
+                        // failures retain the established download contract:
+                        // finish the remaining independent files so a later repair
+                        // only has to fetch the paths that were actually bad.
+                        if result.isStatePersistenceFailure {
+                            // Persistence failure takes precedence even if a
+                            // content failure happened first: the durable record
+                            // is now the condition that makes continuation unsafe.
+                            failure = result
+                            group.cancelAll()
+                        } else if failure == nil {
+                            failure = result
+                        }
                     }
+                    if failure?.isStatePersistenceFailure == true
+                        || control.mustAbortForPersistenceFailure
+                        || control.isCancelled || control.isPaused
+                    {
+                        continue
+                    }
+                    guard let file = iterator.next() else { continue }
+                    group.addTask { [weak self] in await self?.fetch(file, in: id) ?? nil }
                 }
-                if failure?.isStatePersistenceFailure == true
-                    || control.mustAbortForPersistenceFailure
-                    || control.isCancelled || control.isPaused
-                {
-                    continue
-                }
-                guard let file = iterator.next() else { continue }
-                group.addTask { [weak self] in await self?.fetch(file, in: id) ?? nil }
             }
         }
 
@@ -904,7 +1320,8 @@ public actor DownloadManager: DownloadManaging {
                 missing: passReport.missing, wrongSize: passReport.wrongSize,
                 wrongDigest: passReport.wrongDigest, unreadable: passReport.unreadable,
                 extraneous: passReport.extraneous,
-                bytesToRefetch: passReport.bytesToRefetch)
+                bytesToRefetch: passReport.bytesToRefetch,
+                documentIDNotes: passReport.documentIDNotes)
         } else {
             report = passReport
         }
@@ -912,6 +1329,25 @@ public actor DownloadManager: DownloadManaging {
         if control.isCancelled {
             _ = finishCancelled(id, keepPartialFiles: control.keepsPartialFiles)
             return
+        }
+
+        // An update removes what the new commit no longer publishes, and only
+        // once every file it fetched is in place and checked: until then the
+        // copy is still the earlier commit's wherever it has not changed.
+        if report.isComplete, let update = jobs[id]?.state.update, !update.removing.isEmpty {
+            do {
+                try Self.removeLeaves(
+                    update.removing, root: job.artifactRoot, rootIdentity: job.artifactRootIdentity)
+            } catch let failure as DownloadError {
+                finishFailed(id, failure)
+                return
+            } catch {
+                finishFailed(
+                    id,
+                    .destinationNotWritable(
+                        path: job.destination.directory.path, reason: String(describing: error)))
+                return
+            }
         }
 
         let elapsed = Date().timeIntervalSince(jobs[id]?.startedAt ?? Date())
@@ -1611,6 +2047,7 @@ public actor DownloadManager: DownloadManaging {
         var wrongDigest: [DigestMismatch] = []
         var unreadable: [String: String] = [:]
         var identities: [String: ArtifactFilesystemIdentity] = [:]
+        var documentIDNotes: [String: String] = [:]
         var digested: Set<String> = []
 
         let bytesTotal = plan.totalBytes
@@ -1660,9 +2097,12 @@ public actor DownloadManager: DownloadManaging {
             // Metadata identity, from the descriptor this pass is holding. It is
             // never allowed to change the verdict — a hard link or a failed
             // `fstat` is not a wrong digest — it only decides whether this file
-            // can appear in the evidence a finished transfer hands over.
-            let before = try? ArtifactFilesystemEvidence.identity(
-                of: leaf.descriptor, path: file.path, expectedDirectory: false)
+            // can appear in the evidence a finished transfer hands over. It is
+            // read after the file has its document ID, so the system's own
+            // assignment seconds after the file landed cannot contradict it
+            // (``ArtifactDocumentIDs``).
+            let before = try? ArtifactFilesystemEvidence.identityForRecord(
+                of: leaf.descriptor, path: file.path, documentIDNotes: &documentIDNotes)
             guard depth.digests(file) else {
                 ok.append(file.path)
                 if let before { identities[file.path] = before }
@@ -1705,7 +2145,8 @@ public actor DownloadManager: DownloadManaging {
         var report = VerificationReport(
             job: id, model: plan.model, depth: depth, checkedAt: Date(),
             ok: ok.sorted(), missing: missing.sorted(), wrongSize: wrongSize,
-            wrongDigest: wrongDigest, unreadable: unreadable, extraneous: extraneous)
+            wrongDigest: wrongDigest, unreadable: unreadable, extraneous: extraneous,
+            documentIDNotes: documentIDNotes)
         let sizes = Dictionary(
             plan.files.map { ($0.path, $0.sizeBytes) }, uniquingKeysWith: { a, _ in a })
         let cost = try Self.repairByteCost(paths: report.pathsToRefetch, sizes: sizes)
@@ -1713,7 +2154,8 @@ public actor DownloadManager: DownloadManaging {
             job: id, model: plan.model, depth: depth, checkedAt: report.checkedAt,
             ok: report.ok, missing: report.missing, wrongSize: report.wrongSize,
             wrongDigest: report.wrongDigest, unreadable: report.unreadable,
-            extraneous: report.extraneous, bytesToRefetch: cost)
+            extraneous: report.extraneous, bytesToRefetch: cost,
+            documentIDNotes: report.documentIDNotes)
         return (report, identities, digested)
     }
 
@@ -1743,7 +2185,7 @@ public actor DownloadManager: DownloadManaging {
             artifactRootInode: scoped.state.artifactRootInode,
             options: scoped.state.options, fileStates: scoped.state.fileStates,
             runState: scoped.runState, createdAt: scoped.state.createdAt,
-            updatedAt: Date())
+            updatedAt: Date(), update: scoped.state.update)
 
         let targets: [RepairTarget]
         do {
@@ -1769,7 +2211,8 @@ public actor DownloadManager: DownloadManaging {
             artifactRootDevice: scoped.state.artifactRootDevice,
             artifactRootInode: scoped.state.artifactRootInode,
             options: scoped.state.options, fileStates: states,
-            runState: .running, createdAt: scoped.state.createdAt, updatedAt: now)
+            runState: .running, createdAt: scoped.state.createdAt, updatedAt: now,
+            update: scoped.state.update)
         var repaired = Job(
             state: state, runState: .running, destination: scoped.destination,
             artifactRoot: scoped.artifactRoot,
@@ -2312,21 +2755,25 @@ public actor DownloadManager: DownloadManaging {
         }
     }
 
+    /// Unlink one planned leaf through its anchored parent. Returns the size
+    /// of the regular file that was removed, or nil when there was none.
+    @discardableResult
     private static func unlinkArtifactLeafIfPresent(
         _ relativePath: String, root: URL, rootIdentity: ArtifactRootIdentity,
         requireSingleLink: Bool,
         expectedIdentity: ArtifactLeafIdentity? = nil
-    ) throws {
+    ) throws -> UInt64? {
         do {
-            try withAnchoredParent(of: relativePath, root: root, rootIdentity: rootIdentity) {
-                parent, leaf in
+            return try withAnchoredParent(
+                of: relativePath, root: root, rootIdentity: rootIdentity
+            ) { parent, leaf -> UInt64? in
                 var metadata = stat()
                 let inspected = leaf.withCString {
                     Darwin.fstatat(parent, $0, &metadata, AT_SYMLINK_NOFOLLOW)
                 }
                 if inspected != 0 {
                     let code = errno
-                    if code == ENOENT { return }
+                    if code == ENOENT { return nil }
                     throw DownloadError.destinationNotWritable(
                         path: root.appendingPathComponent(relativePath).path,
                         reason: String(cString: strerror(code)))
@@ -2344,17 +2791,20 @@ public actor DownloadManager: DownloadManaging {
                     // The prepared inode is already unlinked when another
                     // object now owns the name. Closing its manager-owned fd
                     // is sufficient cleanup; never unlink the replacement.
-                    guard actual == expectedIdentity else { return }
+                    guard actual == expectedIdentity else { return nil }
                 }
                 let removed = leaf.withCString { Darwin.unlinkat(parent, $0, 0) }
-                guard removed == 0 || errno == ENOENT else {
+                guard removed == 0 else {
+                    let code = errno
+                    if code == ENOENT { return nil }
                     throw DownloadError.destinationNotWritable(
                         path: root.appendingPathComponent(relativePath).path,
-                        reason: String(cString: strerror(errno)))
+                        reason: String(cString: strerror(code)))
                 }
+                return metadata.st_size > 0 ? UInt64(metadata.st_size) : 0
             }
         } catch AnchoredPathError.missingParent {
-            return
+            return nil
         }
     }
 
@@ -2557,7 +3007,7 @@ public actor DownloadManager: DownloadManaging {
             artifactRootDevice: state.artifactRootDevice,
             artifactRootInode: state.artifactRootInode,
             options: state.options, fileStates: fileStates, runState: state.runState,
-            createdAt: state.createdAt, updatedAt: Date())
+            createdAt: state.createdAt, updatedAt: Date(), update: state.update)
     }
 
     private func persist(_ id: DownloadJobID) throws {
@@ -2570,7 +3020,8 @@ public actor DownloadManager: DownloadManaging {
             artifactRootDevice: job.state.artifactRootDevice,
             artifactRootInode: job.state.artifactRootInode,
             options: job.state.options, fileStates: job.state.fileStates,
-            runState: job.runState, createdAt: job.state.createdAt, updatedAt: Date())
+            runState: job.runState, createdAt: job.state.createdAt, updatedAt: Date(),
+            update: job.state.update)
         jobs[id] = job
         try saveState(job.state)
     }
@@ -2642,7 +3093,7 @@ public actor DownloadManager: DownloadManaging {
             artifactRootInode: active.state.artifactRootInode,
             options: active.state.options, fileStates: active.state.fileStates,
             runState: active.runState, createdAt: active.state.createdAt,
-            updatedAt: Date())
+            updatedAt: Date(), update: active.state.update)
         jobs[id] = active
         do {
             try persist(id)

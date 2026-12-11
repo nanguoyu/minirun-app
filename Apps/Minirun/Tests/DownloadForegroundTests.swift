@@ -86,11 +86,20 @@ final class DownloadForegroundTests: XCTestCase {
         return false
     }
 
-    static func until(_ what: String, _ condition: @escaping () -> Bool) async throws {
-        for _ in 0..<200 {
+    /// Wait for `condition`, looking every 25 ms. The bound only fails a
+    /// condition that never comes: under a loaded machine a transfer took
+    /// longer than the 5 s this once allowed, and a passing run never waits
+    /// for it.
+    static func until(
+        _ what: String, timeout: Duration = .seconds(120), _ condition: @escaping () -> Bool
+    ) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(25))
         }
-        XCTFail("waited 5 s for \(what)")
+        if condition() { return }
+        XCTFail("waited \(timeout) for \(what)")
     }
 }

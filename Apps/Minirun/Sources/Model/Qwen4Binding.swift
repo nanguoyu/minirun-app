@@ -108,11 +108,16 @@ final class Qwen4Binding {
             model.id != descriptor.id
                 && (repository == nil || model.source.repo?.repoID.lowercased() != repository)
         }
+        // Earlier commits of the publication stay recognised, so a copy not
+        // yet updated is verified against its own commit and keeps chatting.
+        let earlier = Qwen4Publication.retained.filter { release in
+            !snapshot.retained.contains(release)
+        }
         return ModelCatalogSnapshot(
             schemaVersion: snapshot.schemaVersion,
             generatedAt: snapshot.generatedAt,
             origin: snapshot.origin,
             models: others + [descriptor],
-            retained: snapshot.retained)
+            retained: snapshot.retained + earlier)
     }
 }

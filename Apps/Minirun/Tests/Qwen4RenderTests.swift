@@ -97,23 +97,23 @@
             XCTAssertEqual(base.profile.refusalThresholdBytes, points[0].bytes)
 
             let floor = base.with(budgetBytes: points[0].bytes)
-            XCTAssertEqual(floor.residentUnitsLabel, "None")
+            XCTAssertEqual(floor.residentUnitsLabel, "Nothing")
             XCTAssertEqual(floor.pinnedBytes, 0)
             XCTAssertEqual(floor.freeBytes, 0)
             XCTAssertEqual(floor.bytesReadPerToken, ladder.census.floorReadBytesPerToken)
-            XCTAssertEqual(floor.nextPinSentence?.hasSuffix("pins every layer's dense weights."), true)
+            XCTAssertEqual(floor.nextPinSentence?.hasSuffix("more keeps every layer"), true)
 
             let dense = base.with(budgetBytes: points[1].bytes)
-            XCTAssertEqual(dense.residentUnitsLabel, "40 of 40")
-            XCTAssertEqual(dense.nextPinSentence?.hasSuffix("pins the output head."), true)
+            XCTAssertEqual(dense.residentUnitsLabel, "All 40 layers")
+            XCTAssertEqual(dense.nextPinSentence?.hasSuffix("keeps the output head"), true)
 
             let head = base.with(budgetBytes: points[2].bytes)
-            XCTAssertEqual(head.residentUnitsLabel, "40 of 40 + output head")
+            XCTAssertEqual(head.residentUnitsLabel, "All 40 layers")
             XCTAssertEqual(head.bytesReadPerToken, 566_298_752)
-            XCTAssertEqual(head.nextPinSentence?.hasSuffix("pins every routed expert."), true)
+            XCTAssertEqual(head.nextPinSentence?.hasSuffix("more keeps every expert"), true)
 
             let everything = base.with(budgetBytes: points[3].bytes)
-            XCTAssertEqual(everything.residentUnitsLabel, "40 of 40 + output head + experts 40/40")
+            XCTAssertEqual(everything.residentUnitsLabel, "All 40 layers and 100 percent of experts")
             XCTAssertEqual(everything.hotSetBytes, 18_119_393_280)
             XCTAssertNil(everything.nextPinSentence)
             XCTAssertTrue(everything.tiersAccountForBudget)
@@ -177,6 +177,76 @@
             XCTAssertEqual(
                 large.with(budgetBytes: large.budget(for: .generous)).qwen4Plan?.rung, .everything)
         }
+
+        /// The owner's decision of 2026-12-07: on the 8 GB iPhone, whose
+        /// Balanced share funds no held experts, Balanced and a new chat's
+        /// default are the smallest budget that funds the pool the rule's
+        /// margin allows (19 a layer), and the longest chat the dial states
+        /// is the budget's. The iPad mini, whose Balanced already holds a
+        /// pool, the pool off, and a ladder without the rule keep the share's
+        /// Balanced.
+        func testBalancedFundsTheRulesPoolWhereTheShareFundsNone() throws {
+            let phoneCeiling = StatedDeviceCeiling.iPhone8GBBytes
+            let phoneRule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                entryFootprintBytes: 96_290_872)
+            var phoneLadder = try Qwen4DialFixture.ladder(.iPhone8GB, residency: phoneCeiling)
+            let share = Qwen4DialFixture.plan(
+                ladder: phoneLadder, ceiling: phoneCeiling, holdsExperts: true)
+            let shareBalanced = share.budget(for: .balanced)
+            XCTAssertEqual(MRFormat.bytesDecimal(shareBalanced), "3.48 GB")
+            XCTAssertFalse(share.balancedFundsTheRulesPool)
+
+            phoneLadder.heldExpertRule = phoneRule
+            let ruled = Qwen4DialFixture.plan(
+                ladder: phoneLadder, ceiling: phoneCeiling, holdsExperts: true)
+            let funded = try XCTUnwrap(
+                phoneLadder.marginFundedBudget(
+                    positions: Qwen4DecodeRunner.defaultNewTokens, ceilingBytes: phoneCeiling))
+            XCTAssertEqual(funded.width, 19)
+            XCTAssertEqual(ruled.budget(for: .balanced), funded.bytes)
+            XCTAssertGreaterThan(funded.bytes, ruled.balancedShareBytes)
+            XCTAssertLessThanOrEqual(funded.bytes, phoneCeiling)
+            XCTAssertTrue(ruled.balancedFundsTheRulesPool)
+            XCTAssertNil(ruled.presetDeficit(.balanced))
+            XCTAssertEqual(
+                AppModel.newChatPreset(
+                    for: .qwen4_35BA3B,
+                    processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes, plan: ruled),
+                .balanced)
+            let balanced = ruled.with(budgetBytes: ruled.budget(for: .balanced))
+            XCTAssertEqual(balanced.qwen4Plan?.rung, .layerDenseAndHead)
+            XCTAssertEqual(balanced.qwen4HeldExpertsPerLayer, 19)
+            // The longest chat is the budget's, pool or not.
+            let noPool = Qwen4DialFixture.plan(
+                ladder: phoneLadder, ceiling: phoneCeiling, budget: funded.bytes,
+                holdsExperts: false)
+            XCTAssertEqual(balanced.conversationTokenCeiling, noPool.conversationTokenCeiling)
+
+            // The pool off: the share's Balanced.
+            XCTAssertEqual(
+                Qwen4DialFixture.plan(
+                    ladder: phoneLadder, ceiling: phoneCeiling, holdsExperts: false
+                ).budget(for: .balanced), shareBalanced)
+
+            // The iPad mini: its share already holds a pool, so nothing moves.
+            let iPadCeiling = StatedDeviceCeiling.iPadMiniBytes
+            var iPadLadder = try Qwen4DialFixture.ladder(.iPadMini, residency: iPadCeiling)
+            let iPadShare = Qwen4DialFixture.plan(
+                ladder: iPadLadder, ceiling: iPadCeiling, holdsExperts: true
+            ).budget(for: .balanced)
+            iPadLadder.heldExpertRule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: 12_380_000_000,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+                entryFootprintBytes: 96_290_872)
+            let iPad = Qwen4DialFixture.plan(
+                ladder: iPadLadder, ceiling: iPadCeiling, holdsExperts: true)
+            XCTAssertEqual(iPad.budget(for: .balanced), iPadShare)
+            XCTAssertFalse(iPad.balancedFundsTheRulesPool)
+            XCTAssertGreaterThan(
+                iPad.with(budgetBytes: iPadShare).qwen4HeldExpertsPerLayer, 0)
+        }
     }
 
     /// Balanced on the devices that matter, printed: the rung it lands on,
@@ -224,9 +294,11 @@
                     base.budget(for: .floor), dial.ladder.floorPreset(positions: dial.positions), name)
                 XCTAssertGreaterThan(
                     base.budget(for: .floor), try XCTUnwrap(dial.snapPoints.first?.bytes), name)
-                XCTAssertTrue(
-                    base.explanation(for: .floor).hasPrefix(
-                        "Nothing held resident: every layer streams, read ahead"), name)
+                // The floor pays for reading the next layer ahead.
+                XCTAssertGreaterThanOrEqual(
+                    base.budget(for: .floor),
+                    dial.ladder.floorMinimum(positions: dial.positions)
+                        + dial.ladder.floorStreamBytes, name)
                 rows.append(
                     "\(name) | \(MRFormat.bytesDecimal(ceiling)) | \(MRFormat.bytesDecimal(budget)) | "
                         + "\(rung.rawValue) | \(longest) | "
@@ -266,7 +338,7 @@
                     XCTAssertGreaterThan(genOn.qwen4HeldExpertsPerLayer, 0, name)
                     XCTAssertEqual(genOn.hotSetBytes, genOn.qwen4HeldExpertBytes, name)
                     XCTAssertTrue(genOn.tiersAccountForBudget, name)
-                    XCTAssertTrue(genOn.residentUnitsLabel.contains("experts/layer"), name)
+                    XCTAssertTrue(genOn.residentUnitsLabel.contains("percent of experts"), name)
                     XCTAssertEqual(genOff.qwen4HeldExpertsPerLayer, 0, name)
                     XCTAssertEqual(genOff.hotSetBytes, 0, name)
                     XCTAssertTrue(genOff.tiersAccountForBudget, name)
@@ -322,7 +394,7 @@
 
     /// Every screen that shows Qwen4, drawn: the catalogue row, the model
     /// page, the dial on three devices, and the generation card with the
-    /// response limit and the thinking switch, at the Mac's and the phone's
+    /// response limit, at the Mac's and the phone's
     /// widths, in both appearances. Written to `minirun-qwen4` in the
     /// temporary directory and attached for review.
     @MainActor
@@ -346,19 +418,16 @@
                 XCTAssertTrue(balanced.isRunnable, device.name)
                 if device.name == "mac-32gb" {
                     XCTAssertEqual(balanced.qwen4HeldExpertsPerLayer, 0)
-                    XCTAssertEqual(balanced.residentUnitsLabel, "40 of 40 + output head")
+                    XCTAssertEqual(balanced.residentUnitsLabel, "All 40 layers")
+                    XCTAssertEqual(MemoryDialText.keptInMemory(balanced), "All 40 layers")
                 }
+                XCTAssertEqual(
+                    MemoryDialText.outcomes(balanced).map(\.label),
+                    ["Kept in memory", "Read from disk", "Longest chat"], device.name)
                 for (platform, width) in widths {
                     for (appearance, scheme) in schemes {
-                        let image = try renderImage(
-                            MemoryDialView(
-                                plan: balanced, entry: CatalogFixtures.qwen4, role: .conversation,
-                                presentation: .compact, readAheadDepth: nil, onChange: { _ in }
-                            )
-                            .padding(MRSpace.s4)
-                            .frame(width: width)
-                            .background(MRColor.abyss),
-                            scheme: scheme)
+                        let image = try hostedImage(
+                            dialForm(balanced).frame(width: width), scheme: scheme)
                         XCTAssertGreaterThan(image.size.height, 100)
                         try write(image, named: "dial-\(device.name)-\(platform)-\(appearance)")
                     }
@@ -366,57 +435,55 @@
             }
         }
 
-        /// Generous (5.80 GB on iPhone, 11.60 GB on iPad mini) holds routed
-        /// experts above the head in both compact and detailed dial presentations.
-        func testTheDialDrawsHeldExpertsAtGenerous() throws {
+        /// Maximum (5.80 GB on iPhone, 11.60 GB on iPad mini) holds routed
+        /// experts above the head, and the dial says what share of them.
+        func testTheDialDrawsHeldExpertsAtMaximum() throws {
             for device in try Qwen4DialFixture.devices() where device.name != "mac-32gb" {
                 let base = Qwen4DialFixture.plan(
                     ladder: device.ladder, ceiling: device.ceiling, holdsExperts: true)
-                let generous = base.with(budgetBytes: base.budget(for: .generous))
-                XCTAssertTrue(generous.isRunnable, device.name)
-                XCTAssertGreaterThan(generous.qwen4HeldExpertsPerLayer, 0, device.name)
+                let maximum = base.with(budgetBytes: base.budget(for: .generous))
+                XCTAssertTrue(maximum.isRunnable, device.name)
+                XCTAssertGreaterThan(maximum.qwen4HeldExpertsPerLayer, 0, device.name)
+                let kept = try XCTUnwrap(MemoryDialText.keptInMemory(maximum))
+                XCTAssertTrue(
+                    kept.hasPrefix("All 40 layers and ") && kept.hasSuffix(" percent of experts"),
+                    kept)
                 for (platform, width) in widths {
                     for (appearance, scheme) in schemes {
-                        for (mode, presentation) in [
-                            ("compact", MemoryDialView.Presentation.compact),
-                            ("detailed", MemoryDialView.Presentation.detailed),
-                        ] {
-                            let image = try renderImage(
-                                MemoryDialView(
-                                    plan: generous, entry: CatalogFixtures.qwen4,
-                                    role: .conversation, presentation: presentation,
-                                    readAheadDepth: nil, onChange: { _ in }
-                                )
-                                .padding(MRSpace.s4)
-                                .frame(width: width)
-                                .background(MRColor.abyss),
-                                scheme: scheme)
-                            XCTAssertGreaterThan(image.size.height, 100)
-                            try write(
-                                image,
-                                named: "dial-generous-\(mode)-\(device.name)-\(platform)-\(appearance)")
-                        }
-                        let tiersImage = try renderImage(
-                            VStack(alignment: .leading, spacing: MRSpace.s3) {
-                                BudgetCompositionBar(plan: generous)
-                                TierLegend(plan: generous)
-                            }
-                            .padding(MRSpace.s4)
-                            .frame(width: width)
-                            .background(MRColor.abyss),
-                            scheme: scheme)
-                        XCTAssertGreaterThan(tiersImage.size.height, 100)
+                        let image = try hostedImage(
+                            dialForm(maximum).frame(width: width), scheme: scheme)
+                        XCTAssertGreaterThan(image.size.height, 100)
                         try write(
-                            tiersImage,
-                            named: "dial-generous-tiers-\(device.name)-\(platform)-\(appearance)")
+                            image,
+                            named: "dial-maximum-\(device.name)-\(platform)-\(appearance)")
+                        let planImage = try hostedImage(
+                            Form { Section("Memory plan") { MemoryPlanView(plan: maximum) } }
+                                .mrGroupedForm()
+                                .frame(width: width, height: 260),
+                            scheme: scheme)
+                        try write(
+                            planImage,
+                            named: "memory-plan-maximum-\(device.name)-\(platform)-\(appearance)")
                     }
                 }
             }
         }
 
-        // MARK: The generation card
+        private func dialForm(_ plan: BudgetPlan) -> some View {
+            Form {
+                Section {
+                    MemoryDialView(
+                        plan: plan, entry: CatalogFixtures.qwen4, role: .conversation,
+                        onChange: { _ in })
+                }
+            }
+            .mrGroupedForm()
+            .frame(height: 360)
+        }
 
-        func testTheGenerationCardDrawsTheResponseLimitAndTheThinkingSwitch() throws {
+        // MARK: Reply length
+
+        func testTheReplyLengthDraws() throws {
             let ladder = try Qwen4DialFixture.ladder(.forMac(memoryBytes: 34_359_738_368))
             let base = Qwen4DialFixture.plan(ladder: ladder, ceiling: 34_359_738_368)
             let budget = base.budget(for: .balanced)
@@ -424,25 +491,19 @@
                 Qwen4DecodeRunner.modelPositionLimit - 1,
                 ladder.replyCeiling(budgetBytes: budget, promptTokens: 1))
             XCTAssertGreaterThan(ceiling, 4_096)
+            XCTAssertEqual(
+                ReplyLengthOptions.options(ceiling: ceiling).last?.tokens, ceiling)
             for (platform, width) in widths {
                 for (appearance, scheme) in schemes {
-                    for thinks in [false, true] {
-                        let card = VStack(alignment: .leading, spacing: MRSpace.s3) {
-                            ResponseLimitControl(value: .constant(4_096), ceiling: ceiling)
-                            Divider().overlay(MRColor.hairline)
-                            ThinkingControl(isOn: .constant(thinks))
+                    let form = Form {
+                        Section {
+                            ReplyLengthControl(value: .constant(4_096), ceiling: ceiling)
                         }
-                        .padding(MRSpace.s3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .mrCard()
-                        .padding(MRSpace.s3)
-                        .frame(width: width)
-                        .background(MRColor.abyss)
-                        let image = try hostedImage(card, scheme: scheme)
-                        try write(
-                            image,
-                            named: "generation-\(thinks ? "thinking" : "off")-\(platform)-\(appearance)")
                     }
+                    .mrGroupedForm()
+                    .frame(width: width, height: 120)
+                    let image = try hostedImage(form, scheme: scheme)
+                    try write(image, named: "reply-\(platform)-\(appearance)")
                 }
             }
         }
@@ -460,36 +521,35 @@
                     let entry = CatalogFixtures.qwen4
                     let fitness = model.effectiveProductFitness(for: entry)
                     XCTAssertEqual(fitness.verdict, .runnable)
+                    let installations = model.installed.installations(of: entry.id)
+                    let places = ModelCatalogPresentation.places(model.installed.report)
+                    let line = ModelRowLine.resolve(
+                        size: ModelCopyState.described(installations, places: places)?.bytesOnDisk,
+                        phase: nil, copy: ModelCopyState.resolve(installations, places: places))
+                    XCTAssertEqual(line.spoken, MRFormat.size(entry.descriptor.totalBytes))
                     let row = try renderImage(
-                        ModelRow(
-                            entry: entry, state: model.state(of: entry.id), fitness: fitness,
-                            note: ModelRowPresentation.note(fitness: fitness),
-                            installations: model.installed.installations(of: entry.id),
-                            locations: Dictionary(
-                                model.installed.report.locations.map {
-                                    ($0.rootPath,
-                                     ModelRowLocation(name: $0.displayName, isMounted: $0.isMounted))
-                                }, uniquingKeysWith: { first, _ in first }),
-                            hasStorageLocation: model.installed.hasLocation)
-                        .environment(model).frame(width: width).background(MRColor.panel),
+                        ModelListRow(
+                            modelID: entry.id, name: entry.descriptor.displayName,
+                            repositoryID: entry.descriptor.source.repo?.repoID, line: line)
+                        .padding(MRSpace.s3)
+                        .environment(model).frame(width: width).background(MRColor.background),
                         scheme: scheme)
                     XCTAssertGreaterThan(row.size.height, 40)
                     try write(row, named: "models-row-\(platform)-\(appearance)")
                 }
                 for (platform, width) in [("macos", CGFloat(760)), ("ios", CGFloat(390))] {
-                    let page = try renderImage(
-                        ModelDetailPage(
-                            modelID: .qwen4_35BA3B,
-                            showingDestination: .constant(false),
-                            pendingFullVerification: .constant(nil),
-                            pendingDownloadVerification: .constant(false),
-                            pendingRemoval: .constant(nil),
-                            pendingForget: .constant(nil),
-                            forgetWarning: .constant(nil)
-                        )
+                    XCTAssertEqual(ModelPagePresentation.state(of: .qwen4_35BA3B, in: model), .ready)
+                    let page = try hostedImage(
+                        NavigationStack {
+                            ModelDetailPage(
+                                modelID: .qwen4_35BA3B,
+                                showingDestination: .constant(false),
+                                showingFiles: .constant(false),
+                                pendingCheck: .constant(nil),
+                                pendingRemoval: .constant(nil))
+                        }
                         .environment(model)
-                        .frame(width: width)
-                        .background(MRColor.panel),
+                        .frame(width: width, height: 640),
                         scheme: scheme)
                     XCTAssertGreaterThan(page.size.height, 300)
                     try write(page, named: "model-page-\(platform)-\(appearance)")
@@ -499,30 +559,33 @@
 
         // MARK: The download's free space on an iPhone
 
-        /// The destination's volume row for the 34.4 GB download on an
-        /// iPhone's own storage: with 50 GB free it fits, with 36 GB it is
-        /// short of the 36.4 GB it needs with what it keeps free.
-        func testTheDownloadsVolumeRowOnAnIPhone() throws {
+        /// The destination's row for the 34.4 GB download on an iPhone's own
+        /// storage: with 50 GB available it can take it, with 36 GB it is short
+        /// of the 36.4 GB it needs with the 2 GB it keeps free.
+        func testTheDestinationRowOnAnIPhone() throws {
             let need = CatalogFixtures.qwen4.descriptor.totalBytes
             for (name, free) in [("fits", Int64(50_000_000_000)), ("short", 36_000_000_000)] {
-                let volume = VolumeDescriptor(
-                    mountPath: "/private/var/mobile", name: "iPhone", filesystemType: "apfs",
-                    space: FreeSpace(
-                        optimisticBytes: free, dependableBytes: free,
-                        totalBytes: 128_000_000_000, volumeName: "iPhone", isReadOnly: false,
-                        isRemovable: false, isInternal: true),
-                    isInternal: true, isEjectable: false, writeRefusal: nil)
-                let headroom = DownloadOptions().freeSpaceHeadroomBytes(
-                    for: volume.space, platform: .iOS)
+                let space = FreeSpace(
+                    optimisticBytes: free, dependableBytes: free,
+                    totalBytes: 128_000_000_000, volumeName: "iPhone", isReadOnly: false,
+                    isRemovable: false, isInternal: true)
+                let headroom = DownloadOptions().freeSpaceHeadroomBytes(for: space, platform: .iOS)
+                let verdict = DestinationVerdict.resolve(
+                    StorageManager.verdict(
+                        bytes: need, headroomBytes: headroom, space: space,
+                        path: "/private/var/mobile"),
+                    folderRefusal: nil)
                 for (appearance, scheme) in schemes {
                     let image = try renderImage(
-                        VolumeRow(volume: volume, requiredBytes: need, headroomBytes: headroom)
+                        DestinationRow(
+                            name: "On My iPhone", availableBytes: free, verdict: verdict,
+                            isSelected: verdict == .fits, select: {})
                             .padding(MRSpace.s3)
                             .frame(width: 390)
-                            .background(MRColor.abyss),
+                            .background(MRColor.groupedBackground),
                         scheme: scheme)
-                    XCTAssertGreaterThan(image.size.height, 60)
-                    try write(image, named: "download-volume-\(name)-ios-\(appearance)")
+                    XCTAssertGreaterThan(image.size.height, 30)
+                    try write(image, named: "download-destination-\(name)-ios-\(appearance)")
                 }
             }
         }
@@ -616,9 +679,8 @@
             let model = try Self.readyModel(fileCount: expected - 3, verification: .unverified)
             let copy = try XCTUnwrap(model.installed.installations(of: .qwen4_35BA3B).first)
             XCTAssertEqual(copy.isComplete, false)
-            XCTAssertEqual(
-                ModelArtifactPresentation.copyLine(copy, locationName: "K3NVME", isMounted: true),
-                "On K3NVME, 3 files missing")
+            XCTAssertEqual(ModelCopyState.state(of: copy), .incomplete)
+            XCTAssertEqual(ModelPagePresentation.state(of: .qwen4_35BA3B, in: model), .incomplete)
             XCTAssertFalse(model.modelAvailability(for: .qwen4_35BA3B).isAvailable)
             #if arch(arm64)
                 XCTAssertNotEqual(model.newChatModel, .qwen4_35BA3B)

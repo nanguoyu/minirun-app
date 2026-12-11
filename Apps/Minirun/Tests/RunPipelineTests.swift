@@ -255,6 +255,47 @@ final class RunPipelineTests: XCTestCase {
             "a terminal turn retained its tokenizer/vocabulary closure in memory")
     }
 
+    /// Stop ends the reply where the screen shows it. On 2026-12-09, with
+    /// Instruments open on the iPhone 18 Pro Max simulator, each of a run's
+    /// events cost the main actor a drawing of the panel, so the screen fell
+    /// behind the runner: Stop was pressed with 7 tokens shown and 12
+    /// delivered, the runner stopped at once, and the other 5 were drawn in
+    /// the 5 seconds after. What a runner has delivered while the main actor
+    /// was busy is applied in one turn, so the screen is never more than one
+    /// drawing behind it and nothing written before Stop appears after it.
+    func testWhatTheRunnerDeliveredIsShownTogetherAndNothingAfterStop() async throws {
+        let controller = RunController()
+        let ended = expectation(description: "stopped turn ended")
+        controller.onTurnEnded = { _ in ended.fulfill() }
+        let runner = DeliveredAheadRunner(tokens: 12, phasesPerToken: 40)
+        controller.start(
+            runner: runner, request: request(), linkCeiling: nil,
+            layerCount: 40, storedBytesPerLayer: 1, widenedBytesPerLayer: 2)
+
+        // The main actor busy drawing while the runner delivers its events.
+        holdTheMainActor(seconds: 0.5)
+        let deadline = Date().addingTimeInterval(10)
+        while controller.snapshot.tokens.isEmpty, Date() < deadline {
+            await Task.yield()
+        }
+        XCTAssertEqual(
+            controller.snapshot.tokens.count, 12,
+            "the screen shows fewer tokens than the runner had delivered")
+        let shown = PendingTurnView.writtenText(controller.snapshot)
+
+        controller.stop(clearSnapshot: false)
+        await fulfillment(of: [ended], timeout: 10)
+        XCTAssertEqual(controller.snapshot.state, .cancelled)
+        XCTAssertEqual(
+            PendingTurnView.writtenText(controller.snapshot), shown,
+            "the reply went on after Stop")
+    }
+
+    /// Blocks the calling thread, the main actor's here, as a long drawing does.
+    private func holdTheMainActor(seconds: TimeInterval) {
+        Thread.sleep(forTimeInterval: seconds)
+    }
+
     func testARefusedTurnDoesNotRetainItsDecoder() {
         let controller = RunController()
         var decoder: DecoderLifetimeProbe? = DecoderLifetimeProbe()
@@ -457,7 +498,7 @@ final class RunPipelineTests: XCTestCase {
     /// fraction zero, then tokens and telemetry with no layer boundary, then
     /// the summary. Its finished panel read "Complete" beside "layer 1 of 40,
     /// 0 done". A finished run computed every layer of its last pass, so its
-    /// strip reads them all done, whatever its runner published on the way.
+    /// bar reads them all done, whatever its runner published on the way.
     func testAFinishedRunReadsEveryLayerDoneEvenWhenItsRunnerNamedNone() async throws {
         let controller = RunController()
         let ended = expectation(description: "turn ended")
@@ -469,9 +510,10 @@ final class RunPipelineTests: XCTestCase {
         let snapshot = controller.snapshot
         XCTAssertEqual(snapshot.state, .finished)
         XCTAssertTrue(snapshot.ladder.allSatisfy { $0.status == .done })
-        let panel = InstrumentPanelView(snapshot: snapshot)
-        XCTAssertEqual(panel.stageTitle, "Complete")
-        XCTAssertEqual(panel.layerProgress, "40 of 40 layers done")
+        let status = InstrumentStatus(snapshot: snapshot)
+        XCTAssertEqual(status.word, "Done")
+        XCTAssertNil(status.layerCaption)
+        XCTAssertEqual(status.spokenValue, "Done, 40 of 40 layers")
         controller.clear()
     }
 
@@ -493,9 +535,9 @@ final class RunPipelineTests: XCTestCase {
         XCTAssertEqual(snapshot.phaseSummaries.map(\.passKind), [.prefill, .decode, .decode, .decode])
         XCTAssertTrue(snapshot.phaseSummaries.allSatisfy(\.isBalanced))
         XCTAssertFalse(snapshot.flow.isEmpty)
-        XCTAssertTrue(InstrumentPanelView.showsPhaseSplit(snapshot))
-        XCTAssertTrue(InstrumentPanelView.showsStorage(snapshot))
-        XCTAssertEqual(LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "40 of 40 layers done")
+        XCTAssertTrue(InstrumentPanelView.showsTime(snapshot))
+        XCTAssertTrue(InstrumentPanelView.showsDisk(snapshot))
+        XCTAssertEqual(LayerLadderAccessibility.spokenValue(for: snapshot.ladder), "40 of 40 layers")
         XCTAssertEqual(snapshot.acceptance?.residency?.plan, "layer-dense-and-head")
         let end = RunController.traceEnd(
             from: snapshot, outcome: "finished", budgetRespected: true, namedError: nil,
@@ -737,7 +779,7 @@ final class InstrumentEvidenceTests: XCTestCase {
     }
 
     /// A Qwen4 pass, as its runner tells the grid: a phase at fraction zero,
-    /// then one at every layer's boundary. The strip names the layer in
+    /// then one at every layer's boundary. The bar names the layer in
     /// flight and how many are done, as V4.1's does.
     func testQwen4LayerBoundariesAdvanceTheStripLayerByLayer() {
         var snapshot = RunSnapshot()
@@ -749,22 +791,23 @@ final class InstrumentEvidenceTests: XCTestCase {
         }
         snapshot.apply(
             RunPhase(name: "decode token 7", generationStage: .decode, fraction: 0, detail: "reading layers"))
-        XCTAssertEqual(LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "layer 1 of 40, 0 done")
+        XCTAssertEqual(LayerLadderAccessibility.caption(for: snapshot.ladder), "Layer 1 of 40")
         for layer in 1...12 {
             snapshot.apply(
                 RunPhase(
                     name: "decode token 7", generationStage: .decode,
                     fraction: Double(layer) / 40, detail: "block \(layer)/40"))
         }
-        XCTAssertEqual(
-            LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "layer 13 of 40, 12 done")
+        XCTAssertEqual(LayerLadderAccessibility.caption(for: snapshot.ladder), "Layer 13 of 40")
+        XCTAssertEqual(LayerLadderAccessibility.spokenValue(for: snapshot.ladder), "12 of 40 layers")
         XCTAssertEqual(snapshot.passLayerProgress?.completed, 12)
-        XCTAssertEqual(InstrumentPanelView(snapshot: snapshot).stageDetail, "Token 7")
+        XCTAssertEqual(InstrumentStatus(snapshot: snapshot).trailing, "Token 7")
         snapshot.completeLadder()
-        XCTAssertEqual(LayerLadderAccessibility.visibleSummary(for: snapshot.ladder), "40 of 40 layers done")
+        XCTAssertNil(LayerLadderAccessibility.caption(for: snapshot.ladder))
+        XCTAssertEqual(LayerLadderAccessibility.spokenValue(for: snapshot.ladder), "40 of 40 layers")
     }
 
-    /// Every slice "Where the time went" draws has its legend row, and the
+    /// Every slice the Time bar draws has its table row, and the
     /// rows sum to the pass. The bar drew every term while the legend listed
     /// three named ones and the residual: a Qwen4 bar had a slice (routing)
     /// no row named, its rows summing to 89 %, and a V4.1 bar a dozen.
@@ -777,7 +820,7 @@ final class InstrumentEvidenceTests: XCTestCase {
                 bar.rows.reduce(0) { $0 + $1.seconds }, summary.passSeconds, accuracy: 1e-9)
             let shares = bar.rows.map { ($0.seconds / summary.passSeconds * 100).rounded() }
             XCTAssertEqual(shares.reduce(0, +), 100, accuracy: Double(bar.rows.count) / 2)
-            // Each measured term is a row of its own or part of "Other".
+            // Each measured term is a row of its own or part of "Smaller steps".
             let listed = Set(bar.rows.map(\.name))
             let folded = Set(PhaseSplitBar.otherTermNames(of: summary))
             for term in summary.insideTerms where term.seconds > 0 {
@@ -798,7 +841,13 @@ final class InstrumentEvidenceTests: XCTestCase {
         let v41 = PhaseSplitBar(summary: Self.v41DecodeSplit)
         XCTAssertEqual(v41.rows.count, 6)
         XCTAssertEqual(v41.rows[4].name, PhaseSplitBar.otherTerms)
-        XCTAssertEqual(PhaseSplitBar.label(for: PhaseSplitBar.otherTerms), "Other")
+        XCTAssertEqual(PhaseSplitBar.label(for: PhaseSplitBar.otherTerms), "Smaller steps")
+        XCTAssertEqual(PhaseSplitBar.label(for: RunPhaseTermName.unattributed), "Not measured")
+        XCTAssertEqual(PhaseSplitBar.title(for: Self.v41DecodeSplit), "Writing")
+        XCTAssertEqual(
+            PhaseSplitBar.title(
+                for: RunPhaseSummary.aggregate(Array(repeating: Self.v41DecodeSplit, count: 12))!),
+            "Writing, average of 12 tokens")
     }
 
     /// A Qwen4 decode pass as the engine splits it (the shares of the M1 Max
@@ -827,41 +876,28 @@ final class InstrumentEvidenceTests: XCTestCase {
             (RunPhaseTermName.lightningIndexer, 0.01), (RunPhaseTermName.finitenessSweep, 0.01),
         ].map { RunPhaseTerm(name: $0.0, seconds: $0.1) })
 
-    /// The phone's wrapped grid: rows as even as the count allows, at most 32
-    /// a row, every cell one column wide. 40 layers were a row of 32 and a
-    /// row of 8 cells four times as wide.
-    func testTheWrappedGridIsEvenRowsOfEqualCells() {
-        XCTAssertEqual(LayerLadder.wrappedColumns(for: 40), 20)
-        XCTAssertEqual(LayerLadder.wrappedColumns(for: 43), 22)
-        XCTAssertEqual(LayerLadder.wrappedColumns(for: 32), 32)
-        XCTAssertEqual(LayerLadder.wrappedColumns(for: 61), 31)
-        XCTAssertEqual(LayerLadder.wrappedColumns(for: 93), 31)
-        XCTAssertEqual(LayerLadder.wrappedColumns(for: 3), 3)
-    }
-
-    /// No empty cards: a run that published no split has no "Where the time
-    /// went", and a run that ended with no data-flow window and no overlap has
-    /// no Storage card. While a run is in flight the Storage card waits for
-    /// its first window.
+    /// No empty sections: a run that published no split has no Time, and a run
+    /// that ended with no read window and no wait has no Disk. While a reply
+    /// is written, Disk waits for its first window.
     func testARunWithNothingForACardDrawsNoCard() {
         var snapshot = RunSnapshot()
         snapshot.state = .finished
-        XCTAssertFalse(InstrumentPanelView.showsPhaseSplit(snapshot))
-        XCTAssertFalse(InstrumentPanelView.showsStorage(snapshot))
+        XCTAssertFalse(InstrumentPanelView.showsTime(snapshot))
+        XCTAssertFalse(InstrumentPanelView.showsDisk(snapshot))
         snapshot.state = .running
-        XCTAssertTrue(InstrumentPanelView.showsStorage(snapshot))
+        XCTAssertTrue(InstrumentPanelView.showsDisk(snapshot))
         snapshot.state = .finished
         snapshot.flow = [
             FlowSample(
                 sequence: 0, at: Date(), deterministicBytesPerSecond: 1, expertBytesPerSecond: 1)
         ]
-        XCTAssertTrue(InstrumentPanelView.showsStorage(snapshot))
+        XCTAssertTrue(InstrumentPanelView.showsDisk(snapshot))
         snapshot.phaseSummaries = [
             RunPhaseSummary(
                 passKind: .decode, passIndex: 1, passSeconds: 0.5,
                 terms: [RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.2)])
         ]
-        XCTAssertTrue(InstrumentPanelView.showsPhaseSplit(snapshot))
+        XCTAssertTrue(InstrumentPanelView.showsTime(snapshot))
     }
 
     // MARK: Where the time went
@@ -967,10 +1003,10 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertNil(snapshot.readBytesPerSecond)
     }
 
-    func testTheByteCountChipSaysWhatItMeansInProductWords() {
-        XCTAssertEqual(AccountingStatusChip(status: .notReported).title, "Byte counts pending")
-        XCTAssertEqual(AccountingStatusChip(status: .valid).title, "Byte counts balanced")
-        XCTAssertEqual(AccountingStatusChip(status: .failed("x")).title, "Byte counts mismatch")
+    func testByteAccountingIsOneWord() {
+        XCTAssertEqual(ByteAccountingRow.word(.notReported), "Pending")
+        XCTAssertEqual(ByteAccountingRow.word(.valid), "Balanced")
+        XCTAssertEqual(ByteAccountingRow.word(.failed("x")), "Mismatch")
     }
 
     // MARK: The footprint row states one basis
@@ -994,10 +1030,10 @@ final class InstrumentEvidenceTests: XCTestCase {
             lowPowerMode: false, batteryLevel: nil)
     }
 
-    /// The panel's own mapping, so these assertions read the row the panel
-    /// draws rather than a second transcription of it.
-    private func gauge(for telemetry: RunTelemetry, latchedBreach: Bool = false) -> BudgetGauge {
-        BudgetGauge(telemetry: telemetry, latchedBreach: latchedBreach)
+    /// The panel's own mapping, so these assertions read the figures the
+    /// panel draws rather than a second transcription of them.
+    private func gauge(for telemetry: RunTelemetry, latchedBreach: Bool = false) -> InstrumentMemory {
+        InstrumentMemory(telemetry: telemetry, latchedBreach: latchedBreach)
     }
 
     /// A V4.1-shaped sample from the owner's Mac: a 14.9 GB Balanced budget
@@ -1021,16 +1057,18 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertTrue(telemetry.budgetRespected)
 
         let row = gauge(for: telemetry)
-        XCTAssertEqual(row.title, "Footprint added")
-        XCTAssertEqual(row.figures, ["12.9 GB of 14.9 GB", "peak 14.7 GB", "200 MB spare"])
-        XCTAssertEqual(row.caption, ["Process 23.7 GB", "10.8 GB before this run"])
+        XCTAssertTrue(row.addsAboveEntry)
+        XCTAssertEqual(row.figures.map(\.label), ["Used", "Peak", "Limit"])
+        XCTAssertEqual(row.figures.map(\.value), ["12.9 GB", "14.7 GB", "14.9 GB"])
+        XCTAssertEqual(row.rows.map(\.label), ["This reply", "Before this reply", "App total"])
+        XCTAssertEqual(row.rows.map(\.value), ["12.9 GB", "10.8 GB", "23.7 GB"])
         XCTAssertFalse(row.breached)
+        XCTAssertNil(row.overText)
         XCTAssertLessThan(
             row.fillFraction, 1,
             "the bar must not read full while the run is inside its budget")
-        XCTAssertTrue(
-            row.spoken.contains("10.8 GB was already held before this run"),
-            "VoiceOver gets the caption too, not a number with no basis")
+        XCTAssertEqual(row.tileValue, "12.9 GB")
+        XCTAssertEqual(row.tileCaption, "of 14.9 GB")
     }
 
     /// The same V4.1 chat one sample later — the run's last, which both product
@@ -1060,18 +1098,17 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertEqual(telemetry.budgetedFootprintBytes, 0)
 
         let row = gauge(for: telemetry)
-        XCTAssertEqual(row.title, "Footprint added")
-        XCTAssertEqual(row.figures, ["peak 14.7 GB of 14.9 GB", "170 MB spare"])
+        XCTAssertEqual(row.figures.map(\.label), ["Peak", "Limit"])
+        XCTAssertEqual(row.figures.map(\.value), ["14.7 GB", "14.9 GB"])
         XCTAssertFalse(
-            row.figures.contains { $0.contains("0 MB of") },
+            row.figures.contains { $0.label == "Used" },
             "a finished run must not report that it added nothing")
-        XCTAssertEqual(
-            row.caption, ["Process 161 MB after the run", "10.8 GB before this run"])
+        XCTAssertEqual(row.rows.map(\.label), ["Before this reply"])
+        XCTAssertEqual(row.rows.map(\.value), ["10.8 GB"])
+        XCTAssertEqual(row.tileValue, "14.7 GB")
         XCTAssertEqual(
             row.fillFraction, Double(14_730_000_000) / Double(14_900_000_000), accuracy: 0.0001,
             "the bar shows where the run got to, not a released working set")
-        XCTAssertTrue(row.spoken.contains("the process holds 161 MB after the run"))
-        XCTAssertTrue(row.spoken.contains("held 10.8 GB before it began"))
         XCTAssertFalse(row.breached)
     }
 
@@ -1087,12 +1124,11 @@ final class InstrumentEvidenceTests: XCTestCase {
             stage: .terminal)
 
         let row = gauge(for: telemetry)
-        XCTAssertEqual(row.title, "Footprint")
-        XCTAssertEqual(row.figures, ["peak 7.15 GB of 8.00 GB", "850 MB spare"])
-        XCTAssertEqual(row.caption, ["Process 161 MB after the run"])
-        XCTAssertFalse(
-            row.caption?.contains { $0.contains("before this run") } ?? true,
-            "no floor was declared, so there is no earlier figure to name")
+        XCTAssertFalse(row.addsAboveEntry)
+        XCTAssertEqual(row.figures.map(\.label), ["Peak", "Limit"])
+        XCTAssertEqual(row.figures.map(\.value), ["7.15 GB", "8.00 GB"])
+        XCTAssertTrue(
+            row.rows.isEmpty, "no floor was declared, so there is no earlier figure to name")
     }
 
     /// A breach is still the first thing the finished row says, and its spare
@@ -1107,9 +1143,11 @@ final class InstrumentEvidenceTests: XCTestCase {
 
         let row = gauge(for: telemetry, latchedBreach: true)
         XCTAssertTrue(row.breached)
-        XCTAssertEqual(row.figures, ["peak 15.2 GB of 14.9 GB", "0 MB spare"])
+        XCTAssertEqual(row.figures.map(\.value), ["15.2 GB", "14.9 GB"])
+        XCTAssertTrue(row.figures[0].isFailure)
         XCTAssertEqual(row.fillFraction, 1, accuracy: 0.0001)
-        XCTAssertTrue(row.spoken.hasSuffix("the stated budget was exceeded"))
+        XCTAssertEqual(row.overText, "Over the limit by 300 MB")
+        XCTAssertEqual(row.tileCaption, "over by 300 MB")
     }
 
     /// The absolute basis is untouched, down to the string the specification
@@ -1126,9 +1164,9 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertEqual(telemetry.budgetedFootprintBytes, 7_150_000_000)
 
         let row = gauge(for: telemetry)
-        XCTAssertEqual(row.title, "Footprint")
-        XCTAssertEqual(row.figures, ["7.15 GB of 8.00 GB", "peak 7.15 GB", "850 MB spare"])
-        XCTAssertNil(row.caption)
+        XCTAssertEqual(row.figures.map(\.label), ["Used", "Peak", "Limit"])
+        XCTAssertEqual(row.figures.map(\.value), ["7.15 GB", "7.15 GB", "8.00 GB"])
+        XCTAssertTrue(row.rows.isEmpty)
     }
 
     /// Zero is a footprint the platform could not report, not a floor somebody
@@ -1145,7 +1183,7 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertNil(telemetry.entryFootprintBytes)
         XCTAssertFalse(telemetry.budgetsWhatTheRunAdds)
         XCTAssertEqual(telemetry.budgetedFootprintBytes, 3_000_000_000)
-        XCTAssertNil(gauge(for: telemetry).caption)
+        XCTAssertTrue(gauge(for: telemetry).rows.isEmpty)
     }
 
     /// A breach still reads as a breach on the added basis, and the spare it
@@ -1162,9 +1200,9 @@ final class InstrumentEvidenceTests: XCTestCase {
 
         let row = gauge(for: telemetry, latchedBreach: true)
         XCTAssertTrue(row.breached)
-        XCTAssertEqual(row.figures, ["15.2 GB of 14.9 GB", "peak 15.2 GB", "0 MB spare"])
+        XCTAssertEqual(row.figures.map(\.value), ["15.2 GB", "15.2 GB", "14.9 GB"])
         XCTAssertEqual(row.fillFraction, 1, accuracy: 0.0001)
-        XCTAssertTrue(row.spoken.hasSuffix("the stated budget was exceeded"))
+        XCTAssertEqual(row.overText, "Over the limit by 300 MB")
     }
 
     /// Old records have no entry footprint, and decoding one must leave them on
@@ -1201,9 +1239,8 @@ final class InstrumentEvidenceTests: XCTestCase {
                 status: index < 30 ? .done : (index == 30 ? .computing : .pending),
                 storedBytes: 10, widenedBytes: 20, wallSeconds: nil, wasStaged: false)
         }
-        XCTAssertEqual(
-            LayerLadderAccessibility.visibleSummary(for: cells),
-            "layer 31 of 40, 30 done")
+        XCTAssertEqual(LayerLadderAccessibility.caption(for: cells), "Layer 31 of 40")
+        XCTAssertEqual(LayerLadderAccessibility.spokenValue(for: cells), "30 of 40 layers")
 
         var snapshot = RunSnapshot()
         snapshot.state = .running
@@ -1221,13 +1258,13 @@ final class InstrumentEvidenceTests: XCTestCase {
             residentBytes: 1, availableBytes: nil, mlxActiveBytes: 0, mlxCacheBytes: 0,
             mlxPeakBytes: 0, thermalState: .nominal, lowPowerMode: false, batteryLevel: nil)
 
-        let panel = InstrumentPanelView(snapshot: snapshot)
-        XCTAssertEqual(panel.stageTitle, "Decode")
-        XCTAssertEqual(panel.stageDetail, "Token 15", "the token being generated")
-        XCTAssertEqual(panel.layerProgress, "layer 31 of 40, 30 done")
-        XCTAssertEqual(
-            panel.rateProvenance, "13 tokens done in 7:00 of decode",
-            "the pace line counts completed decode passes, which is not the token index")
+        let status = InstrumentStatus(snapshot: snapshot)
+        XCTAssertEqual(status.word, "Writing")
+        XCTAssertEqual(status.trailing, "Token 15", "the token being generated")
+        XCTAssertEqual(status.layerCaption, "Layer 31 of 40")
+        let speed = InstrumentTile.tiles(for: snapshot).first { $0.kind == .speed }
+        XCTAssertEqual(speed?.value, "33 s/token")
+        XCTAssertEqual(speed?.caption, "13 tokens", "the tokens written so far")
         XCTAssertEqual(snapshot.decodeTokensCompleted, 13)
     }
 
@@ -1267,9 +1304,6 @@ final class InstrumentEvidenceTests: XCTestCase {
             hits: 0, misses: 0, evictions: 0, rejectedAdmissions: 0,
             pinnedExpertCount: 0)
         XCTAssertNil(emptyCache.hitRate, "0/0 is not a cache hit rate")
-        XCTAssertEqual(emptyCache.figures, ["No expert requests yet"])
-        XCTAssertEqual(emptyCache.accessibilityLine, "no expert requests yet")
-        XCTAssertFalse(emptyCache.figures.joined().contains("%"))
 
         var zeroBeforeAnyToken = RunSnapshot()
         zeroBeforeAnyToken.telemetry = telemetry(
@@ -1290,18 +1324,6 @@ final class InstrumentEvidenceTests: XCTestCase {
         var refused = RunSnapshot()
         refused.state = .refused(.underlying("runner refused"))
         XCTAssertEqual(InstrumentPanelPresentation(snapshot: refused), .unavailable)
-    }
-
-    func testInstrumentHelpExplainsProductMeaningInsteadOfInternalHistory() {
-        XCTAssertTrue(InstrumentHelpCopy.byteFlow.contains("fixed half-second"))
-        XCTAssertTrue(InstrumentHelpCopy.byteFlow.contains("not drive or network speed"))
-        XCTAssertTrue(InstrumentHelpCopy.overlap.contains("not blocked waiting for model data"))
-        XCTAssertTrue(InstrumentHelpCopy.overlap.contains("not a disk-utilization measure"))
-        XCTAssertTrue(InstrumentHelpCopy.overlap.contains("largest staging buffer"))
-        XCTAssertTrue(InstrumentHelpCopy.expertReuse.contains("reused from memory"))
-        XCTAssertTrue(InstrumentHelpCopy.expertReuse.contains("says Off"))
-        XCTAssertFalse(InstrumentHelpCopy.byteFlow.localizedCaseInsensitiveContains("spec"))
-        XCTAssertFalse(InstrumentHelpCopy.overlap.localizedCaseInsensitiveContains("experiment"))
     }
 
     func testPrefillAndInFlightBytesDoNotInflateDecodeTokenAverage() throws {
@@ -1377,7 +1399,6 @@ final class InstrumentEvidenceTests: XCTestCase {
         XCTAssertEqual(snapshot.accountingStatus, .notReported)
         XCTAssertEqual(try XCTUnwrap(snapshot.stalls?.overlapFraction), 0.8, accuracy: 0.0001)
         XCTAssertNil(snapshot.cache?.hitRate)
-        XCTAssertEqual(snapshot.cache?.figures, ["No expert requests yet"])
         XCTAssertNil(snapshot.bytesPerToken, "a zero-token denominator must stay unknown")
 
         snapshot.merge(
@@ -1655,9 +1676,6 @@ final class InstrumentEvidenceTests: XCTestCase {
 
         XCTAssertTrue(cache.isDisabled)
         XCTAssertNil(cache.hitRate)
-        XCTAssertEqual(cache.figures, ["Off, 132,960 loaded from storage"])
-        XCTAssertEqual(cache.accessibilityLine, "off, 132960 loaded from storage")
-        XCTAssertFalse(cache.figures.joined().contains("0.0%"))
     }
 
     func testEnabledCacheWithRequestsCanTruthfullyReportZeroReuse() throws {
@@ -1666,8 +1684,6 @@ final class InstrumentEvidenceTests: XCTestCase {
             rejectedAdmissions: 2, pinnedExpertCount: 0)
 
         XCTAssertEqual(try XCTUnwrap(cache.hitRate), 0, accuracy: 0.0001)
-        XCTAssertTrue(cache.figures.contains("0.0% hit rate"))
-        XCTAssertTrue(cache.figures.contains("8 loaded"))
     }
 
     func testFailedIdentityWinsOverOtherValidOrMissingMetrics() {
@@ -1791,6 +1807,63 @@ private final class ImmediateDigestRunner: RunnerFacade, @unchecked Sendable {
     }
 }
 
+/// A runner that has delivered a reply's tokens, each after its layers'
+/// phase events, before the App reads any of them, and that ends at once
+/// when it is stopped, with what it delivered.
+private final class DeliveredAheadRunner: RunnerFacade, @unchecked Sendable {
+    let capabilities = MockDecodeRunner(entry: CatalogFixtures.kimiK3).capabilities
+    private let tokens: Int
+    private let phasesPerToken: Int
+
+    init(tokens: Int, phasesPerToken: Int) {
+        self.tokens = tokens
+        self.phasesPerToken = phasesPerToken
+    }
+
+    func validate(_ request: RunRequest) throws { try validateCommon(request) }
+
+    func start(_ request: RunRequest) throws -> RunSession {
+        try validate(request)
+        let handle = RunHandleID()
+        let (events, continuation) = AsyncThrowingStream<RunEvent, Error>.makeStream()
+        let words = (0..<tokens).map { " w\($0)" }
+        for (index, word) in words.enumerated() {
+            for layer in 0..<phasesPerToken {
+                continuation.yield(
+                    .phase(
+                        RunPhase(
+                            name: "decode token \(index + 1)", generationStage: .decode,
+                            fraction: Double(layer + 1) / Double(phasesPerToken),
+                            detail: "block \(layer + 1)/\(phasesPerToken)")))
+            }
+            continuation.yield(
+                .token(
+                    TokenEvent(
+                        index: index, tokenID: 100 + index, text: word,
+                        secondsSincePreviousToken: 0.5, isPrefillToken: index == 0)))
+        }
+        let telemetry = RunTelemetry(
+            at: Date(), elapsed: 1, phase: "cancelled", tokensPerSecond: 1,
+            bytes: ByteAccounting(totalBytesRead: 1), bytesPerSecond: 1, bytesPerToken: 1,
+            declaredBudgetBytes: request.memoryBudgetBytes,
+            footprintBytes: 1, peakFootprintBytes: 1, residentBytes: 1,
+            availableBytes: nil, mlxActiveBytes: 0, mlxCacheBytes: 0, mlxPeakBytes: 0,
+            thermalState: .nominal, lowPowerMode: false, batteryLevel: nil)
+        let summary = RunSummary(
+            handle: handle, model: request.model, tokenIDs: (0..<tokens).map { 100 + $0 },
+            text: words.joined(), wallSeconds: 1, tokensPerSecond: 1,
+            finalTelemetry: telemetry, peakFootprintBytes: 1, budgetRespected: true,
+            thermalTrail: [], resultJSON: nil, resultJSONFilename: nil,
+            headline: "stopped", lines: [], gitRevision: "test")
+        return RunSession(
+            handle: handle, events: events,
+            cancel: {
+                continuation.yield(.cancelled(summary))
+                continuation.finish()
+            })
+    }
+}
+
 private final class ImmediatePayloadFlowRunner: RunnerFacade, @unchecked Sendable {
     let capabilities = MockDecodeRunner(entry: CatalogFixtures.kimiK3).capabilities
 
@@ -1865,110 +1938,20 @@ private final class DecoderLifetimeProbe {
     func decode(_ ids: [Int]) -> String { ids.map(String.init).joined(separator: " ") }
 }
 
-/// The projection refuses to guess, and its two discontinuities are real.
-final class SpeedProjectionTests: XCTestCase {
-
-    private let entry = CatalogFixtures.kimiK3
-
-    /// **The reference rig's profile, named rather than inherited.**
-    ///
-    /// Every projection below is checked against the 5:57-a-token pass measured
-    /// on the development Mac, at budgets chosen around the Mac's 8.00 GB
-    /// boundary and its 2.58 GB working reserve. `entry.memory` is priced by
-    /// whichever platform hosts the suite, and the iPhone tier's reserve is
-    /// 1.60 GB smaller, so on the simulator the staged pair already fitted at
-    /// 8.00 GB and the step this suite exists to find was gone.
+/// The K3 residency ladder on the reference rig's profile.
+final class ResidencyLadderTests: XCTestCase {
+    /// The development Mac's profile, named rather than inherited:
+    /// `entry.memory` is priced by whichever platform hosts the suite.
     private var memory: MemoryProfile {
         CatalogFixtures.k3Memory(policy: K3ProductMemoryBudget.macOSProductPolicy)
     }
 
-    /// A 32 GiB ceiling, which is the development Mac's. It has to be at least
-    /// that for the pinned tier to have anywhere to go: at 12 GiB the ladder
-    /// gets five layers in and the curve has no interesting range left.
+    /// A 32 GiB ceiling, which is the development Mac's.
     private func plan(budget: UInt64, readAhead: Int) -> BudgetPlan {
         BudgetPlan(
             model: .kimiK3, modelName: "Kimi K3", profile: memory,
             budgetBytes: budget, maximumNewTokens: 64,
             deviceCeilingBytes: 32 << 30, readAheadDepth: readAhead)
-    }
-
-    private var link: VolumeCalibration {
-        VolumeCalibration(
-            volumeMountPath: "/Volumes/MINIRUN-NVME", volumeName: "MINIRUN-NVME",
-            bytesPerSecond: 0.92e9, busDescription: "USB3 10 Gb/s", measuredAt: Date(),
-            sampleSeconds: 4)
-    }
-
-    func testProductProjectionEvidenceRequiresModelRevisionDeviceAndLocalTerms() {
-        let candidate = plan(budget: 8_000_000_000, readAhead: 0)
-        let complete = ProjectionEvidence(
-            model: .kimiK3,
-            artifactRevision: "revision-a",
-            deviceIdentifier: "device-a")
-        let measuredHere = WorkloadTerms(
-            deterministicBytesPerToken: entry.terms.deterministicBytesPerToken,
-            expertBytesPerToken: entry.terms.expertBytesPerToken,
-            computeSecondsPerToken: entry.terms.computeSecondsPerToken,
-            isMeasuredHere: true)
-
-        XCTAssertFalse(complete.matches(plan: candidate, terms: entry.terms))
-        XCTAssertTrue(complete.matches(plan: candidate, terms: measuredHere))
-        XCTAssertFalse(
-            ProjectionEvidence(
-                model: .deepseekV4Flash,
-                artifactRevision: "revision-a",
-                deviceIdentifier: "device-a"
-            ).matches(plan: candidate, terms: measuredHere))
-        XCTAssertFalse(
-            ProjectionEvidence(
-                model: .kimiK3,
-                artifactRevision: " ",
-                deviceIdentifier: "device-a"
-            ).matches(plan: candidate, terms: measuredHere))
-        XCTAssertFalse(
-            ProjectionEvidence(
-                model: .kimiK3,
-                artifactRevision: "revision-a",
-                deviceIdentifier: ""
-            ).matches(plan: candidate, terms: measuredHere))
-    }
-
-    func testNoCalibrationMeansNoProjectionAtAll() {
-        XCTAssertNil(
-            SpeedProjector.project(
-                plan: plan(budget: 8_000_000_000, readAhead: 0), terms: entry.terms, link: nil))
-    }
-
-    func testARefusedBudgetHasNoProjection() {
-        XCTAssertNil(
-            SpeedProjector.project(
-                plan: plan(budget: 3_000_000_000, readAhead: 0), terms: entry.terms, link: link))
-    }
-
-    /// The measured pass on the reference rig was 5:57 a token. The projection
-    /// at that budget, on that link, has to land there — otherwise the curve is
-    /// decorative.
-    func testTheSerialProjectionReproducesTheMeasuredPass() throws {
-        let projection = try XCTUnwrap(
-            SpeedProjector.project(
-                plan: plan(budget: 8_000_000_000, readAhead: 0), terms: entry.terms, link: link))
-        XCTAssertEqual(projection.mid, 357, accuracy: 2)
-        XCTAssertFalse(projection.deterministicHidden)
-        XCTAssertLessThan(projection.secondsPerTokenLow, projection.mid)
-        XCTAssertGreaterThan(projection.secondsPerTokenHigh, projection.mid)
-    }
-
-    /// The step down where the staged pair first fits.
-    func testFundingTheStagedPairStepsTheCurveDown() throws {
-        let serial = try XCTUnwrap(
-            SpeedProjector.project(
-                plan: plan(budget: 8_000_000_000, readAhead: 1), terms: entry.terms, link: link))
-        let staged = try XCTUnwrap(
-            SpeedProjector.project(
-                plan: plan(budget: 9_000_000_000, readAhead: 1), terms: entry.terms, link: link))
-        XCTAssertFalse(serial.deterministicHidden)
-        XCTAssertTrue(staged.deterministicHidden)
-        XCTAssertLessThan(staged.mid, serial.mid)
     }
 
     /// There is no hot-set slope, and there must not be one.
@@ -1990,61 +1973,10 @@ final class SpeedProjectionTests: XCTestCase {
             memory.firstExpertBudgetBytes, 116_129_117_440,
             "the first expert cannot be reachable before every layer is resident")
     }
-
-    /// Pinning must never make the projected curve promise a speedup.
-    ///
-    /// The arithmetic says a pinned layer saves its own bytes every token, and
-    /// the only measurement anybody has of a pinned tier
-    /// (`docs/experiments/2026-08-11-dial-decode.md`) is a single-pass token
-    /// that came out 11.31 s SLOWER. Until a second token has been decoded with
-    /// a tier filled, the curve stays flat across the pinned range and the strip
-    /// says so in words. A curve that fell here would be this product promising
-    /// something nobody has seen.
-    /// Both budgets sit above the staged step, so the only thing that differs
-    /// between them is how many layers are pinned. 16 GiB is where every
-    /// read-ahead pair first becomes affordable; 24 GiB pins eight more layers
-    /// than it and must project exactly the same seconds.
-    func testTheProjectedCurveDoesNotFallAsThePinnedTierGrows() throws {
-        let lower = plan(budget: 16 << 30, readAhead: 1)
-        let higher = plan(budget: 24 << 30, readAhead: 1)
-        XCTAssertTrue(lower.stagedTierIsFunded, "both arms must be past the staged step")
-        XCTAssertTrue(higher.stagedTierIsFunded)
-        XCTAssertGreaterThan(
-            higher.pinnedBytes, lower.pinnedBytes,
-            "the higher budget must actually pin more, or this proves nothing")
-
-        let low = try XCTUnwrap(
-            SpeedProjector.project(plan: lower, terms: entry.terms, link: link))
-        let high = try XCTUnwrap(
-            SpeedProjector.project(plan: higher, terms: entry.terms, link: link))
-        XCTAssertEqual(
-            high.mid, low.mid, accuracy: 0.001,
-            "the curve bent across the pinned tier; no arm supports that")
-    }
 }
 
 /// The formatting rules the whole product's honesty rests on.
 final class FormattingTests: XCTestCase {
-
-    /// The response limit is typed now, so what a commit does with what was
-    /// typed is a product rule rather than a stepper's arithmetic.
-    func testATypedIntegerCommitsClampedAndNeverInventsAZero() {
-        let range = 1...64
-        XCTAssertEqual(IntegerField.committed("16", in: range, current: 8), 16)
-        XCTAssertEqual(IntegerField.committed("900", in: range, current: 8), 64)
-        XCTAssertEqual(IntegerField.committed("0", in: range, current: 8), 1)
-        XCTAssertEqual(
-            IntegerField.committed("", in: range, current: 8), 8,
-            "an emptied field restores the stated value instead of becoming zero")
-    }
-
-    func testAdaptiveRateFormatting() {
-        XCTAssertEqual(MRFormat.tokenRate(1.4), "1.4 tok/s")
-        XCTAssertEqual(MRFormat.tokenRate(0.4), "0.4 tok/s (2.5 s/tok)")
-        XCTAssertEqual(MRFormat.tokenRate(1.0 / 357.0), "5:57 / token")
-        XCTAssertEqual(MRFormat.tokenRate(nil), "—")
-        XCTAssertEqual(MRFormat.tokenRate(0), "—")
-    }
 
     func testDecimalAndBinaryScalesAreNotInterchangeable() {
         XCTAssertEqual(MRFormat.bytesDecimal(UInt64(5_800_000_000)), "5.80 GB")

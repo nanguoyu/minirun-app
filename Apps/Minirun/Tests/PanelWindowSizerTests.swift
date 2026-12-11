@@ -29,9 +29,6 @@
             XCTAssertEqual(ConversationWorkspaceLayout.defaultWindowWidth, 1_120)
             XCTAssertEqual(ConversationWorkspaceLayout.defaultWindowHeight, 720)
             XCTAssertEqual(ConversationWorkspaceLayout.minimumWindowWidth, 960)
-            XCTAssertEqual(
-                ConversationWorkspaceLayout.sidebarWidth, 260,
-                "opening the right information panel must not resize Chats")
             XCTAssertGreaterThan(
                 ConversationWorkspaceLayout.defaultWindowWidth,
                 ConversationWorkspaceLayout.minimumWindowWidth)
@@ -40,7 +37,9 @@
                 ConversationWorkspaceLayout.minimumWindowHeight)
         }
 
-        func testInspectorHasADraggableWidthRange() {
+        func testInspectorIsThreeHundredTwentyToFiveHundredTwentyPointsWide() {
+            XCTAssertEqual(ConversationWorkspaceLayout.inspectorMinimumWidth, 320)
+            XCTAssertEqual(ConversationWorkspaceLayout.inspectorMaximumWidth, 520)
             XCTAssertLessThan(
                 ConversationWorkspaceLayout.inspectorMinimumWidth,
                 ConversationWorkspaceLayout.inspectorIdealWidth)
@@ -48,67 +47,24 @@
                 ConversationWorkspaceLayout.inspectorIdealWidth,
                 ConversationWorkspaceLayout.inspectorMaximumWidth)
             XCTAssertGreaterThanOrEqual(
-                ConversationWorkspaceLayout.inspectorMinimumWidth, 300)
-            XCTAssertEqual(
-                ConversationWorkspaceLayout.clampedInspectorWidth(100),
-                ConversationWorkspaceLayout.inspectorMinimumWidth)
-            XCTAssertEqual(
-                ConversationWorkspaceLayout.clampedInspectorWidth(420), 420)
-            XCTAssertEqual(
-                ConversationWorkspaceLayout.clampedInspectorWidth(900),
-                ConversationWorkspaceLayout.inspectorMaximumWidth)
-            XCTAssertEqual(
-                ConversationWorkspaceLayout.maximumInspectorWidth(
-                    availableWindowWidth: ConversationWorkspaceLayout.minimumWindowWidth),
-                319)
-            XCTAssertEqual(
-                ConversationWorkspaceLayout.clampedInspectorWidth(
-                    900,
-                    availableWindowWidth: ConversationWorkspaceLayout.minimumWindowWidth),
-                319)
-            XCTAssertGreaterThanOrEqual(
                 ConversationWorkspaceLayout.minimumWindowWidth
-                    - ConversationWorkspaceLayout.sidebarWidth
-                    - ConversationWorkspaceLayout.sidebarDividerWidth
-                    - ConversationWorkspaceLayout.maximumInspectorWidth(
-                        availableWindowWidth: ConversationWorkspaceLayout.minimumWindowWidth),
-                ConversationWorkspaceLayout.minimumConversationWidth)
+                    - ConversationWorkspaceLayout.sidebarMinimumWidth
+                    - ConversationWorkspaceLayout.inspectorMinimumWidth,
+                ConversationWorkspaceLayout.minimumConversationWidth,
+                "the narrowest window still holds sidebar, chat and inspector")
         }
 
-        func testInspectorBoundaryStartsBelowTheSharedHeader() {
-            XCTAssertEqual(ConversationInspectorBoundaryLayout.lineWidth, 1)
-            XCTAssertGreaterThan(
-                ConversationInspectorBoundaryLayout.resizeTargetWidth,
-                ConversationInspectorBoundaryLayout.lineWidth)
-            XCTAssertEqual(
-                ConversationInspectorBoundaryLayout.topInset,
-                MacColumnHeaderLayout.height + 1,
-                "the visible detail/panel boundary must begin below the title row and its divider")
-        }
-
-        func testPanelToggleUsesAControlConsoleSymbolInsteadOfInfoOrSidebar() {
-            XCTAssertEqual(
-                ConversationPanelToggleStyle.symbolName, "slider.horizontal.3")
-            XCTAssertNotEqual(ConversationPanelToggleStyle.symbolName, "info.circle")
-            XCTAssertNotEqual(ConversationPanelToggleStyle.symbolName, "sidebar.trailing")
+        func testInspectorToggleIsTheSystemsInspectorControl() {
+            XCTAssertEqual(ConversationPanelToggleStyle.symbolName, "sidebar.trailing")
             XCTAssertNotNil(
                 NSImage(
                     systemSymbolName: ConversationPanelToggleStyle.symbolName,
                     accessibilityDescription: nil))
-            XCTAssertTrue(ConversationPanelToggleStyle.showHelp.contains("controls"))
-            XCTAssertTrue(ConversationPanelToggleStyle.showHelp.contains("instruments"))
-        }
-
-        func testChatAndSettingsShareOneLeftAlignedSidebarHeaderGeometry() {
-            XCTAssertEqual(MacSidebarHeaderLayout.windowControlClearanceHeight, 28)
-            XCTAssertEqual(MacSidebarHeaderLayout.titleRowHeight, 44)
-            XCTAssertEqual(MacSidebarHeaderLayout.horizontalPadding, MRSpace.s4)
-            XCTAssertEqual(MacSidebarHeaderLayout.totalHeight, 72)
-            XCTAssertEqual(MacColumnHeaderLayout.height, 52)
-            XCTAssertLessThan(
-                MacSidebarHeaderLayout.horizontalPadding,
-                76,
-                "sidebar titles must align with navigation content, not indent around traffic lights")
+            XCTAssertEqual(ConversationPanelToggleStyle.title(isShown: false), "Show Inspector")
+            XCTAssertEqual(ConversationPanelToggleStyle.title(isShown: true), "Hide Inspector")
+            XCTAssertEqual(
+                AppModel.ConversationPanel.allCases.map(\.rawValue),
+                ["Instruments", "Chat Settings"])
         }
 
         #if DEBUG
@@ -169,14 +125,12 @@
                 XCTAssertFalse(model.conversationStore.isPersistent)
                 XCTAssertFalse(model.persistsDefaults)
                 XCTAssertNil(model.launchRefusal)
-                XCTAssertNotNil(model.visualReviewNotice)
-                XCTAssertTrue(model.visualReviewNotice?.contains("sample data") == true)
+                XCTAssertEqual(model.visualReviewNotice, "Sample Data")
                 XCTAssertEqual(model.conversationPanel, .instruments)
                 XCTAssertEqual(model.modelAvailability(for: .kimiK3), .available)
                 XCTAssertNotNil(model.selectedConversation)
                 XCTAssertTrue(model.installed.locationKeys.isEmpty)
                 XCTAssertTrue(model.history.isEmpty)
-                XCTAssertTrue(model.measuredPoints(for: .kimiK3).isEmpty)
                 XCTAssertEqual(
                     defaults.persistentDomain(forName: suiteName) as NSDictionary?, before)
             }
@@ -332,6 +286,153 @@
 
             window.orderOut(nil)
         }
+
+        #if DEBUG
+            /// An open chat's window toolbar holds Instruments and the
+            /// inspector toggle once each, with the inspector closed and open.
+            func testAnOpenChatsToolbarHoldsEachItemOnce() async throws {
+                for panel in ["none", "Chat Settings"] {
+                    let model = AppModel.visualReviewPreview(
+                        arguments: ["-MinirunReviewPreview", "YES", "-MinirunPanel", panel])
+                    let controller = NSHostingController(rootView: RootView().environment(model))
+                    controller.sceneBridgingOptions = .all
+                    let window = NSWindow(
+                        contentRect: NSRect(
+                            x: 160, y: 160,
+                            width: ConversationWorkspaceLayout.defaultWindowWidth,
+                            height: ConversationWorkspaceLayout.defaultWindowHeight),
+                        styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                        backing: .buffered, defer: false)
+                    window.isReleasedWhenClosed = false
+                    window.contentViewController = controller
+                    window.orderFront(nil)
+                    defer { window.orderOut(nil) }
+                    var labels: [String] = []
+                    for attempt in 0..<40 {
+                        try await Task.sleep(for: .milliseconds(100))
+                        window.contentView?.layoutSubtreeIfNeeded()
+                        labels = (window.toolbar?.items ?? []).map(\.label)
+                        if attempt >= 8, labels.contains("Instruments") { break }
+                    }
+                    XCTAssertEqual(
+                        labels.filter { $0 == "Instruments" }.count, 1, "\(panel): \(labels)")
+                    XCTAssertEqual(
+                        labels.filter { $0.hasSuffix("Inspector") }.count, 1,
+                        "\(panel): \(labels)")
+                }
+            }
+        #endif
+
+        #if DEBUG
+            /// The window as a person sees it, sidebar, toolbar and inspector,
+            /// in both appearances, for review. The images are attachments
+            /// named `mac-window-*`.
+            func testWindowCapturesForReview() async throws {
+                let review = ["Minirun", "-MinirunReviewPreview", "YES"]
+                let cases: [(String, [String])] = [
+                    ("chat-instruments", ["-MinirunPanel", "Instruments"]),
+                    ("chat-settings", ["-MinirunPanel", "Chat Settings"]),
+                    ("chat", ["-MinirunPanel", "none"]),
+                    ("home", ["-MinirunReviewModel", "deepseek-v41-flash"]),
+                ]
+                for look in ["light", "dark"] {
+                    for (name, arguments) in cases {
+                        let model = AppModel.visualReviewPreview(arguments: review + arguments)
+                        let png = try await capture(
+                            RootView().environment(model), look: look,
+                            size: NSSize(
+                                width: ConversationWorkspaceLayout.defaultWindowWidth,
+                                height: ConversationWorkspaceLayout.defaultWindowHeight),
+                            name: name, sidebarRowsAtLeast: name == "home" ? 0 : 2)
+                        attach(png, named: "mac-window-\(name)-\(look)")
+                        // The chats, and nothing else; a launch with no chats
+                        // lists none.
+                        XCTAssertGreaterThanOrEqual(
+                            sidebarRows, name == "home" ? 0 : 2,
+                            "the sidebar lists the chats (\(name))")
+                    }
+                    // Settings takes the window, its pages in the sidebar.
+                    let model = AppModel.visualReviewPreview(arguments: review)
+                    for section in SettingsSections.shown {
+                        model.openSettings(section)
+                        sidebarRows = 0
+                        let png = try await capture(
+                            RootView().environment(model), look: look,
+                            size: NSSize(
+                                width: ConversationWorkspaceLayout.defaultWindowWidth,
+                                height: ConversationWorkspaceLayout.defaultWindowHeight),
+                            name: "settings-\(section.rawValue.lowercased())",
+                            sidebarRowsAtLeast: SettingsSections.shown.count)
+                        attach(png, named: "mac-settings-\(section.rawValue.lowercased())-\(look)")
+                        XCTAssertEqual(
+                            sidebarRows, SettingsSections.shown.count,
+                            "Settings' sidebar lists its pages (\(section.rawValue))")
+                    }
+                }
+            }
+
+            private func capture(
+                _ view: some View, look: String, size: NSSize, name: String = "settings",
+                sidebarRowsAtLeast: Int = 0
+            ) async throws -> Data {
+                let controller = NSHostingController(rootView: view)
+                controller.sceneBridgingOptions = .all
+                let window = NSWindow(
+                    contentRect: NSRect(origin: NSPoint(x: 120, y: 120), size: size),
+                    styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                    backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                window.appearance = NSAppearance(named: look == "dark" ? .darkAqua : .aqua)
+                window.contentViewController = controller
+                window.setContentSize(size)
+                window.orderFront(nil)
+                defer { window.orderOut(nil) }
+                // At least 1.4 s, longer while the sidebar is still filling
+                // on a loaded machine.
+                for attempt in 0..<50 {
+                    try await Task.sleep(for: .milliseconds(120))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    let rows = window.contentView.flatMap(Self.outlineView(in:))?.numberOfRows ?? 0
+                    if attempt >= 11, rows >= sidebarRowsAtLeast { break }
+                }
+                let frame = try XCTUnwrap(window.contentView?.superview)
+                if let sidebar = Self.outlineView(in: frame) {
+                    // The sidebar's glass is composited by the window server,
+                    // which caching does not draw; its rows are drawn alone.
+                    sidebarRows = sidebar.numberOfRows
+                    attach(try Self.png(of: sidebar), named: "mac-sidebar-\(name)-\(look)")
+                }
+                return try Self.png(of: frame)
+            }
+
+            private var sidebarRows = 0
+
+            private static func png(of view: NSView) throws -> Data {
+                let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: rep)
+                return try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            }
+
+            /// The sidebar's list: the leftmost table in the window. The
+            /// inspector holds lists of its own.
+            private static func outlineView(in view: NSView) -> NSTableView? {
+                tables(in: view).min {
+                    $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX
+                }
+            }
+
+            private static func tables(in view: NSView) -> [NSTableView] {
+                ((view as? NSTableView).map { [$0] } ?? [])
+                    + view.subviews.flatMap(tables(in:))
+            }
+
+            private func attach(_ png: Data, named name: String) {
+                let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+                attachment.name = "\(name).png"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+        #endif
 
         private func settleLayout(in window: NSWindow) async {
             for _ in 0..<6 { await Task.yield() }

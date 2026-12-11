@@ -102,9 +102,6 @@ final class StorageLocationTests: XCTestCase {
 
         XCTAssertFalse(performed)
         XCTAssertEqual(calls, 0)
-        XCTAssertEqual(
-            StorageLocationActionPolicy.reviewDisabledMessage,
-            "Sample review — storage access disabled")
     }
 
     func testDownloadDestinationTransfersOnlyLiveScopeWithoutHiddenBookmark() throws {
@@ -248,7 +245,7 @@ final class StorageLocationTests: XCTestCase {
 
         XCTAssertFalse(result.store.isPersistent)
         XCTAssertNotNil(result.error)
-        XCTAssertTrue(result.error?.contains("will not be saved") ?? false)
+        XCTAssertTrue(result.error?.contains("stay in memory") ?? false)
         XCTAssertTrue(result.store.directory.path.contains("MinirunVisualReview-"))
         XCTAssertFalse(result.store.directory.path.contains("MinirunConversations"))
         try? result.store.save(
@@ -271,7 +268,8 @@ final class StorageLocationTests: XCTestCase {
             startDiscovery: false)
 
         XCTAssertFalse(model.conversationStore.isPersistent)
-        XCTAssertTrue(model.conversationStorageError?.contains("will not be saved") ?? false)
+        XCTAssertTrue(model.conversationStorageError?.contains("stay in memory") ?? false)
+        XCTAssertEqual(model.conversationStorageNotice?.text, "Chats can't be saved right now.")
         XCTAssertFalse(model.conversationStore.directory.path.hasPrefix(candidate.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: candidate.path))
     }
@@ -409,14 +407,62 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(transfer.job, state.job)
         XCTAssertEqual(transfer.model, state.plan.model)
         XCTAssertEqual(transfer.destinationPath, state.destinationPath)
-        XCTAssertEqual(transfer.state, "paused")
-        XCTAssertEqual(transfer.reason, "Waiting for catalog metadata.")
+        XCTAssertEqual(transfer.state, "Paused")
+        XCTAssertEqual(transfer.reason, "Loading…")
         let globalTransfer = try XCTUnwrap(model.transfersForPresentation.first)
         XCTAssertEqual(globalTransfer.job, state.job)
-        XCTAssertEqual(globalTransfer.state.compactTransferStatus, "Paused at 0%")
+        XCTAssertEqual(globalTransfer.state.compactTransferStatus, "Paused")
         XCTAssertFalse(globalTransfer.hasCatalogEntry)
         XCTAssertTrue(model.downloadJobs(for: state.plan.model).isEmpty)
         XCTAssertFalse(model.canRetryDownloadRecovery)
+        XCTAssertEqual(manager.resumeCount, 0)
+    }
+
+    /// The released Downloads page listed every saved job, listed model or
+    /// not. With that page gone, a job whose model the catalog does not list
+    /// is a row under "On This …", and Remove Download… deletes its files.
+    func testAnUnlistedModelsDownloadIsOnThisDeviceAndCanBeRemoved() async throws {
+        let plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
+        let state = makeDownloadJobState(
+            plan: plan, destination: root, bookmark: Data("unlisted".utf8))
+        let store = InMemoryDownloadStateStore()
+        try store.save(state)
+        let manager = AppDownloadManagerSpy(
+            plan: plan,
+            restoreReport: DownloadRestoreReport(restoredJobs: [state.job]),
+            summaries: [makeDownloadSummary(state: state)])
+        let empty = ModelCatalogSnapshot(generatedAt: Date(), origin: .bundled, models: [])
+        let model = AppModel(
+            catalogSnapshot: empty,
+            catalogService: ModelCatalog(bundled: empty, cache: nil),
+            allowsLiveCatalogRefresh: false,
+            store: ConversationStore(
+                directory: root.appendingPathComponent("UnlistedConversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: InMemoryLocationStorage(),
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store,
+                restoresPersistedJobs: true, setupError: nil),
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+
+        XCTAssertNil(model.entry(state.plan.model), "the catalog lists the model")
+        let rows = ModelCatalogPresentation.unlistedDownloads(model, query: "")
+        XCTAssertEqual(rows.map(\.job), [state.job], "On This lists no row for the download")
+        XCTAssertEqual(rows.first?.state, "Paused")
+        XCTAssertEqual(
+            ModelCatalogPresentation.unlistedDownloads(model, query: "kimi").map(\.job),
+            [state.job])
+        let target = DownloadRemovalTarget.job(state.job)
+        XCTAssertTrue(model.canRemoveDownload(target), "Remove Download… cannot act")
+
+        let removed = await model.removeDownload(target)
+
+        XCTAssertTrue(removed)
+        XCTAssertEqual(manager.removedJobs, [state.job])
+        XCTAssertTrue(model.unlistedDownloads.isEmpty)
+        XCTAssertNil(try store.load(state.job))
         XCTAssertEqual(manager.resumeCount, 0)
     }
 
@@ -452,7 +498,9 @@ final class StorageLocationTests: XCTestCase {
 
             await model.restoreDownloads()
 
-            XCTAssertEqual(model.savedTransfersForPresentation.first?.state, terminal.rawValue)
+            XCTAssertEqual(
+                model.savedTransfersForPresentation.first?.state,
+                terminal == .failed ? "Download failed" : "Paused")
             XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
             XCTAssertEqual(manager.resumeCount, 0)
         }
@@ -746,8 +794,113 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertNotNil(model.downloadServiceError)
         XCTAssertNil(model.downloadSetupError)
         XCTAssertNil(model.downloadStartRefusal(for: .deepseekV4Flash))
-        XCTAssertNotNil(model.downloadStartRefusal(for: .kimiK3))
+        // An unresumable saved download still surfaces its recovery notice
+        // and Try Again, but must not trap Download in a disabled dead-end.
+        XCTAssertNil(model.downloadStartRefusal(for: .kimiK3))
+        XCTAssertEqual(
+            model.downloadStartNotice(for: .kimiK3)?.text,
+            DownloadWords.restoreFailed)
         XCTAssertTrue(model.canRetryDownloadRecovery)
+    }
+
+    func testStartingFreshDownloadRetiresUnresumableSavedJob() async throws {
+        let plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
+        let broken = makeDownloadJobState(
+            plan: plan, destination: root.appendingPathComponent("missing-drive"),
+            bookmark: Data("broken-k3".utf8))
+        let store = InMemoryDownloadStateStore()
+        try store.save(broken)
+        let freshJob = DownloadJobID()
+        let manager = AppDownloadManagerSpy(
+            plan: plan,
+            restoreReport: DownloadRestoreReport(
+                failures: [
+                    DownloadRestoreFailure(
+                        job: broken.job, destinationPath: broken.destinationPath,
+                        reason: "the saved bookmark no longer resolves")
+                ]),
+            startJobID: freshJob)
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: store, storage: InMemoryLocationStorage())
+
+        await model.restoreDownloads()
+
+        XCTAssertEqual(model.downloadRecoveryIssues.map(\.job), [broken.job])
+        XCTAssertNil(model.downloadStartRefusal(for: .kimiK3))
+        XCTAssertEqual(
+            model.downloadStartNotice(for: .kimiK3)?.text,
+            DownloadWords.restoreFailed)
+
+        // Preparing a draft without starting (e.g., cancelling the destination
+        // sheet) leaves the recovery issue and durable record intact.
+        let controller = try XCTUnwrap(model.prepareDownload(for: .kimiK3))
+        XCTAssertEqual(model.downloadRecoveryIssues.map(\.job), [broken.job])
+        XCTAssertEqual(try store.all().map(\.job), [broken.job])
+
+        // Starting a fresh download retires the unresumable record from both
+        // memory and durable storage, and clears downloadServiceError when no
+        // recovery issues remain.
+        let freshDestination = root.appendingPathComponent("fresh-k3", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: freshDestination, withIntermediateDirectories: true)
+        let started = await controller.start(
+            destination: freshDestination, scope: nil, options: DownloadOptions())
+        XCTAssertTrue(started)
+        XCTAssertEqual(model.download(.kimiK3)?.jobID, freshJob)
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertTrue(try store.all().isEmpty)
+        XCTAssertNotEqual(
+            model.downloadStartNotice(for: .kimiK3)?.text, DownloadWords.restoreFailed)
+        XCTAssertNil(model.downloadServiceError)
+        XCTAssertFalse(model.canRetryDownloadRecovery)
+    }
+
+    func testStartingFreshDownloadOnlyRetiresMatchingModelsRecoveryIssues() async throws {
+        let k3Plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
+        let v4Plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.deepseekV4Flash))
+        let brokenK3 = makeDownloadJobState(
+            plan: k3Plan, destination: root.appendingPathComponent("missing-k3"),
+            bookmark: Data("broken-k3".utf8))
+        let brokenV4 = makeDownloadJobState(
+            plan: v4Plan, destination: root.appendingPathComponent("missing-v4"),
+            bookmark: Data("broken-v4".utf8))
+        let store = InMemoryDownloadStateStore()
+        try store.save(brokenK3)
+        try store.save(brokenV4)
+        let freshJob = DownloadJobID()
+        let manager = AppDownloadManagerSpy(
+            plan: k3Plan,
+            restoreReport: DownloadRestoreReport(
+                failures: [
+                    DownloadRestoreFailure(
+                        job: brokenK3.job, destinationPath: brokenK3.destinationPath,
+                        reason: "bookmark unavailable"),
+                    DownloadRestoreFailure(
+                        job: brokenV4.job, destinationPath: brokenV4.destinationPath,
+                        reason: "bookmark unavailable"),
+                ]),
+            startJobID: freshJob)
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: store, storage: InMemoryLocationStorage())
+
+        await model.restoreDownloads()
+        XCTAssertEqual(Set(model.downloadRecoveryIssues.map(\.job)), [brokenK3.job, brokenV4.job])
+
+        let controller = try XCTUnwrap(model.prepareDownload(for: .kimiK3))
+        let freshDestination = root.appendingPathComponent("fresh-k3-only", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: freshDestination, withIntermediateDirectories: true)
+        let started = await controller.start(
+            destination: freshDestination, scope: nil, options: DownloadOptions())
+        XCTAssertTrue(started)
+
+        XCTAssertEqual(model.downloadRecoveryIssues.map(\.job), [brokenV4.job])
+        XCTAssertEqual(try store.all().map(\.job), [brokenV4.job])
+        XCTAssertNotNil(model.downloadServiceError)
+        XCTAssertTrue(model.canRetryDownloadRecovery)
+        XCTAssertEqual(
+            model.downloadStartNotice(for: .deepseekV4Flash)?.text,
+            DownloadWords.restoreFailed)
     }
 
     func testPendingSuccessDoesNotHideTheRetryForAnotherFailedRestore() async throws {
@@ -1176,8 +1329,9 @@ final class StorageLocationTests: XCTestCase {
             return false
         }
 
-        XCTAssertTrue(controller.state.phrase.contains("free space"))
-        XCTAssertFalse(controller.state.phrase.localizedCaseInsensitiveContains("network"))
+        XCTAssertTrue(controller.state.diagnostic.contains("free space"))
+        XCTAssertFalse(controller.state.diagnostic.localizedCaseInsensitiveContains("network"))
+        XCTAssertEqual(controller.state.phrase, "Download failed")
     }
 
     func testCancellingManualVerificationRestoresThePreviousReadyState() async throws {
@@ -1413,16 +1567,6 @@ final class StorageLocationTests: XCTestCase {
         }
     }
 
-    func testDownloadReverificationConfirmationNamesHumanReadableReadSize() {
-        let message = DownloadVerificationConfirmation.message(
-            readBytes: CatalogFixtures.kimiK3.descriptor.totalBytes)
-
-        XCTAssertTrue(message.contains("1.56 TB"))
-        XCTAssertTrue(message.contains("read"))
-        XCTAssertTrue(message.contains("cancel"))
-        XCTAssertFalse(message.contains("1560000000000"))
-    }
-
     func testNamedReadInterruptionKeepsItsCauseInsteadOfInventingNetworkFailure() async throws {
         let plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
         let job = DownloadJobID()
@@ -1446,17 +1590,26 @@ final class StorageLocationTests: XCTestCase {
             return false
         }
 
-        XCTAssertTrue(controller.state.phrase.contains("removable drive stopped responding"))
-        XCTAssertFalse(controller.state.phrase.localizedCaseInsensitiveContains("network"))
+        XCTAssertTrue(
+            controller.state.diagnostic.contains("removable drive stopped responding"))
+        XCTAssertFalse(controller.state.diagnostic.localizedCaseInsensitiveContains("network"))
+        let notice = try XCTUnwrap(
+            controller.state.notice(model: "Kimi K3", drive: nil, device: "Mac"))
+        XCTAssertEqual(notice.text, "The download stopped.")
+        XCTAssertEqual(
+            notice.details?.contains("removable drive stopped responding"), true)
     }
 
-    func testTerminalInterruptionCopyExplainsThatKeptFilesWillBeReused() {
+    /// Every interruption keeps the files fetched, so every one offers
+    /// Resume, and none of them explains the bookkeeping.
+    func testEveryInterruptionOffersResume() {
         for reason: InterruptionReason in [
-            .volumeDisappeared("K3NVME"), .network, .thermal,
+            .volumeDisappeared("K3NVME"), .network, .thermal, .transfer("reset"),
+            .spaceExhausted(deficit: 2_000_000_000),
         ] {
-            XCTAssertTrue(reason.recoverySentence.localizedCaseInsensitiveContains("continue"))
-            XCTAssertTrue(reason.recoverySentence.localizedCaseInsensitiveContains("kept"))
-            XCTAssertFalse(reason.recoverySentence.contains("Resume"))
+            let notice = reason.notice(drive: "K3NVME", device: "iPhone")
+            XCTAssertEqual(notice.action, .resume)
+            XCTAssertFalse(notice.text.localizedCaseInsensitiveContains("kept"))
         }
     }
 
@@ -1524,7 +1677,7 @@ final class StorageLocationTests: XCTestCase {
 
         let refusal = try XCTUnwrap(model.forgetDownloadJob(job))
 
-        XCTAssertTrue(refusal.localizedCaseInsensitiveContains("downloading"))
+        XCTAssertEqual(refusal, "Cancel the download first.")
         XCTAssertEqual(model.downloadJobs(for: .kimiK3).map(\.jobID), [job])
         XCTAssertNotNil(model.downloadController(for: job))
         XCTAssertEqual(model.download(.kimiK3)?.jobID, job)
@@ -1550,7 +1703,7 @@ final class StorageLocationTests: XCTestCase {
 
         let refusal = try XCTUnwrap(model.forgetDownloadJob(paused.job))
 
-        XCTAssertTrue(refusal.localizedCaseInsensitiveContains("paused"))
+        XCTAssertEqual(refusal, "Cancel the download first.")
         XCTAssertEqual(model.downloadJobs(for: .kimiK3).map(\.jobID), [paused.job])
         XCTAssertEqual(try store.all().map(\.job), [paused.job])
     }
@@ -1600,18 +1753,17 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(model.downloadJobs(for: .kimiK3).map(\.jobID), [middle.job])
     }
 
-    /// The sentence the confirmation shows, for the exact pair of rows the
-    /// operator is looking at.
-    func testTheForgetConfirmationNamesTheDestinationAndPromisesTheFilesAreSafe() {
-        let message = ForgetTransferConfirmation.message(
-            destinationPath: "/Volumes/K3NVME")
-
-        XCTAssertTrue(message.contains("/Volumes/K3NVME"))
-        XCTAssertTrue(message.contains("Files on the drive are not touched."))
-        XCTAssertFalse(message.localizedCaseInsensitiveContains("delete"))
+    /// Remove Download asks once, naming the model, the size and the drive.
+    func testTheRemovalConfirmationNamesTheSizeAndTheDriveOnce() {
+        XCTAssertEqual(RemoveDownloadConfirmation.title(model: "Qwen4 35B-A3B"), "Remove Qwen4 35B-A3B?")
         XCTAssertEqual(
-            ForgetTransferConfirmation.message(destinationPath: nil)
-                .contains("not recorded"), true)
+            RemoveDownloadConfirmation.message(bytes: 32_500_000_000, drive: "K3NVME"),
+            "This deletes 32.5 GB from K3NVME. It can't be undone.")
+        XCTAssertEqual(
+            RemoveDownloadConfirmation.message(bytes: nil, drive: "On My iPhone"),
+            "This deletes the download from On My iPhone. It can't be undone.")
+        XCTAssertEqual(RemoveDownloadConfirmation.actionTitle, "Remove")
+        XCTAssertEqual(RemoveDownloadConfirmation.menuTitle, "Remove Download…")
     }
 
     // MARK: - The folder a model is written into
@@ -1735,11 +1887,13 @@ final class StorageLocationTests: XCTestCase {
             contentsOf: appRoot.appendingPathComponent("Sources/Screens/DestinationPicker.swift"),
             encoding: .utf8)
 
-        XCTAssertTrue(source.contains("layout.previewSentence"))
-        XCTAssertTrue(source.contains("message: chooserMessage"))
-        XCTAssertTrue(source.contains("at: layout?.parent ?? pendingDestination.directory"))
-        XCTAssertTrue(source.contains("layout.state.allowsWriting"))
-        XCTAssertTrue(source.contains("layout?.state.refusal"))
+        // The place is named, never shown as a path; capacity is taken against
+        // the folder the download goes into, and a folder holding something
+        // else refuses.
+        XCTAssertFalse(source.contains("previewSentence"))
+        XCTAssertTrue(source.contains("at: layout(for: directory)?.parent ?? directory"))
+        XCTAssertTrue(source.contains("layout?.state.allowsWriting"))
+        XCTAssertTrue(source.contains("layout(for: directory)?.state.refusal"))
         XCTAssertFalse(source.contains("directly into the folder you confirm"))
     }
 
@@ -1770,17 +1924,19 @@ final class StorageLocationTests: XCTestCase {
             encoding: .utf8)
 
         XCTAssertFalse(addSource.contains("Menu(\"Mounted drives\")"))
-        XCTAssertTrue(storageSource.contains("title: \"Folders Minirun can access\""))
-        // Both are `MRPageSection` now — a hairline and a sentence-case
-        // heading — rather than a `Panel` and an ALL-CAPS `SectionHeader`. The
-        // separation the test is about is unchanged: grants above, hardware
-        // below, and the sentence between them saying which is which.
-        XCTAssertTrue(storageSource.contains("MRPageSection(title: \"Mounted drives\")"))
-        XCTAssertTrue(storageSource.contains("Minirun can read only the folders"))
-        XCTAssertTrue(storageSource.contains("struct StorageRefreshButton"))
-        XCTAssertTrue(storageSource.contains("Text(\"Rescan\")"))
+        XCTAssertTrue(storageSource.contains("MRSection(title: StorageCopy.folders)"))
+        XCTAssertEqual(StorageCopy.folders, "Folders")
+        XCTAssertFalse(storageSource.contains("Mounted drives"))
+        XCTAssertFalse(storageSource.contains("Minirun can read only the folders"))
         XCTAssertTrue(storageSource.contains("model.refreshVolumes()"))
         XCTAssertTrue(storageSource.contains("model.installed.refresh()"))
+        #if os(iOS)
+            XCTAssertTrue(storageSource.contains(".refreshable"))
+        #endif
+        // Nothing spins at rest: a scan is a line of text, and the speed
+        // test's bar is determinate.
+        XCTAssertFalse(storageSource.contains("ProgressView()"))
+        XCTAssertTrue(storageSource.contains("ProgressView(value:"))
     }
 
     func testAddingTheSameFolderTwiceSaysSoInsteadOfDoingNothing() async throws {
@@ -1820,21 +1976,16 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(storage.rememberCount, 1)
     }
 
-    /// Missing capacity is not zero capacity, and ordinary storage UI uses a
-    /// readable decimal unit rather than an ungrouped byte count.
+    /// Missing capacity is not zero capacity: a drive that did not answer says
+    /// nothing, a full one says Full.
     func testCapacityCopyDistinguishesUnknownFromZeroAndUsesReadableUnits() {
-        XCTAssertEqual(StorageCapacityPresentation.value(nil), "capacity unknown")
-        XCTAssertEqual(StorageCapacityPresentation.freeSpace(nil), "free space unknown")
-        XCTAssertEqual(StorageCapacityPresentation.value(0), "capacity unknown")
-        XCTAssertEqual(StorageCapacityPresentation.freeSpace(0), "no free space")
+        XCTAssertNil(StorageCapacityPresentation.available(nil))
+        XCTAssertEqual(StorageCapacityPresentation.available(0), "Full")
+        XCTAssertEqual(StorageCapacityPresentation.available(6_440_000_000), "6.44 GB available")
+        XCTAssertEqual(StorageCapacityPresentation.available(512_000_000_000), "512 GB available")
         XCTAssertEqual(
-            StorageCapacityPresentation.value(512_000_000_000),
-            "512 GB")
-        XCTAssertEqual(
-            StorageCapacityPresentation.freeSpace(6_440_000_000),
-            "6.44 GB free")
-        XCTAssertNotEqual(
-            StorageCapacityPresentation.value(nil), MRFormat.bytesDecimal(Int64(0)))
+            StorageCapacityPresentation.spokenAvailable(6_440_000_000),
+            "\(MRFormat.spokenSize(6_440_000_000)) available")
         XCTAssertEqual(
             StorageVolumePresentation.systemImage(isInternal: true, isSelected: false),
             "internaldrive")
@@ -1856,44 +2007,24 @@ final class StorageLocationTests: XCTestCase {
     }
 
     func testGeneralAndAboutCopyDoNotLeakImplementationDetails() {
+        // About states the version and build in one line, the two figures the
+        // bundle carries, and links its pages without printing their hosts.
         XCTAssertEqual(
-            ConversationStoragePresentation.folderDescription,
-            "Saved privately in Minirun's app data")
-        XCTAssertFalse(ConversationStoragePresentation.folderDescription.contains("/"))
-        // The version used to be one composed line, "Version 1.2.3", and the
-        // rule it carried was that a build number must never be smuggled into
-        // it inside a parenthesis. The product-page About states the two as
-        // separate labelled figures, which keeps that rule by construction:
-        // there is no string for a parenthesis to hide in.
-        XCTAssertEqual(AboutPresentation.versionLabel, "Version")
-        XCTAssertEqual(AboutPresentation.buildLabel, "Build")
-        XCTAssertNotEqual(AboutPresentation.versionLabel, AboutPresentation.buildLabel)
-        XCTAssertEqual(AboutPresentation.linksTitle, "Links")
+            AboutPresentation.version(short: "0.7.1", build: "2026120603"),
+            "Version 0.7.1 (2026120603)")
         XCTAssertEqual(AboutPresentation.websiteTitle, "Website")
-        XCTAssertEqual(AboutPresentation.websiteLabel, "minirun.dev")
         XCTAssertEqual(AboutPresentation.websiteURL.scheme, "https")
         XCTAssertEqual(AboutPresentation.websiteURL.host, "minirun.dev")
-        XCTAssertEqual(AboutPresentation.privacyLabel, "minirun.dev/privacy")
         XCTAssertEqual(AboutPresentation.privacyURL.path, "/privacy")
-        XCTAssertEqual(AboutPresentation.termsLabel, "minirun.dev/terms")
         XCTAssertEqual(AboutPresentation.termsURL.path, "/terms")
-        XCTAssertEqual(
-            GeneralSettingsPresentation.subtitle,
-            "Choose how new chats start and where conversations are kept.")
-        XCTAssertFalse(GeneralSettingsPresentation.subtitle.contains("runner"))
+        XCTAssertEqual(GeneralSettingsCopy.newChats, "New chats")
+        XCTAssertEqual(GeneralSettingsCopy.defaultModel, "Default model")
         XCTAssertFalse(ModelRunAvailability.runtimeUnavailable.productReason.contains("tokenizer"))
         XCTAssertFalse(ModelRunAvailability.runtimeUnavailable.productReason.contains("registry"))
         XCTAssertNil(ModelRunAvailability.available.productDetail)
         XCTAssertEqual(
             ModelRunAvailability.runtimeUnavailable.productDetail,
             ModelRunAvailability.runtimeUnavailable.productReason)
-        XCTAssertEqual(ProjectionPresentation.notMeasuredTitle, "Not measured")
-        XCTAssertFalse(
-            ProjectionPresentation.notMeasuredMessage.localizedCaseInsensitiveContains(
-                "calibrate"))
-        XCTAssertFalse(
-            ProjectionPresentation.notMeasuredMessage.localizedCaseInsensitiveContains(
-                "run once"))
     }
 
     func testVolumeAssessmentsFollowTheCurrentOpenEndedCatalog() async throws {
@@ -1935,8 +2066,7 @@ final class StorageLocationTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let files = [
-            "Sources/DesignSystem/Components/ProjectionStrip.swift",
-            "Sources/DesignSystem/Components/RefusalCard.swift",
+            "Sources/DesignSystem/Components/MemoryNotice.swift",
             "Sources/Screens/MemoryDialView.swift",
         ]
         let productSource = try files.map {
@@ -1967,18 +2097,16 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertFalse(source.contains("Panel(title: \"Notes\")"))
     }
 
-    func testModelArtifactStatusKeepsCompletenessAndVerificationSeparate() {
+    func testACopysStateKeepsCompletenessAndCheckingSeparate() {
         let incomplete = discoveredArtifact(
             files: 3, expectedFiles: 5, verification: .fullyVerified)
-        XCTAssertEqual(
-            ModelArtifactPresentation.status(incomplete),
-            "Incomplete — 2 files missing")
+        XCTAssertEqual(ModelCopyState.state(of: incomplete), .incomplete)
 
         let unverified = discoveredArtifact(
             files: 5, expectedFiles: 5, verification: .unverified)
-        XCTAssertEqual(
-            ModelArtifactPresentation.status(unverified),
-            "5 files, not verified")
+        XCTAssertEqual(ModelCopyState.state(of: unverified), .needsCheck)
+        XCTAssertEqual(ModelCopyState.needsCheck.word, "Needs a file check")
+        XCTAssertNil(ModelCopyState.ready.word)
     }
 
     // MARK: - It has to survive a relaunch
@@ -2022,13 +2150,13 @@ final class StorageLocationTests: XCTestCase {
         after.forget(key)
     }
 
-    // MARK: - What a stopped transfer left on the drive
+    // MARK: - What a stopped download left on the drive
 
-    /// The defect, in one test: a cancelled job kept telling the operator that
-    /// "verified and partial files remain on disk for a new job to reuse" after
-    /// the operator had deleted every one of them. The card now states a
-    /// reconciliation, and a reconciliation of an empty drive says so.
-    func testACancelledTransferCountsTheFilesThatAreThereAndThenSaysWhenTheyAreGone()
+    /// The defect, in one test: a cancelled job kept telling the person that
+    /// files remained after every one of them had been deleted. The figure
+    /// comes from a look at the drive, and a drive with nothing on it means
+    /// there is no download to show at all.
+    func testAStoppedDownloadCountsTheFilesThatAreThereAndThenIsGoneWhenTheyAre()
         async throws
     {
         let plan = makeSmallPlan()
@@ -2040,35 +2168,27 @@ final class StorageLocationTests: XCTestCase {
         await controller.reconcileKeptFiles()
 
         let kept = try XCTUnwrap(controller.keptFiles)
-        XCTAssertEqual(kept.destination, .present)
         XCTAssertEqual(kept.completeFileCount, 1)
-        XCTAssertEqual(kept.completeBytes, 512)
-        XCTAssertEqual(kept.partialFileCount, 1)
         XCTAssertEqual(kept.partialBytes, 40)
-        XCTAssertEqual(
-            TransferRemains.resolve(kept, destinationPath: destination.path),
-            .kept(completeFiles: 1, partialFiles: 1, bytes: 552))
+        let remains = TransferRemains.resolve(kept, destinationPath: destination.path)
+        XCTAssertEqual(remains, .kept(completeFiles: 1, partialFiles: 1, bytes: 552))
+        let phase = try XCTUnwrap(
+            DownloadPhase.resolve(controller.state, remains: remains, driveName: "K3NVME"))
+        XCTAssertEqual(phase, .paused(bytes: 552, total: plan.totalBytes))
+        XCTAssertEqual(DownloadWords.action(phase), .resume(isEnabled: true))
 
-        // The operator deletes the directory in the Finder. Nothing tells the
-        // app; the next look at the screen is what has to notice.
         try FileManager.default.removeItem(at: destination)
         await controller.reconcileKeptFiles()
 
-        let after = try XCTUnwrap(controller.keptFiles)
-        XCTAssertEqual(after.destination, .missing)
-        XCTAssertTrue(after.isEmpty)
-        let remains = TransferRemains.resolve(after, destinationPath: destination.path)
-        XCTAssertEqual(remains, .nothingKept)
-        XCTAssertEqual(
-            TransferRemainsPresentation.sentence(remains),
-            "Nothing from this transfer is on the drive any more.")
-        XCTAssertEqual(TransferRemainsPresentation.actionTitle(remains), "Download again…")
-        XCTAssertTrue(TransferRemainsPresentation.actionIsEnabled(remains))
+        let after = TransferRemains.resolve(controller.keptFiles, destinationPath: destination.path)
+        XCTAssertEqual(after, .nothingKept)
+        XCTAssertNil(DownloadPhase.resolve(controller.state, remains: after, driveName: nil))
+        XCTAssertEqual(DownloadWords.action(nil), .download)
     }
 
-    func testAStoppedTransferOnAnUnpluggedDriveSaysSoInsteadOfClaimingNothingIsLeft()
-        async throws
-    {
+    /// A download on a drive that went away says which drive, and Resume
+    /// waits for it to come back.
+    func testADownloadOnAnUnpluggedDriveWaitsForTheDrive() async throws {
         let plan = makeSmallPlan()
         let destination = URL(
             fileURLWithPath: "/Volumes/minirun-absent-\(UUID().uuidString)/artifact",
@@ -2078,37 +2198,45 @@ final class StorageLocationTests: XCTestCase {
 
         await controller.reconcileKeptFiles()
 
-        let kept = try XCTUnwrap(controller.keptFiles)
-        XCTAssertFalse(kept.wasExamined)
-        let remains = TransferRemains.resolve(kept, destinationPath: destination.path)
+        let remains = TransferRemains.resolve(controller.keptFiles, destinationPath: destination.path)
         guard case .driveNotConnected = remains else {
             return XCTFail("expected a disconnected drive, got \(remains)")
         }
+        let snapshot = ProgressSnapshot.empty(totalBytes: plan.totalBytes, filesTotal: 2)
+        let phase = try XCTUnwrap(
+            DownloadPhase.resolve(
+                .interrupted(snapshot, reason: .volumeDisappeared("K3NVME")), remains: remains,
+                driveName: "K3NVME"))
+        XCTAssertEqual(DownloadWords.action(phase), .resume(isEnabled: false))
         XCTAssertEqual(
-            TransferRemainsPresentation.sentence(remains),
-            "The drive this transfer used is not connected.")
-        XCTAssertFalse(TransferRemainsPresentation.actionIsEnabled(remains))
+            DownloadWords.notice(phase)?.text,
+            "K3NVME was disconnected. Reconnect it to continue.")
+        XCTAssertEqual(DownloadWords.rowLine(phase).text, "K3NVME not connected")
+        XCTAssertTrue(DownloadWords.rowLine(phase).needsPerson)
+
+        let back = try XCTUnwrap(
+            DownloadPhase.resolve(
+                .interrupted(snapshot, reason: .volumeDisappeared("K3NVME")),
+                remains: .kept(completeFiles: 1, partialFiles: 0, bytes: 512),
+                driveName: "K3NVME"))
+        XCTAssertEqual(DownloadWords.action(back), .resume(isEnabled: true))
     }
 
-    /// A folder the app cannot read right now is not a dead end: the button
-    /// opens the destination picker, and the grant it hands back is what an
-    /// unreadable folder was missing. Disabling it would strand a sandboxed
-    /// job whose bookmark went stale.
-    func testUnreadableDestinationKeepsTheContinueActionEnabled() {
-        let remains = TransferRemains.unreadable(reason: "the destination directory is not readable")
-        XCTAssertEqual(
-            TransferRemainsPresentation.sentence(remains),
-            "The folder this transfer used could not be read.")
-        XCTAssertEqual(
-            TransferRemainsPresentation.detail(remains),
-            "the destination directory is not readable")
-        XCTAssertEqual(
-            TransferRemainsPresentation.actionTitle(remains), "Continue with kept files…")
-        XCTAssertTrue(TransferRemainsPresentation.actionIsEnabled(remains))
+    /// A folder the app cannot open is fixed by choosing it again.
+    func testAnUnreadableDownloadFolderAsksForTheFolder() throws {
+        let snapshot = ProgressSnapshot.empty(totalBytes: 1000, filesTotal: 2)
+        let phase = try XCTUnwrap(
+            DownloadPhase.resolve(
+                .interrupted(snapshot, reason: .transfer("EACCES")),
+                remains: .unreadable(reason: "the destination directory is not readable"),
+                driveName: nil))
+        XCTAssertEqual(DownloadWords.action(phase), .chooseFolder)
+        XCTAssertEqual(DownloadWords.action(phase)?.title, "Choose Folder…")
+        XCTAssertEqual(DownloadWords.notice(phase)?.text, "Minirun can't open the download folder.")
     }
 
-    /// A job that has not stopped has no business showing kept-file counts: its
-    /// bytes are moving, and the card shows the live progress instead.
+    /// A job that has not stopped has no business showing kept-file counts:
+    /// its bytes are moving, and the page shows the live progress instead.
     func testARunningTransferKeepsNoReconciliation() async throws {
         let plan = makeSmallPlan()
         let destination = root.appendingPathComponent("running", isDirectory: true)
@@ -2121,139 +2249,92 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertNil(controller.keptFiles)
         XCTAssertEqual(
             TransferRemains.resolve(nil, destinationPath: destination.path), .checking)
+        XCTAssertFalse(TransferRemains.checking.allowsResume)
     }
 
-    /// Before anything has looked, the card says it is looking — and it does
-    /// not offer to continue with files nobody has counted.
-    func testTheContinueButtonWaitsForTheDriveToBeRead() {
+    /// Every state on the row and the page, with its words and its one action,
+    /// as the brief's tables give them.
+    func testEachDownloadStateHasItsWordsAndItsOneAction() {
+        let total: UInt64 = 517_000_000_000
+        let cases: [(DownloadPhase, String, String?, DownloadAction?)] = [
+            (.starting, "Starting…", nil, .cancel),
+            (
+                .downloading(bytes: 47_600_000_000, total: total, secondsLeft: 4 * 3600),
+                "Downloading, about 4 hours left", nil, .pause
+            ),
+            (.downloading(bytes: 1_000_000_000, total: total, secondsLeft: nil), "Downloading", nil, .pause),
+            (
+                .paused(bytes: 32_500_000_000, total: 64_000_000_000),
+                "Paused, 32.5 GB of 64.0 GB", nil, .resume(isEnabled: true)
+            ),
+            (
+                .interrupted(bytes: 1, total: total, cause: .noInternet),
+                "No internet connection", "No internet connection.", .resume(isEnabled: true)
+            ),
+            (
+                .interrupted(bytes: 1, total: total, cause: .driveFull(drive: "K3NVME", short: 6_200_000_000)),
+                "K3NVME is full", "K3NVME is full. Free up 6.20 GB to continue.",
+                .resume(isEnabled: true)
+            ),
+            (
+                .interrupted(bytes: 1, total: total, cause: .tooHot), "This iPhone is too hot",
+                "This iPhone is too hot. Let it cool, then resume.", .resume(isEnabled: true)
+            ),
+            (
+                .interrupted(bytes: 1, total: total, cause: .other), "Download stopped",
+                "The download stopped.", .resume(isEnabled: true)
+            ),
+            (.checking(checked: 12, total: 624, fraction: 0.02), "Checking files…", nil, .stopChecking),
+            (
+                .needsDownloadAgain(files: 3), "3 files need downloading again",
+                "3 files didn't download correctly.", .downloadAgain
+            ),
+            (.failed(bytes: nil, total: 0), "Download failed", "Download failed.", .tryAgain),
+            (.removing, "Removing…", nil, nil),
+        ]
+        for (phase, row, notice, action) in cases {
+            XCTAssertEqual(DownloadWords.rowLine(phase, device: "iPhone").text, row, "\(phase)")
+            XCTAssertEqual(DownloadWords.notice(phase, device: "iPhone")?.text, notice, "\(phase)")
+            XCTAssertEqual(DownloadWords.action(phase), action, "\(phase)")
+        }
         XCTAssertEqual(
-            TransferRemainsPresentation.sentence(.checking),
-            "Checking what this transfer left on the drive…")
-        XCTAssertFalse(TransferRemainsPresentation.actionIsEnabled(.checking))
+            [DownloadAction.download, .cancel, .pause, .resume(isEnabled: true), .stopChecking,
+             .downloadAgain, .tryAgain, .chooseFolder].map(\.title),
+            ["Download", "Cancel", "Pause", "Resume", "Stop Checking", "Download Again",
+             "Try Again", "Choose Folder…"])
         XCTAssertEqual(
-            TransferRemainsPresentation.actionTitle(.checking), "Continue with kept files…")
-    }
-
-    func testKeptCountsAreStatedWithTheirPartialFiles() {
-        let many = TransferRemains.kept(
-            completeFiles: 94, partialFiles: 1, bytes: 74_200_000)
+            DownloadWords.figure(.downloading(bytes: 47_600_000_000, total: total, secondsLeft: nil))
+                .map { [$0.value, $0.detail] },
+            ["47.6 GB", "of 517 GB"])
         XCTAssertEqual(
-            TransferRemainsPresentation.sentence(many),
-            "94 files kept on disk (\(MRFormat.bytesDecimal(UInt64(74_200_000)))), 1 partial.")
+            DownloadWords.caption(.downloading(bytes: 1, total: total, secondsLeft: 4 * 3600)),
+            "About 4 hours left")
         XCTAssertEqual(
-            TransferRemainsPresentation.actionTitle(many), "Continue with kept files…")
-        XCTAssertTrue(TransferRemainsPresentation.actionIsEnabled(many))
-
-        let one = TransferRemains.kept(completeFiles: 1, partialFiles: 0, bytes: 512)
+            DownloadWords.caption(.checking(checked: 12, total: 624, fraction: 0.02)),
+            "Checking files, 12 of 624")
         XCTAssertEqual(
-            TransferRemainsPresentation.sentence(one),
-            "1 file kept on disk (\(MRFormat.bytesDecimal(UInt64(512)))).")
-
-        let partialOnly = TransferRemains.kept(
-            completeFiles: 0, partialFiles: 2, bytes: 1024)
-        XCTAssertEqual(
-            TransferRemainsPresentation.sentence(partialOnly),
-            "2 partial files kept on disk (\(MRFormat.bytesDecimal(UInt64(1024)))).")
-    }
-
-    /// "file 94 of 624" is kept only while the drive still holds 93 finished
-    /// files. Once it does not, the reconciled counts are the only thing said.
-    func testThePerFilePositionSurvivesOnlyWhileTheDriveAgrees() {
-        let snapshot = ProgressSnapshot(
-            totalBytes: 1024, verifiedBytes: 512, fetchedUnverifiedBytes: 0,
-            inFlightBytes: 0, filesTotal: 624, filesDone: 93,
-            currentFilePath: "layer00/w1.bin", currentFileBytes: 512,
-            currentFileOffset: 0, bytesPerSecond: 2_000_000,
-            estimatedTimeRemaining: 242_000, networkBytes: 512, wastedBytes: 0)
-
-        XCTAssertEqual(
-            TransferRemainsPresentation.progressLine(
-                .kept(completeFiles: 93, partialFiles: 1, bytes: 512), snapshot: snapshot),
-            "file 94 of 624")
-        XCTAssertNil(
-            TransferRemainsPresentation.progressLine(
-                .kept(completeFiles: 12, partialFiles: 0, bytes: 512), snapshot: snapshot))
-        XCTAssertNil(
-            TransferRemainsPresentation.progressLine(.nothingKept, snapshot: snapshot))
-        XCTAssertNil(
-            TransferRemainsPresentation.progressLine(.checking, snapshot: snapshot))
-    }
-
-    /// The bar under a stopped transfer is drawn from bytes that were counted,
-    /// or it is not drawn at all.
-    func testTheStoppedBarIsDrawnOnlyFromCountedBytes() {
-        XCTAssertEqual(
-            TransferRemainsPresentation.keptFraction(
-                .kept(completeFiles: 1, partialFiles: 0, bytes: 250), totalBytes: 1000),
-            0.25)
-        XCTAssertEqual(
-            TransferRemainsPresentation.keptFraction(.nothingKept, totalBytes: 1000), 0)
-        XCTAssertNil(TransferRemainsPresentation.keptFraction(.checking, totalBytes: 1000))
-        XCTAssertNil(
-            TransferRemainsPresentation.keptFraction(
-                .driveNotConnected(volume: "K3NVME"), totalBytes: 1000))
-    }
-
-    /// The rate, the ETA and the resume offset live in one place, and a stopped
-    /// transfer's block does not go near it.
-    ///
-    /// This used to read `DownloadCard.stoppedBody` in `Rows.swift`. That card
-    /// is gone — the two screens that drew a transfer now draw the same
-    /// `MRTransferBlock` the model page does — so the rule is checked in both
-    /// places that still build one.
-    func testAStoppedTransferShowsNoRateEtaOrResumeOffset() throws {
-        for (file, next) in [
-            ("Sources/Screens/ModelDetailView.swift", "private var keptHeadline"),
-            ("Sources/Screens/DownloadsView.swift", "@ViewBuilder private func links("),
-        ] {
-            let appRoot = URL(fileURLWithPath: #filePath)
-                .deletingLastPathComponent()
-                .deletingLastPathComponent()
-            let source = try String(
-                contentsOf: appRoot.appendingPathComponent(file), encoding: .utf8)
-            let stopped = try XCTUnwrap(
-                source.range(of: "stoppedBlock("), "\(file) draws no stopped transfer")
-            let end = try XCTUnwrap(
-                source.range(of: next, range: stopped.upperBound..<source.endIndex))
-            let body = String(source[stopped.lowerBound..<end.lowerBound])
-
-            XCTAssertFalse(body.contains("MRFormat.throughput"), file)
-            XCTAssertFalse(body.contains("estimatedTimeRemaining"), file)
-            XCTAssertFalse(body.contains("resumeSentence"), file)
+            DownloadWords.spokenRowLine(.downloading(bytes: 9, total: 100, secondsLeft: nil)),
+            "Downloading, 9 percent")
+        for (phase, _, _, _) in cases {
+            for text in [DownloadWords.rowLine(phase).text, DownloadWords.notice(phase)?.text ?? ""] {
+                XCTAssertFalse(text.contains("\u{2014}"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("verif"), text)
+                XCTAssertFalse(text.localizedCaseInsensitiveContains("transfer"), text)
+            }
         }
     }
 
-    /// A stopped transfer in the Downloads list states what the drive holds
-    /// now, from a reconciliation — never from the snapshot the job stopped
-    /// with, which after an afternoon of deleting is a memory of a drive that
-    /// has changed.
-    func testTheDownloadsListStatesAStoppedTransferFromTheDrive() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let source = try String(
-            contentsOf: appRoot.appendingPathComponent("Sources/Screens/DownloadsView.swift"),
-            encoding: .utf8)
-
-        XCTAssertTrue(source.contains("TransferRemains.resolve("))
-        XCTAssertTrue(source.contains("await controller?.reconcileKeptFiles()"))
-        XCTAssertTrue(source.contains("TransferRemainsPresentation.actionTitle(remains)"))
-        XCTAssertTrue(
-            source.contains("TransferRemainsPresentation.actionIsEnabled(remains)"))
-        XCTAssertTrue(source.contains("ForgetTransferConfirmation.cardActionTitle"))
-        XCTAssertFalse(source.contains("DownloadCard("))
-        XCTAssertFalse(source.contains("StatusChip("))
+    /// The bar under a stopped download is drawn from bytes that were counted,
+    /// or not at all.
+    func testTheStoppedBarIsDrawnOnlyFromCountedBytes() {
+        XCTAssertEqual(DownloadPhase.paused(bytes: 250, total: 1000).fraction, 0.25)
+        XCTAssertNil(DownloadPhase.paused(bytes: nil, total: 1000).fraction)
+        XCTAssertNil(DownloadWords.figure(.paused(bytes: nil, total: 1000)))
     }
 
-    /// The transfer's own detail screen is reached from the transfer block, as
-    /// a text link — never as a lone bordered button floating under a card.
-    ///
-    /// This assertion used to name `DisclosureLink(title: "Download details")`,
-    /// which was the same rule in the panel language: a title and the chevron
-    /// every list row uses, rather than a control shaped like nothing else on
-    /// the screen. The model page has no chevrons and no cards, so the same
-    /// rule is now spelled as the page's own quiet third tier.
-    func testTransferDetailsIsATextLinkOnTheTransferBlock() throws {
+    /// The model page shows the download in its own block, with Show Files
+    /// and Remove Download in the More menu, and without the old record list.
+    func testTheModelPageCarriesTheDownloadAndNoTransferRecords() throws {
         let appRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -2261,11 +2342,99 @@ final class StorageLocationTests: XCTestCase {
             contentsOf: appRoot.appendingPathComponent("Sources/Screens/ModelDetailView.swift"),
             encoding: .utf8)
 
-        XCTAssertTrue(source.contains("Text(\"Transfer details\")"))
-        XCTAssertTrue(source.contains("DownloadDetailView(modelID: modelID)"))
-        XCTAssertTrue(source.contains(".mrTextLink()"))
-        XCTAssertFalse(source.contains("DisclosureLink("))
-        XCTAssertFalse(source.contains("buttonStyle(.borderedProminent)"))
+        XCTAssertTrue(source.contains("ModelDownloadBlock(modelID: modelID)"))
+        XCTAssertTrue(source.contains("DownloadFilesView(modelID: modelID)"))
+        XCTAssertTrue(source.contains("DownloadMenuItems("))
+        XCTAssertTrue(source.contains(".removeDownloadConfirmation("))
+        XCTAssertFalse(source.contains("Transfer details"))
+        XCTAssertFalse(source.contains("Earlier transfers"))
+        XCTAssertFalse(source.contains("Forget"))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: appRoot.appendingPathComponent("Sources/Screens/DownloadsView.swift").path))
+    }
+
+    // MARK: - Remove Download
+
+    /// A paused download's files go through its own job, and the record goes
+    /// with them: the model is simply not downloaded.
+    func testRemoveDownloadOfAPausedDownloadDeletesThroughItsJob() async throws {
+        let plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
+        let paused = makeDownloadJobState(
+            plan: plan, destination: root, bookmark: Data("paused".utf8))
+        let store = InMemoryDownloadStateStore()
+        try store.save(paused)
+        let manager = AppDownloadManagerSpy(
+            plan: plan,
+            restoreReport: DownloadRestoreReport(restoredJobs: [paused.job]),
+            summaries: [makeDownloadSummary(state: paused)])
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: store, storage: InMemoryLocationStorage())
+        await model.restoreDownloads()
+
+        let target = try XCTUnwrap(model.downloadRemovalTarget(for: .kimiK3))
+        XCTAssertEqual(target, .job(paused.job))
+        XCTAssertTrue(model.canRemoveDownload(target))
+
+        let removed = await model.removeDownload(target)
+
+        XCTAssertTrue(removed)
+        XCTAssertEqual(manager.removedJobs, [paused.job])
+        XCTAssertTrue(model.downloadJobs(for: .kimiK3).isEmpty)
+        XCTAssertNil(model.download(.kimiK3)?.jobID)
+        XCTAssertNil(model.downloadPhase(of: .kimiK3))
+        XCTAssertNil(model.downloadRemovalTarget(for: .kimiK3))
+        XCTAssertFalse(model.isRemovingDownload(of: .kimiK3))
+    }
+
+    /// When the files cannot be removed, nothing about the download changes:
+    /// it is still there, and still offers Remove Download.
+    func testAFailedRemovalKeepsTheDownload() async throws {
+        let plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
+        let paused = makeDownloadJobState(
+            plan: plan, destination: root, bookmark: Data("paused".utf8))
+        let store = InMemoryDownloadStateStore()
+        try store.save(paused)
+        let manager = AppDownloadManagerSpy(
+            plan: plan,
+            restoreReport: DownloadRestoreReport(restoredJobs: [paused.job]),
+            summaries: [makeDownloadSummary(state: paused)])
+        manager.removeError = .destinationNotWritable(path: root.path, reason: "EACCES")
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: store, storage: InMemoryLocationStorage())
+        await model.restoreDownloads()
+
+        let removed = await model.removeDownload(.job(paused.job))
+
+        XCTAssertFalse(removed)
+        XCTAssertEqual(model.downloadJobs(for: .kimiK3).map(\.jobID), [paused.job])
+        XCTAssertEqual(model.downloadRemovalTarget(for: .kimiK3), .job(paused.job))
+        XCTAssertNotNil(model.download(.kimiK3)?.operationError)
+    }
+
+    /// While the files are being checked, Remove Download cannot act.
+    func testRemoveDownloadIsUnavailableWhileTheFilesAreChecked() async throws {
+        let plan = try XCTUnwrap(PlanBuilder.plan(for: CatalogFixtures.kimiK3))
+        let paused = makeDownloadJobState(
+            plan: plan, destination: root, bookmark: Data("paused".utf8))
+        let store = InMemoryDownloadStateStore()
+        try store.save(paused)
+        let manager = AppDownloadManagerSpy(
+            plan: plan,
+            restoreReport: DownloadRestoreReport(restoredJobs: [paused.job]),
+            summaries: [makeDownloadSummary(state: paused)])
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: store, storage: InMemoryLocationStorage())
+        await model.restoreDownloads()
+        let controller = try XCTUnwrap(model.download(.kimiK3))
+        controller.markStateForPreview(
+            .verifying(.fileDigests, ProgressSnapshot.empty(totalBytes: plan.totalBytes, filesTotal: 1)))
+
+        XCTAssertNil(model.downloadRemovalTarget(for: .kimiK3))
+        XCTAssertFalse(model.canRemoveDownload(.job(paused.job)))
+        let removed = await model.removeDownload(.job(paused.job))
+        XCTAssertFalse(removed)
+        XCTAssertTrue(manager.removedJobs.isEmpty)
     }
 
     // MARK: - Helpers
@@ -2767,6 +2936,9 @@ private final class AppDownloadManagerSpy: DownloadManaging, @unchecked Sendable
     private var verifications = 0
 
     var startError: DownloadError?
+    var removeError: DownloadError?
+    private var removed: [DownloadJobID] = []
+    var removedJobs: [DownloadJobID] { withLock { removed } }
     var releaseScopeBeforeStartError = false
     private var startedDestinationPaths: [String] = []
 
@@ -2869,6 +3041,13 @@ private final class AppDownloadManagerSpy: DownloadManaging, @unchecked Sendable
     { job }
 
     func jobs() async -> [DownloadJobSummary] { summaries }
+
+    func removeFiles(of job: DownloadJobID) async throws -> DownloadRemovalReceipt {
+        if let removeError { throw removeError }
+        withLock { removed.append(job) }
+        return DownloadRemovalReceipt(
+            job: job, removedFileCount: 1, removedBytes: 4096, removedDirectory: true)
+    }
 
     func restorePersistedJobs() async throws -> DownloadRestoreReport {
         withLock { restores += 1 }
@@ -3065,4 +3244,242 @@ private final class JobBookmarkStorage: StorageManaging, @unchecked Sendable {
         defer { lock.unlock() }
         return body()
     }
+}
+
+/// Auto-selecting already-added Storage folders inside DestinationPicker:
+/// mounted folders are authorized directly from their persisted bookmarks
+/// so "Start download" is enabled immediately without reopening the folder
+/// chooser, and only one live StorageScope is ever held at a time.
+@MainActor
+final class DestinationAutoSelectionTests: XCTestCase {
+    func testRegisteredMountedFolderAutoSelectsAndEnablesStartWithoutFolderPanel() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-dest-autoselect-\(UUID().uuidString)", isDirectory: true)
+        let unmountedRoot = tempRoot.appendingPathComponent("ARCHIVE", isDirectory: true)
+        let nvmeRoot = tempRoot.appendingPathComponent("K3NVME", isDirectory: true)
+        try FileManager.default.createDirectory(at: nvmeRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let archiveKey = StorageKey("artifact-location.archive")
+        let nvmeKey = StorageKey("artifact-location.k3nvme")
+        let coding = DestinationScopeCoding()
+        let storage = AutoSelectTestStorage(
+            remembered: [archiveKey: unmountedRoot, nvmeKey: nvmeRoot],
+            spaces: [
+                nvmeRoot.standardizedFileURL.path: FreeSpace(
+                    optimisticBytes: 1_400_000_000_000,
+                    dependableBytes: 1_400_000_000_000,
+                    totalBytes: 2_000_000_000_000,
+                    volumeName: "K3NVME",
+                    isReadOnly: false, isRemovable: true, isInternal: false)
+            ],
+            coding: coding)
+
+        let entry = CatalogFixtures.qwen4
+        let repo = try XCTUnwrap(entry.descriptor.source.repo)
+        let snapshot = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .bundled, models: [entry.descriptor])
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: unmountedRoot.path, displayName: "ARCHIVE",
+                    isMounted: false, storageKey: archiveKey,
+                    artifacts: [], unreadable: [:], scannedAt: Date()),
+                LocationScan(
+                    rootPath: nvmeRoot.path, displayName: "K3NVME",
+                    isMounted: true, storageKey: nvmeKey,
+                    artifacts: [], unreadable: [:], scannedAt: Date()),
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: snapshot,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+
+        let candidates = RegisteredDestinationCandidate.mounted(installed: installed)
+        XCTAssertEqual(candidates.map(\.key), [nvmeKey])
+
+        let selection = DownloadDestinationSelection()
+        let options = DownloadOptions()
+        let picked = try DestinationCandidateSelection.autoSelect(
+            into: selection,
+            installed: installed,
+            preferredDirectory: nil,
+            storage: storage
+        ) { candidate in
+            guard let layout = ArtifactFolderPolicy.resolve(
+                picked: candidate.url,
+                repository: repo,
+                model: entry.id),
+                layout.state.allowsWriting
+            else { return false }
+            let space = storage.freeSpace(at: layout.parent)
+            let headroom = options.freeSpaceHeadroomBytes(for: space)
+            return storage.canHold(
+                bytes: entry.descriptor.totalBytes, at: layout.parent, headroomBytes: headroom
+            ).isFit
+        }
+
+        XCTAssertEqual(picked?.key, nvmeKey)
+        let active = try XCTUnwrap(selection.destination)
+        XCTAssertEqual(active.directory.standardizedFileURL.path, nvmeRoot.standardizedFileURL.path)
+        XCTAssertEqual(storage.rememberCallCount, 0)
+        XCTAssertEqual(coding.starts, 1)
+        XCTAssertEqual(coding.stops, 0)
+        XCTAssertFalse(active.scope.isReleased)
+
+        let layout = try XCTUnwrap(ArtifactFolderPolicy.resolve(
+            picked: active.directory,
+            repository: repo,
+            model: entry.id))
+        let space = storage.freeSpace(at: layout.parent)
+        let verdict = storage.canHold(
+            bytes: entry.descriptor.totalBytes,
+            at: layout.parent,
+            headroomBytes: options.freeSpaceHeadroomBytes(for: space))
+        XCTAssertTrue(
+            DestinationCandidateSelection.canStartDownload(
+                destination: active,
+                layout: layout,
+                options: options,
+                verdict: verdict))
+
+        // Switching or dismissing must keep only one live StorageScope at a time.
+        let taken = try XCTUnwrap(selection.take())
+        XCTAssertNil(selection.destination)
+        XCTAssertFalse(taken.scope.isReleased)
+        taken.scope.release()
+        XCTAssertTrue(taken.scope.isReleased)
+        XCTAssertEqual(coding.stops, 1)
+    }
+
+    /// The sheet opens with a place selected only when that place can take
+    /// the download: the stopped download's own when it still fits, else the
+    /// first that fits, else none, so Download stays disabled.
+    func testCandidateSelectionSelectsOnlyAPlaceThatFits() {
+        let full = RegisteredDestinationCandidate(
+            key: StorageKey("loc.full"), path: "/Volumes/Small", displayName: "Small")
+        let roomy = RegisteredDestinationCandidate(
+            key: StorageKey("loc.roomy"), path: "/Volumes/Big", displayName: "Big")
+
+        let fitting = DestinationCandidateSelection.initialCandidate(
+            from: [full, roomy],
+            preferredDirectory: nil,
+            fits: { $0.key == roomy.key })
+        XCTAssertEqual(fitting?.key, roomy.key)
+
+        let preferredStoppedJob = DestinationCandidateSelection.initialCandidate(
+            from: [full, roomy],
+            preferredDirectory: URL(fileURLWithPath: "/Volumes/Small/Qwen4-35B-A3B-minirun"),
+            fits: { $0.key == roomy.key })
+        XCTAssertEqual(preferredStoppedJob?.key, roomy.key)
+
+        let preferredFits = DestinationCandidateSelection.initialCandidate(
+            from: [full, roomy],
+            preferredDirectory: URL(fileURLWithPath: "/Volumes/Small/Qwen4-35B-A3B-minirun"),
+            fits: { _ in true })
+        XCTAssertEqual(preferredFits?.key, full.key)
+
+        let noneFit = DestinationCandidateSelection.initialCandidate(
+            from: [full, roomy],
+            preferredDirectory: nil,
+            fits: { _ in false })
+        XCTAssertNil(noneFit)
+    }
+
+    func testSwitchingCandidateReleasesPreviousScopeImmediately() throws {
+        let firstKey = StorageKey("loc.1")
+        let secondKey = StorageKey("loc.2")
+        let coding = DestinationScopeCoding()
+        let storage = AutoSelectTestStorage(
+            remembered: [
+                firstKey: URL(fileURLWithPath: "/tmp/first", isDirectory: true),
+                secondKey: URL(fileURLWithPath: "/tmp/second", isDirectory: true),
+            ],
+            spaces: [:],
+            coding: coding)
+
+        let selection = DownloadDestinationSelection()
+        let first = try DownloadDestinationAuthorization.authorize(registered: firstKey, storage: storage)
+        selection.replace(with: first)
+        XCTAssertFalse(first.scope.isReleased)
+
+        let second = try DownloadDestinationAuthorization.authorize(registered: secondKey, storage: storage)
+        selection.replace(with: second)
+        XCTAssertTrue(first.scope.isReleased)
+        XCTAssertFalse(second.scope.isReleased)
+        XCTAssertEqual(coding.starts, 2)
+        XCTAssertEqual(coding.stops, 1)
+
+        selection.cancel()
+        XCTAssertTrue(second.scope.isReleased)
+        XCTAssertEqual(coding.stops, 2)
+    }
+}
+
+private final class AutoSelectTestStorage: StorageManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var remembered: [StorageKey: URL]
+    private let spaces: [String: FreeSpace]
+    private let coding: DestinationScopeCoding
+    private(set) var rememberCallCount = 0
+
+    init(
+        remembered: [StorageKey: URL],
+        spaces: [String: FreeSpace],
+        coding: DestinationScopeCoding
+    ) {
+        self.remembered = remembered
+        self.spaces = spaces
+        self.coding = coding
+    }
+
+    func volumes() throws -> [VolumeDescriptor] { [] }
+    func describe(_ url: URL) -> StorageInfo { StorageInfo.describing(path: url.path) }
+
+    func freeSpace(at url: URL) -> FreeSpace {
+        let path = url.standardizedFileURL.path
+        return spaces[path] ?? FreeSpace(describe(url))
+    }
+
+    func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
+        StorageManager.verdict(
+            bytes: bytes, headroomBytes: headroomBytes, space: freeSpace(at: url), path: url.path)
+    }
+
+    func scope(for url: URL) throws -> StorageScope { StorageScope(url: url, coding: coding) }
+
+    @discardableResult
+    func remember(_ url: URL, as key: StorageKey) throws -> StorageBookmark {
+        lock.lock()
+        rememberCallCount += 1
+        remembered[key] = url.standardizedFileURL
+        lock.unlock()
+        return StorageBookmark(
+            key: key, createdAt: Date(), recordedPath: url.standardizedFileURL.path, byteCount: 1)
+    }
+
+    func resolve(_ key: StorageKey) throws -> StorageScope {
+        guard let url = lock.withLock({ remembered[key] }) else {
+            throw StorageError.noBookmark(key)
+        }
+        return StorageScope(url: url, coding: coding)
+    }
+
+    func bookmark(_ key: StorageKey) -> StorageBookmark? {
+        lock.withLock({ remembered[key] }).map {
+            StorageBookmark(key: key, createdAt: Date(), recordedPath: $0.path, byteCount: 1)
+        }
+    }
+
+    func forget(_ key: StorageKey) {
+        lock.withLock { _ = remembered.removeValue(forKey: key) }
+    }
+
+    func knownLocations() -> [StorageKey] {
+        lock.withLock { remembered.keys.sorted { $0.rawValue < $1.rawValue } }
+    }
+
+    func bookmarkData(for url: URL) throws -> Data { Data(url.standardizedFileURL.path.utf8) }
 }

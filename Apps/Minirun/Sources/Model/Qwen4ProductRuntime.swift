@@ -3,15 +3,15 @@ import MinirunKit
 import MinirunRunners
 import ModelAdapters
 
-/// Whether a new Qwen4 conversation thinks before it answers: the chat
-/// template's switch (`reasoning_effort`), per conversation, starting here.
+/// The reasoning effort of a Qwen4 conversation that never chose one: the
+/// chat template's `reasoning_effort`, per conversation, chosen in the
+/// composer (`ComposerThinkingControl`).
 ///
 /// The publisher's default is `high`, which thinks; the gates run `off`, which
-/// answers at once. A conversation that never set it takes this value.
+/// answers at once. It is the first of ``Qwen4DecodeRunner/thinkingLevels``,
+/// the level the control shows for a chat with none stored.
 enum Qwen4ThinkingDefault {
     static let reasoningEffort: Qwen4ReasoningEffort = .off
-    /// What the switch sets when it is turned on.
-    static let thinkingEffort: Qwen4ReasoningEffort = .high
 }
 
 extension ConversationSettings {
@@ -85,7 +85,7 @@ final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable
         case .user:
             return .user(turn.text)
         case .assistant:
-            let marker = "</think>"
+            let marker = Qwen4DecodeRunner.thinkingMarkers.close
             if let range = turn.text.range(of: marker) {
                 return .assistant(
                     String(turn.text[range.upperBound...]),
@@ -123,7 +123,7 @@ enum Qwen4ProductRuntimeProvider {
     static let registration = ProductModelRuntimeProvider(model: .qwen4_35BA3B) {
         ModelRuntime.verified(
             capabilities: Qwen4DecodeRunner().capabilities,
-            acceptsArtifact: { Qwen4ProductArtifact.accepts($0) },
+            acceptsArtifact: { Qwen4ProductArtifact.acceptsProductCopy($0) },
             inspectArtifact: { artifact in
                 guard let authority = artifact.runtimeAuthority else {
                     throw RunError.artifactNotReady(
@@ -153,11 +153,31 @@ enum Qwen4ProductRuntimeProvider {
                     reasoningEffort: conversation.settings.qwen4ReasoningEffort)
             },
             makeConversationRunner: { conversation, context in
-                Qwen4DecodeRunner(
-                    chat: try chatContext(for: conversation, tokenizer: context.tokenizer),
-                    residencyCeilingBytes: AppModel.residencyCeilingBytes,
-                    holdsRoutedExperts: Qwen4ExpertPoolSetting.isEnabled())
+                runner(
+                    for: conversation,
+                    chat: try chatContext(for: conversation, tokenizer: context.tokenizer))
             })
+    }
+
+    /// The runner of one turn of `conversation`: the chat's own Draft ahead,
+    /// and Qwen4's memory settings as they stand now (``Qwen4MemorySettings``:
+    /// the Development page's on a Mac, the defaults on an iPhone and an
+    /// iPad).
+    @MainActor
+    static func runner(
+        for conversation: Conversation, chat: Qwen4ChatContext?,
+        defaults: UserDefaults = .standard
+    ) -> Qwen4DecodeRunner {
+        let memory = Qwen4MemorySettings.read(from: defaults)
+        return Qwen4DecodeRunner(
+            chat: chat,
+            residencyCeilingBytes: AppModel.residencyCeilingBytes,
+            holdsRoutedExperts: memory.holdsRoutedExperts,
+            draftsWithMTP: conversation.settings.resolvedDraftsAhead(
+                legacySwitch: Qwen4MTPSetting.isEnabled(in: defaults)),
+            locksResidentWeights: memory.locksResidentWeights,
+            locksHeldExperts: memory.locksHeldExperts,
+            heldExpertsByHand: memory.heldExpertsByHand)
     }
 
     /// What a turn tells the runner about its conversation (``Qwen4ChatContext``):
@@ -180,7 +200,8 @@ enum Qwen4ProductRuntimeProvider {
             historyKeyThroughUser: Qwen4ChatHistory.adding(
                 role: Message.Role.user.rawValue, text: last.text, to: before),
             continuationTokenIDs: continuation ?? [],
-            decodeAnswer: { [tokenizer] in tokenizer.decode(tokenIDs: $0) })
+            decodeAnswer: { [tokenizer] in tokenizer.decode(tokenIDs: $0) },
+            reasoningEffort: effort)
     }
 
     /// ``Qwen4ChatHistory`` over `turns` under one reasoning effort.
