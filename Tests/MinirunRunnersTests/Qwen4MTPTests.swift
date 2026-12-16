@@ -16,14 +16,18 @@ import XCTest
 /// untrained head's: the gate is that whatever it drafts, the ids and every
 /// step's scores are the decode loop's.
 enum Qwen4MTPFixture {
-    static func install(on model: Qwen4Model) throws {
+    /// Returns the bytes of the head's layer mapped clean: some when the
+    /// model maps its resident weights and `mapsLayer`, otherwise 0.
+    @discardableResult
+    static func install(on model: Qwen4Model, mapsLayer: Bool = false) throws -> Int {
         let config = model.config
         let D = config.hiddenSize
         let S = config.hyperConnectionCount
         guard let spec = model.plan.layers.last(where: { $0.kind == .sparseAttention }) else {
             throw Qwen4ModelFixture.Failure("the fixture has no QSA layer")
         }
-        let layer = try model.loadLayer(spec)
+        var mapped = 0
+        let layer = try model.loadLayer(spec, mergeResident: mapsLayer, mappedBytes: &mapped)
         let mixer = try model.loadFinalMixer()
         func affine(_ seed: UInt64) throws -> AffineWeights {
             let w = MLXRandom.normal([D, D], key: MLXRandom.key(seed)) * 0.03
@@ -45,6 +49,7 @@ enum Qwen4MTPFixture {
             embeddingNorm: norm(D), hiddenNorm: norm(S * D), fcEmbedding: try affine(71),
             fcHidden: try affine(72), layer: layer, mixer: mixer, unit: unit, bytes: 0)
         model.installMTPHead(weights)
+        return mapped
     }
 }
 
@@ -120,10 +125,11 @@ final class Qwen4MTPTests: XCTestCase {
         return result
     }
 
-    private func model(_ variant: Variant, verifyRows: Int = 6, head: Bool = true) throws
-        -> Qwen4Model
-    {
+    private func model(
+        _ variant: Variant, verifyRows: Int = 6, head: Bool = true, mapsClean: Bool = false
+    ) throws -> Qwen4Model {
         var options = Qwen4ModelOptions()
+        options.mapsCleanResidentTensors = mapsClean
         options.activationDType = variant.dtype
         options.rowDequantization = variant.dtype == .float32 ? .float32 : .scaleDType
         options.residency = variant.residency
@@ -138,7 +144,7 @@ final class Qwen4MTPTests: XCTestCase {
         let model = try Qwen4Model(
             container: Qwen4Container(directory: try XCTUnwrap(Self.containers[variant.layout])),
             options: options)
-        if head { try Qwen4MTPFixture.install(on: model) }
+        if head { try Qwen4MTPFixture.install(on: model, mapsLayer: mapsClean) }
         return model
     }
 
@@ -329,6 +335,56 @@ final class Qwen4MTPTests: XCTestCase {
         }
     }
 
+    /// A turn and its continuation with MTP on a model whose resident
+    /// weights, the head's layer among them, are mapped clean from the
+    /// container: the ids and every step's scores of the same turns on a
+    /// model that reads them, at every depth, with the head's drafts and
+    /// with drafts forced right.
+    func testATurnWithMTPIsTheSameWithTheResidentWeightsMapped() throws {
+        let second = [17, 401, 9, 33, 250]
+        for layout in ["a", "b"] {
+            for held in [0, 2] {
+                let variant = Variant(
+                    layout: layout, dtype: .bfloat16, residency: .layerDenseAndHead,
+                    readAhead: false, held: held)
+                let reference = try Qwen4ModelFixture.reference(layout)
+                let read = try model(variant, head: false)
+                try Qwen4MTPFixture.install(on: read)
+                let mapped = try model(variant, head: false, mapsClean: true)
+                let headLayerMapped = try Qwen4MTPFixture.install(on: mapped, mapsLayer: true)
+                XCTAssertEqual(read.mappedResidentBytes, 0, "\(variant)")
+                XCTAssertGreaterThan(mapped.mappedResidentBytes, 0, "\(variant)")
+                XCTAssertGreaterThan(headLayerMapped, 0, "\(variant): the head's layer maps")
+                for depth in 1...Qwen4MTPPlan.maximumDepth {
+                    for forced in [false, true] {
+                        let name = "\(variant) depth \(depth)\(forced ? " forced drafts" : "")"
+                        let off = try Qwen4Conversation(
+                            model: read, passTokens: 4, stopTokenIDs: stops)
+                        let a = try Qwen4Conversation(model: read, passTokens: 4, stopTokenIDs: stops)
+                        let b = try Qwen4Conversation(
+                            model: mapped, passTokens: 4, stopTokenIDs: stops)
+                        a.mtpDepth = depth
+                        b.mtpDepth = depth
+                        if forced {
+                            _ = try off.respond(to: reference.prompt, maxNewTokens: 17)
+                            _ = try off.respond(to: second, maxNewTokens: 13)
+                            a.mtpDraftOverride = Self.oracle(off, seed: UInt64(depth))
+                            b.mtpDraftOverride = Self.oracle(off, seed: UInt64(depth))
+                        }
+                        for (prompt, tokens) in [(reference.prompt, 17), (second, 13)] {
+                            let x = try a.respond(to: prompt, maxNewTokens: tokens)
+                            let y = try b.respond(to: prompt, maxNewTokens: tokens)
+                            XCTAssertEqual(y.generatedTokenIDs, x.generatedTokenIDs, name)
+                            XCTAssertEqual(try encoded(y.steps), try encoded(x.steps), name)
+                            XCTAssertEqual(y.finishReason, x.finishReason, name)
+                            XCTAssertNotNil(y.mtp, name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Drafts the MTP-off conversation's ids right up to a seeded depth.
     static func oracle(_ off: Qwen4Conversation, seed: UInt64) -> (_ head: [Int], _ position: Int) -> [Int] {
         var truth = off.consumedTokenIDs
@@ -411,6 +467,84 @@ final class Qwen4MTPTests: XCTestCase {
         }
     }
 
+    /// The chat's session, the App's path, with a margin gate and the draft
+    /// head's rows: whole turns and a turn stopped between two cycles and
+    /// continued emit the decode loop's ids, on a streamed head (A at the
+    /// floor) and a resident one (B at dense and head), and each turn
+    /// records the gate and rows it drafted with.
+    func testTheChatSessionWithTheGateAndTheDraftHeadIsTheDecodeLoop() throws {
+        struct Stop: Error {}
+        for (layout, residency) in [("a", Qwen4Residency.floor), ("b", .layerDenseAndHead)] {
+            let reference = try Qwen4ModelFixture.reference(layout)
+            let model = try model(
+                Variant(layout: layout, dtype: .bfloat16, residency: residency, readAhead: false, held: 0))
+            let rows = model.container.headLayout.geometry.rows
+            let off = try Qwen4ChatSession(model: model, stopTokenIDs: stops)
+            let offTurn1 = try off.respond(
+                model: model, to: reference.prompt, maxNewTokens: 12, passTokens: 4)
+            let offTurn2 = try off.respond(model: model, to: [17, 401, 9], maxNewTokens: 9, passTokens: 4)
+            for gate in [Qwen4MTPGate.anemll, Qwen4MTPGate(thresholds: [0, 0]), .calibrated] {
+                for draftRows in [nil, rows] {
+                    let name = "\(layout) gate \(gate) rows \(draftRows.map(String.init) ?? "all")"
+                    let whole = try Qwen4ChatSession(model: model, stopTokenIDs: stops)
+                    let turn1 = try whole.respond(
+                        model: model, to: reference.prompt, maxNewTokens: 12, passTokens: 4,
+                        mtpDepth: 3, mtpGate: gate, mtpDraftHeadRows: draftRows)
+                    let turn2 = try whole.respond(
+                        model: model, to: [17, 401, 9], maxNewTokens: 9, passTokens: 4, mtpDepth: 3,
+                        mtpGate: gate, mtpDraftHeadRows: draftRows)
+                    XCTAssertEqual(turn1.generatedTokenIDs, offTurn1.generatedTokenIDs, name)
+                    XCTAssertEqual(turn2.generatedTokenIDs, offTurn2.generatedTokenIDs, name)
+                    XCTAssertEqual(turn2.endPosition, offTurn2.endPosition, name)
+                    XCTAssertEqual(whole.consumedTokenIDs, off.consumedTokenIDs, name)
+                    let mtp = try XCTUnwrap(turn1.mtp, name)
+                    XCTAssertEqual(mtp.gate, gate, name)
+                    XCTAssertEqual(mtp.draftHeadRows, draftRows, name)
+                    let cycles = mtp.cycles + (turn2.mtp?.cycles ?? [])
+                    XCTAssertFalse(cycles.isEmpty, name)
+                    XCTAssertTrue(cycles.allSatisfy { $0.margins?.count == $0.drafted }, name)
+                    for cycle in cycles {
+                        let margins = cycle.margins ?? []
+                        for i in 0..<Swift.max(0, cycle.drafted - 1) {
+                            XCTAssertGreaterThanOrEqual(margins[i], gate.thresholds[i], name)
+                        }
+                    }
+
+                    // Stopped between two cycles, then continued.
+                    let stopped = try Qwen4ChatSession(model: model, stopTokenIDs: stops)
+                    var seen = [Int]()
+                    XCTAssertThrowsError(
+                        try stopped.respond(
+                            model: model, to: reference.prompt, maxNewTokens: 12, passTokens: 4,
+                            mtpDepth: 3, mtpGate: gate, mtpDraftHeadRows: draftRows,
+                            observer: Qwen4ChatSession.Observer(
+                                checkpoint: { if seen.count >= 5 { throw Stop() } },
+                                token: { _, token, _ in seen.append(token) })),
+                        name)
+                    XCTAssertTrue(stopped.isUsable, name)
+                    XCTAssertEqual(seen, Array(offTurn1.generatedTokenIDs.prefix(seen.count)), name)
+                    let offStopped = try Qwen4ChatSession(model: model, stopTokenIDs: stops)
+                    var offSeen = [Int]()
+                    XCTAssertThrowsError(
+                        try offStopped.respond(
+                            model: model, to: reference.prompt, maxNewTokens: 12, passTokens: 4,
+                            observer: Qwen4ChatSession.Observer(
+                                checkpoint: { if offSeen.count >= seen.count { throw Stop() } },
+                                token: { _, token, _ in offSeen.append(token) })),
+                        name)
+                    let next = try stopped.respond(
+                        model: model, to: [17, 401, 9], maxNewTokens: 9, passTokens: 4, mtpDepth: 3,
+                        mtpGate: gate, mtpDraftHeadRows: draftRows)
+                    let offNext = try offStopped.respond(
+                        model: model, to: [17, 401, 9], maxNewTokens: 9, passTokens: 4)
+                    XCTAssertEqual(next.generatedTokenIDs, offNext.generatedTokenIDs, name)
+                    XCTAssertEqual(next.endPosition, offNext.endPosition, name)
+                    XCTAssertEqual(stopped.consumedTokenIDs, offStopped.consumedTokenIDs, name)
+                }
+            }
+        }
+    }
+
     /// The phase summary attributes output head compute, MTP draft and MTP
     /// rollback as balanced inside terms with display names and descriptions.
     func testPhaseSummaryAttributesHeadComputeDraftAndRollback() throws {
@@ -454,5 +588,271 @@ final class Qwen4MTPTests: XCTestCase {
                 decodeSummaries.contains { ($0.seconds(of: RunPhaseTermName.mtpRollback) ?? 0) > 0 },
                 "rejected drafts must attribute non-zero mtpRollback seconds")
         }
+    }
+
+    // MARK: - Dynamic depth: the margin gate and the draft head's rows
+
+    /// The gate's rule and its text form.
+    func testTheGateLetsAChainOnOnlyAboveItsThresholds() throws {
+        let gate = Qwen4MTPGate.anemll
+        XCTAssertEqual(gate.deepest, 5)
+        XCTAssertTrue(gate.continues(after: 1, margin: 0.6))
+        XCTAssertFalse(gate.continues(after: 1, margin: 0.59))
+        XCTAssertTrue(gate.continues(after: 2, margin: 0.6))
+        XCTAssertFalse(gate.continues(after: 3, margin: 1.39))
+        XCTAssertTrue(gate.continues(after: 4, margin: 1.4))
+        XCTAssertFalse(gate.continues(after: 5, margin: 100), "past the deepest chain")
+        XCTAssertFalse(gate.continues(after: 0, margin: 100))
+        XCTAssertEqual(Qwen4MTPGate("anemll"), gate)
+        XCTAssertEqual(Qwen4MTPGate("0.6/0.6/1.4/1.4"), gate)
+        XCTAssertEqual(Qwen4MTPGate("0.6_0.6_1.4_1.4"), gate)
+        XCTAssertEqual(Qwen4MTPGate("calibrated"), Qwen4MTPGate("5/5/5/5"))
+        XCTAssertEqual(Qwen4MTPGate(gate.description), gate)
+        XCTAssertEqual(Qwen4MTPGate("2")?.deepest, 2)
+        XCTAssertNil(Qwen4MTPGate(""))
+        XCTAssertNil(Qwen4MTPGate("0.6/x"))
+        XCTAssertNil(Qwen4MTPGate("inf"))
+    }
+
+    /// A draft's margin: the arg max's logit minus the largest other one,
+    /// 0 at a tie (where the arg max takes the lower id, as the greedy rule
+    /// does).
+    func testTheGreedyMarginIsTheTopTwoLogitsDifference() throws {
+        let values: [Float] = [1, 5, 3, 5, 2, 0, 9, 1, -4, -2, -3, -8]
+        for dtype in [DType.float32, .bfloat16] {
+            let logits = MLXArray(values, [3, 4]).asType(dtype)
+            let chosen = try Qwen4Head.greedyWithMarginGPU(logits)
+            XCTAssertEqual(chosen.ids, [1, 2, 1], "\(dtype)")
+            XCTAssertEqual(chosen.ids, try Qwen4Head.greedyGPU(logits), "\(dtype)")
+            XCTAssertEqual(chosen.margins, [0, 7, 1], "\(dtype)")
+        }
+        XCTAssertThrowsError(
+            try Qwen4Head.greedyWithMarginGPU(MLXArray([1, Float.nan] as [Float], [1, 2])))
+    }
+
+    /// The draft head's rows on every rung that keeps the head or streams
+    /// it, with and without read-ahead windows: its logits are the whole
+    /// head's first columns bit for bit, its arg max an id among them, and
+    /// only whole head tiles fewer than the vocabulary are taken (the
+    /// vocabulary's rows are the whole head).
+    func testTheDraftHeadRowsAreTheWholeHeadsFirstColumns() throws {
+        for layout in ["a", "b"] {
+            for (residency, readAhead) in [
+                (Qwen4Residency.floor, false), (.floor, true), (.layerDenseAndHead, false),
+            ] {
+                let variant = Variant(
+                    layout: layout, dtype: .bfloat16, residency: residency, readAhead: readAhead,
+                    held: 0)
+                let model = try model(variant, head: false)
+                let tileRows = model.container.headLayout.geometry.rows
+                let vocabulary = model.config.vocabularySize
+                XCTAssertLessThan(tileRows, vocabulary, "the fixture's head has one tile")
+                let hidden = (MLXRandom.normal([1, model.config.hiddenSize], key: MLXRandom.key(7)))
+                    .asType(.bfloat16)
+                let whole = try model.headLogitsOutsideCycle(hidden)
+                XCTAssertEqual(whole.shape, [1, vocabulary])
+                // One tile of a read-ahead window of two, and the whole head.
+                for rows in [tileRows, vocabulary] {
+                    let name = "\(variant) \(rows) rows"
+                    let subset = try model.headLogitsOutsideCycle(hidden, rows: rows)
+                    XCTAssertEqual(subset.shape, [1, rows], name)
+                    XCTAssertTrue(
+                        Self.sameBits(
+                            subset.asType(.float32).asArray(Float.self),
+                            whole[0..., 0..<rows].asType(.float32).asArray(Float.self)),
+                        name)
+                    let chosen = try Qwen4Head.greedyWithMarginGPU(subset)
+                    XCTAssertLessThan(chosen.ids[0], rows, name)
+                }
+                XCTAssertThrowsError(try model.validatedDraftHeadRows(tileRows + 1), "\(variant)")
+                XCTAssertThrowsError(try model.validatedDraftHeadRows(tileRows / 2), "\(variant)")
+                XCTAssertNil(try model.validatedDraftHeadRows(vocabulary), "\(variant)")
+                XCTAssertNil(try model.validatedDraftHeadRows(nil), "\(variant)")
+                XCTAssertEqual(try model.validatedDraftHeadRows(tileRows), tileRows, "\(variant)")
+            }
+        }
+    }
+
+    /// Depth 0 to 5, each with neither and with both of Anemll's gate and
+    /// the draft head's rows, on a streamed head (A at the floor) and a
+    /// resident one (B at dense and head): two turns emit the decode loop's
+    /// ids and step scores byte for byte, every chain stays within its depth
+    /// and its gate's deepest, and every draft of the row subset is an id
+    /// among its rows.
+    /// Depth 5 verifies 6 rows, where MLX's affine products leave the vector
+    /// kernel (``Qwen4VerifyMode/batched``), so it runs the row-by-row form;
+    /// depth 4's 5 rows are the batched form's widest
+    /// (`testEveryVerifyRowIsTheDecodeStepBitForBit`).
+    func testDepthsZeroToFiveWithTheGateAndTheDraftHeadEmitTheDecodeLoopsIDs() throws {
+        let second = [17, 401, 9, 33, 250]
+        for (layout, residency) in [("a", Qwen4Residency.floor), ("b", .layerDenseAndHead)] {
+            do {
+                let variant = Variant(
+                    layout: layout, dtype: .bfloat16, residency: residency, readAhead: false,
+                    held: 0)
+                let reference = try Qwen4ModelFixture.reference(layout)
+                let model = try model(variant)
+                let rows = model.container.headLayout.geometry.rows
+                let off = try Qwen4Conversation(model: model, passTokens: 4, stopTokenIDs: stops)
+                let offTurn1 = try off.respond(to: reference.prompt, maxNewTokens: 17)
+                let offTurn2 = try off.respond(to: second, maxNewTokens: 13)
+                let settings: [(Qwen4MTPGate?, Int?)] = [(nil, nil), (.anemll, rows)]
+                for depth in 0...5 {
+                    for (gate, draftRows) in depth == 0 ? Array(settings.prefix(1)) : settings {
+                        let name =
+                            "\(variant) depth \(depth) gate \(gate?.description ?? "none") "
+                            + "rows \(draftRows.map(String.init) ?? "all")"
+                        let on = try Qwen4Conversation(model: model, passTokens: 4, stopTokenIDs: stops)
+                        on.mtpDepth = depth
+                        on.mtpGate = gate
+                        on.mtpDraftHeadRows = draftRows
+                        if depth == 5 { on.mtpVerifyMode = .rows }
+                        var drafted = [Int]()
+                        on.mtpDraftOverride = { drafts, _ in
+                            drafted += drafts
+                            return drafts
+                        }
+                        let turn1 = try on.respond(to: reference.prompt, maxNewTokens: 17)
+                        let turn2 = try on.respond(to: second, maxNewTokens: 13)
+                        XCTAssertEqual(turn1.generatedTokenIDs, offTurn1.generatedTokenIDs, name)
+                        XCTAssertEqual(try encoded(turn1.steps), try encoded(offTurn1.steps), name)
+                        XCTAssertEqual(turn2.generatedTokenIDs, offTurn2.generatedTokenIDs, name)
+                        XCTAssertEqual(try encoded(turn2.steps), try encoded(offTurn2.steps), name)
+                        XCTAssertEqual(turn2.endPosition, offTurn2.endPosition, name)
+                        XCTAssertEqual(on.consumedTokenIDs, off.consumedTokenIDs, name)
+                        guard depth > 0 else {
+                            XCTAssertNil(turn1.mtp, name)
+                            continue
+                        }
+                        let cycles = try XCTUnwrap(turn1.mtp, name).cycles + (turn2.mtp?.cycles ?? [])
+                        XCTAssertEqual(turn1.mtp?.depth, depth, name)
+                        XCTAssertEqual(turn1.mtp?.gate, gate, name)
+                        XCTAssertEqual(turn1.mtp?.draftHeadRows, draftRows, name)
+                        let deepest = Swift.min(depth, gate?.deepest ?? depth)
+                        XCTAssertTrue(cycles.allSatisfy { $0.drafted <= deepest }, name)
+                        XCTAssertTrue(cycles.allSatisfy { $0.margins?.count == $0.drafted }, name)
+                        XCTAssertFalse(drafted.isEmpty, name)
+                        if let draftRows {
+                            XCTAssertTrue(drafted.allSatisfy { $0 < draftRows }, name)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The gate stops each chain after the first draft whose margin is under
+    /// its threshold, and only there: a gate no margin passes drafts one id a
+    /// cycle, a gate every margin passes drafts to the depth, and a gate at
+    /// the median first-draft margin does both. Every gate emits the decode
+    /// loop's ids.
+    func testTheMarginGateStopsEachChainWhereItsMarginFalls() throws {
+        let depth = 3
+        let tokens = 24
+        for layout in ["a", "b"] {
+            let reference = try Qwen4ModelFixture.reference(layout)
+            let model = try model(
+                Variant(
+                    layout: layout, dtype: .bfloat16, residency: .layerDenseAndHead,
+                    readAhead: false, held: 0))
+            let off = try Qwen4Conversation(model: model, passTokens: 4, stopTokenIDs: stops)
+            let offTurn = try off.respond(to: reference.prompt, maxNewTokens: tokens)
+            func run(_ gate: Qwen4MTPGate?) throws -> [Qwen4MTPCycle] {
+                let on = try Qwen4Conversation(model: model, passTokens: 4, stopTokenIDs: stops)
+                on.mtpDepth = depth
+                on.mtpGate = gate
+                let turn = try on.respond(to: reference.prompt, maxNewTokens: tokens)
+                XCTAssertEqual(turn.generatedTokenIDs, offTurn.generatedTokenIDs, "\(layout) \(gate?.description ?? "none")")
+                XCTAssertEqual(try encoded(turn.steps), try encoded(offTurn.steps), layout)
+                return try XCTUnwrap(turn.mtp).cycles
+            }
+            let free = try run(nil)
+            let firsts = free.compactMap { $0.margins?.first }.sorted()
+            XCTAssertFalse(firsts.isEmpty, layout)
+            XCTAssertTrue(firsts.allSatisfy { $0 >= 0 }, layout)
+            let median = firsts[firsts.count / 2]
+            let never = Qwen4MTPGate(thresholds: [.greatestFiniteMagnitude, .greatestFiniteMagnitude])
+            let always = Qwen4MTPGate(thresholds: [0, 0])
+            let middle = Qwen4MTPGate(thresholds: [median, median])
+            var short = [String: Int]()
+            for (name, gate) in [("never", never), ("always", always), ("middle", middle)] {
+                let cycles = try run(gate)
+                // The prefill's id, then each cycle's: the depth a cycle may
+                // reach is what the reply's limit leaves.
+                var emitted = 1
+                for (index, cycle) in cycles.enumerated() {
+                    let reach = Swift.min(depth, tokens - emitted - 1, gate.deepest)
+                    emitted += cycle.emitted
+                    let margins = try XCTUnwrap(cycle.margins, "\(layout) \(name)")
+                    let what = "\(layout) \(name) cycle \(index): \(margins), reach \(reach)"
+                    XCTAssertEqual(margins.count, cycle.drafted, what)
+                    XCTAssertLessThanOrEqual(cycle.drafted, Swift.max(reach, 0), what)
+                    for i in 0..<Swift.max(0, cycle.drafted - 1) {
+                        XCTAssertGreaterThanOrEqual(margins[i], gate.thresholds[i], what)
+                    }
+                    // A chain shorter than it may reach stopped at its last
+                    // draft's margin.
+                    if cycle.drafted >= 1, cycle.drafted < reach {
+                        short[name, default: 0] += 1
+                        XCTAssertLessThan(
+                            margins[cycle.drafted - 1], gate.thresholds[cycle.drafted - 1], what)
+                    }
+                }
+                switch name {
+                case "never": XCTAssertTrue(cycles.allSatisfy { $0.drafted <= 1 }, layout)
+                case "always": XCTAssertEqual(short[name, default: 0], 0, layout)
+                default: break
+                }
+            }
+            if firsts.first! < median {
+                XCTAssertGreaterThan(short["middle", default: 0], 0, layout)
+            }
+        }
+    }
+
+    /// Native MTP fallback counters and release lifecycle: when `nativePass` is
+    /// absent (or `draftHeadRows != nil`), `mtpPass` cleanly falls back to MLX
+    /// and emits identical greedy IDs, and `releaseNativeVerifyRows()` /
+    /// `releaseNativeDecode()` / `setLoadsMTPHead(false)` leave `nativeMTPBytes`
+    /// at zero.
+    func testNativeMTPFallbackAndReleaseLifecycle() throws {
+        let reference = try Qwen4ModelFixture.reference("a")
+        let variant = Variant(
+            layout: "a", dtype: .bfloat16, residency: .layerDenseAndHead, readAhead: false, held: 2)
+        let baseline = try model(variant)
+        let off = try Qwen4Conversation(model: baseline, passTokens: 4, stopTokenIDs: stops)
+        let offTurn = try off.respond(to: reference.prompt, maxNewTokens: 10)
+
+        let m = try model(variant)
+        // With nativeDecode off, neither nativeMTPPasses nor nativeMTPFallbackPasses increments.
+        let onMLX = try Qwen4Conversation(model: m, passTokens: 4, stopTokenIDs: stops)
+        onMLX.mtpDepth = 2
+        let mlxTurn = try onMLX.respond(to: reference.prompt, maxNewTokens: 10)
+        XCTAssertEqual(mlxTurn.generatedTokenIDs, offTurn.generatedTokenIDs)
+        XCTAssertEqual(m.nativeMTPPasses, 0)
+        XCTAssertEqual(m.nativeMTPFallbackPasses, 0)
+        XCTAssertEqual(m.nativeMTPBytes, 0)
+
+        // Calling mtpDraftChain with nativeDecode enabled while nativePass == nil
+        // falls back cleanly to MLX and records fallback passes without failing.
+        m.setNativeDecode(true)
+        var mtpState = try m.makeMTPState(depth: 2)
+        let streams = MLXRandom.normal(
+            [1, m.config.hyperConnectionCount * m.config.hiddenSize], key: MLXRandom.key(777)
+        ).asType(.bfloat16)
+        eval(streams)
+        m.mtpRecord(&mtpState, streams: streams, consumed: [reference.prompt[0]])
+        m.mtpResolve(&mtpState, next: reference.prompt[1])
+        let chain = try m.mtpDraftChain(&mtpState, depth: 2)
+        XCTAssertEqual(chain.drafts.count, 2)
+        XCTAssertGreaterThanOrEqual(m.nativeMTPFallbackPasses, 2)
+        XCTAssertEqual(m.nativeMTPPasses, 0)
+
+        m.releaseNativeVerifyRows()
+        XCTAssertEqual(m.nativeMTPBytes, 0)
+        m.releaseNativeDecode()
+        XCTAssertEqual(m.nativeMTPBytes, 0)
+        try m.setLoadsMTPHead(false)
+        XCTAssertEqual(m.nativeMTPBytes, 0)
     }
 }

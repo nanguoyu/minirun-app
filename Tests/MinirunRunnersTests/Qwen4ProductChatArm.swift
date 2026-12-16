@@ -27,6 +27,7 @@ import XCTest
 /// | `MINIRUN_QWEN4_EXPECTED_IDS` / `_TURN2_EXPECTED_IDS` | ids each turn is compared with; a difference is reported, not failed |
 /// | `MINIRUN_QWEN4_RUNG` | the rung whose budget the chat states: the plan of that rung at the whole conversation, which is the budget at which the runner takes it |
 /// | `MINIRUN_QWEN4_PRODUCT_BUDGET_BYTES` | a budget to state instead |
+/// | `MINIRUN_QWEN4_PRODUCT_HELD_EXPERTS` | routed experts each layer holds, by hand, as the Development page sets it (`0` streams them); unset, the platform's default (held on iOS, streamed on a Mac) |
 /// | `MINIRUN_QWEN4_OUT` | where the record lands |
 ///
 /// The cache's container has no `LICENSE`, which the publication carries and
@@ -45,6 +46,7 @@ enum Qwen4ProductChatArm {
         var turn2Expected: [Int]?
         var rung: Qwen4MemoryRung
         var budgetBytes: UInt64?
+        var heldExperts: Int?
         var out: URL?
 
         /// The positions the whole chat reaches at most.
@@ -89,13 +91,20 @@ enum Qwen4ProductChatArm {
             }
             budget = value
         }
+        var held: Int?
+        if let text = environment["MINIRUN_QWEN4_PRODUCT_HELD_EXPERTS"], !text.isEmpty {
+            guard let value = Int(text), value >= 0 else {
+                throw Qwen4ModelFixture.Failure("MINIRUN_QWEN4_PRODUCT_HELD_EXPERTS '\(text)'")
+            }
+            held = value
+        }
         return Configuration(
             container: URL(fileURLWithPath: root, isDirectory: true), prompt: prompt,
             newTokens: try count("MINIRUN_QWEN4_NEW_TOKENS"), turn2: turn2,
             turn2NewTokens: try count("MINIRUN_QWEN4_TURN2_NEW_TOKENS"),
             expected: try ids("MINIRUN_QWEN4_EXPECTED_IDS"),
             turn2Expected: try ids("MINIRUN_QWEN4_TURN2_EXPECTED_IDS"), rung: rung,
-            budgetBytes: budget,
+            budgetBytes: budget, heldExperts: held,
             out: environment["MINIRUN_QWEN4_OUT"].map { URL(fileURLWithPath: $0, isDirectory: true) })
     }
 
@@ -229,6 +238,22 @@ enum Qwen4ProductChatArm {
         ]
     }
 
+    /// One pass's summary as its JSON object, the encoding a record carries.
+    static func passObject(_ summary: RunPhaseSummary) -> Any {
+        guard let data = try? JSONEncoder().encode(summary),
+            let object = try? JSONSerialization.jsonObject(with: data)
+        else { return NSNull() }
+        return object
+    }
+
+    /// `value` as one line of JSON with sorted keys; `null` when absent.
+    static func compactJSON<T: Encodable>(_ value: T?) -> String {
+        guard let value else { return "null" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "null"
+    }
+
     /// The decode passes' split, summed, and the prefill's: seconds by term.
     static func splitRecord(_ turn: Turn) -> [String: Any] {
         func sum(_ summaries: [RunPhaseSummary]) -> [String: Any] {
@@ -298,28 +323,34 @@ enum Qwen4ProductChatArm {
                 prompt: .tokenIDs(prompt), memoryBudgetBytes: budget, maximumNewTokens: newTokens,
                 workingDirectory: scratch)
         }
+        func runner(_ chat: Qwen4ChatContext) -> Qwen4DecodeRunner {
+            guard let held = configuration.heldExperts else {
+                return Qwen4DecodeRunner(chat: chat, publication: publication)
+            }
+            return Qwen4DecodeRunner(
+                chat: chat, publication: publication, holdsRoutedExperts: held > 0,
+                heldExpertsByHand: held > 0 ? held : nil)
+        }
         let conversation = "product-chat-\(UUID().uuidString)"
         let start = Qwen4ChatHistory.start(template: "off")
         let through1 = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
         let first = drive(
-            try Qwen4DecodeRunner(
-                chat: Qwen4ChatContext(
+            try runner(
+                Qwen4ChatContext(
                     conversationID: conversation, historyKeyBeforeUser: start,
                     historyKeyThroughUser: through1, continuationTokenIDs: [],
-                    decodeAnswer: decode),
-                publication: publication
+                    decodeAnswer: decode)
             ).start(request(configuration.prompt, configuration.newTokens)))
         if let error = first.error { throw error }
         let before2 = Qwen4ChatHistory.adding(
             role: "assistant", text: decode(first.tokens), to: through1)
         let through2 = Qwen4ChatHistory.adding(role: "user", text: "turn 2", to: before2)
         let second = drive(
-            try Qwen4DecodeRunner(
-                chat: Qwen4ChatContext(
+            try runner(
+                Qwen4ChatContext(
                     conversationID: conversation, historyKeyBeforeUser: before2,
                     historyKeyThroughUser: through2, continuationTokenIDs: configuration.turn2,
-                    decodeAnswer: decode),
-                publication: publication
+                    decodeAnswer: decode)
             ).start(
                 request(
                     configuration.prompt + first.tokens + [Qwen4Tokenizer.imEnd]
@@ -340,6 +371,9 @@ enum Qwen4ProductChatArm {
             ]
             record.merge(layerCheck(turn, layers: layers)) { $1 }
             record["passSplit"] = splitRecord(turn)
+            // Each pass as the runner published it: what the App's record
+            // writes on a pass line, its expert reads among it.
+            record["passes"] = turn.passSummaries.map(passObject)
             if let residency = turn.accepted?.residency {
                 record["residency"] = [
                     "plan": residency.plan, "residentBytes": residency.residentBytes,
@@ -369,6 +403,15 @@ enum Qwen4ProductChatArm {
         }
         let turn1 = turnRecord(0, configuration.prompt, first, configuration.expected)
         let turn2 = turnRecord(1, configuration.turn2, second, configuration.turn2Expected)
+        for (index, turn) in [first, second].enumerated() {
+            for summary in turn.passSummaries {
+                print(
+                    "qwen4-product-chat: turn \(index + 1) pass \(summary.passIndex ?? -1) "
+                        + "\(String(format: "%.3f", summary.passSeconds)) s, expert wait "
+                        + "\(String(format: "%.3f", summary.seconds(of: RunPhaseTermName.expertIOWait) ?? 0)) s, "
+                        + "expertReads \(compactJSON(summary.expertReads))")
+            }
+        }
         for (index, turn) in [turn1, turn2].enumerated() {
             print(
                 "qwen4-product-chat: turn \(index + 1) layer boundaries "

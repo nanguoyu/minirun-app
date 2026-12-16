@@ -45,14 +45,20 @@ public final class Qwen4NGramTable {
         rows: [[UInt64]], mode: Qwen4RowDequantization = .scaleDType,
         stream: StreamOrDevice = .default
     ) throws -> MLXArray {
-        guard let heads = rows.first?.count, heads > 0, rows.allSatisfy({ $0.count == heads }) else {
-            throw Qwen4Error.ngram("every token must read the same number of rows")
-        }
-        let read = try EngramRowPageContainer.readAffineRows(
-            fileDescriptor: descriptor, path: path, layout: layout, rows: rows.flatMap { $0 })
+        let read = try readRawRows(rows: rows)
+        let heads = rows[0].count
         let weights = try Qwen4AffineRows.weights(read, layout: layout)
         return Qwen4AffineRows.dequantize(weights, mode: mode, stream: stream)
             .reshaped([rows.count, heads * layout.rowValues], stream: stream)
+    }
+
+    /// Raw packed/scale/bias affine rows for `rows`, without wrapping in MLX arrays.
+    func readRawRows(rows: [[UInt64]]) throws -> [EngramRowPageContainer.AffineRow] {
+        guard let heads = rows.first?.count, heads > 0, rows.allSatisfy({ $0.count == heads }) else {
+            throw Qwen4Error.ngram("every token must read the same number of rows")
+        }
+        return try EngramRowPageContainer.readAffineRows(
+            fileDescriptor: descriptor, path: path, layout: layout, rows: rows.flatMap { $0 })
     }
 }
 

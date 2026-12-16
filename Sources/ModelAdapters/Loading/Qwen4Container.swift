@@ -436,6 +436,32 @@ public final class Qwen4Container: @unchecked Sendable {
             regions: regions)
     }
 
+    /// `segments` of the file open as `descriptor`, mapped clean and read-only
+    /// back to back (``Qwen4CleanMapping``) and adopted without a copy as one
+    /// array of `shape` and `dtype`, its mapping collected into `regions`;
+    /// nil when the segments are not whole pages, the system refuses the
+    /// mapping, or MLX declines to adopt it (nothing stays mapped then).
+    /// Throws when a segment runs past the end of its file.
+    static func adoptCleanMapping(
+        descriptor: Int32, segments: [Qwen4CleanMapping.Segment], shape: [Int], dtype: DType,
+        regions: Qwen4RegionCollector?
+    ) throws -> MLXArray? {
+        let bytes = segments.reduce(0) { $0 + $1.bytes }
+        guard bytes == shape.reduce(dtype.size, *),
+            let mapped = try Qwen4CleanMapping.map(descriptor: descriptor, segments: segments)
+        else { return nil }
+        let region = Qwen4LockableRegion(
+            pointer: mapped.pointer, byteCount: mapped.byteCount, kind: regions?.kind ?? "mapped",
+            release: { pointer, count in Qwen4CleanMapping.unmap(pointer, byteCount: count) })
+        let array = MLXArray(
+            rawPointer: mapped.pointer, shape, dtype: dtype, finalizer: { region.free() })
+        // MLX copies a pointer Metal will not wrap and runs the finalizer at
+        // once, unmapping it.
+        guard !region.isFreed else { return nil }
+        regions?.add(region)
+        return array
+    }
+
     /// Reads resident stream tensors, using clean read-only file-backed `mmap`
     /// (`PROT_READ, MAP_SHARED`) for 16 KiB-aligned whole-page tensors when
     /// `mapsCleanFiles` is true and the container is confirmed on local,
@@ -463,8 +489,6 @@ public final class Qwen4Container: @unchecked Sendable {
             _ = try Self.dtype(tensor)
             byFile[file, default: []].append(tensor)
         }
-        let page = Int(vm_page_size)
-        let pageU64 = UInt64(page)
         let counter = Qwen4ReadCounter()
         var result = [String: MLXArray]()
         result.reserveCapacity(names.count)
@@ -474,27 +498,17 @@ public final class Qwen4Container: @unchecked Sendable {
                 for tensor in byFile[file]!.sorted(by: { $0.name < $1.name }) {
                     guard case .stream(_, let offset) = tensor.placement else { continue }
                     let dtype = try Self.dtype(tensor)
-                    if page > 0, offset % pageU64 == 0, tensor.bytes >= page,
-                        tensor.bytes % page == 0, let off = off_t(exactly: offset),
-                        let mapped = mmap(nil, tensor.bytes, PROT_READ, MAP_SHARED, descriptor, off),
-                        mapped != MAP_FAILED
+                    if let array = try Self.adoptCleanMapping(
+                        descriptor: descriptor,
+                        segments: [Qwen4CleanMapping.Segment(offset: offset, bytes: tensor.bytes)],
+                        shape: tensor.shape, dtype: dtype, regions: regions)
                     {
-                        let region = Qwen4LockableRegion(
-                            pointer: mapped, byteCount: tensor.bytes,
-                            kind: regions?.kind ?? "mapped",
-                            release: { pointer, count in _ = munmap(pointer, count) })
-                        let array = MLXArray(
-                            rawPointer: mapped, tensor.shape, dtype: dtype,
-                            finalizer: { region.free() })
-                        if !region.isFreed {
-                            regions?.add(region)
-                            mappedBytes += tensor.bytes
-                            result[tensor.name] = array
-                            continue
-                        }
-                        // MLX declined zero-copy adoption and already ran `region.free()`
-                        // (unmapping `mapped`); fall back to bounded `pread`.
+                        mappedBytes += tensor.bytes
+                        result[tensor.name] = array
+                        continue
                     }
+                    // Not whole pages, refused, or MLX declined zero-copy
+                    // adoption: bounded `pread`.
                     let buffer = try Self.read(
                         descriptor: descriptor, path: file, offset: offset, bytes: tensor.bytes,
                         reads: counter, category: category, resident: isResident)
@@ -623,210 +637,176 @@ public final class Qwen4Container: @unchecked Sendable {
     }
 
     /// Whether `modules` can be read into one row-concatenated `AffineWeights`
-    /// whose `quantizedMatmul` matches each constituent projection row for row.
+    /// whose `quantizedMatmul` matches each constituent projection row for row
+    /// (``Qwen4Manifest/canMergeAffineModules(_:within:)``).
     func canMergeAffineModules(_ modules: [String], within allowedNames: Set<String>) -> Bool {
-        guard modules.count >= 2 else { return false }
-        var expectedBits: Int?
-        var expectedGroup: Int?
-        var expectedPackedCols: Int?
-        var expectedScaleCols: Int?
-        var expectedWeightDType: String?
-        var expectedScaleDType: String?
-        var expectedBiasDType: String?
-        for module in modules {
-            guard let parts = try? manifest.module(module),
-                let q = parts.weight.quantization,
-                allowedNames.contains(parts.weight.name),
-                allowedNames.contains(parts.scales.name),
-                allowedNames.contains(parts.biases.name),
-                parts.weight.shape.count == 2,
-                parts.scales.shape.count == 2,
-                parts.biases.shape.count == 2,
-                parts.weight.shape[0] == parts.scales.shape[0],
-                parts.weight.shape[0] == parts.biases.shape[0],
-                parts.weight.shape[0] > 0,
-                // Every constituent (and therefore the merged total) must be a
-                // multiple of 8 so MLX stays on the `qmv_fast` kernel for both
-                // unmerged and merged projections (bit-exact in float32 too).
-                parts.weight.shape[0].isMultiple(of: 8),
-                parts.scales.shape[1] == parts.biases.shape[1],
-                case .stream = parts.weight.placement,
-                case .stream = parts.scales.placement,
-                case .stream = parts.biases.placement
-            else { return false }
-            if let bits = expectedBits {
-                guard bits == q.bits, expectedGroup == q.groupSize,
-                    expectedPackedCols == parts.weight.shape[1],
-                    expectedScaleCols == parts.scales.shape[1],
-                    expectedWeightDType == parts.weight.dtype,
-                    expectedScaleDType == parts.scales.dtype,
-                    expectedBiasDType == parts.biases.dtype
-                else { return false }
-            } else {
-                expectedBits = q.bits
-                expectedGroup = q.groupSize
-                expectedPackedCols = parts.weight.shape[1]
-                expectedScaleCols = parts.scales.shape[1]
-                expectedWeightDType = parts.weight.dtype
-                expectedScaleDType = parts.scales.dtype
-                expectedBiasDType = parts.biases.dtype
-            }
-        }
-        return true
+        manifest.canMergeAffineModules(modules, within: allowedNames)
     }
 
-    /// Reads compatible stream affine modules directly into three contiguous
-    /// allocations (`packed`, `scales`, `biases`), returning one merged
-    /// `AffineWeights` plus zero-copy row slices for each constituent module.
-    /// No duplicate weight memory is retained.
+    /// The pieces of each of a merged affine module's three arrays (packed,
+    /// scales, biases): the constituents' pieces of that part in order, and
+    /// the one file they lie in; nil for a part whose pieces are not all in
+    /// one stream file.
+    func mergedAffineSegments(
+        _ modules: [String]
+    ) throws -> [(file: String, segments: [Qwen4CleanMapping.Segment])?] {
+        let partsList = try modules.map { try manifest.module($0) }
+        return Self.affineParts.map { part in
+            var file: String?
+            var segments = [Qwen4CleanMapping.Segment]()
+            for parts in partsList {
+                guard case .stream(let f, let offset) = part(parts).placement,
+                    file == nil || file == f
+                else { return nil }
+                file = f
+                segments.append(
+                    Qwen4CleanMapping.Segment(offset: offset, bytes: part(parts).bytes))
+            }
+            return file.map { ($0, segments) }
+        }
+    }
+
+    /// An affine module's packed values, scales and biases, in that order.
+    static let affineParts:
+        [(
+            (weight: Qwen4Manifest.Tensor, scales: Qwen4Manifest.Tensor, biases: Qwen4Manifest.Tensor)
+        ) -> Qwen4Manifest.Tensor] = [{ $0.weight }, { $0.scales }, { $0.biases }]
+
+    /// Bytes ``readMergedAffine(_:category:regions:resident:mapsCleanFiles:)``
+    /// maps clean of `modules` on internal storage: each of the packed,
+    /// scales and biases arrays whose pieces all lie whole pages in one file.
+    func mergedAffineMappableBytes(_ modules: [String], pageSize: Int) throws -> Int {
+        try mergedAffineSegments(modules).reduce(0) { total, part in
+            guard let part, Qwen4CleanMapping.stitchable(part.segments, pageSize: pageSize) else {
+                return total
+            }
+            return total + part.segments.reduce(0) { $0 + $1.bytes }
+        }
+    }
+
+    /// Reads compatible stream affine modules into three contiguous arrays
+    /// (`packed`, `scales`, `biases`), returning one merged `AffineWeights`
+    /// plus zero-copy row slices for each constituent module. No duplicate
+    /// weight memory is retained.
+    ///
+    /// With `mapsCleanFiles`, on internal non-removable storage and for a
+    /// resident read, an array whose constituents' pieces all lie whole pages
+    /// in one file is not read but stitched from them as a clean read-only
+    /// mapping (``Qwen4CleanMapping``): the same bytes in the same order. The
+    /// others are read into an allocation of their own, as before. Returns
+    /// the bytes mapped.
     func readMergedAffine(
         _ modules: [String], category: Qwen4ReadCounter.Category,
-        regions: Qwen4RegionCollector?, resident: Bool? = nil
+        regions: Qwen4RegionCollector?, resident: Bool? = nil, mapsCleanFiles: Bool = false
     ) throws -> (
-        merged: AffineWeights, slices: [AffineWeights], tensorNames: [String], bytes: Int
+        merged: AffineWeights, slices: [AffineWeights], tensorNames: [String], bytes: Int,
+        mappedBytes: Int
     ) {
         let isResident = resident ?? (regions != nil)
         let partsList = try modules.map { try manifest.module($0) }
         guard let first = partsList.first, let quantization = first.weight.quantization else {
             throw Qwen4Error.artifact("merged affine read requires at least one quantised module")
         }
-        let weightDType = try Self.dtype(first.weight)
-        let scaleDType = try Self.dtype(first.scales)
-        let biasDType = try Self.dtype(first.biases)
-        let packedCols = first.weight.shape[1]
-        let scaleCols = first.scales.shape[1]
+        let dtypes = [
+            try Self.dtype(first.weight), try Self.dtype(first.scales), try Self.dtype(first.biases),
+        ]
+        let columns = [first.weight.shape[1], first.scales.shape[1], first.biases.shape[1]]
 
         var totalRows = 0
-        var totalPackedBytes = 0
-        var totalScaleBytes = 0
-        var totalBiasBytes = 0
         var rowRanges = [Range<Int>]()
         var tensorNames = [String]()
         tensorNames.reserveCapacity(partsList.count * 3)
         for parts in partsList {
+            guard case .stream = parts.weight.placement, case .stream = parts.scales.placement,
+                case .stream = parts.biases.placement
+            else {
+                throw Qwen4Error.artifact("\(parts.weight.name) is not in a deterministic stream")
+            }
             let rows = parts.weight.shape[0]
             rowRanges.append(totalRows..<(totalRows + rows))
             totalRows += rows
-            totalPackedBytes += parts.weight.bytes
-            totalScaleBytes += parts.scales.bytes
-            totalBiasBytes += parts.biases.bytes
             tensorNames.append(parts.weight.name)
             tensorNames.append(parts.scales.name)
             tensorNames.append(parts.biases.name)
         }
-
-        let alignment = QuantizedTileContainer.regionAlignment
-        let packedCap = Self.allocationBytes(totalPackedBytes)
-        let scaleCap = Self.allocationBytes(totalScaleBytes)
-        let biasCap = Self.allocationBytes(totalBiasBytes)
-        let packedPtr = try Qwen4HostAllocation.allocate(
-            byteCount: packedCap, alignment: alignment, resident: isResident)
-        let scalesPtr: UnsafeMutableRawPointer
-        do {
-            scalesPtr = try Qwen4HostAllocation.allocate(
-                byteCount: scaleCap, alignment: alignment, resident: isResident)
-        } catch {
-            Qwen4HostAllocation.free(packedPtr, byteCount: packedCap, resident: isResident)
-            throw error
-        }
-        let biasesPtr: UnsafeMutableRawPointer
-        do {
-            biasesPtr = try Qwen4HostAllocation.allocate(
-                byteCount: biasCap, alignment: alignment, resident: isResident)
-        } catch {
-            Qwen4HostAllocation.free(scalesPtr, byteCount: scaleCap, resident: isResident)
-            Qwen4HostAllocation.free(packedPtr, byteCount: packedCap, resident: isResident)
-            throw error
-        }
-
-        struct PendingRead {
-            let offset: UInt64
-            let bytes: Int
-            let destination: UnsafeMutableRawPointer
-        }
-        var byFile = [String: [PendingRead]]()
-        var packedOffset = 0
-        var scaleOffset = 0
-        var biasOffset = 0
-        for parts in partsList {
-            guard case .stream(let wf, let wo) = parts.weight.placement,
-                case .stream(let sf, let so) = parts.scales.placement,
-                case .stream(let bf, let bo) = parts.biases.placement
-            else {
-                Qwen4HostAllocation.free(biasesPtr, byteCount: biasCap, resident: isResident)
-                Qwen4HostAllocation.free(scalesPtr, byteCount: scaleCap, resident: isResident)
-                Qwen4HostAllocation.free(packedPtr, byteCount: packedCap, resident: isResident)
-                throw Qwen4Error.artifact("\(parts.weight.name) is not in a deterministic stream")
-            }
-            byFile[wf, default: []].append(
-                PendingRead(offset: wo, bytes: parts.weight.bytes, destination: packedPtr + packedOffset))
-            byFile[sf, default: []].append(
-                PendingRead(offset: so, bytes: parts.scales.bytes, destination: scalesPtr + scaleOffset))
-            byFile[bf, default: []].append(
-                PendingRead(offset: bo, bytes: parts.biases.bytes, destination: biasesPtr + biasOffset))
-            packedOffset += parts.weight.bytes
-            scaleOffset += parts.scales.bytes
-            biasOffset += parts.biases.bytes
-        }
+        let maps = mapsCleanFiles && isOnInternalNonRemovableStorage && isResident
+        let pieces = try mergedAffineSegments(modules)
 
         let started = MonotonicClock.now()
         var readCount = 0
-        do {
-            for file in byFile.keys.sorted() {
-                try fileAccess.withDescriptor(reference(file)) { descriptor in
-                    for item in byFile[file]!.sorted(by: { $0.offset < $1.offset }) {
-                        let dst = UnsafeMutableRawBufferPointer(
-                            start: item.destination, count: item.bytes)
-                        try Qwen4ExpertSlabPool.readExactly(
-                            descriptor: descriptor, reference: file, offset: item.offset, into: [dst])
-                        readCount += 1
+        var readBytes = 0
+        var mappedBytes = 0
+        var arrays = [MLXArray]()
+        for (index, select) in Self.affineParts.enumerated() {
+            let shape = [totalRows, columns[index]]
+            if maps, let piece = pieces[index],
+                let mapped = try fileAccess.withDescriptor(reference(piece.file), { descriptor in
+                    try Self.adoptCleanMapping(
+                        descriptor: descriptor, segments: piece.segments, shape: shape,
+                        dtype: dtypes[index], regions: regions)
+                })
+            {
+                mappedBytes += piece.segments.reduce(0) { $0 + $1.bytes }
+                arrays.append(mapped)
+                continue
+            }
+            let total = partsList.reduce(0) { $0 + select($1).bytes }
+            let capacity = Self.allocationBytes(total)
+            let pointer = try Qwen4HostAllocation.allocate(
+                byteCount: capacity, alignment: QuantizedTileContainer.regionAlignment,
+                resident: isResident)
+            var byFile = [String: [(offset: UInt64, bytes: Int, destination: Int)]]()
+            var position = 0
+            for parts in partsList {
+                let tensor = select(parts)
+                guard case .stream(let file, let offset) = tensor.placement else { continue }
+                byFile[file, default: []].append((offset, tensor.bytes, position))
+                position += tensor.bytes
+            }
+            do {
+                for file in byFile.keys.sorted() {
+                    try fileAccess.withDescriptor(reference(file)) { descriptor in
+                        for item in byFile[file]!.sorted(by: { $0.offset < $1.offset }) {
+                            try Qwen4ExpertSlabPool.readExactly(
+                                descriptor: descriptor, reference: file, offset: item.offset,
+                                into: [
+                                    UnsafeMutableRawBufferPointer(
+                                        start: pointer + item.destination, count: item.bytes)
+                                ])
+                            readCount += 1
+                        }
                     }
                 }
+            } catch {
+                Qwen4HostAllocation.free(pointer, byteCount: capacity, resident: isResident)
+                throw error
             }
-        } catch {
-            Qwen4HostAllocation.free(biasesPtr, byteCount: biasCap, resident: isResident)
-            Qwen4HostAllocation.free(scalesPtr, byteCount: scaleCap, resident: isResident)
-            Qwen4HostAllocation.free(packedPtr, byteCount: packedCap, resident: isResident)
-            throw error
+            readBytes += total
+            let region = regions?.add(pointer, byteCount: capacity, resident: isResident)
+            arrays.append(
+                MLXArray(
+                    rawPointer: pointer, shape, dtype: dtypes[index],
+                    finalizer: {
+                        if let region { region.free() } else {
+                            Qwen4HostAllocation.free(
+                                pointer, byteCount: capacity, resident: isResident)
+                        }
+                    }))
         }
-        let totalBytes = totalPackedBytes + totalScaleBytes + totalBiasBytes
-        reads.record(
-            category, bytes: totalBytes, reads: readCount,
-            seconds: MonotonicClock.seconds(since: started))
-
-        let pRegion = regions?.add(packedPtr, byteCount: packedCap, resident: isResident)
-        let sRegion = regions?.add(scalesPtr, byteCount: scaleCap, resident: isResident)
-        let bRegion = regions?.add(biasesPtr, byteCount: biasCap, resident: isResident)
-        let packedArray = MLXArray(
-            rawPointer: packedPtr, [totalRows, packedCols], dtype: weightDType,
-            finalizer: {
-                if let pRegion { pRegion.free() } else {
-                    Qwen4HostAllocation.free(packedPtr, byteCount: packedCap, resident: isResident)
-                }
-            })
-        let scalesArray = MLXArray(
-            rawPointer: scalesPtr, [totalRows, scaleCols], dtype: scaleDType,
-            finalizer: {
-                if let sRegion { sRegion.free() } else {
-                    Qwen4HostAllocation.free(scalesPtr, byteCount: scaleCap, resident: isResident)
-                }
-            })
-        let biasesArray = MLXArray(
-            rawPointer: biasesPtr, [totalRows, scaleCols], dtype: biasDType,
-            finalizer: {
-                if let bRegion { bRegion.free() } else {
-                    Qwen4HostAllocation.free(biasesPtr, byteCount: biasCap, resident: isResident)
-                }
-            })
+        if readCount > 0 {
+            reads.record(
+                category, bytes: readBytes, reads: readCount,
+                seconds: MonotonicClock.seconds(since: started))
+        }
         let merged = try AffineWeights(
-            packed: packedArray, scales: scalesArray, biases: biasesArray,
+            packed: arrays[0], scales: arrays[1], biases: arrays[2],
             groupSize: quantization.groupSize, bits: quantization.bits)
         let slices = try rowRanges.map { range in
             try AffineWeights(
-                packed: packedArray[range], scales: scalesArray[range], biases: biasesArray[range],
+                packed: arrays[0][range], scales: arrays[1][range], biases: arrays[2][range],
                 groupSize: quantization.groupSize, bits: quantization.bits)
         }
-        return (merged, slices, tensorNames, totalBytes)
+        return (merged, slices, tensorNames, readBytes + mappedBytes, mappedBytes)
     }
 
     /// Turns the file cache off for `descriptor` (`F_NOCACHE`): its reads
@@ -967,114 +947,164 @@ public final class Qwen4Container: @unchecked Sendable {
     }
 
     func pinnedHead(regions: Qwen4RegionCollector?) throws -> AffineWeights {
+        try pinnedHead(regions: regions, mapsCleanFiles: false).weights
+    }
+
+    /// The pieces of the pinned head's three arrays (packed, scales, biases):
+    /// each tile's sub-region of that part, in tile order, in the head file.
+    func pinnedHeadSegments() throws -> (file: String, parts: [[Qwen4CleanMapping.Segment]]) {
+        let layout = headLayout
+        let g = layout.geometry
+        guard let biasOffset = layout.biasOffsetInTile else {
+            throw Qwen4Error.artifact("head tile file has no valid affine tiles")
+        }
+        let file = try manifest.tileFile(unit: "global00", kind: "head")
+        let offsets = [0, layout.scaleOffsetInTile, biasOffset]
+        let sizes = [g.packedBytes, g.scaleBytes, g.biasBytes]
+        return (
+            file.path,
+            (0..<3).map { part in
+                (0..<layout.tileCount).map {
+                    Qwen4CleanMapping.Segment(
+                        offset: layout.tileOffset($0) + UInt64(offsets[part]), bytes: sizes[part])
+                }
+            }
+        )
+    }
+
+    /// Bytes ``pinnedHead(regions:mapsCleanFiles:)`` maps clean on internal
+    /// storage: each of the three arrays whose tile sub-regions are whole
+    /// pages.
+    func pinnedHeadMappableBytes(pageSize: Int) throws -> Int {
+        try pinnedHeadSegments().parts.reduce(0) { total, segments in
+            guard Qwen4CleanMapping.stitchable(segments, pageSize: pageSize) else { return total }
+            return total + segments.reduce(0) { $0 + $1.bytes }
+        }
+    }
+
+    /// The whole head as one matrix: every tile's packed values, scales and
+    /// biases in three contiguous arrays, so a pinned head multiplies in one
+    /// `quantizedMatmul` instead of one per tile.
+    ///
+    /// With `mapsCleanFiles`, on internal non-removable storage, an array
+    /// whose tile sub-regions are whole pages (A's 6-bit head: 48 pages of
+    /// packed values, 2 of scales and 2 of biases a tile) is stitched from
+    /// them as a clean read-only mapping (``Qwen4CleanMapping``), the same
+    /// bytes in the same order; the others are read into a resident
+    /// allocation of their own. Returns the bytes mapped.
+    func pinnedHead(
+        regions: Qwen4RegionCollector?, mapsCleanFiles: Bool
+    ) throws -> (weights: AffineWeights, mappedBytes: Int) {
         let layout = headLayout
         let count = layout.tileCount
         let g = layout.geometry
-        guard count > 0, let biasOffset = layout.biasOffsetInTile else {
+        guard count > 0, layout.biasOffsetInTile != nil else {
             throw Qwen4Error.artifact("head tile file has no valid affine tiles")
         }
-        let packedStride = g.packedBytes
-        let scaleStride = g.scaleBytes
-        let biasStride = g.biasBytes
-        let packedCap = Self.allocationBytes(count * packedStride)
-        let scaleCap = Self.allocationBytes(count * scaleStride)
-        let biasCap = Self.allocationBytes(count * biasStride)
-        let alignment = QuantizedTileContainer.regionAlignment
-        let packed = try Qwen4HostAllocation.allocate(
-            byteCount: packedCap, alignment: alignment, resident: true)
-        let scales: UnsafeMutableRawPointer
-        do {
-            scales = try Qwen4HostAllocation.allocate(
-                byteCount: scaleCap, alignment: alignment, resident: true)
-        } catch {
-            Qwen4HostAllocation.free(packed, byteCount: packedCap, resident: true)
-            throw error
-        }
-        let biases: UnsafeMutableRawPointer
-        do {
-            biases = try Qwen4HostAllocation.allocate(
-                byteCount: biasCap, alignment: alignment, resident: true)
-        } catch {
-            Qwen4HostAllocation.free(scales, byteCount: scaleCap, resident: true)
-            Qwen4HostAllocation.free(packed, byteCount: packedCap, resident: true)
-            throw error
-        }
-        let file = try manifest.tileFile(unit: "global00", kind: "head")
-        let contiguousSubregions =
-            layout.scaleOffsetInTile == packedStride
-            && biasOffset == packedStride + scaleStride
+        let (path, pieces) = try pinnedHeadSegments()
+        let words = g.cols * g.bits / 32
+        let shapes = [
+            [count * g.rows, words], [count * g.rows, g.cols / g.groupSize],
+            [count * g.rows, g.cols / g.groupSize],
+        ]
+        let dtypes: [DType] = [.uint32, .bfloat16, .bfloat16]
+        let maps = mapsCleanFiles && isOnInternalNonRemovableStorage
         let started = MonotonicClock.now()
+        var readBytes = 0
+        var readCount = 0
+        var mappedBytes = 0
+        var arrays = [MLXArray?](repeating: nil, count: 3)
         do {
-            try fileAccess.withDescriptor(reference(file.path)) { descriptor in
-                for index in 0..<count {
-                    let tileOffset = layout.tileOffset(index)
-                    let pBuf = UnsafeMutableRawBufferPointer(
-                        start: packed + index * packedStride, count: packedStride)
-                    let sBuf = UnsafeMutableRawBufferPointer(
-                        start: scales + index * scaleStride, count: scaleStride)
-                    let bBuf = UnsafeMutableRawBufferPointer(
-                        start: biases + index * biasStride, count: biasStride)
-                    if contiguousSubregions {
-                        try Qwen4ExpertSlabPool.readExactly(
-                            descriptor: descriptor, reference: file.path, offset: tileOffset,
-                            into: [pBuf, sBuf, bBuf])
+            try fileAccess.withDescriptor(reference(path)) { descriptor in
+                var unmapped = [Int]()
+                for part in 0..<3 {
+                    if maps,
+                        let mapped = try Self.adoptCleanMapping(
+                            descriptor: descriptor, segments: pieces[part], shape: shapes[part],
+                            dtype: dtypes[part], regions: regions)
+                    {
+                        mappedBytes += pieces[part].reduce(0) { $0 + $1.bytes }
+                        arrays[part] = mapped
                     } else {
-                        try Qwen4ExpertSlabPool.readExactly(
-                            descriptor: descriptor, reference: file.path, offset: tileOffset,
-                            into: [pBuf])
-                        try Qwen4ExpertSlabPool.readExactly(
-                            descriptor: descriptor, reference: file.path,
-                            offset: tileOffset + UInt64(layout.scaleOffsetInTile), into: [sBuf])
-                        try Qwen4ExpertSlabPool.readExactly(
-                            descriptor: descriptor, reference: file.path,
-                            offset: tileOffset + UInt64(biasOffset), into: [bBuf])
+                        unmapped.append(part)
                     }
+                }
+                guard !unmapped.isEmpty else { return }
+                // The parts not mapped are read into resident allocations of
+                // their own, tile by tile: one vectored read a tile when they
+                // lie back to back in it, as the whole tile does.
+                let strides = unmapped.map { pieces[$0][0].bytes }
+                var pointers = [(pointer: UnsafeMutableRawPointer, capacity: Int)]()
+                do {
+                    for stride in strides {
+                        let capacity = Self.allocationBytes(count * stride)
+                        pointers.append(
+                            (
+                                try Qwen4HostAllocation.allocate(
+                                    byteCount: capacity,
+                                    alignment: QuantizedTileContainer.regionAlignment, resident: true),
+                                capacity
+                            ))
+                    }
+                    let adjacent = zip(unmapped, unmapped.dropFirst()).allSatisfy { a, b in
+                        pieces[a][0].offset + UInt64(pieces[a][0].bytes) == pieces[b][0].offset
+                    }
+                    for index in 0..<count {
+                        let buffers = zip(pointers, strides).map { target, stride in
+                            UnsafeMutableRawBufferPointer(
+                                start: target.pointer + index * stride, count: stride)
+                        }
+                        if adjacent {
+                            try Qwen4ExpertSlabPool.readExactly(
+                                descriptor: descriptor, reference: path,
+                                offset: pieces[unmapped[0]][index].offset, into: buffers)
+                            readCount += 1
+                        } else {
+                            for (part, buffer) in zip(unmapped, buffers) {
+                                try Qwen4ExpertSlabPool.readExactly(
+                                    descriptor: descriptor, reference: path,
+                                    offset: pieces[part][index].offset, into: [buffer])
+                                readCount += 1
+                            }
+                        }
+                    }
+                } catch {
+                    for target in pointers {
+                        Qwen4HostAllocation.free(
+                            target.pointer, byteCount: target.capacity, resident: true)
+                    }
+                    throw error
+                }
+                for ((part, target), stride) in zip(zip(unmapped, pointers), strides) {
+                    readBytes += count * stride
+                    let pointer = target.pointer
+                    let capacity = target.capacity
+                    let region = regions?.add(pointer, byteCount: capacity, resident: true)
+                    arrays[part] = MLXArray(
+                        rawPointer: pointer, shapes[part], dtype: dtypes[part],
+                        finalizer: {
+                            if let region { region.free() } else {
+                                Qwen4HostAllocation.free(pointer, byteCount: capacity, resident: true)
+                            }
+                        })
                 }
             }
         } catch {
-            Qwen4HostAllocation.free(biases, byteCount: biasCap, resident: true)
-            Qwen4HostAllocation.free(scales, byteCount: scaleCap, resident: true)
-            Qwen4HostAllocation.free(packed, byteCount: packedCap, resident: true)
+            // The arrays made so far own their memory; dropping them frees it.
+            arrays.removeAll()
             throw error
         }
-        reads.record(
-            .head, bytes: count * (packedStride + scaleStride + biasStride), reads: count,
-            seconds: MonotonicClock.seconds(since: started))
-        let pRegion = regions?.add(packed, byteCount: packedCap, resident: true)
-        let sRegion = regions?.add(scales, byteCount: scaleCap, resident: true)
-        let bRegion = regions?.add(biases, byteCount: biasCap, resident: true)
-        do {
-            return try AffineWeights.adopting(
-                packedPointer: packed, scalesPointer: scales, biasesPointer: biases,
-                scaleDType: .bfloat16, outFeatures: count * g.rows, inFeatures: g.cols,
-                groupSize: g.groupSize, bits: g.bits,
-                packedFinalizer: {
-                    if let pRegion { pRegion.free() } else {
-                        Qwen4HostAllocation.free(packed, byteCount: packedCap, resident: true)
-                    }
-                },
-                scalesFinalizer: {
-                    if let sRegion { sRegion.free() } else {
-                        Qwen4HostAllocation.free(scales, byteCount: scaleCap, resident: true)
-                    }
-                },
-                biasesFinalizer: {
-                    if let bRegion { bRegion.free() } else {
-                        Qwen4HostAllocation.free(biases, byteCount: biasCap, resident: true)
-                    }
-                })
-        } catch {
-            if let bRegion { bRegion.free() } else {
-                Qwen4HostAllocation.free(biases, byteCount: biasCap, resident: true)
-            }
-            if let sRegion { sRegion.free() } else {
-                Qwen4HostAllocation.free(scales, byteCount: scaleCap, resident: true)
-            }
-            if let pRegion { pRegion.free() } else {
-                Qwen4HostAllocation.free(packed, byteCount: packedCap, resident: true)
-            }
-            throw error
+        if readCount > 0 {
+            reads.record(
+                .head, bytes: readBytes, reads: readCount,
+                seconds: MonotonicClock.seconds(since: started))
         }
+        guard let packed = arrays[0], let scales = arrays[1], let biases = arrays[2] else {
+            throw Qwen4Error.artifact("the pinned head's arrays were not all made")
+        }
+        let weights = try AffineWeights(
+            packed: packed, scales: scales, biases: biases, groupSize: g.groupSize, bits: g.bits)
+        return (weights, mappedBytes)
     }
 
     public var headTileCount: Int { headLayout.tileCount }
@@ -1194,5 +1224,60 @@ final class Qwen4SharedAllocation: @unchecked Sendable {
         lock.unlock()
         guard let last else { return }
         if let region { region.free() } else { last.deallocate() }
+    }
+}
+
+extension Qwen4Manifest {
+    /// Whether `modules` can be read into one row-concatenated `AffineWeights`
+    /// whose `quantizedMatmul` matches each constituent projection row for row.
+    public func canMergeAffineModules(_ modules: [String], within allowedNames: Set<String>) -> Bool {
+        guard modules.count >= 2 else { return false }
+        var expectedBits: Int?
+        var expectedGroup: Int?
+        var expectedPackedCols: Int?
+        var expectedScaleCols: Int?
+        var expectedWeightDType: String?
+        var expectedScaleDType: String?
+        var expectedBiasDType: String?
+        for module in modules {
+            guard let parts = try? self.module(module),
+                let q = parts.weight.quantization,
+                allowedNames.contains(parts.weight.name),
+                allowedNames.contains(parts.scales.name),
+                allowedNames.contains(parts.biases.name),
+                parts.weight.shape.count == 2,
+                parts.scales.shape.count == 2,
+                parts.biases.shape.count == 2,
+                parts.weight.shape[0] == parts.scales.shape[0],
+                parts.weight.shape[0] == parts.biases.shape[0],
+                parts.weight.shape[0] > 0,
+                // Every constituent (and therefore the merged total) must be a
+                // multiple of 8 so MLX stays on the `qmv_fast` kernel for both
+                // unmerged and merged projections (bit-exact in float32 too).
+                parts.weight.shape[0].isMultiple(of: 8),
+                parts.scales.shape[1] == parts.biases.shape[1],
+                case .stream = parts.weight.placement,
+                case .stream = parts.scales.placement,
+                case .stream = parts.biases.placement
+            else { return false }
+            if let bits = expectedBits {
+                guard bits == q.bits, expectedGroup == q.groupSize,
+                    expectedPackedCols == parts.weight.shape[1],
+                    expectedScaleCols == parts.scales.shape[1],
+                    expectedWeightDType == parts.weight.dtype,
+                    expectedScaleDType == parts.scales.dtype,
+                    expectedBiasDType == parts.biases.dtype
+                else { return false }
+            } else {
+                expectedBits = q.bits
+                expectedGroup = q.groupSize
+                expectedPackedCols = parts.weight.shape[1]
+                expectedScaleCols = parts.scales.shape[1]
+                expectedWeightDType = parts.weight.dtype
+                expectedScaleDType = parts.scales.dtype
+                expectedBiasDType = parts.biases.dtype
+            }
+        }
+        return true
     }
 }

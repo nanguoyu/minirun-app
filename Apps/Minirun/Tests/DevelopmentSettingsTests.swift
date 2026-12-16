@@ -26,11 +26,13 @@ final class DevelopmentSettingsTests: XCTestCase {
 
     // MARK: The page
 
-    /// The keys of the switches on by default: Qwen4's pool, its weight lock
-    /// and the held pool's lock on an iPhone and an iPad; none on a Mac.
+    /// The keys of the switches on by default: Qwen4's overlap of held
+    /// experts with missing-expert reads on an iPhone and an iPad (plus the
+    /// off-page Qwen4 memory defaults); none on a Mac.
     static var switchesOnByDefault: Set<String> {
         #if os(iOS)
             return [
+                Qwen4NativeHitWhileMissSetting.defaultsKey,
                 Qwen4ExpertPoolSetting.defaultsKey, Qwen4WeightLockSetting.defaultsKey,
                 Qwen4HeldExpertLockSetting.defaultsKey,
             ]
@@ -42,8 +44,15 @@ final class DevelopmentSettingsTests: XCTestCase {
     /// The page lists every switch, by the key its reader reads, in this
     /// order, then the held width; each stands at its default until set.
     func testThePageListsEveryDevelopmentSwitchAtItsDefaultUntilSet() throws {
-        var keys = ["minirun.development.recordTokenIDsInRunRecords"]
-        var titles = ["Record token ids in run records"]
+        var keys = [
+            "minirun.development.recordTokenIDsInRunRecords",
+            "minirun.development.qwen4NativeDecode",
+            "minirun.development.qwen4NativeHitWhileMiss",
+        ]
+        var titles = [
+            "Record token ids in run records", "Decode with native kernels (Qwen4)",
+            "Overlap expert reads (Qwen4)",
+        ]
         // Qwen4's memory settings are on the Mac's page only.
         #if os(macOS)
             keys += [
@@ -63,6 +72,11 @@ final class DevelopmentSettingsTests: XCTestCase {
         #endif
         XCTAssertEqual(DevelopmentSwitches.all.map(\.id), keys)
         XCTAssertEqual(DevelopmentSwitches.recordTokenIDs.id, RunTraceRecorder.TokenIDsSetting.defaultsKey)
+        XCTAssertEqual(DevelopmentSwitches.nativeQwen4Decode.id, Qwen4NativeDecodeSetting.defaultsKey)
+        XCTAssertEqual(
+            DevelopmentSwitches.nativeQwen4HitWhileMiss.id, Qwen4NativeHitWhileMissSetting.defaultsKey)
+        XCTAssertFalse(
+            DevelopmentSwitches.all.contains { $0.id == "minirun.development.qwen4NativePrefetch" })
         XCTAssertEqual(DevelopmentSwitches.all.map(\.title), titles)
         let suite = "minirun.development.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -240,6 +254,192 @@ final class DevelopmentSettingsTests: XCTestCase {
             XCTAssertNil(defaults.object(forKey: Qwen4HeldWidthSetting.defaultsKey))
             XCTAssertNil(model.qwen4HeldExpertsByHand)
         #endif
+    }
+
+    // MARK: The native decode pass
+
+    /// On every platform the native switch is off until set, and set it
+    /// sends the next Qwen4 reply through the native decode pass: the
+    /// product instance stores it where the turn's runner reads it, the
+    /// runner takes it for the model's options and prices it in its memory
+    /// policy, and the memory dial's plan prices it while it is on. A preview
+    /// instance keeps the value to itself.
+    func testTheNativeSwitchSendsTheNextQwen4ReplyThroughTheNativePass() throws {
+        let item = DevelopmentSwitches.nativeQwen4Decode
+        XCTAssertTrue(DevelopmentSwitches.all.contains(item))
+        XCTAssertEqual(item.id, "minirun.development.qwen4NativeDecode")
+        XCTAssertFalse(item.defaultValue)
+        let suite = "minirun.development.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chat = Conversation(
+            settings: ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 1))
+        let off = Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
+        XCTAssertFalse(off.nativeDecode)
+        XCTAssertNotEqual(off.policy.nativeDecode, true)
+
+        let product = AppModel(
+            entries: CatalogFixtures.all, catalogSnapshot: CatalogFixtures.snapshot,
+            store: .ephemeral(), userDefaults: defaults, persistsDefaults: true,
+            downloadServices: .preview(entries: CatalogFixtures.all), startDiscovery: false)
+        XCTAssertFalse(product.isDevelopmentSwitchOn(item))
+        product.setDevelopmentSwitch(item, isOn: true)
+        XCTAssertTrue(product.isDevelopmentSwitchOn(item))
+        XCTAssertTrue(Qwen4NativeDecodeSetting.isEnabled(in: defaults))
+        let on = Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
+        XCTAssertTrue(on.nativeDecode)
+        XCTAssertEqual(on.policy.nativeDecode, true)
+        product.setDevelopmentSwitch(item, isOn: false)
+        XCTAssertFalse(
+            Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults).nativeDecode)
+
+        // The dial prices the pass the next reply takes, at a budget whose
+        // plan the pass runs on (Generous: dense weights, head and a held
+        // pool, or every expert).
+        let previewSuite = "minirun.development.\(UUID().uuidString)"
+        let previewDefaults = try XCTUnwrap(UserDefaults(suiteName: previewSuite))
+        defer { previewDefaults.removePersistentDomain(forName: previewSuite) }
+        // The held pool on, as on iOS by default: the macOS default holds
+        // none, and the pass does not run on dense weights and head alone.
+        previewDefaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        let model = AppModel.preview(
+            userDefaults: previewDefaults, model: .qwen4_35BA3B, device: phone(), opensAChat: true)
+        let id = try XCTUnwrap(model.conversations.first?.id)
+        let start = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        model.setBudget(start.budget(for: .generous), in: id)
+        let mlx = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        let mlxPlan = try XCTUnwrap(mlx.qwen4Plan)
+        XCTAssertNil(mlxPlan.nativeDecodeBytes)
+        XCTAssertTrue(
+            mlxPlan.rung == .everything || mlxPlan.heldExpertsPerLayer > 0,
+            "\(mlxPlan.rung), \(mlxPlan.heldExpertsPerLayer) a layer")
+        model.setDevelopmentSwitch(item, isOn: true)
+        let native = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        let priced = try XCTUnwrap(try XCTUnwrap(native.qwen4Plan).nativeDecodeBytes)
+        XCTAssertGreaterThan(priced, 0)
+        XCTAssertNil(previewDefaults.object(forKey: item.id))
+        model.setDevelopmentSwitch(item, isOn: false)
+        let again = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        XCTAssertNil(try XCTUnwrap(again.qwen4Plan).nativeDecodeBytes)
+    }
+
+    /// The overlap switch is on by default on iPhone and iPad and off on the
+    /// Mac; an explicit user override reaches the next Qwen4 reply's runner,
+    /// which takes it beside the native switch and not in its place. It moves
+    /// no plan: the memory dial's is the same either way. A preview instance
+    /// keeps the value to itself.
+    func testTheOverlapSwitchReachesTheNextQwen4RepliesRunner() throws {
+        let item = DevelopmentSwitches.nativeQwen4HitWhileMiss
+        XCTAssertTrue(DevelopmentSwitches.all.contains(item))
+        XCTAssertEqual(item.id, "minirun.development.qwen4NativeHitWhileMiss")
+        #if os(macOS)
+            let expectedDefault = false
+        #else
+            let expectedDefault = true
+        #endif
+        XCTAssertEqual(item.defaultValue, expectedDefault)
+        XCTAssertEqual(Qwen4NativeHitWhileMissSetting.defaultValue, expectedDefault)
+        let suite = "minirun.development.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let chat = Conversation(
+            settings: ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 1))
+        func runner() -> Qwen4DecodeRunner {
+            Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
+        }
+        XCTAssertEqual(Qwen4NativeHitWhileMissSetting.isEnabled(in: defaults), expectedDefault)
+        XCTAssertEqual(runner().nativeHitWhileMiss, expectedDefault)
+
+        let product = AppModel(
+            entries: CatalogFixtures.all, catalogSnapshot: CatalogFixtures.snapshot,
+            store: .ephemeral(), userDefaults: defaults, persistsDefaults: true,
+            downloadServices: .preview(entries: CatalogFixtures.all), startDiscovery: false)
+        XCTAssertEqual(product.isDevelopmentSwitchOn(item), expectedDefault)
+
+        let overridden = !expectedDefault
+        product.setDevelopmentSwitch(item, isOn: overridden)
+        XCTAssertEqual(product.isDevelopmentSwitchOn(item), overridden)
+        XCTAssertEqual(Qwen4NativeHitWhileMissSetting.isEnabled(in: defaults), overridden)
+        XCTAssertEqual(runner().nativeHitWhileMiss, overridden)
+        XCTAssertFalse(runner().nativeDecode)
+
+        product.setDevelopmentSwitch(DevelopmentSwitches.nativeQwen4Decode, isOn: true)
+        XCTAssertTrue(runner().nativeDecode)
+        XCTAssertEqual(runner().nativeHitWhileMiss, overridden)
+
+        product.setDevelopmentSwitch(item, isOn: expectedDefault)
+        XCTAssertEqual(product.isDevelopmentSwitchOn(item), expectedDefault)
+        XCTAssertEqual(Qwen4NativeHitWhileMissSetting.isEnabled(in: defaults), expectedDefault)
+        XCTAssertEqual(runner().nativeHitWhileMiss, expectedDefault)
+        XCTAssertTrue(runner().nativeDecode)
+
+        let previewSuite = "minirun.development.\(UUID().uuidString)"
+        let previewDefaults = try XCTUnwrap(UserDefaults(suiteName: previewSuite))
+        defer { previewDefaults.removePersistentDomain(forName: previewSuite) }
+        previewDefaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        let model = AppModel.preview(
+            userDefaults: previewDefaults, model: .qwen4_35BA3B, device: phone(), opensAChat: true)
+        let id = try XCTUnwrap(model.conversations.first?.id)
+        let start = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        model.setBudget(start.budget(for: .generous), in: id)
+        model.setDevelopmentSwitch(DevelopmentSwitches.nativeQwen4Decode, isOn: true)
+        model.setDevelopmentSwitch(item, isOn: false)
+        XCTAssertFalse(model.isDevelopmentSwitchOn(item))
+        let without = try XCTUnwrap(
+            try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id)))).qwen4Plan)
+        model.setDevelopmentSwitch(item, isOn: true)
+        XCTAssertTrue(model.isDevelopmentSwitchOn(item))
+        let with = try XCTUnwrap(
+            try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id)))).qwen4Plan)
+        XCTAssertNotNil(with.nativeDecodeBytes)
+        XCTAssertEqual(with.nativeDecodeBytes, without.nativeDecodeBytes)
+        XCTAssertEqual(with.requiredBytes, without.requiredBytes)
+        XCTAssertNil(previewDefaults.object(forKey: item.id))
+    }
+
+    /// Native expert prefetch is removed from the App: the switch is absent
+    /// from the Development page, the runner receives `nativePrefetch: false`
+    /// unconditionally even when a stale value is stored in `UserDefaults` from
+    /// an earlier build, and the memory dial prices no prefetch staging slots.
+    func testPrefetchIsRemovedFromTheAppAndIgnoresStaleDefaults() throws {
+        let staleKey = "minirun.development.qwen4NativePrefetch"
+        XCTAssertFalse(DevelopmentSwitches.all.contains { $0.id == staleKey })
+        XCTAssertFalse(
+            DevelopmentSwitches.all.contains { $0.title == "Prefetch expert reads (Qwen4)" })
+
+        let suite = "minirun.development.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: staleKey)
+
+        let chat = Conversation(
+            settings: ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 1))
+        func runner() -> Qwen4DecodeRunner {
+            Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
+        }
+        XCTAssertFalse(runner().nativePrefetch)
+        XCTAssertNotEqual(runner().policy.nativePrefetch, true)
+
+        defaults.set(true, forKey: Qwen4NativeDecodeSetting.defaultsKey)
+        XCTAssertTrue(runner().nativeDecode)
+        XCTAssertFalse(runner().nativePrefetch)
+        XCTAssertNotEqual(runner().policy.nativePrefetch, true)
+
+        let previewSuite = "minirun.development.\(UUID().uuidString)"
+        let previewDefaults = try XCTUnwrap(UserDefaults(suiteName: previewSuite))
+        defer { previewDefaults.removePersistentDomain(forName: previewSuite) }
+        previewDefaults.set(true, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        previewDefaults.set(true, forKey: staleKey)
+        let model = AppModel.preview(
+            userDefaults: previewDefaults, model: .qwen4_35BA3B, device: phone(), opensAChat: true)
+        let id = try XCTUnwrap(model.conversations.first?.id)
+        let start = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        model.setBudget(start.budget(for: .generous), in: id)
+        model.setDevelopmentSwitch(DevelopmentSwitches.nativeQwen4Decode, isOn: true)
+        let plan = try XCTUnwrap(
+            try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id)))).qwen4Plan)
+        XCTAssertNotNil(plan.nativeDecodeBytes)
+        XCTAssertNil(plan.nativeExpertStagingBytes)
     }
 
     // MARK: The memory figures

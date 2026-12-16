@@ -1,6 +1,8 @@
 import Foundation
 import MLX
 import MLXBridge
+import Metal
+import MinirunKit
 import StorageCore
 
 /// What a Qwen4 run keeps resident, in the memory dial's order (ADR 0026
@@ -104,16 +106,59 @@ public struct Qwen4ModelOptions: Sendable {
     /// Open expert tile descriptors with `F_NOCACHE` so routed expert misses
     /// do not flood the OS file cache or drive VM compression.
     public var expertsBypassFileCache = false
+    /// When `expertsBypassFileCache` is true on v2 `EXPB` bundles, route warm
+    /// re-misses that hit a per-layer 32-slot ARC ghost list through a cached
+    /// descriptor (`fd_cached`) with an automatic `compressedBytes > 256 MiB`
+    /// circuit breaker. Zero impact when `expertsBypassFileCache` is false.
+    public var expertsUseUBCVictimCache = true
     /// Eviction policy for held per-layer expert slabs (`.slru` or `.lru`).
     public var expertCachePolicy: Qwen4ExpertCachePolicy = .slru
     /// Pipeline pinned-layer single-token decode and verify passes with
     /// inter-layer `asyncEval` when experts are held or resident (`profile == nil`),
     /// keeping held slab leases fenced until the pass drains.
     public var interLayerAsyncEval = true
+    /// Over a held pool, at a layer where some routed experts are held and
+    /// some must be read: submit the held experts' products and the shared
+    /// expert to the GPU (`asyncEval`) while the missing experts are read,
+    /// then multiply those and combine. A layer whose experts are all held
+    /// is one gather, as without it. No value changes: every (row, slot)
+    /// product is the same one-row gather, and the slot sum keeps its order.
+    /// Not under a decode profile, whose forcing points would serialise it.
+    public var hitWhileMiss = true
     /// Use clean read-only file-backed `mmap` (`PROT_READ, MAP_SHARED`) for
     /// pinned 16 KiB-aligned whole-page stream tensors when the container is
     /// confirmed on local, internal, non-removable storage.
     public var mapsCleanResidentTensors = false
+    /// Decode one-token passes through ``Qwen4NativePass``: the decoder
+    /// layers as fused Metal kernels outside MLX's graph builder, the
+    /// embedding, the PLE addition and the head through MLX. Off by default:
+    /// the native kernels sum in another order than MLX's, so the ids are
+    /// held to the reference, not to MLX's pass. Needs the dense weights
+    /// resident, the routed experts resident or held, BF16 activations and
+    /// no decode profile, and refuses a model without them by name; a
+    /// position the native layers do not cover runs MLX's pass
+    /// (``Qwen4Model/usesNativeDecode(state:)``).
+    public var nativeDecode = false
+    /// Over a held pool, in a native decode step and a native verify pass of
+    /// one row: a layer's held experts and its shared expert's down go to
+    /// the GPU while its missed experts are read
+    /// (``Qwen4NativePass/overlapsMissedReads``). No value changes. Off by
+    /// default, a measuring switch: on the M1 Max, GPU work during the reads
+    /// slowed a token. Means nothing without ``nativeDecode``; not in a step
+    /// that profiles its dispatches, nor in a verify pass of several rows.
+    public var nativeHitWhileMiss = false
+    /// Over a held pool, in a native decode step and a native verify pass of
+    /// one row: each layer's experts are guessed once the layer before it
+    /// has run (the layer's router on its MLP mixer of its input streams,
+    /// top `k`), and the guesses the layer does not hold are read into the
+    /// pool's staging slots while the layer's attention half runs
+    /// (``Qwen4NativePass/prefetchesGuesses``,
+    /// ``Qwen4ExpertSlabPool/stage(layer:experts:)``); a missed expert a
+    /// guess read is copied into its slot instead of read. No value changes.
+    /// Off by default, a measuring switch. Means nothing without
+    /// ``nativeDecode``; not in a step that profiles its dispatches, nor in
+    /// a verify pass of several rows.
+    public var nativePrefetch = false
 
     public init() {}
 }
@@ -134,10 +179,26 @@ public struct Qwen4PassRouting: Codable, Sendable, Equatable {
     }
 }
 
+/// One layer's router inputs in a pass of MLX's, for ``Qwen4Model``'s test
+/// seam `routerTrace`.
+struct Qwen4RouterTraceEvent {
+    let layer: Int
+    /// `prefill` or `decode`, as ``Qwen4PassRouting/phase``.
+    let phase: String
+    /// `[T, S*D]`: the layer's input streams, after the PLE layer's addition.
+    let layerInput: MLXArray
+    /// `[T, D]`: the attention mixer's output, the attention branch's input.
+    let attentionInput: MLXArray
+    /// `[T, D]`: the MLP mixer's output, the router's input.
+    let routerInput: MLXArray
+    let selection: Qwen4Router.Selection
+}
+
 /// Thread-safe lazy host materialization for one row of float32 logits.
 final class Qwen4LazyHostLogits: @unchecked Sendable {
     private let lock = NSLock()
     private var array: MLXArray?
+    private var nativeBuffer: Qwen4NativeLogitsBuffer?
     private var cached: [Float]?
 
     init(values: [Float]) {
@@ -148,10 +209,20 @@ final class Qwen4LazyHostLogits: @unchecked Sendable {
         self.array = array
     }
 
+    init(nativeBuffer: Qwen4NativeLogitsBuffer) {
+        self.nativeBuffer = nativeBuffer
+    }
+
     func hostValues() -> [Float] {
         lock.lock()
         defer { lock.unlock() }
         if let cached { return cached }
+        if let nativeBuffer {
+            let values = nativeBuffer.row(0)
+            cached = values
+            self.nativeBuffer = nil
+            return values
+        }
         guard let array else { return [] }
         let values = array.asType(.float32).asArray(Float.self)
         cached = values
@@ -302,6 +373,20 @@ public final class Qwen4Model {
     var passPhase = "prefill"
 
     func appendRouting(_ routing: Qwen4PassRouting) { routingLog.append(routing) }
+    /// Test seam: told, on the pass's thread, how each layer's held experts
+    /// were gathered (``Qwen4HeldGatherEvent``).
+    var heldGatherTrace: ((Qwen4HeldGatherEvent) -> Void)?
+    /// Test seam: given each layer's input streams (after the PLE layer's
+    /// addition, where it has one) and its output streams, unevaluated, on
+    /// the pass's thread before the layer's evaluation. Evaluating them
+    /// there adds a forcing point and changes no value.
+    var layerTrace: ((_ layer: Int, _ input: MLXArray, _ output: MLXArray) -> Void)?
+    /// Test seam: given each layer's router inputs (``Qwen4RouterTraceEvent``)
+    /// on the pass's thread, once the layer's routing is on the host and
+    /// before the layer's closing evaluation. The router's read-back has
+    /// evaluated every array it carries; evaluating more from them adds a
+    /// forcing point and changes no value of the pass.
+    var routerTrace: ((Qwen4RouterTraceEvent) -> Void)?
     /// The MTP head, when ``Qwen4ModelOptions/loadsMTPHead`` asked for it.
     public internal(set) var mtpHead: Qwen4MTPHeadWeights?
 
@@ -313,11 +398,12 @@ public final class Qwen4Model {
     private var finalMixerBytes = 0
     private var layerDenseMappedBytes = 0
     private var finalMixerMappedBytes = 0
-    private var mtpHeadMappedBytes = 0
+    private var headMappedBytes = 0
+    private(set) var mtpHeadMappedBytes = 0
     /// Total bytes of pinned resident tensors currently backed by clean
     /// read-only file `mmap` zero-copy adopted by MLX.
     public var mappedResidentBytes: Int {
-        layerDenseMappedBytes + finalMixerMappedBytes + mtpHeadMappedBytes
+        layerDenseMappedBytes + finalMixerMappedBytes + headMappedBytes + mtpHeadMappedBytes
     }
     /// The allocations the resident dense weights, final mixer, head and
     /// MTP head were adopted from, in that order
@@ -333,6 +419,40 @@ public final class Qwen4Model {
     /// What a pass streams, in the order it uses it, and the index of each
     /// kind in that cycle (``Qwen4StreamSchedule``).
     private(set) var streamItems = [Qwen4StreamItem]()
+    /// The native decode pass, made during preparation or at the first step
+    /// that takes it.
+    private(set) var nativePass: Qwen4NativePass?
+    /// Fused native Metal finalMixer + pinned lm_head + argmax sharing
+    /// `nativePass`'s command queue; nil when the head is streamed or uses an
+    /// unsupported quantization.
+    private(set) var nativeHead: Qwen4NativeHead?
+    /// Native Metal MTP pass (`Qwen4NativeMTP`) sharing `nativePass`'s command
+    /// queue and workspaces; nil until prepared for MTP or the first eligible
+    /// native `mtpPass`.
+    var nativeMTP: Qwen4NativeMTP?
+    /// MTP passes run through `Qwen4NativeMTP`, and those left to MLX while
+    /// `options.nativeDecode` is on (before `nativePass` is made, `n > 4`,
+    /// `headRows != nil`, at/above `firstSelectingPosition`, or unsupported).
+    public internal(set) var nativeMTPPasses = 0
+    public internal(set) var nativeMTPFallbackPasses = 0
+    /// Decode steps the native pass took, and those the option left to MLX's
+    /// pass because the position selects.
+    public private(set) var nativeDecodeSteps = 0
+    public private(set) var nativeDecodeFallbackSteps = 0
+    /// Layers whose held experts ran while their missed ones were read, over
+    /// the native steps and verify passes
+    /// (``Qwen4ModelOptions/nativeHitWhileMiss``).
+    public internal(set) var nativeOverlappedLayers = 0
+    /// Layers whose guesses were read ahead, and of them those whose own
+    /// routing had not finished on the GPU when the reads were queued, over
+    /// the native steps and one-row verify passes
+    /// (``Qwen4ModelOptions/nativePrefetch``).
+    public private(set) var nativeGuessedLayers = 0
+    public private(set) var nativeLedLayers = 0
+    /// Verify passes through the native pass, and those it left to MLX's
+    /// (rows at or past the first selecting position).
+    public internal(set) var nativeVerifyPasses = 0
+    public internal(set) var nativeVerifyFallbackPasses = 0
     private let layerTensorNames: [[String]]
     private let finalMixerTensorNames: [String]
     private(set) var firstHeadItem = 0
@@ -378,6 +498,7 @@ public final class Qwen4Model {
                 verifiesTileDigests: options.verifiesTileDigests,
                 readTimings: profile == nil ? nil : DeepSeekV41ExpertReadTimings(),
                 expertsBypassFileCache: options.expertsBypassFileCache,
+                expertsUseUBCVictimCache: options.expertsUseUBCVictimCache,
                 cachePolicy: options.expertCachePolicy)
         } else {
             experts = try Qwen4ExpertStore(
@@ -386,6 +507,7 @@ public final class Qwen4Model {
                 verifiesTileDigests: options.verifiesTileDigests,
                 readTimings: profile == nil ? nil : DeepSeekV41ExpertReadTimings(),
                 expertsBypassFileCache: options.expertsBypassFileCache,
+                expertsUseUBCVictimCache: options.expertsUseUBCVictimCache,
                 cachePolicy: options.expertCachePolicy)
         }
         let manifest = container.manifest
@@ -412,9 +534,12 @@ public final class Qwen4Model {
         }
         if options.residency.pinsHead {
             let head = Qwen4RegionCollector(kind: "head")
-            let weights = try container.pinnedHead(regions: head)
+            let loaded = try container.pinnedHead(
+                regions: head, mapsCleanFiles: options.mapsCleanResidentTensors)
+            let weights = loaded.weights
             eval(weights.packed, weights.scales, weights.biases)
             pinnedHead = weights
+            headMappedBytes = loaded.mappedBytes
             residentRegions += head.regions
         }
         if options.loadsMTPHead {
@@ -449,6 +574,7 @@ public final class Qwen4Model {
             for region in residentRegions where region.kind == "mtpHead" { region.unlock() }
             residentRegions.removeAll { $0.kind == "mtpHead" }
             mtpHead = nil
+            nativeMTP = nil
             mtpHeadMappedBytes = 0
             MLX.Memory.clearCache()
             if options.locksResidentWeights {
@@ -484,8 +610,56 @@ public final class Qwen4Model {
         }
         weightLock = Qwen4WeightLockOutcome.lock(
             live, calls: options.memoryLockCalls,
-            alreadyLockedBytes: experts.heldExpertLock?.lockedBytes ?? 0)
+            alreadyLockedBytes: experts.heldExpertLock?.lockedBytes ?? 0,
+            adviseRanges: residentAdviseRanges(),
+            fileAccess: container.fileAccess)
         return weightLock
+    }
+
+    /// Clean-mapped file ranges for resident weights in lock priority order
+    /// (`layerDense`, `finalMixer`, `head`, `mtpHead`), used to issue parallel
+    /// `F_RDADVISE` ahead of `mlock`.
+    private func residentAdviseRanges() -> [Qwen4FileAdviseRange] {
+        guard options.mapsCleanResidentTensors, container.isOnInternalNonRemovableStorage,
+            mappedResidentBytes > 0
+        else { return [] }
+        let page = Qwen4CleanMapping.pageSize
+        let manifest = container.manifest
+        var ranges = [Qwen4FileAdviseRange]()
+        func appendStream(_ names: [String]) {
+            for name in names {
+                guard let tensor = try? manifest.tensor(name),
+                    case .stream(let file, let offset) = tensor.placement
+                else { continue }
+                let seg = Qwen4CleanMapping.Segment(offset: offset, bytes: tensor.bytes)
+                guard Qwen4CleanMapping.stitchable([seg], pageSize: page) else { continue }
+                ranges.append(
+                    Qwen4FileAdviseRange(
+                        reference: container.reference(file), offset: offset,
+                        byteCount: tensor.bytes))
+            }
+        }
+        if pinnedLayers != nil {
+            for names in layerTensorNames { appendStream(names) }
+        }
+        if pinnedFinalMixer != nil {
+            appendStream(finalMixerTensorNames)
+        }
+        if pinnedHead != nil, let (file, parts) = try? container.pinnedHeadSegments() {
+            let ref = container.reference(file)
+            for segments in parts where Qwen4CleanMapping.stitchable(segments, pageSize: page) {
+                for seg in segments {
+                    ranges.append(
+                        Qwen4FileAdviseRange(reference: ref, offset: seg.offset, byteCount: seg.bytes))
+                }
+            }
+        }
+        if let mtpHead {
+            let mtpNames = manifest.streamTensors(unit: mtpHead.unit)
+                .filter { $0.family == "mtp_dense" }.map(\.name)
+            appendStream(mtpNames)
+        }
+        return ranges
     }
 
     /// Asks the system to keep the held pool's slabs in physical memory, or
@@ -628,6 +802,10 @@ public final class Qwen4Model {
     /// pinned dense weights or the output head. Call between passes, never
     /// while a lease is outstanding.
     public func setHeldExpertsPerLayer(_ width: Int, streamingSlots: Int? = nil) throws {
+        // The native pass binds the slabs; new ones are bound by a new pass.
+        nativePass = nil
+        nativeHead = nil
+        nativeMTP = nil
         try experts.setHeldExpertsPerLayer(width, streamingSlots: streamingSlots)
         options.heldExpertsPerLayer = experts.heldExpertsPerLayer
     }
@@ -754,7 +932,146 @@ public final class Qwen4Model {
     ) throws -> Qwen4Step {
         experts.countingPhase = .decode
         passPhase = "decode"
-        return try pass([token], state: &state, onLayerCompleted: onLayerCompleted)
+        var native: Qwen4Step?
+        if options.nativeDecode {
+            if try usesNativeDecode(state: state) {
+                native = try nativeDecode(token, state: &state, onLayerCompleted: onLayerCompleted)
+            } else {
+                nativeDecodeFallbackSteps += 1
+            }
+        }
+        var step = try native ?? pass([token], state: &state, onLayerCompleted: onLayerCompleted)
+        samplePassFMA(into: &step.timings)
+        return step
+    }
+
+    /// After a decode step's or a verify pass's seconds were taken, once
+    /// prepared: the GPU's rate on a short FMA chain, which follows its clock,
+    /// and the host's wall seconds for it, also added to
+    /// ``fmaSampleHostSeconds``.
+    func samplePassFMA(into timings: inout Qwen4PassTimings) {
+        guard let passFMASample else { return }
+        let started = MonotonicClock.now()
+        let sample = passFMASample.run()
+        fmaSampleTrace?(sample)
+        let host = MonotonicClock.seconds(since: started)
+        fmaSampleHostSeconds += host
+        timings.fmaSample = sample.map {
+            RunFMASample(fmas: $0.fmas, gpuSeconds: $0.gpuSeconds, hostSeconds: host)
+        }
+    }
+
+    /// The short FP32 FMA chain after each decode step, once prepared.
+    private var passFMASample: Qwen4NativeReadProbe.PassSample?
+    /// The host's wall seconds every FMA sample of this model took so far,
+    /// from submitting it to having waited for it: a reply takes them out of
+    /// its token seconds, which are wall time from one token to the next.
+    public private(set) var fmaSampleHostSeconds: Double = 0
+    /// Tests only: told each decode step's FMA sample right after it ran,
+    /// inside the host's seconds it is charged. Nil in every other run.
+    var fmaSampleTrace: ((RunFMASample?) -> Void)?
+
+    /// Every decode step from here on, MLX's and the native pass's, and every
+    /// verify pass of a drafting cycle, runs a short FP32 FMA chain after its
+    /// seconds are taken and puts its rate in its timings
+    /// (``Qwen4PassTimings/fmaSample``). Compiles the chain once
+    /// a model; call it before a turn's decode loop, so no pass is charged
+    /// for it.
+    public func preparePassFMASample() throws {
+        guard passFMASample == nil else { return }
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw Qwen4Error.unsupportedArchitecture("FMA sample: no Metal device")
+        }
+        passFMASample = try Qwen4NativeReadProbe.PassSample(device: device)
+    }
+
+    /// Decode through ``Qwen4NativePass`` from here on, or through MLX's
+    /// pass again, for an A/B on one model. Between passes.
+    public func setNativeDecode(_ native: Bool) {
+        options.nativeDecode = native
+    }
+
+    /// Native decode steps overlap a layer's held experts with its missed
+    /// reads from here on, or not (``Qwen4ModelOptions/nativeHitWhileMiss``).
+    /// Between passes.
+    public func setNativeHitWhileMiss(_ overlaps: Bool) {
+        options.nativeHitWhileMiss = overlaps
+    }
+
+    /// Native decode steps read each layer's guessed experts ahead from here
+    /// on, or not (``Qwen4ModelOptions/nativePrefetch``); the held pool's
+    /// staging slots are made with the native pass, or let go now. Between
+    /// passes.
+    public func setNativePrefetch(_ prefetches: Bool) throws {
+        options.nativePrefetch = prefetches
+        try experts.setStagesGuesses(prefetches && nativePass != nil)
+    }
+
+    /// Whether the next decode step through the native pass profiles one
+    /// layer of each kind dispatch by dispatch
+    /// (``Qwen4PassTimings/nativeDispatchProfiles``); that step clears it.
+    public private(set) var nativeDispatchProfileRequested = false
+
+    /// Tests only (the MTP arm's `MINIRUN_QWEN4_MTP_DISPATCH_PROFILE`):
+    /// every pass through the native layers, a decode step and a verify
+    /// pass of any rows, profiles its profiled layers dispatch by dispatch
+    /// and is handed here. Nil in every product path.
+    var nativePassProfileSink: ((NativePassProfile) -> Void)?
+
+    /// A pass through the native layers as ``nativePassProfileSink`` gets it.
+    struct NativePassProfile {
+        let rows: Int
+        let seconds: Double
+        let timings: Qwen4PassTimings
+        /// `[layer]`: the experts of the rows' union.
+        let unions: [Int]
+    }
+
+    /// The next native decode step profiles one layer of each kind, as a
+    /// reply asks once (``Qwen4NativePass/step(hidden:state:model:token:clock:profile:)``).
+    /// A step through MLX's pass leaves the request for the next native one.
+    public func requestNativeDispatchProfile(_ requested: Bool = true) {
+        nativeDispatchProfileRequested = requested
+    }
+
+    /// The read probe's kernels, compiled at their first use.
+    private var nativeReadProbeKernels: Qwen4NativeReadProbe.Kernels?
+
+    /// A plain read of the resident projections the native pass's layers
+    /// read, and FMAs in FP32, FP16 and both, timed on the GPU
+    /// (``Qwen4NativeReadProbe``), as a reply asks once after its last decode
+    /// step; nil while the native pass has not been made. Between passes: it
+    /// changes no value a pass reads.
+    public func probeNativeRead() throws -> RunReadProbe? {
+        guard let native = nativePass, let layers = pinnedLayers else { return nil }
+        if nativeReadProbeKernels == nil { nativeReadProbeKernels = passFMASample?.kernels }
+        return try Qwen4NativeReadProbe.measure(layers: layers, pass: native, kernels: &nativeReadProbeKernels).probe
+    }
+
+    /// Let go of the native decode pass and its buffers, and decode through
+    /// MLX's pass, for a turn that does not take the native pass on a model
+    /// that made one. A later native step makes a new pass. Between passes.
+    public func releaseNativeDecode() {
+        options.nativeDecode = false
+        nativePass = nil
+        nativeHead = nil
+        nativeMTP = nil
+        // The staging slots go with the pass; a pool that cannot let them go
+        // now (shut down) has none to keep.
+        try? experts.setStagesGuesses(false)
+        nativeReadProbeKernels = nil
+        nativeDecodeBytesForTesting = 0
+        nativeVerifyBytesForTesting = 0
+    }
+
+    /// Let go of the native pass's rows buffers (``nativeVerifyBytes``) and
+    /// native MTP buffers, for a turn whose plan prices none: one that drafts
+    /// nothing. The pass and its decode steps stay; a later verify or MTP pass
+    /// makes the buffers again. Between passes.
+    public func releaseNativeVerifyRows() {
+        nativePass?.releaseRows()
+        nativeMTP = nil
+        nativeVerifyBytesForTesting = 0
     }
 
     private func pass(
@@ -763,6 +1080,7 @@ public final class Qwen4Model {
         keepsStreams: Bool = false
     ) throws -> Qwen4Step {
         let started = MonotonicClock.now()
+        MetalCommandTimeline.mark("pass \(passPhase) \(tokens.count)")
         let readerAtStart = streamReader?.statistics
         let clock = Qwen4PassClock()
         let config = self.config
@@ -821,6 +1139,7 @@ public final class Qwen4Model {
             previousOperand?.complete()
         }
 
+        let layersStarted = MonotonicClock.now()
         for spec in plan.layers {
             let layer = spec.index
             try autoreleasepool {
@@ -864,6 +1183,7 @@ public final class Qwen4Model {
                     profile?.charge(.ple)
                 }
 
+                let layerInput = hidden
                 let attention = try Qwen4GatedResidual.mix(
                     hidden, weights: weights.attentionMixer, convention: convention, eps: eps)
                 profile?.charge(
@@ -958,6 +1278,11 @@ public final class Qwen4Model {
                 var operandToRelease = moe.operand
                 defer { operandToRelease?.complete() }
                 profile?.recordRouting(layer: layer, experts: moe.selection.ids[0])
+                routerTrace?(
+                    Qwen4RouterTraceEvent(
+                        layer: layer, phase: passPhase, layerInput: layerInput,
+                        attentionInput: attention.mixed, routerInput: feedForward.mixed,
+                        selection: moe.selection))
                 routing.append(moe.selection.ids)
                 gaps.append(moe.selection.boundaryGapSteps)
                 guard let feedForwardInject = feedForward.inject else {
@@ -965,6 +1290,7 @@ public final class Qwen4Model {
                 }
                 hidden = try Qwen4GatedResidual.update(
                     residual: hidden, branch: moe.output, inject: feedForwardInject)
+                layerTrace?(layer, layerInput, hidden)
                 let layerOutputs = [hidden] + layerState
                 if asyncInterLayer {
                     if let operand = operandToRelease {
@@ -981,9 +1307,12 @@ public final class Qwen4Model {
                 profile?.charge(.feedForwardUpdate)
             }
             clock.timings.layers += 1
+            MetalCommandTimeline.mark("layer \(layer)")
             onLayerCompleted?(layer + 1, plan.layers.count)
         }
+        clock.add(\.layerWallSeconds, nanoseconds: MonotonicClock.now() &- layersStarted)
 
+        MetalCommandTimeline.mark("head")
         let finalMixer: Qwen4GatedResidual.Weights
         if let pinnedFinalMixer {
             finalMixer = pinnedFinalMixer
@@ -1082,6 +1411,7 @@ public final class Qwen4Model {
             profile.charge(.stateFinish)
             profile.endToken()
         }
+        MetalCommandTimeline.mark("end")
         var step = Qwen4Step(
             logitsStorage: Qwen4LazyHostLogits(array: logits), greedyTokenID: greedy,
             routing: routing, routingBoundaryGapSteps: gaps, attentionRows: attentionRows,
@@ -1095,6 +1425,359 @@ public final class Qwen4Model {
                 reads: after.itemsRead - before.itemsRead)
         }
         return step
+    }
+
+    // MARK: - The native decode pass
+
+    /// Builds the native decode pass (``Qwen4NativePass``) and fused native
+    /// head (``Qwen4NativeHead``) during model preparation, and when `withMTP`
+    /// is true also prepares multi-row verify buffers/pipelines
+    /// (``Qwen4NativePass/makeRows()``, ``Qwen4NativeHead/precompileMultiRow()``)
+    /// and ``Qwen4NativeMTP`` (including its multi-row buffer/pipelines), so
+    /// the first decode and verify steps incur no cold Metal compilation spike.
+    ///
+    /// Returns `true` when the native decode pass is ready, or `false` when
+    /// `options.nativeDecode` is off. When `withMTP` is `false`, multi-row
+    /// verify buffers, multi-row head pipelines, and `nativeMTP` are neither
+    /// allocated nor compiled. Idempotent across held-model turns.
+    @discardableResult
+    public func prepareNativeDecode(
+        withMTP: Bool = false, startPosition: Int = 0
+    ) throws -> Bool {
+        _ = startPosition
+        guard options.nativeDecode, !forceNativeFallbackForTesting else {
+            return false
+        }
+        let native = try ensureNativePass()
+        if withMTP {
+            let capacity = Swift.max(
+                Qwen4NativeLayerRowsKernels.defaultRows,
+                Swift.min(Qwen4NativeLayerRowsKernels.maximumRows, options.verifyRows))
+            try ensureNativeVerifyRows(on: native, rows: capacity)
+            if let w = mtpHead {
+                _ = try ensureNativeMTP(head: w, on: native, prepareRows: true)
+            }
+        }
+        return true
+    }
+
+    /// Whether a decode step at `state.position` goes through
+    /// ``Qwen4NativePass``, which is made during preparation or at the first
+    /// step that does. Throws by name for a model the pass cannot run.
+    func usesNativeDecode(state: Qwen4ModelState) throws -> Bool {
+        _ = state
+        guard !forceNativeFallbackForTesting else { return false }
+        _ = try ensureNativePass()
+        return true
+    }
+
+    /// Builds `nativePass` and `nativeHead` once, verifying their allocated
+    /// bytes against ``Qwen4NativeDecodeMemory/bytes(config:)``.
+    private func ensureNativePass() throws -> Qwen4NativePass {
+        if let nativePass { return nativePass }
+        if let refused = Qwen4NativeDecodeMemory.refusal(
+            residency: options.residency, heldExpertsPerLayer: options.heldExpertsPerLayer)
+        {
+            throw Qwen4Error.unsupportedArchitecture(refused)
+        }
+        guard let layers = pinnedLayers, pinnedFinalMixer != nil else {
+            throw Qwen4Error.unsupportedArchitecture(
+                "native decode needs the layers' dense weights resident (rung "
+                    + "\(options.residency.description) streams them)")
+        }
+        guard options.activationDType == .bfloat16 else {
+            throw Qwen4Error.unsupportedArchitecture("native decode runs BF16 activations only")
+        }
+        guard profile == nil else {
+            throw Qwen4Error.unsupportedArchitecture("native decode does not run under a decode profile")
+        }
+        var stacks = [Qwen4MoE.ExpertStacks]()
+        var resident: Bool?
+        for spec in plan.layers {
+            guard let found = try experts.nativeStacks(unit: Qwen4Manifest.layerUnit(spec.index)) else {
+                throw Qwen4Error.unsupportedArchitecture(
+                    "native decode needs every routed expert resident or a held pool; this model streams them")
+            }
+            stacks.append(found.stacks)
+            resident = found.resident
+        }
+        let made = try Qwen4NativePass(
+            layerWeights: layers, experts: stacks, resident: resident ?? true,
+            geometry: gatedDeltaNetGeometry, attention: attentionGeometry,
+            topK: config.expertsPerToken, behaviour: container.behaviour, eps: config.rmsNormEpsilon,
+            enableNativeEmbedding: true)
+        let head: Qwen4NativeHead?
+        if let finalMixer = pinnedFinalMixer, let pinnedHead,
+            Qwen4NativeHead.supports(finalMixer: finalMixer, head: pinnedHead)
+        {
+            head = try Qwen4NativeHead(
+                finalMixer: finalMixer, head: pinnedHead,
+                convention: container.behaviour.normConvention,
+                eps: config.rmsNormEpsilon, kernels: made.kernels)
+        } else {
+            head = nil
+        }
+        let addedBytes = made.addedBytes + (head?.allocatedBytes ?? 0)
+        let copiedBytes = made.copiedWeightBytes + (head?.copiedWeightBytes ?? 0)
+        let priced = Qwen4NativeDecodeMemory.bytes(config: config)
+        guard addedBytes <= priced else {
+            throw Qwen4Error.configuration(
+                "native decode adds \(addedBytes) B (\(copiedBytes) B of it weights "
+                    + "copied); its plan prices \(priced) B")
+        }
+        nativePass = made
+        nativeHead = head
+        if options.nativePrefetch { try experts.setStagesGuesses(true) }
+        return made
+    }
+
+    /// Allocates multi-row verify buffers (`native.makeRows(rows:)`), enforces
+    /// ``Qwen4NativeDecodeMemory/verifyBytes(config:rows:)``, and precompiles
+    /// multi-row head pipelines (`nativeHead?.precompileMultiRow(upTo:)`).
+    func ensureNativeVerifyRows(
+        on native: Qwen4NativePass, rows: Int = Qwen4NativeLayerRowsKernels.defaultRows
+    ) throws {
+        let capacity =
+            rows <= Qwen4NativeLayerRowsKernels.defaultRows
+            ? Qwen4NativeLayerRowsKernels.defaultRows
+            : Qwen4NativeLayerRowsKernels.maximumRows
+        try native.makeRows(rows: capacity)
+        let effectiveRows = native.rowsWorkspace?.rows ?? capacity
+        let priced = Qwen4NativeDecodeMemory.verifyBytes(config: config, rows: effectiveRows)
+        guard native.rowsBytes <= priced else {
+            let actual = native.rowsBytes
+            native.releaseRows()
+            throw Qwen4Error.configuration(
+                "native verify: its rows hold \(actual) B; the plan prices \(priced) B")
+        }
+        try nativeHead?.precompileMultiRow(upTo: effectiveRows)
+    }
+
+    /// Builds `nativeMTP` once when `w` and `pinnedHead` are supported,
+    /// optionally preparing its multi-row buffer against `native.rowsWorkspace`,
+    /// and enforces ``Qwen4NativeDecodeMemory/mtpBytes(config:rows:)``.
+    func ensureNativeMTP(
+        head w: Qwen4MTPHeadWeights, on native: Qwen4NativePass, prepareRows: Bool = false
+    ) throws -> Qwen4NativeMTP? {
+        guard let pinnedHead, options.activationDType == .bfloat16, profile == nil else {
+            return nil
+        }
+        if nativeMTP == nil,
+            let found = try experts.nativeStacks(unit: w.unit),
+            Qwen4NativeMTP.supports(weights: w, head: pinnedHead)
+        {
+            let made = try Qwen4NativeMTP(
+                weights: w, experts: found.stacks, resident: found.resident,
+                head: pinnedHead, geometry: gatedDeltaNetGeometry,
+                attention: attentionGeometry, topK: config.expertsPerToken,
+                behaviour: container.behaviour, eps: config.rmsNormEpsilon,
+                kernels: native.kernels, workspace: native.workspace)
+            let priced = Qwen4NativeDecodeMemory.mtpBytes(config: config)
+            guard made.allocatedBytes <= priced else {
+                throw Qwen4Error.configuration(
+                    "native MTP adds \(made.allocatedBytes) B (\(made.copiedWeightBytes) B "
+                        + "of it weights copied); its plan prices \(priced) B")
+            }
+            nativeMTP = made
+        }
+        if prepareRows, let nativeMTP, let rowsWorkspace = native.rowsWorkspace {
+            try nativeMTP.prepareRows(workspace: rowsWorkspace)
+            let priced = Qwen4NativeDecodeMemory.mtpBytes(config: config, rows: rowsWorkspace.rows)
+            guard nativeMTP.allocatedBytes <= priced else {
+                let actual = nativeMTP.allocatedBytes
+                self.nativeMTP = nil
+                throw Qwen4Error.configuration(
+                    "native MTP holds \(actual) B; its plan prices \(priced) B")
+            }
+        }
+        return nativeMTP
+    }
+
+    /// Bytes the native decode pass holds beside the model's arrays, once
+    /// made (``Qwen4NativePass/addedBytes`` plus ``Qwen4NativeHead/allocatedBytes``);
+    /// 0 before.
+    public var nativeDecodeBytes: Int {
+        guard let nativePass else { return nativeDecodeBytesForTesting }
+        return nativePass.addedBytes + (nativeHead?.allocatedBytes ?? 0)
+    }
+    /// Tests only: the bytes of a pass a suite stands in for, on a model
+    /// whose shapes the native layers do not take; 0 in the product.
+    var nativeDecodeBytesForTesting = 0
+    /// Tests only: when `true`, `prepareNativeDecode` and `usesNativeDecode`
+    /// return `false` (leaving decode steps and verify passes to MLX) so
+    /// runner suites over the 4-expert fixture can exercise native-switch
+    /// lifecycle, cache-limit tightening, verify-row release, and fallback
+    /// summaries now that native QSA covers positions >= `firstSelectingPosition`.
+    /// Always `false` in the product.
+    public var forceNativeFallbackForTesting = false
+    /// Of ``nativeDecodeBytes``, weights the native layers and head copied.
+    public var nativeDecodeCopiedWeightBytes: Int {
+        (nativePass?.copiedWeightBytes ?? 0) + (nativeHead?.copiedWeightBytes ?? 0)
+    }
+    /// Bytes the native decode pass has allocated so far
+    /// (``Qwen4NativePass/allocatedBytes`` plus ``Qwen4NativeHead/allocatedBytes``);
+    /// 0 before it is made.
+    public var nativeDecodeAllocatedBytes: Int {
+        (nativePass?.allocatedBytes ?? 0) + (nativeHead?.allocatedBytes ?? 0)
+    }
+    /// Bytes of the native pass's state buffers that the model's Gated
+    /// DeltaNet states wrap now (``Qwen4NativePass/stateBytes``): the
+    /// model's state, not counted in ``nativeDecodeAllocatedBytes``.
+    public var nativeDecodeStateBytes: Int { nativePass?.stateBytes ?? 0 }
+    /// Bytes of the native pass's rows buffers and native MTP buffers, made
+    /// during preparation or at the first multi-row verify or native MTP pass;
+    /// 0 before.
+    public var nativeVerifyBytes: Int {
+        let actual = (nativePass?.rowsBytes ?? 0) + (nativeMTP?.allocatedBytes ?? 0)
+        return actual > 0 ? actual : nativeVerifyBytesForTesting
+    }
+    /// Bytes held by ``Qwen4NativeMTP`` beside shared `nativePass` workspaces;
+    /// 0 before preparation, the first native MTP pass, or after release.
+    public var nativeMTPBytes: Int { nativeMTP?.allocatedBytes ?? 0 }
+    /// Tests only: the rows buffers a suite stands in for, on a model whose
+    /// shapes the native layers do not take; 0 in the product.
+    var nativeVerifyBytesForTesting = 0
+
+    /// One token through ``Qwen4NativePass``: the same embedding, PLE
+    /// addition, final mixer, head, greedy choice, state and record as
+    /// ``pass(_:state:onLayerCompleted:keepsStreams:)`` at one token.
+    private func nativeDecode(
+        _ token: Int, state: inout Qwen4ModelState,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
+    ) throws -> Qwen4Step {
+        let started = MonotonicClock.now()
+        MetalCommandTimeline.mark("pass \(passPhase) native 1")
+        let readerAtStart = streamReader?.statistics
+        let clock = Qwen4PassClock()
+        let config = self.config
+        let start = state.position
+        guard let native = nativePass, let finalMixer = pinnedFinalMixer else {
+            throw Qwen4Error.operatorInput("native decode: the pass was not made")
+        }
+        guard start + 1 <= config.maximumPositionCount else {
+            throw Qwen4Error.operatorInput(
+                "position \(start) passes max_position_embeddings \(config.maximumPositionCount)")
+        }
+        guard state.layers.count == plan.layers.count,
+            state.rollbackWindow == options.rollbackWindow
+        else {
+            throw Qwen4Error.operatorInput("the state was not made by this model")
+        }
+        guard (0..<config.vocabularySize).contains(token) else {
+            throw Qwen4Error.operatorInput("token \(token) is outside the vocabulary")
+        }
+        let output: Qwen4NativePass.Output
+        if let nativeEmbedding = native.nativeEmbedding {
+            let raw = try container.readRawEmbeddingRows([token])
+            let staged = try nativeEmbedding.stage(
+                raw, streams: config.hyperConnectionCount, mode: options.rowDequantization)
+            output = try nativeOneRow(
+                native, hidden: nil, stagedEmbedding: staged, state: state, token: token, clock: clock)
+        } else {
+            let embedded = Qwen4AffineRows.dequantize(
+                try container.embeddingRows([token]), mode: options.rowDequantization
+            ).asType(options.activationDType)
+            let hidden = try Qwen4Embedding.streams(embedded, count: config.hyperConnectionCount)
+            eval(hidden)
+            output = try nativeOneRow(native, hidden: hidden, state: state, token: token, clock: clock)
+        }
+        clock.timings.layers += plan.layers.count
+        for layer in plan.layers.indices {
+            onLayerCompleted?(layer + 1, plan.layers.count)
+        }
+
+        MetalCommandTimeline.mark("head")
+        let logitsStorage: Qwen4LazyHostLogits
+        let greedy: Int
+        if let nativeHead {
+            let headStarted = MonotonicClock.now()
+            let lastLayer = native.layers[native.layers.count - 1]
+            let headResult = try nativeHead.run(
+                streams: Qwen4NativeLayer.Ref(lastLayer.hiddenOut), rows: 1,
+                alongside: { if !output.pending.isEmpty { eval(output.pending) } })
+            clock.add(\.headComputeSeconds, nanoseconds: MonotonicClock.now() &- headStarted)
+            greedy = headResult.greedy[0]
+            logitsStorage = Qwen4LazyHostLogits(nativeBuffer: headResult.logitsBuffer)
+        } else {
+            let mixed = try Qwen4GatedResidual.mix(
+                output.hidden, weights: finalMixer, convention: container.behaviour.normConvention,
+                eps: config.rmsNormEpsilon
+            ).mixed
+            let last = mixed[0..<1]
+            let headStarted = MonotonicClock.now()
+            let logits = try headLogits(last, profile: nil, clock: clock)
+            guard logits.ndim == 2, logits.shape[0] == 1, logits.shape[1] == config.vocabularySize else {
+                throw Qwen4Error.operatorInput("a decode pass gave logits of shape \(logits.shape)")
+            }
+            greedy = try Qwen4Head.greedyGPU(logits, alongside: output.pending, keepLogits: true)[0]
+            clock.add(\.headComputeSeconds, nanoseconds: MonotonicClock.now() &- headStarted)
+            logitsStorage = Qwen4LazyHostLogits(array: logits)
+        }
+
+        // The rollback window's checkpoint of a one-token pass: the state it
+        // started from, as the MLX pass keeps it.
+        var checkpoints = [Qwen4ModelState.Checkpoint]()
+        if options.rollbackWindow > 0 {
+            var gatedDeltaNet = [Int: Qwen4GatedDeltaNet.State]()
+            for (index, layer) in state.layers.enumerated() {
+                if case .gatedDeltaNet(let previous?) = layer { gatedDeltaNet[index] = previous }
+            }
+            checkpoints.append(.init(position: start, gatedDeltaNet: gatedDeltaNet, ple: state.ple))
+        }
+        state.layers = output.layers
+        if output.pleAlreadyEvaluated {
+            state.ple = output.ple
+        } else {
+            state.ple = Qwen4PLE.State(
+                ngram: output.ple.ngram, convolution: output.ple.convolution.map { contiguous($0) })
+            if let convolution = state.ple.convolution { eval(convolution) }
+        }
+        state.position = start + 1
+        state.append(checkpoints)
+        if options.recordsRouting {
+            routingLog.append(Qwen4PassRouting(phase: passPhase, tokens: 1, layers: output.routing))
+        }
+        nativeDecodeSteps += 1
+        MetalCommandTimeline.mark("end")
+        var step = Qwen4Step(
+            logitsStorage: logitsStorage, greedyTokenID: greedy,
+            routing: output.routing.map { [$0] }, routingBoundaryGapSteps: output.gaps.map { [$0] },
+            attentionRows: output.attentionRows, seconds: MonotonicClock.seconds(since: started),
+            passes: [1], timings: clock.timings)
+        if let before = readerAtStart, let after = streamReader?.statistics {
+            step.streamReader = Qwen4StreamReaderPass(
+                busySeconds: after.busySeconds - before.busySeconds,
+                bytes: after.bytesRead - before.bytesRead,
+                waitSeconds: after.waitSeconds - before.waitSeconds,
+                reads: after.itemsRead - before.itemsRead)
+        }
+        nativePassProfileSink?(
+            NativePassProfile(
+                rows: 1, seconds: step.seconds, timings: clock.timings,
+                unions: output.routing.map { Set($0).count }))
+        return step
+    }
+
+    /// One row through the native pass, as a decode step and a verify pass
+    /// of one row take it: the reply's dispatch profile once
+    /// (``requestNativeDispatchProfile(_:)``), and a held layer's missed
+    /// reads overlapped under ``Qwen4ModelOptions/nativeHitWhileMiss``.
+    func nativeOneRow(
+        _ native: Qwen4NativePass, hidden: MLXArray?,
+        stagedEmbedding: Qwen4NativeEmbedding.Staged? = nil,
+        state: Qwen4ModelState, token: Int, clock: Qwen4PassClock
+    ) throws -> Qwen4NativePass.Output {
+        let requested = nativeDispatchProfileRequested
+        native.overlapsMissedReads = options.nativeHitWhileMiss
+        native.prefetchesGuesses = options.nativePrefetch
+        let output = try native.step(
+            hidden: hidden, stagedEmbedding: stagedEmbedding, state: state, model: self, token: token,
+            clock: clock, profile: requested || nativePassProfileSink != nil)
+        if requested { nativeDispatchProfileRequested = false }
+        nativeOverlappedLayers += output.overlappedLayers
+        nativeGuessedLayers += output.guessedLayers
+        nativeLedLayers += output.ledLayers
+        return output
     }
 
     // MARK: - Pieces
@@ -1137,11 +1820,15 @@ public final class Qwen4Model {
                 arithmetic: self.container.behaviour.routerArithmetic)
         }
         let selection = try clock.map { try $0.time(\.routerSeconds, select) } ?? select()
+        MetalCommandTimeline.mark("router")
         profile?.countSync()
         profile?.charge(.router, forcing: [selection.weights])
         let tokens = x.shape[0]
         let outputs: MLXArray
         var leased: Qwen4ExpertOperand?
+        // The shared expert, built before the routed gathers only when the
+        // held experts may go to the GPU while the missing ones are read.
+        var earlyShared: MLXArray?
         if experts.isResident {
             let whole = try experts.stacks(unit: unit, experts: [0])
             outputs = try Qwen4MoE.expertOutputs(x, experts: whole.stacks, indices: selection.indices)
@@ -1149,21 +1836,43 @@ public final class Qwen4Model {
             let union = Array(Set(selection.ids.flatMap { $0 })).sorted()
             try experts.prefetch(unit: unit, experts: union)
             profile?.charge(.expertPrefetch)
-            let operand = try experts.operand(
-                unit: unit, experts: union, profile: profile, clock: clock, prefetched: true)
-            profile?.charge(.expertArrays)
-            let local = MLXArray(
-                selection.ids.flatMap { $0.map { operand.slot[$0]! } }, [tokens, topK])
-            outputs = try Qwen4MoE.expertOutputs(x, experts: operand.stacks, indices: local)
-            operand.fence([outputs])
-            leased = operand
+            var split: (outputs: MLXArray, operand: Qwen4ExpertOperand)?
+            var allHeld: Qwen4ExpertOperand?
+            if tokens == 1, profile == nil, splitsHeldGathers {
+                let shared = try Qwen4MoE.shared(x, expert: weights.shared)
+                earlyShared = shared
+                switch try heldGather(
+                    x, ids: selection.ids, union: union, unit: unit, launching: [shared],
+                    clock: clock)
+                {
+                case .allHeld(let operand): allHeld = operand
+                case .split(let assembled, let operand): split = (assembled, operand)
+                }
+            }
+            if let split {
+                outputs = split.outputs
+                split.operand.fence([outputs])
+                leased = split.operand
+            } else {
+                let operand = try allHeld
+                    ?? experts.operand(
+                        unit: unit, experts: union, profile: profile, clock: clock,
+                        prefetched: true)
+                MetalCommandTimeline.mark("experts")
+                profile?.charge(.expertArrays)
+                let local = MLXArray(
+                    selection.ids.flatMap { $0.map { operand.slot[$0]! } }, [tokens, topK])
+                outputs = try Qwen4MoE.expertOutputs(x, experts: operand.stacks, indices: local)
+                operand.fence([outputs])
+                leased = operand
+            }
         } else {
             outputs = try expertMajorOutputs(x, ids: selection.ids, unit: unit, clock: clock)
         }
         profile?.charge(.expertProducts, forcing: [outputs])
         let routed = (outputs * expandedDimensions(selection.weights, axis: -1))
             .sum(axis: 1).asType(x.dtype)
-        let shared = try Qwen4MoE.shared(x, expert: weights.shared)
+        let shared = try earlyShared ?? Qwen4MoE.shared(x, expert: weights.shared)
         profile?.charge(.sharedExpert, forcing: [shared])
         return (routed + shared, selection, leased)
     }
@@ -1291,6 +2000,46 @@ public final class Qwen4Model {
         tensor.name.contains(".ple_embedding.")
     }
 
+    // The same-input projections a resident layer reads as one merged
+    // module (``Qwen4Container/readMergedAffine(_:category:regions:resident:mapsCleanFiles:)``),
+    // as module suffixes in the order ``loadLayer(_:arrays:regions:names:unit:mergeResident:mappedBytes:)``
+    // tries them; a group merges where ``Qwen4Container/canMergeAffineModules(_:within:)``
+    // allows.
+    static let attentionMixerMerge = [
+        "attn_hyper_connection.input_mix_weight_down", "attn_hyper_connection.block_inject_weight",
+    ]
+    static let feedForwardMixerMerge = [
+        "mlp_hyper_connection.input_mix_weight_down", "mlp_hyper_connection.block_inject_weight",
+    ]
+    static let gatedDeltaNetMerge = [
+        "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b",
+        "linear_attn.in_proj_a",
+    ]
+    static let sparseAttentionMerge = [
+        "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+        "self_attn.indexer.index_qk_proj",
+    ]
+    static let sharedExpertMerge = ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"]
+    static let pleMerge = ["ple.key_proj", "ple.value_proj"]
+
+    /// The merge groups ``loadLayer(_:arrays:regions:names:unit:mergeResident:mappedBytes:)``
+    /// tries for `spec`, in its order.
+    static func mergeGroups(
+        _ spec: Qwen4LayerSpec, behaviour: Qwen4ArtifactBehaviour
+    ) -> [[String]] {
+        var groups = [[String]]()
+        if !behaviour.hyperConnectionDownIncludesInject {
+            groups += [attentionMixerMerge, feedForwardMixerMerge]
+        }
+        switch spec.kind {
+        case .gatedDeltaNet: groups.append(gatedDeltaNetMerge)
+        case .sparseAttention: groups.append(sparseAttentionMerge)
+        }
+        groups.append(sharedExpertMerge)
+        if spec.hasPLE { groups.append(pleMerge) }
+        return groups
+    }
+
     /// Layer `spec`'s weights, from `arrays` (its tensors, already read) or
     /// read here when nil. When reading a resident layer directly from the
     /// container (`given == nil` and `mergeResident` or `pinsLayerDense`),
@@ -1318,7 +2067,9 @@ public final class Qwen4Model {
             guard container.canMergeAffineModules(modules, within: allowedNames) else { return nil }
             let result = try container.readMergedAffine(
                 modules, category: .layerDense, regions: regions,
-                resident: mergeResident ? true : nil)
+                resident: mergeResident ? true : nil,
+                mapsCleanFiles: options.mapsCleanResidentTensors)
+            mappedBytes?.pointee += result.mappedBytes
             mergedNames.formUnion(result.tensorNames)
             mergedBytes += result.bytes
             mergedArrays += [result.merged.packed, result.merged.scales, result.merged.biases]
@@ -1327,36 +2078,22 @@ public final class Qwen4Model {
 
         let behaviour = container.behaviour
         let mergedAttnHC = !behaviour.hyperConnectionDownIncludesInject
-            ? try tryMerge([
-                "attn_hyper_connection.input_mix_weight_down",
-                "attn_hyper_connection.block_inject_weight",
-            ]) : nil
+            ? try tryMerge(Self.attentionMixerMerge) : nil
         let mergedFFNHC = !behaviour.hyperConnectionDownIncludesInject
-            ? try tryMerge([
-                "mlp_hyper_connection.input_mix_weight_down",
-                "mlp_hyper_connection.block_inject_weight",
-            ]) : nil
+            ? try tryMerge(Self.feedForwardMixerMerge) : nil
         let mergedGDN: (merged: AffineWeights, slices: [AffineWeights])?
         let mergedQSA: (merged: AffineWeights, slices: [AffineWeights])?
         switch spec.kind {
         case .gatedDeltaNet:
-            mergedGDN = try tryMerge([
-                "linear_attn.in_proj_qkv", "linear_attn.in_proj_z",
-                "linear_attn.in_proj_b", "linear_attn.in_proj_a",
-            ])
+            mergedGDN = try tryMerge(Self.gatedDeltaNetMerge)
             mergedQSA = nil
         case .sparseAttention:
             mergedGDN = nil
-            mergedQSA = try tryMerge([
-                "self_attn.q_proj", "self_attn.k_proj",
-                "self_attn.v_proj", "self_attn.indexer.index_qk_proj",
-            ])
+            mergedQSA = try tryMerge(Self.sparseAttentionMerge)
         }
-        let mergedShared = try tryMerge([
-            "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
-        ])
+        let mergedShared = try tryMerge(Self.sharedExpertMerge)
         let mergedPLE = spec.hasPLE
-            ? try tryMerge(["ple.key_proj", "ple.value_proj"])
+            ? try tryMerge(Self.pleMerge)
             : nil
 
         let remainingNames = mergedNames.isEmpty ? names : names.filter { !mergedNames.contains($0) }

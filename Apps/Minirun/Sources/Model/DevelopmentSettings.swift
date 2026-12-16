@@ -27,6 +27,23 @@ enum DevelopmentSwitches {
         caption: "Run records list every generated token id.",
         defaultValue: false)
 
+    /// On every platform: the next Qwen4 reply decodes through the native
+    /// pass (``Qwen4NativeDecodeSetting``).
+    static let nativeQwen4Decode = DevelopmentSwitch(
+        id: Qwen4NativeDecodeSetting.defaultsKey,
+        // copy-scan: allow engineering-term (the Development page may use engine terms, DESIGN.md section 2)
+        title: "Decode with native kernels (Qwen4)",
+        caption: "Writes each token with fused Metal kernels outside MLX.",
+        defaultValue: Qwen4NativeDecodeSetting.defaultValue)
+
+    /// On every platform: the native pass runs a layer's held experts while
+    /// its missing ones are read (``Qwen4NativeHitWhileMissSetting``).
+    static let nativeQwen4HitWhileMiss = DevelopmentSwitch(
+        id: Qwen4NativeHitWhileMissSetting.defaultsKey,
+        title: "Overlap expert reads (Qwen4)",
+        caption: "Native kernels run the held experts while the others are read.",
+        defaultValue: Qwen4NativeHitWhileMissSetting.defaultValue)
+
     #if os(macOS)
         // Qwen4's memory settings are on the Mac's page only; an iPhone and
         // an iPad run at their defaults (``Qwen4MemorySettings``).
@@ -54,13 +71,56 @@ enum DevelopmentSwitches {
 
     #if os(macOS)
         static let all: [DevelopmentSwitch] = [
-            recordTokenIDs, holdQwen4Experts, lockQwen4Weights, lockQwen4HeldExperts,
+            recordTokenIDs, nativeQwen4Decode, nativeQwen4HitWhileMiss,
+            holdQwen4Experts, lockQwen4Weights, lockQwen4HeldExperts,
         ]
     #else
         static let all: [DevelopmentSwitch] = [
-            recordTokenIDs,
+            recordTokenIDs, nativeQwen4Decode, nativeQwen4HitWhileMiss,
         ]
     #endif
+}
+
+/// Whether the next Qwen4 reply decodes through the native pass
+/// (``Qwen4DecodeRunner/nativeDecode``): its decode steps and, when the
+/// chat drafts ahead, each cycle's verify pass. The pass is priced in the
+/// reply's plan and the memory dial's; a verify pass's rows buffers are
+/// priced with the drafting terms in the reply's plan alone, as the dial
+/// prices no drafting. Off by default: the native kernels sum in another
+/// order than MLX's. Set by the switch **Decode with native kernels
+/// (Qwen4)** on the Development page on every platform
+/// (``DevelopmentSwitches/nativeQwen4Decode``) and read when the next reply
+/// starts.
+enum Qwen4NativeDecodeSetting {
+    static let defaultsKey = "minirun.development.qwen4NativeDecode"
+    static let defaultValue = false
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: defaultsKey) == nil ? defaultValue : defaults.bool(forKey: defaultsKey)
+    }
+}
+
+/// Whether the next Qwen4 reply's native decode pass runs a layer's held
+/// experts and its shared expert on the GPU while its missing experts are
+/// read (``Qwen4DecodeRunner/nativeHitWhileMiss``); nothing while the native
+/// switch is off. On by default on iPhone and iPad, where build 2026121401
+/// gained on both iPhone 16 Pro and iPad mini across 1-row and multi-row
+/// passes with unchanged token ids and logits; off by default on the Mac,
+/// where GPU work during the reads drops the M1 Max GPU to 389 MHz. Set by
+/// the switch **Overlap expert reads (Qwen4)** on the Development page on
+/// every platform (``DevelopmentSwitches/nativeQwen4HitWhileMiss``) and read
+/// when the next reply starts.
+enum Qwen4NativeHitWhileMissSetting {
+    static let defaultsKey = "minirun.development.qwen4NativeHitWhileMiss"
+    #if os(macOS)
+        static let defaultValue = false
+    #else
+        static let defaultValue = true
+    #endif
+
+    static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: defaultsKey) == nil ? defaultValue : defaults.bool(forKey: defaultsKey)
+    }
 }
 
 #if os(macOS)

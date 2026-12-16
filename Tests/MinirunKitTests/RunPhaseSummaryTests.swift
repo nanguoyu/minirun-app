@@ -267,5 +267,167 @@ final class RunPhaseSummaryTests: XCTestCase {
         XCTAssertTrue(decoded.terms.allSatisfy(\.isInsidePass))
         XCTAssertEqual(decoded.attributedSeconds, 6, accuracy: 1e-9)
         XCTAssertEqual(decoded.unattributedSeconds, 2, accuracy: 1e-9)
+        // Written before a pass said how its experts were read.
+        XCTAssertNil(decoded.expertReads)
+    }
+
+    private static let v2Reads = RunExpertReads(
+        tileReads: 0, bundleReads: 192, missedExperts: 192, bytes: 340_000_000,
+        readSeconds: 0.61, queueSeconds: 0.05, maxInFlight: 18)
+
+    /// A pass's expert reads travel with it, under the names a record's
+    /// reader looks for, and a figure not measured is absent, not zero.
+    func testAPassesExpertReadsEncodeAndDecode() throws {
+        let original = RunPhaseSummary(
+            passKind: .decode, passIndex: 7, passSeconds: 0.51,
+            terms: [RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.23)],
+            expertReads: Self.v2Reads)
+        let data = try JSONEncoder().encode(original)
+        XCTAssertEqual(try JSONDecoder().decode(RunPhaseSummary.self, from: data), original)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let reads = try XCTUnwrap(object["expertReads"] as? [String: Any])
+        XCTAssertEqual(reads["tileReads"] as? Int, 0)
+        XCTAssertEqual(reads["bundleReads"] as? Int, 192)
+        XCTAssertEqual(reads["missedExperts"] as? Int, 192)
+        XCTAssertEqual(reads["bytes"] as? Int, 340_000_000)
+        XCTAssertEqual(reads["readSeconds"] as? Double, 0.61)
+        XCTAssertEqual(reads["queueSeconds"] as? Double, 0.05)
+        XCTAssertEqual(reads["maxInFlight"] as? Int, 18)
+
+        let unmeasured = RunExpertReads(
+            tileReads: 576, bundleReads: 0, missedExperts: 192, bytes: 340_000_000,
+            readSeconds: 0.9, queueSeconds: 0.2, maxInFlight: nil)
+        let tiles = try JSONEncoder().encode(unmeasured)
+        let tileObject = try XCTUnwrap(JSONSerialization.jsonObject(with: tiles) as? [String: Any])
+        XCTAssertNil(tileObject["maxInFlight"], "not measured is absent")
+        XCTAssertEqual(try JSONDecoder().decode(RunExpertReads.self, from: tiles), unmeasured)
+        XCTAssertEqual(unmeasured.reads, 3 * Self.v2Reads.reads)
+
+        // A pass that did not count its reads writes no key at all.
+        let none = try JSONEncoder().encode(
+            RunPhaseSummary(passKind: .decode, passIndex: 1, passSeconds: 1, terms: []))
+        let noneObject = try XCTUnwrap(JSONSerialization.jsonObject(with: none) as? [String: Any])
+        XCTAssertNil(noneObject["expertReads"])
+    }
+
+    /// An aggregate sums the passes' reads only when every pass counted them.
+    func testAnAggregateSumsExpertReadsOnlyWhenEveryPassCountedThem() throws {
+        func pass(_ reads: RunExpertReads?) -> RunPhaseSummary {
+            RunPhaseSummary(
+                passKind: .decode, passIndex: 1, passSeconds: 1,
+                terms: [RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.2)],
+                expertReads: reads)
+        }
+        let narrower = RunExpertReads(
+            tileReads: 0, bundleReads: 8, missedExperts: 8, bytes: 14_000_000,
+            readSeconds: 0.02, queueSeconds: 0, maxInFlight: 4)
+        let both = try XCTUnwrap(
+            RunPhaseSummary.aggregate([pass(Self.v2Reads), pass(narrower)])?.expertReads)
+        XCTAssertEqual(both.bundleReads, 200)
+        XCTAssertEqual(both.missedExperts, 200)
+        XCTAssertEqual(both.bytes, 354_000_000)
+        XCTAssertEqual(both.readSeconds, 0.63, accuracy: 1e-9)
+        XCTAssertEqual(both.queueSeconds, 0.05, accuracy: 1e-9)
+        XCTAssertEqual(both.maxInFlight, 18)
+        XCTAssertNil(RunPhaseSummary.aggregate([pass(Self.v2Reads), pass(nil)])?.expertReads)
+        let unmeasured = RunExpertReads(
+            tileReads: 0, bundleReads: 1, missedExperts: 1, bytes: 1, readSeconds: 0,
+            queueSeconds: 0, maxInFlight: nil)
+        XCTAssertNil(
+            RunPhaseSummary.aggregate([pass(Self.v2Reads), pass(unmeasured)])?.expertReads?
+                .maxInFlight)
+    }
+
+    func testWalkGapsRoundTripAndAggregateEvenWhenEarlierPassOmittedThem() throws {
+        let firstWalk = RunWalkGaps(
+            buffers: 40, gaps: 39, gpuIdleSeconds: 0.012, waits: 40,
+            wakeSeconds: 0.002, settleSeconds: 0.001, routingSeconds: 0.001,
+            prefetchSeconds: 0.0005, operandSeconds: 0.003, bindSeconds: 0.0004,
+            hitsSeconds: 0.001, pleSeconds: 0.0002, encodeSeconds: 0.002,
+            commitSeconds: 0.0009, aheadBuffers: 4, aheadSeconds: 0.0008, launchSeconds: 0.0015)
+        let secondWalk = RunWalkGaps(
+            buffers: 40, gaps: 39, gpuIdleSeconds: 0.010, waits: 40,
+            wakeSeconds: 0.001, settleSeconds: 0.001, routingSeconds: 0.001,
+            prefetchSeconds: 0.0005, operandSeconds: 0.002, bindSeconds: 0.0006,
+            hitsSeconds: 0.001, pleSeconds: 0.0003, encodeSeconds: 0.001,
+            commitSeconds: 0.0006, aheadBuffers: 6, aheadSeconds: 0.0012, launchSeconds: 0.0015)
+
+        let profiled = RunPhaseSummary(
+            passKind: .decode, passIndex: 1, passSeconds: 0.25,
+            terms: [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.1)],
+            walkGaps: nil)
+        let walkPass1 = RunPhaseSummary(
+            passKind: .decode, passIndex: 2, passSeconds: 0.20,
+            terms: [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.1)],
+            walkGaps: firstWalk)
+        let walkPass2 = RunPhaseSummary(
+            passKind: .decode, passIndex: 3, passSeconds: 0.20,
+            terms: [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.1)],
+            walkGaps: secondWalk)
+
+        let encoded = try JSONEncoder().encode(walkPass1)
+        let decoded = try JSONDecoder().decode(RunPhaseSummary.self, from: encoded)
+        XCTAssertEqual(decoded.walkGaps, firstWalk)
+
+        let aggregate = try XCTUnwrap(RunPhaseSummary.aggregate([profiled, walkPass1, walkPass2]))
+        let summed = try XCTUnwrap(aggregate.walkGaps)
+        XCTAssertEqual(summed.buffers, 80)
+        XCTAssertEqual(summed.gaps, 78)
+        XCTAssertEqual(summed.gpuIdleSeconds, 0.022, accuracy: 1e-12)
+        XCTAssertEqual(summed.aheadBuffers, 10)
+        XCTAssertEqual(summed.launchSeconds, 0.003, accuracy: 1e-12)
+    }
+
+    func testUBCVictimCacheStatsAndMetalCapabilitiesRoundTripAndDecodeLegacySummary() throws {
+        let ubc = RunUBCVictimCacheStats(
+            enabled: true, ghostHits: 12, cachedReads: 10, nocacheReads: 30,
+            breakerTrips: 1, circuitBreakerActive: false, cachedFileOpens: 4,
+            peakCompressedBytes: 128 << 20)
+        XCTAssertEqual(ubc.totalReads, 40)
+        XCTAssertEqual(ubc.ghostHitRate, 0.3, accuracy: 1e-12)
+        let decodedUBC = try JSONDecoder().decode(
+            RunUBCVictimCacheStats.self, from: JSONEncoder().encode(ubc))
+        XCTAssertEqual(decodedUBC, ubc)
+
+        let gpu = MetalCapabilities(
+            gpuName: "Apple M3 Max", supportsApple9: true, supportsApple10: false,
+            recommendedMaxWorkingSetBytes: 48 << 30, architectureName: "applegpu_g15s")
+        let decodedGPU = try JSONDecoder().decode(
+            MetalCapabilities.self, from: JSONEncoder().encode(gpu))
+        XCTAssertEqual(decodedGPU, gpu)
+
+        let telemetry = RunTelemetry(
+            at: Date(timeIntervalSince1970: 1_700_000_000), elapsed: 1.0, phase: "finished",
+            tokensPerSecond: 2.0, bytes: ByteAccounting(totalBytesRead: 100), bytesPerSecond: 100,
+            bytesPerToken: 50, declaredBudgetBytes: 8 << 30, footprintBytes: 1 << 30,
+            peakFootprintBytes: 1 << 30, residentBytes: 1 << 30, availableBytes: nil,
+            mlxActiveBytes: 100, mlxCacheBytes: 100, mlxPeakBytes: 100,
+            thermalState: .nominal, lowPowerMode: false, batteryLevel: nil)
+        var summary = RunSummary(
+            handle: RunHandleID(), model: .qwen4_35BA3B, tokenIDs: [1, 2], text: nil,
+            wallSeconds: 1.0, tokensPerSecond: 2.0, finalTelemetry: telemetry,
+            peakFootprintBytes: 1 << 30, budgetRespected: true, thermalTrail: [],
+            resultJSON: nil, resultJSONFilename: nil, headline: "ok", lines: [],
+            gitRevision: "test")
+        summary.ubcVictimCache = ubc
+        summary.gpuCapabilities = gpu
+        summary.walkGaps = RunWalkGaps(buffers: 40, gaps: 39, gpuIdleSeconds: 0.01)
+
+        let data = try JSONEncoder().encode(summary)
+        let roundTripped = try JSONDecoder().decode(RunSummary.self, from: data)
+        XCTAssertEqual(roundTripped.ubcVictimCache, ubc)
+        XCTAssertEqual(roundTripped.gpuCapabilities, gpu)
+        XCTAssertEqual(roundTripped.walkGaps?.buffers, 40)
+
+        // Legacy RunSummary JSON without the new optional keys still decodes cleanly.
+        var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        dict.removeValue(forKey: "ubcVictimCache")
+        dict.removeValue(forKey: "walkGaps")
+        dict.removeValue(forKey: "gpuCapabilities")
+        let legacyData = try JSONSerialization.data(withJSONObject: dict)
+        let legacy = try JSONDecoder().decode(RunSummary.self, from: legacyData)
+        XCTAssertNil(legacy.ubcVictimCache)
+        XCTAssertNil(legacy.walkGaps)
+        XCTAssertNil(legacy.gpuCapabilities)
     }
 }

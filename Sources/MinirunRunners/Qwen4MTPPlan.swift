@@ -18,7 +18,9 @@ import ModelAdapters
 public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
     /// Drafts a cycle makes at most; 0 is off.
     public let depth: Int
-    /// The head's dense weights, resident: 57,077,376 B for A.
+    /// The head's dense weights, resident: 57,077,376 B for A, less what it
+    /// maps clean (``Qwen4ByteCensus/cleanMapping``), which the footprint
+    /// does not count.
     public let headDenseBytes: UInt64
     /// The head's KV, value and group-key cache at the plan's context, with
     /// the raw window a trim of `depth - 1` provisional entries reopens, and
@@ -28,7 +30,8 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
     /// `depth` rejected rows.
     public let attentionWindowBytes: UInt64
     /// What a verify pass of `depth + 1` rows holds beyond the plan's own
-    /// pass transient, and the rows' float32 logits on the host.
+    /// pass transient, and the rows' float32 logits on the host; with the
+    /// native pass, its rows buffers too (``Qwen4NativeDecodeMemory/verifyBytes(config:)``).
     public let verifyTransientBytes: UInt64
     /// A prefill pass's pre-mixer streams, kept for the head's catch-up.
     public let catchUpStreamsBytes: UInt64
@@ -41,6 +44,11 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
     /// Pool slots a streaming run takes with MTP: room for the union of a
     /// verify pass's rows. 0 when the plan's experts are held or resident.
     public let expertPoolSlots: Int
+    /// The margin gate each cycle's chain stops by (``Qwen4MTPGate``): the
+    /// one the evidence measured this depth with at the plan's rung; nil
+    /// drafts every cycle to the depth. It changes no id, only the rows a
+    /// verify pass computes, so it prices nothing.
+    public let gate: Qwen4MTPGate?
     /// Why the depth is what it is, for the run log.
     public let reason: String
 
@@ -54,7 +62,7 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
         Qwen4MTPPlan(
             depth: 0, headDenseBytes: 0, headCacheBytes: 0, attentionWindowBytes: 0,
             verifyTransientBytes: 0, catchUpStreamsBytes: 0, replayBytes: 0, expertBytes: 0,
-            expertPoolSlots: 0, reason: reason)
+            expertPoolSlots: 0, gate: nil, reason: reason)
     }
 
     /// The deepest depth the runner drafts to.
@@ -64,10 +72,10 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
     public static let verifyRows = maximumDepth + 1
 
     /// The terms at `depth` beside `plan` (whose held width, pool and pass
-    /// they follow).
+    /// they follow), with the chains stopped by `gate`.
     public static func terms(
         depth: Int, plan: Qwen4MemoryPlan, census: Qwen4ByteCensus, config: Qwen4Config,
-        reason: String = ""
+        gate: Qwen4MTPGate? = nil, reason: String = ""
     ) -> Qwen4MTPPlan {
         guard depth > 0 else { return .off(reason) }
         let rows = depth + 1
@@ -102,10 +110,14 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
             config: config, tokens: rows, context: positions, activationBytes: Int(e),
             expertsResident: plan.pinnedExpertBytes > 0)
         let vocabulary = UInt64(config.vocabularySize)
+        // A plan with the native pass verifies and drafts through it: the
+        // pass's verify rows buffers and the native MTP runner's buffers.
+        let nativeRows = plan.nativeDecodeBytes == nil ? 0 : UInt64(Qwen4NativeDecodeMemory.verifyBytes(config: config))
+        let nativeMTP = plan.nativeDecodeBytes == nil ? 0 : UInt64(Qwen4NativeDecodeMemory.mtpBytes(config: config))
         let verifyBytes =
             (verify.totalBytes > plan.passTransient.totalBytes
                 ? verify.totalBytes - plan.passTransient.totalBytes : 0)
-            + UInt64(rows) * vocabulary * (4 + 4)
+            + UInt64(rows) * vocabulary * (4 + 4) + nativeRows + nativeMTP
         let width = UInt64(config.hyperConnectionCount * config.hiddenSize)
         let streams = UInt64(plan.passTokens) * width * e
         // Per Gated DeltaNet layer and row: the convolution input row in the
@@ -135,10 +147,12 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
                 + UInt64(rows - 1) * k * census.expertBytes
         }
         return Qwen4MTPPlan(
-            depth: depth, headDenseBytes: census.mtpDenseBytes, headCacheBytes: headCache,
+            depth: depth,
+            headDenseBytes: census.mtpDenseBytes - census.cleanMapping.mtpDenseBytes,
+            headCacheBytes: headCache,
             attentionWindowBytes: window, verifyTransientBytes: verifyBytes,
             catchUpStreamsBytes: streams, replayBytes: replay, expertBytes: experts,
-            expertPoolSlots: slots, reason: reason)
+            expertPoolSlots: slots, gate: gate, reason: reason)
     }
 
     /// The plan for a turn whose plan without MTP is `plan`, at `budgetBytes`:
@@ -158,12 +172,17 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
         guard !depths.isEmpty else {
             return .off("no depth gains at \(plan.rung.rawValue) by the measurements")
         }
-        let ceiling = Swift.min(budgetBytes, plan.policy.resolvedResidencyCeilingBytes)
+        // The GPU holds the mapped weights too, the head's and the plan's,
+        // which neither the plan's nor the terms' bytes count.
+        let mapped = plan.mappedResidentBytes + census.cleanMapping.mtpDenseBytes
+        let residency = plan.policy.resolvedResidencyCeilingBytes
+        let ceiling = Swift.min(budgetBytes, residency > mapped ? residency - mapped : 0)
         guard plan.requiredBytes <= ceiling else { return .off("the plan fills the budget") }
         let remainder = ceiling - plan.requiredBytes
         for depth in depths {
             let terms = terms(
                 depth: depth, plan: plan, census: census, config: config,
+                gate: evidence.gate(rung: plan.rung, depth: depth),
                 reason: "depth \(depth), the best the measurements give at \(plan.rung.rawValue) "
                     + "that the budget holds")
             if terms.bytes <= remainder { return terms }
@@ -187,10 +206,31 @@ public struct Qwen4MTPEvidence: Codable, Equatable, Sendable {
     /// `[rung][depth - 1]`: expected speed relative to MTP off.
     public var expectedGain: [String: [Double]]
     public var minimumGain: Double
+    /// `[rung][depth - 1]`: the margin gate the gain at that depth was
+    /// measured with, which the plan then drafts with; a rung or depth
+    /// without one drafts every cycle to the depth.
+    public var gates: [String: [Qwen4MTPGate?]]
 
-    public init(expectedGain: [String: [Double]], minimumGain: Double = 1.05) {
+    public init(
+        expectedGain: [String: [Double]], minimumGain: Double = 1.05,
+        gates: [String: [Qwen4MTPGate?]] = [:]
+    ) {
         self.expectedGain = expectedGain
         self.minimumGain = minimumGain
+        self.gates = gates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        expectedGain = try container.decode([String: [Double]].self, forKey: .expectedGain)
+        minimumGain = try container.decode(Double.self, forKey: .minimumGain)
+        gates = try container.decodeIfPresent([String: [Qwen4MTPGate?]].self, forKey: .gates) ?? [:]
+    }
+
+    /// The gate the evidence measured `depth` with at `rung`; nil for none.
+    public func gate(rung: Qwen4MemoryRung, depth: Int) -> Qwen4MTPGate? {
+        guard depth >= 1, let gates = gates[rung.rawValue], depth <= gates.count else { return nil }
+        return gates[depth - 1]
     }
 
     /// The depths that gain at `rung`, the best first.
@@ -242,15 +282,26 @@ public struct Qwen4MTPEvidence: Codable, Equatable, Sendable {
         // A at `b2ba2a33`, Qwen's head of 2026-12-07: the M1 Max arms on its
         // container (`docs/experiments/2026-12-07-qwen4-mtp-1207/`), verify
         // and draft seconds per depth at both rungs, with this head's
-        // acceptance over the study's 11 prompts. Thinking off, depth 1 still
-        // leads at "dense and head" (1.29 against 1.25); thinking on, depth 2.
+        // acceptance over the study's 11 prompts; thinking on, depth 2 leads.
+        // Thinking off at "dense and head" (and "everything", which takes its
+        // figures), measured again on 2026-12-12 at 18 held experts a layer
+        // over 12 prompts (M1 Max run 48964288094,
+        // `docs/experiments/2026-12-12-qwen4-mtp-default/`): depth 3 with the
+        // `calibrated` gate 1.82 and depth 1 1.40, geometric means of the
+        // decode loop's speed; depth 2 keeps its 2026-12-07 figure, which that
+        // run did not measure.
         "b2ba2a33a33b9885ec2795ad418bcf54735499d1": (
-            direct: Qwen4MTPEvidence(expectedGain: [
-                Qwen4MemoryRung.floor.rawValue: [1.13, 1.06, 0.94],
-                Qwen4MemoryRung.layerDense.rawValue: [1.13, 1.06, 0.94],
-                Qwen4MemoryRung.layerDenseAndHead.rawValue: [1.29, 1.25, 1.12],
-                Qwen4MemoryRung.everything.rawValue: [1.29, 1.25, 1.12],
-            ]),
+            direct: Qwen4MTPEvidence(
+                expectedGain: [
+                    Qwen4MemoryRung.floor.rawValue: [1.13, 1.06, 0.94],
+                    Qwen4MemoryRung.layerDense.rawValue: [1.13, 1.06, 0.94],
+                    Qwen4MemoryRung.layerDenseAndHead.rawValue: [1.40, 1.25, 1.82],
+                    Qwen4MemoryRung.everything.rawValue: [1.40, 1.25, 1.82],
+                ],
+                gates: [
+                    Qwen4MemoryRung.layerDenseAndHead.rawValue: [nil, nil, .calibrated],
+                    Qwen4MemoryRung.everything.rawValue: [nil, nil, .calibrated],
+                ]),
             thinking: Qwen4MTPEvidence(expectedGain: [
                 Qwen4MemoryRung.floor.rawValue: [1.27, 1.36, 1.34],
                 Qwen4MemoryRung.layerDense.rawValue: [1.27, 1.36, 1.34],

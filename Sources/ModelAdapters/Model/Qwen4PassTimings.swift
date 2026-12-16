@@ -1,4 +1,5 @@
 import Foundation
+import MinirunKit
 import StorageCore
 
 /// Where one Qwen4 pass's thread spent its time, from brackets the pass
@@ -46,6 +47,29 @@ public struct Qwen4PassTimings: Sendable, Equatable {
     public var mtpRollbackSeconds: Double = 0
     /// Layers this covers (one pass's layer count, summed over passes).
     public var layers = 0
+    /// The host's seconds from the start of the first layer to the end of
+    /// the last: every layer bracket above falls inside it. Beside the
+    /// pass, never summed into ``attributedSeconds``.
+    public var layerWallSeconds: Double = 0
+    /// The native pass only: the GPU's seconds executing the layers' command
+    /// buffers (`gpuEndTime - gpuStartTime`, summed). Beside the pass, never
+    /// summed into ``attributedSeconds``.
+    public var layerGPUSeconds: Double = 0
+    /// The native pass only: command buffers the host waited for inside
+    /// ``layerEvalSeconds``; 0 for MLX's pass, which waits once a layer.
+    public var layerWaits = 0
+    /// The native pass only, in a step that was asked for it
+    /// (``Qwen4Model/requestNativeDispatchProfile()``): one layer of each
+    /// kind, every dispatch in a command buffer of its own. Empty otherwise.
+    public var nativeDispatchProfiles: [Qwen4NativeDispatchProfile] = []
+    /// A decode step or a verify pass, once the model prepared it
+    /// (``Qwen4Model/preparePassFMASample()``): the short FP32 FMA chain run
+    /// after the step's seconds were taken. Beside the pass.
+    public var fmaSample: RunFMASample?
+    /// The native pass's held walk only, outside a step that profiles its
+    /// dispatches: where the time between one of its command buffers' end
+    /// and the next's start went. Beside the pass; zero elsewhere.
+    public var walk = Qwen4WalkGaps()
 
     public init() {}
 
@@ -71,7 +95,115 @@ public struct Qwen4PassTimings: Sendable, Equatable {
         sum.mtpDraftSeconds += other.mtpDraftSeconds
         sum.mtpRollbackSeconds += other.mtpRollbackSeconds
         sum.layers += other.layers
+        sum.layerWallSeconds += other.layerWallSeconds
+        sum.layerGPUSeconds += other.layerGPUSeconds
+        sum.layerWaits += other.layerWaits
+        sum.nativeDispatchProfiles += other.nativeDispatchProfiles
+        sum.fmaSample = other.fmaSample ?? fmaSample
+        sum.walk = walk.adding(other.walk)
         return sum
+    }
+}
+
+/// Where a native held walk's time went between one of its command buffers'
+/// end on the GPU and the next one's start (``Qwen4NativePass``), summed over
+/// a pass. The GPU's side is read from the buffers' own GPU times; the
+/// host's from clock reads between the walk's steps, each term the host's
+/// time from the step before it to its own end, so the host terms of a gap
+/// add up to the host's time from the wait's return to the next commit.
+/// GPU times are on `mach_absolute_time`'s clock, as the host's are
+/// (``MonotonicClock``).
+public struct Qwen4WalkGaps: Sendable, Equatable, Codable {
+    /// Command buffers the walk committed, and the pairs of consecutive
+    /// ones whose gap is counted.
+    public var buffers = 0
+    public var gaps = 0
+    /// The GPU's idle time: each buffer's start less the end of the one
+    /// committed before it, where positive.
+    public var gpuIdleSeconds: Double = 0
+    /// Host waits for a buffer's end, and the time from that end to the
+    /// wait's return.
+    public var waits = 0
+    public var wakeSeconds: Double = 0
+    /// The previous back's leases given back (``Qwen4NativePass``
+    /// `settle`).
+    public var settleSeconds: Double = 0
+    /// The layer's routed experts read from the routing kernel's buffer.
+    public var routingSeconds: Double = 0
+    /// The pool's reads queued (``Qwen4NativeHeldExperts/prefetch(unit:experts:)``),
+    /// and its lease of the experts, the wait for missed reads included
+    /// (``Qwen4NativeHeldExperts/heldOperand(unit:experts:clock:)``,
+    /// ``Qwen4NativeHeldExperts/operand(unit:experts:profile:clock:prefetched:)``).
+    public var prefetchSeconds: Double = 0
+    public var operandSeconds: Double = 0
+    /// The slab bound and the slots written.
+    public var bindSeconds: Double = 0
+    /// The held experts' buffer encoded and committed while the misses are
+    /// read (the overlap).
+    public var hitsSeconds: Double = 0
+    /// The PLE addition, MLX's, between two buffers.
+    public var pleSeconds: Double = 0
+    /// The next buffer made and encoded, and its commit.
+    public var encodeSeconds: Double = 0
+    public var commitSeconds: Double = 0
+    /// Buffers committed as they were encoded ahead, while the buffer
+    /// before them ran or while the misses were read, and the host's time
+    /// encoding them, which falls outside the gaps.
+    public var aheadBuffers = 0
+    public var aheadSeconds: Double = 0
+    /// From a commit, or the previous buffer's end when that is later, to
+    /// the buffer's start on the GPU.
+    public var launchSeconds: Double = 0
+
+    public init() {}
+
+    /// `self` and `other`, term by term.
+    public func adding(_ other: Qwen4WalkGaps) -> Qwen4WalkGaps {
+        var sum = self
+        sum.buffers += other.buffers
+        sum.gaps += other.gaps
+        sum.gpuIdleSeconds += other.gpuIdleSeconds
+        sum.waits += other.waits
+        sum.wakeSeconds += other.wakeSeconds
+        sum.settleSeconds += other.settleSeconds
+        sum.routingSeconds += other.routingSeconds
+        sum.prefetchSeconds += other.prefetchSeconds
+        sum.operandSeconds += other.operandSeconds
+        sum.bindSeconds += other.bindSeconds
+        sum.hitsSeconds += other.hitsSeconds
+        sum.pleSeconds += other.pleSeconds
+        sum.encodeSeconds += other.encodeSeconds
+        sum.commitSeconds += other.commitSeconds
+        sum.aheadBuffers += other.aheadBuffers
+        sum.aheadSeconds += other.aheadSeconds
+        sum.launchSeconds += other.launchSeconds
+        return sum
+    }
+}
+
+/// One native layer's dispatches in a decode step, each in a command
+/// buffer of its own and committed in the step's order, so each sees the
+/// one before it and computes what it computes in the step's buffer
+/// (``Qwen4NativePass``). Its GPU seconds include its buffer's start, as
+/// ``Qwen4NativeLayer/profileDispatches()``'s do.
+public struct Qwen4NativeDispatchProfile: Sendable, Equatable {
+    /// The layer's index in the model.
+    public let layer: Int
+    /// `gatedDeltaNet` or `sparseAttention` (``Qwen4NativeLayer/Kind``).
+    public let kind: String
+    /// In encoding order, ``Qwen4NativeLayer/dispatchNames``.
+    public let names: [String]
+    /// `gpuEndTime - gpuStartTime` of each dispatch's command buffer.
+    public let gpuSeconds: [Double]
+    /// ``Qwen4NativeLayer/dispatchReadBytes()`` at the step's position.
+    public let readBytes: [Int]
+
+    public init(layer: Int, kind: String, names: [String], gpuSeconds: [Double], readBytes: [Int]) {
+        self.layer = layer
+        self.kind = kind
+        self.names = names
+        self.gpuSeconds = gpuSeconds
+        self.readBytes = readBytes
     }
 }
 

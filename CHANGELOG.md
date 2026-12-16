@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.7.3 (2026121601), 2026-12-16
+
+- Native Metal Qwen4 decode, verify, and drafting: Qwen4 now runs its full
+  decoding loop on Minirun's native Metal kernels, including single-row routed
+  experts, read-once multi-row verification (expanded up to 8 rows with opt-in
+  Apple10 Metal 4 NAX dense projections), fused native final mixer with
+  `lm_head` and GPU `argMax`, native Metal MTP drafting, native GDN ping-pong
+  GPU state, native embedding and per-layer embeddings (PLE), and native Metal
+  QSA indexer scoring with top-512 sparse attention past 2,051 tokens without
+  falling back to MLX.
+- Metal driver and cold-open efficiency: untracked buffers with explicit
+  barriers and events, concurrent compute encoders, queue-only static
+  `MTLResidencySet`, persistent `MTLBinaryArchive` pipeline cache, load-time
+  native kernel precompilation, and parallel `F_RDADVISE` cold `mlock`.
+- Lossless suffix drafting (`SAM-Decoding`): added a zero-parameter Suffix
+  Automaton drafter to Qwen4 speculative decoding, cutting draft overhead on
+  repetitive editing, code, and configuration turns with zero extra GPU memory
+  and identical output tokens.
+- Higher held-expert capacity and faster I/O on iPhone and iPad: clean
+  file-backed `mmap` for dense, head, and MTP weights frees budget for more
+  held experts; Balanced share is unlocked for the held pool on iPad; native
+  decode reservation is trimmed on iPhone; GPU residency headroom accounting
+  prevents working-set crashes on 12 GB iPads; Dual-FD selective UBC victim
+  caching accelerates warm expert misses on v2 bundles (`EXPB`); and
+  hit-while-miss expert overlap defaults on for iOS and iPadOS while removing
+  the superseded Qwen4 prefetch switch.
+- Platform reliability and telemetry: iOS background download continuation,
+  macOS App Nap activity guard during generation, iOS idle-timer and background
+  GPU drain handling, raised `RLIMIT_NOFILE` with an LRU file-descriptor cap,
+  fixed multi-turn held-pool resize accounting, and richer run-record telemetry
+  (native pass GPU timings, UBC victim cache hits, walk gaps, and Metal GPU
+  family capabilities).
+
 ## 0.7.2 (2026121105), 2026-12-11
 
 - Interface: the chat page fits the screen at every accessibility text size,

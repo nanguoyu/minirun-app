@@ -4,6 +4,9 @@ import MinirunRunners
 import ModelAdapters
 import Observation
 import StorageCore
+#if canImport(UIKit)
+    import UIKit
+#endif
 
 /// Read-only machine facts plus a closed bookmark surface for ephemeral app
 /// states. It can
@@ -813,9 +816,11 @@ final class AppModel {
 
     /// Handles the foreground-only boundaries already exposed by the product.
     /// Leaving active generation requests the runner's safe layer-boundary
-    /// stop. Active downloads are paused through their durable manager, and
-    /// resumed when the App is back on screen (a transfer the person paused
-    /// stays paused). No transfer is converted into a terminal failure here.
+    /// stop. Active downloads keep running while the system continues them
+    /// (``downloadContinuation``); otherwise they are paused through their
+    /// durable manager, and resumed when the App is back on screen (a
+    /// transfer the person paused stays paused). No transfer is converted
+    /// into a terminal failure here.
     ///
     /// Verification is the exception, and deliberately so. It used to be
     /// cancelled here, which is what made pulling down Notification Center
@@ -829,15 +834,33 @@ final class AppModel {
         sceneState = state
 
         if state == .active {
+            device = deviceProfileProvider()
+            endBackgroundStopDrain()
             refreshDevelopmentSettings()
             refreshVolumes()
             installed.refresh()
             installed.resumePausedVerification()
             resumeDownloadsPausedOnLeaving()
             resumeUpdatesPausedOnLeaving()
+            updateProcessLifecycle()
             return
         }
-        guard wasActive else { return }
+        updateProcessLifecycle()
+        guard wasActive else {
+            // Leaving foreground can step active -> inactive -> background.
+            // If the run is still draining on entering background without a
+            // continued-processing grant, ensure a background drain task holds
+            // the process until Metal finishes at its cancellation boundary.
+            if state == .background,
+                ReplyBackgroundPolicy.stopsReplyOnLeavingForeground(
+                    replyIsRunning: run.isRunning,
+                    continuationIsRunning: replyContinuation.isRunning)
+            {
+                beginBackgroundStopDrain()
+                stopTurn()
+            }
+            return
+        }
 
         // A reply the system has agreed to continue keeps running; its
         // expiration asks for the same safe stop this line has always made.
@@ -845,6 +868,7 @@ final class AppModel {
             replyIsRunning: run.isRunning,
             continuationIsRunning: replyContinuation.isRunning)
         {
+            beginBackgroundStopDrain()
             stopTurn()
         }
         // An app off screen holding a model it is not running is the first
@@ -853,9 +877,68 @@ final class AppModel {
         if !run.isRunning { Qwen4HeldConversations.releaseAll() }
         installed.applicationWillLeaveForeground()
         pauseUpdatesOnLeaving()
+        // Downloads the system has agreed to continue keep running, their
+        // closing check included. Its expiration makes the pause below.
+        pauseDownloadsForLeaving(
+            keepingContinued: !DownloadBackgroundPolicy.pausesDownloadsOnLeavingForeground(
+                continuationIsRunning: downloadContinuation.isRunning))
+    }
 
+    var hasActiveDownload: Bool {
+        let isActive: (DownloadController) -> Bool = { controller in
+            switch controller.state {
+            case .resolvingIndex, .active, .verifying:
+                return true
+            case .notStarted, .awaitingDestination, .paused, .interrupted, .cancelled, .ready,
+                .incomplete, .failed:
+                return false
+            }
+        }
+        return downloadJobs.values.contains(where: isActive)
+            || downloadDrafts.values.contains(where: isActive)
+    }
+
+    var hasActiveProcessWork: Bool {
+        run.isRunning || hasActiveDownload || installed.verificationInFlight != nil
+    }
+
+    func updateProcessLifecycle() {
+        processLifecycle.setWorkActivityActive(hasActiveProcessWork)
+        processLifecycle.setIdleTimerDisabled(run.isRunning && sceneState == .active)
+    }
+
+    private func beginBackgroundStopDrain() {
+        guard backgroundDrainEnd == nil else { return }
+        backgroundDrainEnd = processLifecycle.beginBackgroundDrainTask(
+            name: "Minirun Metal turn drain",
+            onExpiration: { [weak self] in
+                guard let self else { return }
+                self.backgroundDrainEnd = nil
+                if self.run.isRunning { self.stopTurn() }
+            })
+    }
+
+    private func endBackgroundStopDrain() {
+        guard let end = backgroundDrainEnd else { return }
+        backgroundDrainEnd = nil
+        end()
+    }
+
+    /// Releases idle held conversations and clears MLX's buffer cache when the
+    /// OS signals memory pressure. Never touches state mid-turn.
+    func handleMemoryPressure() {
+        guard !run.isRunning else { return }
+        memoryPressureCleanup()
+    }
+
+    /// Pause the running transfers and stop a check of their files, so the
+    /// App leaves the screen with every fetched file kept, and note them for
+    /// ``resumeDownloadsPausedOnLeaving()``. `keepingContinued` leaves the
+    /// model downloads alone because the system continues them; an update's
+    /// transfer still pauses here, as ``pauseUpdatesOnLeaving()`` pauses it.
+    private func pauseDownloadsForLeaving(keepingContinued: Bool) {
         var downloadsToPause: [DownloadController] = []
-        for controller in downloadJobs.values {
+        for controller in downloadJobs.values where !keepingContinued || controller.isUpdate {
             switch controller.state {
             case .active:
                 downloadsToPause.append(controller)
@@ -903,9 +986,123 @@ final class AppModel {
                 guard case .paused = controller.state, self?.sceneState == .active else {
                     continue
                 }
-                await controller.resume()
+                await controller.resume(askedByPerson: false)
             }
         }
+    }
+
+    // MARK: Downloads in the background
+
+    /// Keeps the running downloads going after the App leaves the screen,
+    /// where the system offers continued processing (iOS and iPadOS 26);
+    /// declines on a Mac. `live()` installs the system's; the default declines,
+    /// and a test stands in for the system by replacing it.
+    @ObservationIgnored
+    var downloadContinuation: any DownloadBackgroundContinuation =
+        UnavailableDownloadContinuation()
+    @ObservationIgnored
+    private var downloadContinuationTask: Task<Void, Never>?
+    /// Every download the running continuation has held, in the order it
+    /// took them in. A finished one stays, counted as done, while the others
+    /// go on.
+    @ObservationIgnored
+    private var continuedDownloads: [DownloadController] = []
+    /// Whether a download it held stopped short: failed, interrupted, or
+    /// found incomplete by its check.
+    @ObservationIgnored
+    private var continuedDownloadStoppedShort = false
+
+    /// The person's Download, Resume or Download Again was accepted. While
+    /// that action is still in hand, ask the system to keep every running
+    /// download going in the background. A continuation already running takes
+    /// the new download in.
+    private func continueDownloadsInBackground() {
+        if downloadContinuation.isRunning {
+            refreshDownloadContinuation()
+            return
+        }
+        continuedDownloads = []
+        continuedDownloadStoppedShort = false
+        guard let progress = heldDownloadProgress() else { return }
+        let accepted = downloadContinuation.begin(progress) { [weak self] in
+            self?.downloadContinuationExpired()
+        }
+        guard accepted else {
+            continuedDownloads = []
+            return
+        }
+        downloadContinuationTask?.cancel()
+        downloadContinuationTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.downloadContinuation.isRunning else { return }
+                self.refreshDownloadContinuation()
+            }
+        }
+    }
+
+    /// Report the held downloads to the system, or end the continuation
+    /// once it holds none.
+    private func refreshDownloadContinuation() {
+        guard downloadContinuation.isRunning else { return }
+        if let progress = heldDownloadProgress() {
+            downloadContinuation.update(progress)
+            return
+        }
+        downloadContinuationTask?.cancel()
+        downloadContinuationTask = nil
+        let success = !continuedDownloadStoppedShort
+        continuedDownloads = []
+        continuedDownloadStoppedShort = false
+        downloadContinuation.end(success: success)
+    }
+
+    /// The downloads the continuation holds now, with the ones it finished,
+    /// as the system's indicator counts them. Nil when it holds none. A
+    /// download that stopped (the person's Pause or Cancel, a failure) leaves
+    /// the count. An update's transfer is not held: leaving the screen pauses
+    /// it, as ``pauseUpdatesOnLeaving()`` says.
+    private func heldDownloadProgress() -> DownloadContinuationProgress? {
+        let held = downloadJobs.values
+            .filter {
+                !$0.isUpdate
+                    && DownloadBackgroundPolicy.holds(
+                        $0.state, awaitingTransfer: $0.isAwaitingTransfer)
+            }
+            .sorted { $0.createdAt < $1.createdAt }
+        let left = continuedDownloads.filter { controller in
+            !controller.state.isReady && !held.contains(where: { $0 === controller })
+        }
+        for controller in left {
+            switch controller.state {
+            case .failed, .interrupted, .incomplete: continuedDownloadStoppedShort = true
+            default: break
+            }
+        }
+        continuedDownloads.removeAll { controller in left.contains { $0 === controller } }
+        guard !held.isEmpty else { return nil }
+        for controller in held where !continuedDownloads.contains(where: { $0 === controller }) {
+            continuedDownloads.append(controller)
+        }
+        return DownloadContinuationProgress(
+            continuedDownloads.map {
+                DownloadContinuationProgress.Download(
+                    name: displayName(of: $0.model), state: $0.state,
+                    planBytes: $0.plan?.totalBytes)
+            })
+    }
+
+    /// The system took its time back, or the person cancelled from its
+    /// indicator. With the App off screen the downloads pause as leaving
+    /// pauses them, every fetched file kept, and resume on return. With the
+    /// App on screen they go on, and leaving it pauses them as before.
+    private func downloadContinuationExpired() {
+        downloadContinuationTask?.cancel()
+        downloadContinuationTask = nil
+        continuedDownloads = []
+        continuedDownloadStoppedShort = false
+        guard sceneState != .active else { return }
+        pauseDownloadsForLeaving(keepingContinued: false)
     }
 
     /// The copies whose update this App paused because it left the screen,
@@ -1060,6 +1257,21 @@ final class AppModel {
     #endif
     @ObservationIgnored
     private var userDefaultsObserver: NotificationObserverToken?
+    @ObservationIgnored
+    private var memoryPressureObserver: MemoryPressureObserver?
+    #if os(iOS)
+        @ObservationIgnored
+        private var memoryWarningObserver: NotificationObserverToken?
+    #endif
+    @ObservationIgnored
+    var processLifecycle: any AppProcessLifecycle = SystemAppProcessLifecycle()
+    @ObservationIgnored
+    private var backgroundDrainEnd: (@MainActor () -> Void)?
+    @ObservationIgnored
+    var memoryPressureCleanup: () -> Void = {
+        Qwen4HeldConversations.releaseAll()
+        Qwen4HeldConversations.clearAcceleratorCache()
+    }
     /// False only for explicit preview/test instances. It is part of the truth
     /// boundary: changing review controls must never rewrite product defaults.
     let persistsDefaults: Bool
@@ -1181,7 +1393,9 @@ final class AppModel {
 
     // MARK: Device and storage
 
-    let device: DeviceProfile
+    private(set) var device: DeviceProfile
+    @ObservationIgnored
+    private let deviceProfileProvider: () -> DeviceProfile
     let storage: any StorageManaging
     /// What is on the drives, read from the drives. The catalog says what a
     /// model *is*; this says whether one is here.
@@ -1293,6 +1507,7 @@ final class AppModel {
         /// `testHostDeviceProfile`), so a plan asserted at 32 GB is not refused
         /// on a 7 GB CI runner.
         device injectedDevice: DeviceProfile? = nil,
+        deviceProfileProvider injectedDeviceProfileProvider: (() -> DeviceProfile)? = nil,
         seedRecordedRuns: Bool = false,
         /// Whether this is an iPhone, an iPad or a Mac, for the defaults a
         /// launch moves once. Nil means the device the process runs on.
@@ -1329,8 +1544,19 @@ final class AppModel {
         self.launchRefusal = launchRefusal
         // An iPhone or iPad plans against the ceiling its own process limit
         // states (`IOSMemoryPolicy`); a Mac against its memory.
-        self.device = injectedDevice ?? AppModel.testHostDeviceProfile
-            ?? MinirunDeviceProfile.current()
+        let resolvedDeviceProvider: () -> DeviceProfile
+        if let injectedDeviceProfileProvider {
+            resolvedDeviceProvider = injectedDeviceProfileProvider
+        } else if let injectedDevice {
+            resolvedDeviceProvider = { injectedDevice }
+        } else {
+            resolvedDeviceProvider = {
+                AppModel.testHostDeviceProfile ?? MinirunDeviceProfile.current()
+            }
+        }
+        let initialDevice = injectedDevice ?? resolvedDeviceProvider()
+        self.deviceProfileProvider = resolvedDeviceProvider
+        self.device = initialDevice
         self.replyContinuation = ReplyBackgroundContinuationFactory.make()
         let storage: any StorageManaging = injectedStorage ?? StorageManager()
         self.storage = storage
@@ -1480,7 +1706,7 @@ final class AppModel {
                 loaded.setBudget(policy.minimumBudgetBytes, for: .deepseekV41Flash)
             }
         }
-        if storedBudgetSchema < 7, device.platform == .iOS {
+        if storedBudgetSchema < 7, initialDevice.platform == .iOS {
             // Until 2026-12-05 an iPhone or iPad build started the streamed
             // models at Floor and seeded that floor as the stored default on
             // first launch. The seed carries no operator statement, so, as the
@@ -1551,6 +1777,9 @@ final class AppModel {
         run.onTurnEnded = { [weak self] snapshot in
             self?.recordTurn(from: snapshot)
         }
+        installed.onVerificationStateChanged = { [weak self] _ in
+            self?.updateProcessLifecycle()
+        }
         self.userDefaultsObserver = NotificationObserverToken(
             name: UserDefaults.didChangeNotification,
             object: userDefaults
@@ -1559,6 +1788,21 @@ final class AppModel {
                 self?.refreshDevelopmentSettings()
             }
         }
+        self.memoryPressureObserver = MemoryPressureObserver { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleMemoryPressure()
+            }
+        }
+        #if os(iOS)
+            self.memoryWarningObserver = NotificationObserverToken(
+                name: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil
+            ) { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleMemoryPressure()
+                }
+            }
+        #endif
     }
 
     /// The app's own instance, over the real Application Support directory.
@@ -1636,6 +1880,7 @@ final class AppModel {
         /// downloads always go to the Hub.
         hubTransport: (any HTTPTransport)? = nil
     ) -> AppModel {
+        _ = ProcessFileLimit.raiseIfNeeded()
         let effectiveCatalogCache: (any CatalogCache)? =
             catalogCache ?? (catalogService == nil ? FileCatalogCache.default : nil)
         let cachedSnapshot = effectiveCatalogCache.flatMap(Self.loadProductCatalogCache)
@@ -1711,6 +1956,7 @@ final class AppModel {
             installed: installed,
             seedRecordedRuns: false, startDiscovery: startDiscovery,
             qwen4: qwen4)
+        model.downloadContinuation = DownloadBackgroundContinuationFactory.make()
         model.bindQwen4Publication()
         // A tap on the completion notification lands on the page that shows
         // the copy it is about. Wired at launch, because a tap may be what
@@ -2854,6 +3100,7 @@ final class AppModel {
             beginReplyContinuation(
                 in: id, maximumNewTokens: prepared.request.maximumNewTokens)
         }
+        updateProcessLifecycle()
     }
 
     /// Submitted while Send is still the action in hand, because the system
@@ -2976,6 +3223,7 @@ final class AppModel {
         start.containsTokenIDs = recordsTokenIDs
         start.promptTokenIDsSHA256 = promptTokenIDs.map(RunTraceRecorder.digest(of:))
         start.promptTokenIDs = recordsTokenIDs ? promptTokenIDs : nil
+        start.gpuCapabilities = MetalCapabilities.current()
         return start
     }
 
@@ -3008,7 +3256,11 @@ final class AppModel {
     /// the conversation records what happened rather than what one wishes had.
     private func recordTurn(from snapshot: RunSnapshot) {
         endReplyContinuation(success: snapshot.state == .finished)
-        guard let id = runningConversationID else { return }
+        endBackgroundStopDrain()
+        guard let id = runningConversationID else {
+            updateProcessLifecycle()
+            return
+        }
         defer {
             runningConversationID = nil
             runningTurnStartedAt = nil
@@ -3016,6 +3268,7 @@ final class AppModel {
                 conversationID: id,
                 ending: InstrumentsAutoOpen.Ending(
                     snapshot.state, wasAccepted: snapshot.acceptance != nil))
+            updateProcessLifecycle()
         }
         // Deleted while its turn was stopping: the runner wrote its state at
         // release, after the conversation and its file were removed.
@@ -4019,6 +4272,8 @@ final class AppModel {
             downloadDrafts[controller.model] = nil
             downloadJobs[job] = controller
             selectedDownloadJob[controller.model] = job
+            controller.onStateChanged = { [weak self] _ in self?.updateProcessLifecycle() }
+            updateProcessLifecycle()
         }
     #endif
 
@@ -4043,7 +4298,10 @@ final class AppModel {
             self.downloadJobs[job] = controller
             self.selectedDownloadJob[controller.model] = job
             self.retireDownloadRecoveryIssues(for: controller.model)
+            self.updateProcessLifecycle()
         }
+        controller.onStateChanged = { [weak self] _ in self?.updateProcessLifecycle() }
+        controller.onTransferRequested = { [weak self] in self?.continueDownloadsInBackground() }
         if downloadStateStore != nil {
             controller.onArtifactVerified = { [weak self] job, destination, proof in
                 self?.registerDownloadedArtifact(job: job, at: destination, proof: proof)
@@ -4068,7 +4326,10 @@ final class AppModel {
         controller.onArtifactVerified = { [weak self] job, destination, proof in
             self?.registerDownloadedArtifact(job: job, at: destination, proof: proof)
         }
+        controller.onStateChanged = { [weak self] _ in self?.updateProcessLifecycle() }
+        controller.onTransferRequested = { [weak self] in self?.continueDownloadsInBackground() }
         downloadJobs[state.job] = controller
+        updateProcessLifecycle()
         guard !controller.isUpdate else {
             ensureDownloadDraft(for: entry)
             return
@@ -5066,11 +5327,16 @@ final class AppModel {
     /// until a copy is verified.
     private func qwen4DeviceLadder() -> Qwen4DialLadder? {
         guard let read = preparedQwen4Ladders[.qwen4_35BA3B] else { return nil }
-        // The run's rule for how much the device may hold, and a width set
-        // by hand, so the dial shows the pool the run will take.
+        // The run's rule for how much the device may hold, a width set by
+        // hand, and the native decode pass where the Development switch asks
+        // for it, so the dial shows the plan the run will take.
+        var policy = Self.qwen4Policy(for: device)
+        if isDevelopmentSwitchOn(DevelopmentSwitches.nativeQwen4Decode) {
+            policy.nativeDecode = true
+        }
         return Qwen4DialLadder(
             census: read.census, config: read.config,
-            policy: Self.qwen4Policy(for: device),
+            policy: policy,
             residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes,
             heldExpertRule: .running(), heldExpertsByHand: qwen4HeldExpertsByHand)
     }

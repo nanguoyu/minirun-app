@@ -103,14 +103,37 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
     /// accepted (Qwen4's MTP cycle); nil for a pass that verified none.
     public let draftedTokens: Int?
     public let acceptedDrafts: Int?
+    /// How the pass's routed experts were read, where the engine's pool
+    /// counts it (Qwen4's held pool and its v2 streamer); nil otherwise and
+    /// in records written before 2026-12-11.
+    public let expertReads: RunExpertReads?
+    /// Layers of the pass timed dispatch by dispatch, where the engine did
+    /// so for this pass (Qwen4's native pass, one layer of each kind on a
+    /// reply's first native decode pass); nil otherwise and in records
+    /// written before 2026-12-13.
+    public let dispatchProfiles: [RunDispatchProfile]?
+    /// A short FP32 FMA chain run right after the pass, outside its seconds,
+    /// whose rate follows the GPU's clock (Qwen4's decode passes, once the
+    /// run prepared it); nil otherwise and in records written before
+    /// 2026-12-13.
+    public let fmaSample: RunFMASample?
+    /// Native held-walk inter-command-buffer gaps measured beside the pass
+    /// (Qwen4's native pass); nil otherwise and in older records.
+    public let walkGaps: RunWalkGaps?
 
     public init(
         passKind: RunPassKind, passIndex: Int?, passCount: Int = 1,
         passSeconds: Double, terms: [RunPhaseTerm], draftedTokens: Int? = nil,
-        acceptedDrafts: Int? = nil
+        acceptedDrafts: Int? = nil, expertReads: RunExpertReads? = nil,
+        dispatchProfiles: [RunDispatchProfile]? = nil, fmaSample: RunFMASample? = nil,
+        walkGaps: RunWalkGaps? = nil
     ) {
+        self.walkGaps = walkGaps
+        self.fmaSample = fmaSample
+        self.dispatchProfiles = dispatchProfiles
         self.draftedTokens = draftedTokens
         self.acceptedDrafts = acceptedDrafts
+        self.expertReads = expertReads
         self.passKind = passKind
         self.passIndex = passIndex
         self.passCount = max(0, passCount)
@@ -192,9 +215,11 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
     /// Terms are matched by name and summed; counts are summed only when every
     /// contributing pass counted that term, because a partial sum of counts is
     /// not a count. Term order follows first appearance, so an aggregate reads
-    /// in the same order as the passes it came from. Nil for an empty sequence
-    /// and for a mixture of pass kinds — a decode aggregate that quietly
-    /// absorbed the prefill would misattribute the longest pass of the turn.
+    /// in the same order as the passes it came from. Expert reads are summed
+    /// only when every pass counted them, for the same reason. Nil for an
+    /// empty sequence and for a mixture of pass kinds — a decode aggregate
+    /// that quietly absorbed the prefill would misattribute the longest pass
+    /// of the turn.
     public static func aggregate(_ summaries: [RunPhaseSummary]) -> RunPhaseSummary? {
         guard let first = summaries.first else { return nil }
         guard summaries.allSatisfy({ $0.passKind == first.passKind }) else { return nil }
@@ -222,6 +247,10 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
         }
 
         let passCount = summaries.count
+        let reads = summaries.compactMap(\.expertReads)
+        let walks = summaries.compactMap(\.walkGaps)
+        let aggregatedWalk =
+            walks.isEmpty ? nil : walks.dropFirst().reduce(walks[0]) { $0.adding($1) }
         return RunPhaseSummary(
             passKind: first.passKind,
             passIndex: nil,
@@ -234,7 +263,10 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
                     count: countedIn[name] == passCount && appearedIn[name] == passCount
                         ? counts[name] : nil,
                     isInsidePass: inside[name] ?? true)
-            })
+            },
+            expertReads: reads.count == passCount
+                ? reads.dropFirst().reduce(reads[0]) { $0.adding($1) } : nil,
+            walkGaps: aggregatedWalk)
     }
 
     // MARK: Codable
@@ -243,6 +275,10 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
         case passKind, passIndex, passCount, passSeconds, terms
         case attributedSeconds, unattributedSeconds
         case draftedTokens, acceptedDrafts
+        case expertReads
+        case dispatchProfiles
+        case fmaSample
+        case walkGaps
     }
 
     public init(from decoder: Decoder) throws {
@@ -254,6 +290,10 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
         terms = try container.decode([RunPhaseTerm].self, forKey: .terms)
         draftedTokens = try container.decodeIfPresent(Int.self, forKey: .draftedTokens)
         acceptedDrafts = try container.decodeIfPresent(Int.self, forKey: .acceptedDrafts)
+        expertReads = try container.decodeIfPresent(RunExpertReads.self, forKey: .expertReads)
+        dispatchProfiles = try container.decodeIfPresent([RunDispatchProfile].self, forKey: .dispatchProfiles)
+        fmaSample = try container.decodeIfPresent(RunFMASample.self, forKey: .fmaSample)
+        walkGaps = try container.decodeIfPresent(RunWalkGaps.self, forKey: .walkGaps)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -265,6 +305,10 @@ public struct RunPhaseSummary: Sendable, Codable, Equatable {
         try container.encode(terms, forKey: .terms)
         try container.encodeIfPresent(draftedTokens, forKey: .draftedTokens)
         try container.encodeIfPresent(acceptedDrafts, forKey: .acceptedDrafts)
+        try container.encodeIfPresent(expertReads, forKey: .expertReads)
+        try container.encodeIfPresent(dispatchProfiles, forKey: .dispatchProfiles)
+        try container.encodeIfPresent(fmaSample, forKey: .fmaSample)
+        try container.encodeIfPresent(walkGaps, forKey: .walkGaps)
         // Derived, written so a reader of the record does not have to redo the
         // arithmetic — and never read back, so the two cannot disagree.
         try container.encode(attributedSeconds, forKey: .attributedSeconds)
@@ -370,6 +414,11 @@ public enum RunPhaseTermName {
     /// Qwen4 MTP: replaying Gated DeltaNet and truncating caches after
     /// rejected draft rows, plus trimming the draft head's provisional cache.
     public static let mtpRollback = "mtpRollback"
+    /// Qwen4's native decode pass, beside the pass: the GPU's seconds
+    /// executing its layers' command buffers (`gpuEndTime - gpuStartTime`,
+    /// summed), counted in the command buffers the host waited for. It
+    /// overlaps the host's brackets, so it is never summed into the pass.
+    public static let nativeLayerGPU = "nativeLayerGPU"
 
     private static let names: [String: String] = [
         unattributed: "Unattributed",
@@ -401,6 +450,7 @@ public enum RunPhaseTermName {
         expertStackCopy: "Copying expert weights",
         mtpDraft: "MTP draft",
         mtpRollback: "MTP rollback",
+        nativeLayerGPU: "GPU running native layers",
     ]
 
     /// One honest sentence about what a term measures, for a legend or a
@@ -484,6 +534,9 @@ public enum RunPhaseTermName {
         mtpRollback:
             "Replaying recurrent states and truncating attention caches after "
             + "rejected draft rows.",
+        nativeLayerGPU:
+            "The GPU's own time running the native layers' work, counted in "
+            + "the waits for it. It overlaps the pass, so it sits beside it.",
     ]
 
     /// A sentence for a term, or nil when this build does not know the term.

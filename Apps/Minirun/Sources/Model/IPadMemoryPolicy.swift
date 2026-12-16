@@ -130,7 +130,26 @@ struct IOSMemoryPolicy: Equatable, Sendable {
 enum MinirunDeviceProfile {
     @MainActor
     static func current() -> DeviceProfile {
-        resolve(base: DeviceProfile.current())
+        #if os(iOS)
+            return resolve(base: withAppEntitlement(DeviceProfile.current(), granted: true))
+        #else
+            return resolve(base: DeviceProfile.current())
+        #endif
+    }
+
+    /// Stamps the App target's `com.apple.developer.kernel.increased-memory-limit`
+    /// entitlement onto an iOS profile (`MinirunKit` cannot read the host app's
+    /// entitlements); leaves macOS profiles untouched.
+    static func withAppEntitlement(_ base: DeviceProfile, granted: Bool) -> DeviceProfile {
+        guard base.platform == .iOS, base.hasIncreasedMemoryLimitEntitlement != granted else {
+            return base
+        }
+        return DeviceProfile(
+            platform: base.platform,
+            processMemoryBudgetBytes: base.processMemoryBudgetBytes,
+            hasMLXGPU: base.hasMLXGPU,
+            hasIncreasedMemoryLimitEntitlement: granted,
+            processLimitBytes: base.processLimitBytes)
     }
 
     static func resolve(base: DeviceProfile) -> DeviceProfile {

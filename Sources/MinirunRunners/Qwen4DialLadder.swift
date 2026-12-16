@@ -34,6 +34,22 @@ import ModelAdapters
 /// limit an iPhone or iPad reports, under the iOS rule; a Mac's memory). The
 /// every-expert rung is also held to the most the GPU keeps resident, when the
 /// device states it (`residencyCeilingBytes`), as V4.1's expert rungs are.
+///
+/// ## The native decode pass
+///
+/// A policy that prices the native decode pass
+/// (``Qwen4MemoryPolicy/nativeDecode``) moves no rung's price, no refusal
+/// and no conversation length: every one is priced without the pass
+/// (``withoutNativePass``). The pass is priced only at the rung a budget
+/// buys without it, on a plan the pass runs on (the layers' dense weights
+/// resident, and every routed expert resident or a held pool:
+/// `Qwen4NativeDecodeMemory.refusal`), out of what that plan leaves: the
+/// held pool is sized after it, and the streams take what is left. Where the
+/// pass cannot run on the rung's plan, or the plan leaves too little for it,
+/// ``choice(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``
+/// returns the plan without the pass, and that turn decodes through MLX's
+/// pass (``nativePassRefusal(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``
+/// says why).
 public struct Qwen4DialLadder: Sendable, Equatable {
     public let census: Qwen4ByteCensus
     public let config: Qwen4Config
@@ -67,17 +83,60 @@ public struct Qwen4DialLadder: Sendable, Equatable {
         self.heldExpertsByHand = heldExpertsByHand
     }
 
-    /// The ladder of an opened container.
+    /// The ladder of an opened container; `mapsCleanFiles` as
+    /// ``Qwen4ByteCensus/init(container:mapsCleanFiles:)`` takes it.
     public init(
         container: Qwen4Container, policy: Qwen4MemoryPolicy = .current,
         residencyCeilingBytes: UInt64? = nil, heldExpertRule: Qwen4HeldExpertRule? = nil,
-        heldExpertsByHand: Int? = nil
+        heldExpertsByHand: Int? = nil, mapsCleanFiles: Bool = true
     ) throws {
         self.init(
-            census: try Qwen4ByteCensus(manifest: container.manifest, config: container.config),
+            census: try Qwen4ByteCensus(container: container, mapsCleanFiles: mapsCleanFiles),
             config: container.config, policy: policy,
             residencyCeilingBytes: residencyCeilingBytes, heldExpertRule: heldExpertRule,
             heldExpertsByHand: heldExpertsByHand)
+    }
+
+    /// This ladder with the native decode pass left out of its policy: the
+    /// ladder every rung, preset, refusal and conversation length is priced
+    /// on. Itself when its policy prices no pass.
+    public var withoutNativePass: Qwen4DialLadder {
+        guard policy.nativeDecode == true else { return self }
+        var bare = policy
+        bare.nativeDecode = nil
+        return Qwen4DialLadder(
+            census: census, config: config, policy: bare,
+            residencyCeilingBytes: residencyCeilingBytes, heldExpertRule: heldExpertRule,
+            heldExpertsByHand: heldExpertsByHand)
+    }
+
+    /// Why a run of a conversation reaching `positions` at `budgetBytes`
+    /// does not take the native decode pass this ladder prices, as the
+    /// run's log says it: the pass cannot run on the plan the budget buys,
+    /// or that plan leaves too little for it. Nil when this ladder prices no
+    /// pass, when not even the floor fits, or when the plan
+    /// ``choice(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``
+    /// returns holds the pass.
+    public func nativePassRefusal(
+        budgetBytes: UInt64, positions: Int, blockTokens: Int? = nil,
+        holdsExperts: Bool = true, previousHeldExpertsPerLayer: Int = 0
+    ) -> String? {
+        guard policy.nativeDecode == true else { return nil }
+        return nativeChoice(
+            budgetBytes: budgetBytes, positions: positions, blockTokens: blockTokens,
+            holdsExperts: holdsExperts, previousHeldExpertsPerLayer: previousHeldExpertsPerLayer
+        )?.refusal
+    }
+
+    /// Why the native pass cannot run on `plan`, or nil when it can
+    /// (`Qwen4NativeDecodeMemory.refusal`, which the model refuses a step
+    /// by).
+    static func nativePassRefusal(on plan: Qwen4MemoryPlan) -> String? {
+        guard let residency = plan.rung.residency else {
+            return "native decode does not run at the \(plan.rung.rawValue) rung"
+        }
+        return Qwen4NativeDecodeMemory.refusal(
+            residency: residency, heldExpertsPerLayer: plan.heldExpertsPerLayer)
     }
 
     /// The positions a plan is priced at: at least one, at most the model's.
@@ -128,6 +187,10 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     public func marginFundedBudget(
         positions: Int, ceilingBytes: UInt64
     ) -> (bytes: UInt64, width: Int)? {
+        if policy.nativeDecode == true {
+            return withoutNativePass.marginFundedBudget(
+                positions: positions, ceilingBytes: ceilingBytes)
+        }
         guard heldExpertRule != nil, heldExpertsByHand == nil,
             let top = choice(budgetBytes: ceilingBytes, positions: positions),
             top.rung == .layerDenseAndHead, let held = top.heldWidthChoice, held.bound == .margin,
@@ -159,9 +222,74 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// even the floor fits.
     /// `blockTokens` is the turn's block (what it feeds), which the plan's
     /// passes cover; nil is the whole context.
+    ///
+    /// Where this ladder prices the native decode pass, the rung is the one
+    /// the budget buys without it, and the plan is that rung's with the
+    /// pass when the pass runs on it and fits beside it (held experts sized
+    /// after it), or without the pass otherwise: that turn decodes through
+    /// MLX's pass (``nativePassRefusal(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``).
     public func choice(
         budgetBytes: UInt64, positions: Int, blockTokens: Int? = nil,
         holdsExperts: Bool = true, previousHeldExpertsPerLayer: Int = 0
+    ) -> Qwen4MemoryPlan? {
+        guard policy.nativeDecode == true else {
+            return rungChoice(
+                budgetBytes: budgetBytes, positions: positions, blockTokens: blockTokens,
+                holdsExperts: holdsExperts,
+                previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+        }
+        return nativeChoice(
+            budgetBytes: budgetBytes, positions: positions, blockTokens: blockTokens,
+            holdsExperts: holdsExperts, previousHeldExpertsPerLayer: previousHeldExpertsPerLayer
+        )?.plan
+    }
+
+    /// The plan a ladder that prices the native pass returns, and, when it
+    /// is the plan without the pass, why.
+    private func nativeChoice(
+        budgetBytes: UInt64, positions: Int, blockTokens: Int?, holdsExperts: Bool,
+        previousHeldExpertsPerLayer: Int
+    ) -> (plan: Qwen4MemoryPlan, refusal: String?)? {
+        guard
+            let chosen = withoutNativePass.rungChoice(
+                budgetBytes: budgetBytes, positions: positions, blockTokens: blockTokens,
+                holdsExperts: holdsExperts,
+                previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+        else { return nil }
+        let rung = chosen.rung.rawValue
+        if let refused = Self.nativePassRefusal(on: chosen) {
+            return (chosen, "the plan at \(rung) cannot take the pass: \(refused)")
+        }
+        let sizesHeld = holdsExperts && chosen.rung == .layerDenseAndHead
+        let native = plan(
+            chosen.rung, positions: positions, budgetBytes: budgetBytes, blockTokens: blockTokens,
+            sizesHeldExpertsByBudget: sizesHeld,
+            previousHeldExpertsPerLayer: sizesHeld ? previousHeldExpertsPerLayer : 0)
+        if native.requiredBytes > budgetBytes {
+            return (
+                chosen,
+                "the plan at \(rung) leaves \(native.requiredBytes - budgetBytes) B too few for "
+                    + "the pass"
+            )
+        }
+        if native.passTransient.largestArrayBytes > native.maximumBufferBytes {
+            return (chosen, "the plan at \(rung) with the pass needs an array over one buffer")
+        }
+        if Self.nativePassRefusal(on: native) != nil {
+            let bound = native.heldWidthChoice?.bound.rawValue ?? "budget"
+            return (
+                chosen,
+                "the plan at \(rung) holds no experts a layer beside the pass (\(bound) bound)"
+            )
+        }
+        return (native, nil)
+    }
+
+    /// The highest offered rung whose plan, this ladder's policy as it
+    /// stands, fits `budgetBytes`.
+    private func rungChoice(
+        budgetBytes: UInt64, positions: Int, blockTokens: Int?, holdsExperts: Bool,
+        previousHeldExpertsPerLayer: Int
     ) -> Qwen4MemoryPlan? {
         guard positions <= config.maximumPositionCount else { return nil }
         for rung in offeredRungs.reversed() {
@@ -206,29 +334,89 @@ public struct Qwen4DialLadder: Sendable, Equatable {
         guard enabled, mtp.depth == 0, plan.heldExpertsPerLayer > 0, census.mtpDenseBytes > 0,
             census.mtpExpertBytes > 0
         else { return (plan, mtp) }
+        // The GPU holds the mapped weights, the head's too, beside both.
+        let mapped = plan.mappedResidentBytes + census.cleanMapping.mtpDenseBytes
+        let residency = plan.policy.resolvedResidencyCeilingBytes
+        let effectiveCeiling = Swift.min(budgetBytes, residency > mapped ? residency - mapped : 0)
+        // Keep the plan's native-pass status: never attach the pass to a plan
+        // that fell back to MLX, and never drop a native plan to MLX (or to
+        // held = 0, which the native pass refuses) just to turn on MTP.
+        let preservesNative = plan.nativeDecodeBytes != nil
+        let sizingLadder = preservesNative ? self : withoutNativePass
         for depth in evidence.gainingDepths(rung: plan.rung) {
-            let bound = Qwen4MTPPlan.terms(depth: depth, plan: plan, census: census, config: config)
-            guard bound.bytes < budgetBytes else { continue }
-            let reduced = self.plan(
-                plan.rung, positions: positions, budgetBytes: budgetBytes - bound.bytes,
-                blockTokens: blockTokens, sizesHeldExpertsByBudget: holdsExperts,
-                previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
-            let terms = Qwen4MTPPlan.terms(
-                depth: depth, plan: reduced, census: census, config: config,
-                reason: "depth \(depth), held experts sized after it")
-            if reduced.requiredBytes + terms.bytes <= budgetBytes,
-                reduced.passTransient.largestArrayBytes <= reduced.maximumBufferBytes
-            {
-                return (reduced, terms)
+            let gate = evidence.gate(rung: plan.rung, depth: depth)
+            let reason = "depth \(depth), held experts sized after it"
+            var best: (plan: Qwen4MemoryPlan, mtp: Qwen4MTPPlan)?
+            var reserve = Qwen4MTPPlan.terms(
+                depth: depth, plan: plan, census: census, config: config
+            ).bytes
+            var tried = Set<UInt64>()
+            for _ in 0..<4 {
+                guard reserve < effectiveCeiling, tried.insert(reserve).inserted else { break }
+                let reduced = sizingLadder.plan(
+                    plan.rung, positions: positions, budgetBytes: effectiveCeiling - reserve,
+                    blockTokens: blockTokens, sizesHeldExpertsByBudget: holdsExperts,
+                    previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+                if preservesNative, Self.nativePassRefusal(on: reduced) != nil {
+                    // `reserve` was priced at a wider held slab; check whether
+                    // the minimum held width's smaller MTP slab fits.
+                    var stated = sizingLadder.policy.withContext(clamped(positions))
+                    if let residencyCeilingBytes {
+                        stated.residencyCeilingBytes = residencyCeilingBytes
+                    }
+                    let minHeldPlan = Qwen4MemoryPlan.plan(
+                        rung: plan.rung, census: census, config: config, policy: stated,
+                        budgetBytes: effectiveCeiling - reserve, blockTokens: blockTokens,
+                        heldExpertsPerLayer: config.expertsPerToken,
+                        previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+                    let minReserve = Qwen4MTPPlan.terms(
+                        depth: depth, plan: minHeldPlan, census: census, config: config
+                    ).bytes
+                    guard minReserve < reserve else { break }
+                    reserve = minReserve
+                    continue
+                }
+                let terms = Qwen4MTPPlan.terms(
+                    depth: depth, plan: reduced, census: census, config: config,
+                    gate: gate, reason: reason)
+                // The GPU holds the mapped weights, the head's too, beside both.
+                let onGPU =
+                    reduced.requiredBytes + terms.bytes + reduced.mappedResidentBytes
+                    + census.cleanMapping.mtpDenseBytes
+                let fits =
+                    reduced.requiredBytes + terms.bytes <= budgetBytes
+                    && onGPU <= reduced.policy.resolvedResidencyCeilingBytes
+                    && reduced.passTransient.largestArrayBytes <= reduced.maximumBufferBytes
+                if fits {
+                    if best == nil
+                        || reduced.heldExpertsPerLayer > best!.plan.heldExpertsPerLayer
+                        || (reduced.heldExpertsPerLayer == best!.plan.heldExpertsPerLayer
+                            && reduced.passTokens > best!.plan.passTokens)
+                    {
+                        best = (reduced, terms)
+                    }
+                    // Shrinking held experts shrinks MTP's held-layer slab: if
+                    // `terms.bytes < reserve`, probe once more to recover any
+                    // expert or pass width the freed bytes hold.
+                    guard terms.bytes < reserve else { break }
+                } else {
+                    // If `reduced`'s terms grew above `reserve` (e.g. a longer
+                    // pass or streaming pool), retry with the larger reserve.
+                    guard terms.bytes > reserve else { break }
+                }
+                reserve = terms.bytes
             }
+            if let best { return best }
         }
         return (plan, mtp)
     }
 
     /// The smallest budget at which each offered rung runs a conversation
-    /// reaching `positions`: its plan with the shortest pass.
+    /// reaching `positions`: its plan with the shortest pass, without the
+    /// native decode pass.
     public func snapPoints(positions: Int) -> [(rung: Qwen4MemoryRung, bytes: UInt64)] {
-        offeredRungs.map { ($0, plan($0, positions: positions).requiredBytes) }
+        let bare = withoutNativePass
+        return bare.offeredRungs.map { ($0, bare.plan($0, positions: positions).requiredBytes) }
     }
 
     /// Positions the Floor preset holds beyond the conversation it is priced
@@ -253,7 +441,8 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// check (the floor's plan at the prompt and the reply limit) and by the
     /// run's (``choice(budgetBytes:positions:blockTokens:)``).
     public func floorMinimum(positions: Int) -> UInt64 {
-        plan(.floor, positions: positions + Self.floorTurnAllowanceTokens).requiredBytes
+        withoutNativePass.plan(.floor, positions: positions + Self.floorTurnAllowanceTokens)
+            .requiredBytes
     }
 
     /// What the plan's widest head window and its default read-ahead (the
@@ -293,7 +482,7 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     /// more, shorter passes, and the plan takes them rather than refuse it.
     public func largestContext(rung: Qwen4MemoryRung, budgetBytes: UInt64) -> Int? {
         Qwen4MemoryPlan.largestContext(
-            rung: rung, census: census, config: config, policy: policy,
+            rung: rung, census: census, config: config, policy: withoutNativePass.policy,
             ceilingBytes: budgetBytes, passTokens: Qwen4MemoryPlan.minimumPassTokens)
     }
 

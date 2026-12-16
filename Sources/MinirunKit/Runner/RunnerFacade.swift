@@ -1071,6 +1071,98 @@ public struct RunLogitsDigest: Sendable, Codable, Equatable {
     }
 }
 
+/// Which pass a run's one-token decode steps took, for a runner with more
+/// than one (Qwen4's native decode pass beside MLX's), and how many steps
+/// each took in this run.
+public struct RunDecodePass: Sendable, Codable, Equatable {
+    public enum Kind: String, Sendable, Codable {
+        case native
+        case mlx
+    }
+
+    /// The pass that ran: `native` when at least one step went through the
+    /// native pass, `mlx` otherwise.
+    public let pass: Kind
+    /// One-token decode steps through the native pass.
+    public let nativeSteps: Int
+    /// One-token decode steps the native pass left to MLX's (a position it
+    /// does not cover); 0 when the run did not ask for the native pass.
+    public let fallbackSteps: Int
+    /// Speculative verify passes, through the native pass when the run asks
+    /// for it, otherwise through MLX's; 0 for a run that did not draft.
+    public let verifyPasses: Int
+    /// Bytes the native pass held beside the model's arrays at the run's
+    /// end; 0 when none was made.
+    public let nativeBytes: UInt64
+    /// Bytes the run's plan priced for the native pass; 0 when it priced none.
+    public let plannedNativeBytes: UInt64
+    /// With the native pass's overlap of held experts and missed reads
+    /// asked for, the layers that overlapped over the run's native steps;
+    /// nil when it was not asked for, or the native pass was not.
+    public let overlappedLayers: Int?
+    /// The read and FMA probe the reply made after its last decode step,
+    /// when at least one step took the native pass; nil otherwise, and in
+    /// records written before 2026-12-13.
+    public var readProbe: RunReadProbe? = nil
+    /// With the native pass's reads of guessed experts asked for and priced,
+    /// what they did over the reply; nil otherwise, and in older records.
+    public var prefetch: RunExpertPrefetch? = nil
+
+    public init(
+        pass: Kind, nativeSteps: Int, fallbackSteps: Int, verifyPasses: Int,
+        nativeBytes: UInt64, plannedNativeBytes: UInt64, overlappedLayers: Int? = nil
+    ) {
+        self.pass = pass
+        self.nativeSteps = nativeSteps
+        self.fallbackSteps = fallbackSteps
+        self.verifyPasses = verifyPasses
+        self.nativeBytes = nativeBytes
+        self.plannedNativeBytes = plannedNativeBytes
+        self.overlappedLayers = overlappedLayers
+    }
+}
+
+/// What a native decode pass's reads of guessed experts did: each layer's
+/// experts guessed once the layer before it had run, and the guesses its
+/// held pool did not hold read while the layer's attention half ran.
+public struct RunExpertPrefetch: Sendable, Codable, Equatable {
+    /// Layers whose guesses were read, and of them those whose own routing
+    /// had not finished on the GPU when the reads were queued.
+    public let guessedLayers: Int
+    public let ledLayers: Int
+    /// Guessed experts read, and those skipped for want of a staging slot,
+    /// and staged reads that failed.
+    public let guessReads: Int
+    public let skipped: Int
+    public let failed: Int
+    /// Experts the guessed layers' routing found not held, and of them those
+    /// a guess had read: the guesses' recall is `covered / misses`, the
+    /// bytes they read against the misses' `guessReads / misses`.
+    public let misses: Int
+    public let covered: Int
+
+    public init(
+        guessedLayers: Int, ledLayers: Int, guessReads: Int, skipped: Int, failed: Int, misses: Int,
+        covered: Int
+    ) {
+        self.guessedLayers = guessedLayers
+        self.ledLayers = ledLayers
+        self.guessReads = guessReads
+        self.skipped = skipped
+        self.failed = failed
+        self.misses = misses
+        self.covered = covered
+    }
+
+    /// What was done since `earlier`, counts of the same life.
+    public func subtracting(_ earlier: RunExpertPrefetch) -> RunExpertPrefetch {
+        RunExpertPrefetch(
+            guessedLayers: guessedLayers - earlier.guessedLayers, ledLayers: ledLayers - earlier.ledLayers,
+            guessReads: guessReads - earlier.guessReads, skipped: skipped - earlier.skipped,
+            failed: failed - earlier.failed, misses: misses - earlier.misses, covered: covered - earlier.covered)
+    }
+}
+
 public struct RunSummary: Sendable, Codable, Equatable {
     public let handle: RunHandleID
     public let model: ModelID
@@ -1099,6 +1191,18 @@ public struct RunSummary: Sendable, Codable, Equatable {
     /// model's end-of-turn id (it is counted among them), `length` at the
     /// limit; nil when the runner does not say, and for a stopped run.
     public let finishReason: String?
+    /// Which pass the decode steps took, for a runner that has more than one;
+    /// nil otherwise.
+    public var decodePass: RunDecodePass? = nil
+    /// Cumulative Dual-FD Selective UBC Victim Cache telemetry for this turn,
+    /// when enabled on the active v2 expert reader; nil otherwise.
+    public var ubcVictimCache: RunUBCVictimCacheStats? = nil
+    /// Aggregate native held-walk command-buffer gaps summed over this turn's
+    /// native passes; nil when no pass measured walk gaps.
+    public var walkGaps: RunWalkGaps? = nil
+    /// Metal GPU capability snapshot reported by the system default device;
+    /// nil when no Metal device is available.
+    public var gpuCapabilities: MetalCapabilities? = nil
 
     public init(
         handle: RunHandleID, model: ModelID, tokenIDs: [Int], text: String?,

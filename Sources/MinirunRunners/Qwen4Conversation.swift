@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MinirunKit
 import ModelAdapters
 
 /// How a turn of a Qwen4 conversation ends.
@@ -77,9 +78,18 @@ public final class Qwen4Conversation {
     /// Drafts an MTP cycle makes at most in a free turn that states none; 0
     /// is the decode loop (``Qwen4MTPDecoding``).
     public var mtpDepth = 0
+    /// Stops each cycle's chain early by its drafts' margins
+    /// (``Qwen4MTPGate``); nil drafts every cycle to the depth.
+    public var mtpGate: Qwen4MTPGate?
+    /// The output head's first rows an MTP draft step computes (whole head
+    /// tiles); nil is the whole head.
+    public var mtpDraftHeadRows: Int?
     /// The MTP head's state, while the turns that drafted cover every
     /// consumed position; nil otherwise.
     public private(set) var mtpState: Qwen4MTPState?
+    /// Suffix Automaton drafter over the conversation's committed tokens
+    /// (``Qwen4SAMDrafter``). Updated only when a turn drafts (`depth > 0`).
+    public private(set) var samDrafter = Qwen4SAMDrafter()
     /// Positions the head has been given: the state's when it is current.
     private var mtpGiven = 0
     /// The verify pass's form; the row-by-row form is the reference the
@@ -153,6 +163,32 @@ public final class Qwen4Conversation {
         /// ``decodeSeconds`` then holds each emitted id's share of its
         /// cycle's seconds, so their mean is the seconds an emitted id.
         public var mtp: Qwen4MTPTurn? = nil
+        /// Each decode pass's line as the App's record writes it: where the
+        /// pass's time went and how its experts were read
+        /// (``Qwen4RunEngine/phaseSummary(prefill:passIndex:passes:seconds:timings:drafted:accepted:expertReads:)``).
+        /// Nil for a turn that drafted, and in older records.
+        public var decodePassLines: [RunPhaseSummary]? = nil
+        /// Each decode pass's layers, in the order of ``decodePassLines``:
+        /// the host's seconds from the first layer's start to the last
+        /// layer's end, and, for the native pass, the GPU's seconds
+        /// executing the layers' command buffers (nil for MLX's pass, whose
+        /// command buffers are MLX's own). Nil for a turn that drafted, and
+        /// in older records.
+        public var decodePassLayers: [PassLayers]? = nil
+        /// The read probe the run made after the turn's last decode step,
+        /// when one of its steps took the native pass, as the App's reply
+        /// makes it (``Qwen4RunEngine/replyReadProbe(model:nativeStepsAtStart:)``);
+        /// outside the turn's seconds. Nil otherwise, and in older records.
+        public internal(set) var nativeReadProbe: RunReadProbe? = nil
+
+        /// One pass's layers: see ``decodePassLayers``; and, for the native
+        /// pass over a held pool, where the time between its command
+        /// buffers went (nil otherwise, and in older records).
+        public struct PassLayers: Codable, Sendable, Equatable {
+            public let wallSeconds: Double
+            public let gpuSeconds: Double?
+            public var walk: Qwen4WalkGaps? = nil
+        }
 
         /// State the ids the turn is held to; nil leaves it unstated.
         public mutating func hold(to expected: [Int]?) {
@@ -226,13 +262,16 @@ public final class Qwen4Conversation {
         let pass = turnPass ?? passTokens
         let depth = Qwen4MTPDecoding.depth(
             forced == nil ? (turnDepth ?? mtpDepth) : 0, model: model, state: state)
-        if depth > 0 {
+        let hasMTPHead = model.mtpHead != nil
+        if depth > 0 && hasMTPHead {
             if mtpState == nil || mtpGiven != state.position
                 || mtpState!.depthCapacity < depth
             {
                 mtpState = try model.makeMTPState(depth: depth)
                 mtpGiven = state.position
             }
+            mtpState!.gate = mtpGate
+            mtpState!.draftHeadRows = try model.validatedDraftHeadRows(mtpDraftHeadRows)
         } else {
             mtpState = nil
         }
@@ -256,7 +295,7 @@ public final class Qwen4Conversation {
         let beforePrefill = reads.snapshot
         let expertsBeforePrefill = model.experts.readAccounting.snapshot.expertBytesRead
         let preMixer: ((MLXArray, [Int]) throws -> Void)? =
-            depth == 0
+            (depth == 0 || !hasMTPHead)
             ? nil
             : { [self] streams, tokens in
                 model.mtpRecord(&mtpState!, streams: streams, consumed: tokens)
@@ -269,8 +308,16 @@ public final class Qwen4Conversation {
         pendingTokenID = nil
         consumedTokenIDs += fed
         if depth > 0 {
-            model.mtpResolve(&mtpState!, next: first.greedyTokenID)
-            mtpGiven = state.position
+            if hasMTPHead {
+                model.mtpResolve(&mtpState!, next: first.greedyTokenID)
+                mtpGiven = state.position
+            }
+            if samDrafter.totalExtended != startPosition {
+                samDrafter.reset()
+                samDrafter.extend(contentsOf: consumedTokenIDs)
+            } else {
+                samDrafter.extend(contentsOf: fed)
+            }
         }
         let afterPrefill = reads.snapshot
         let expertsAfterPrefill = model.experts.readAccounting.snapshot.expertBytesRead
@@ -284,6 +331,15 @@ public final class Qwen4Conversation {
         var finishReason = forced == nil ? "length" : "forced"
         var cycles = [Qwen4MTPCycle]()
         var step = first
+        var passLines = [RunPhaseSummary]()
+        var passLayers = [Turn.PassLayers]()
+        // The prefill's reads are not a decode pass's.
+        _ = model.experts.takeExpertReadWindow()
+        // Once a reply: the first native decode step times one layer of
+        // each kind dispatch by dispatch, as the App's turn does.
+        if model.options.nativeDecode { MLX.Memory.clearCache() }
+        model.requestNativeDispatchProfile()
+        defer { model.requestNativeDispatchProfile(false) }
         while depth > 0 {
             var token = first.greedyTokenID
             steps.append(
@@ -296,8 +352,8 @@ public final class Qwen4Conversation {
             while !stopped, steps.count < stepCount {
                 let k = Swift.min(depth, stepCount - steps.count - 1)
                 let proposal = try Qwen4MTPDecoding.propose(
-                    model: model, state: &state, head: &mtpState!, pending: token, depth: k,
-                    mode: mtpVerifyMode, override: mtpDraftOverride)
+                    model: model, state: &state, head: &mtpState, sam: samDrafter, pending: token,
+                    depth: k, mode: mtpVerifyMode, override: mtpDraftOverride)
                 var kept = 0
                 for (index, candidate) in proposal.candidates.enumerated() {
                     steps.append(
@@ -313,12 +369,16 @@ public final class Qwen4Conversation {
                     }
                     if steps.count >= stepCount { break }
                 }
-                let rollback = try Qwen4MTPDecoding.commit(
-                    model: model, state: &state, head: &mtpState!, proposal: proposal,
+                let commit = try Qwen4MTPDecoding.commitWithTiming(
+                    model: model, state: &state, head: &mtpState, proposal: proposal,
                     keeping: kept)
-                consumedTokenIDs += proposal.fed.prefix(kept)
-                mtpGiven = state.position
-                let cycle = Qwen4MTPDecoding.cycle(proposal, emitted: kept, rollbackSeconds: rollback)
+                let committed = proposal.fed.prefix(kept)
+                consumedTokenIDs += committed
+                samDrafter.extend(contentsOf: committed)
+                if mtpState != nil { mtpGiven = state.position }
+                let cycle = Qwen4MTPDecoding.cycle(
+                    proposal, emitted: kept, rollbackSeconds: commit.rollbackSeconds,
+                    catchUpSeconds: commit.catchUpSeconds)
                 cycles.append(cycle)
                 decodeSeconds += Array(repeating: cycle.seconds / Double(kept), count: kept)
                 if let reader = proposal.step.streamReader { readerPasses?.append(reader) }
@@ -345,6 +405,18 @@ public final class Qwen4Conversation {
             consumedTokenIDs.append(token)
             decodeSeconds.append(step.seconds)
             if let reader = step.streamReader { readerPasses?.append(reader) }
+            let reads = model.experts.takeExpertReadWindow().map(Qwen4RunEngine.runExpertReads)
+            if let line = Qwen4RunEngine.phaseSummary(
+                prefill: false, passIndex: decodeSeconds.count, passes: 1, seconds: step.seconds,
+                timings: step.timings, expertReads: reads)
+            {
+                passLines.append(line)
+                passLayers.append(
+                    Turn.PassLayers(
+                        wallSeconds: step.timings.layerWallSeconds,
+                        gpuSeconds: step.timings.layerGPUSeconds > 0 ? step.timings.layerGPUSeconds : nil,
+                        walk: step.timings.walk.buffers > 0 ? step.timings.walk : nil))
+            }
         }
         pendingTokenID = steps.last?.token
         let afterDecode = reads.snapshot
@@ -367,6 +439,11 @@ public final class Qwen4Conversation {
             ).divided(by: decodeSeconds.count),
             heldExpertsPerLayer: model.experts.held?.width ?? 0,
             endPosition: state.position, streamReaderPasses: readerPasses,
-            mtp: depth > 0 ? Qwen4MTPTurn(depth: depth, cycles: cycles) : nil)
+            mtp: depth > 0
+                ? Qwen4MTPTurn(
+                    depth: depth, cycles: cycles, gate: mtpGate,
+                    draftHeadRows: mtpState?.draftHeadRows) : nil,
+            decodePassLines: depth > 0 ? nil : passLines,
+            decodePassLayers: depth > 0 ? nil : passLayers)
     }
 }

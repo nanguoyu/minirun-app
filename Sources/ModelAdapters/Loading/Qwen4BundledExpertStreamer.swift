@@ -16,8 +16,12 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
     public let queueDepth: Int
     public let verifiesTileDigests: Bool
     public let bypassesFileCache: Bool
+    /// Whether misses use the Dual-FD Selective UBC Victim Cache.
+    public var usesUBCVictimCache: Bool { victimCache != nil }
 
     private let container: Qwen4Container
+    private let unitLayerIndex: [String: Int]
+    private let victimCache: Qwen4UBCVictimCache?
     private let readAccounting: DeepSeekV4ReadAccounting
     private let readTimings: DeepSeekV41ExpertReadTimings?
     private let queue: DispatchQueue
@@ -35,9 +39,24 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
 
     private let descriptorLock = NSLock()
     private var descriptors: [String: Int32] = [:]
+    private var cachedDescriptors: [String: Int32] = [:]
+    private var descriptorsClosed = false
     public private(set) var fileOpens = 0
+    public private(set) var cachedFileOpens = 0
     public private(set) var fileCacheBypassedDescriptors = 0
     public private(set) var bundleReads = 0
+    /// Every read's count, bytes, seconds and interval since the last window
+    /// was taken; under `stateLock`, where `bundleReads` is kept.
+    private var readLedger = Qwen4ExpertReadLedger()
+
+    /// Cumulative Dual-FD Selective UBC Victim Cache telemetry.
+    public var ubcVictimCacheStats: Qwen4UBCVictimCacheStats {
+        guard let victimCache else { return Qwen4UBCVictimCacheStats(enabled: false) }
+        descriptorLock.lock()
+        let opens = cachedFileOpens
+        descriptorLock.unlock()
+        return victimCache.stats(cachedFileOpens: opens)
+    }
 
     public init(
         container: Qwen4Container,
@@ -46,13 +65,26 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         verifiesTileDigests: Bool,
         readAccounting: DeepSeekV4ReadAccounting,
         readTimings: DeepSeekV41ExpertReadTimings? = nil,
-        bypassesFileCache: Bool = false
+        bypassesFileCache: Bool = false,
+        usesUBCVictimCache: Bool = false,
+        ubcVictimCacheConfiguration: Qwen4UBCVictimCache.Configuration? = nil
     ) {
         self.container = container
+        var unitMap = [String: Int]()
+        for (layer, unit) in container.routedExpertUnits.enumerated() {
+            unitMap[unit] = layer
+        }
+        self.unitLayerIndex = unitMap
         self.slots = slots
         self.queueDepth = max(1, queueDepth)
         self.verifiesTileDigests = verifiesTileDigests
         self.bypassesFileCache = bypassesFileCache
+        if bypassesFileCache, usesUBCVictimCache || ubcVictimCacheConfiguration != nil {
+            self.victimCache = Qwen4UBCVictimCache(
+                configuration: ubcVictimCacheConfiguration ?? .default)
+        } else {
+            self.victimCache = nil
+        }
         self.readAccounting = readAccounting
         self.readTimings = readTimings
         self.queue = DispatchQueue(
@@ -81,6 +113,16 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         return phaseCounts[phase.rawValue]
     }
 
+    /// The reads that landed since the last call (or since the streamer
+    /// opened), and a new window begun. Every expert it reads is a miss: it
+    /// holds none across gathers.
+    public func takeReadWindow() -> Qwen4ExpertReadWindow {
+        stateLock.lock()
+        let taken = readLedger.take()
+        stateLock.unlock()
+        return taken.resolved()
+    }
+
     public func shutdown() {
         stateLock.lock()
         shuttingDown = true
@@ -95,9 +137,19 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         stateLock.unlock()
 
         descriptorLock.lock()
+        descriptorsClosed = true
         for fd in descriptors.values { _ = Darwin.close(fd) }
         descriptors.removeAll()
+        for fd in cachedDescriptors.values { _ = Darwin.close(fd) }
+        cachedDescriptors.removeAll()
         descriptorLock.unlock()
+    }
+
+    /// Snapshot of currently open primary and cached descriptors (test seam).
+    func openDescriptorsSnapshot() -> (primary: [Int32], cached: [Int32]) {
+        descriptorLock.lock()
+        defer { descriptorLock.unlock() }
+        return (Array(descriptors.values), Array(cachedDescriptors.values))
     }
 
     // MARK: - Operand buffer recycling
@@ -245,17 +297,19 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         let order = experts.indices.sorted { experts[$0] < experts[$1] }
         for slot in order {
             let expert = experts[slot]
-            let submitted = readTimings == nil ? 0 : MonotonicClock.now()
+            let submitted = MonotonicClock.now()
             job.group.enter()
             queue.async { [weak self, job] in
                 defer { job.group.leave() }
                 guard let self else { return }
                 self.semaphore.wait()
                 defer { self.semaphore.signal() }
-                self.readTimings?.recordQueueWait(nanoseconds: MonotonicClock.now() &- submitted)
+                let started = MonotonicClock.now()
+                self.readTimings?.recordQueueWait(nanoseconds: started &- submitted)
                 do {
                     try self.readExpertIntoJob(
-                        job: job, slot: slot, expert: expert, reference: reference, demand: demand)
+                        job: job, slot: slot, expert: expert, reference: reference, demand: demand,
+                        queued: submitted, started: started)
                 } catch {
                     job.recordError(error)
                 }
@@ -373,9 +427,19 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         return (stacks, slotMap)
     }
 
-    private func descriptor(_ reference: String) throws -> Int32 {
+    private func descriptor(_ reference: String, cached: Bool = false) throws -> Int32 {
         descriptorLock.lock()
         defer { descriptorLock.unlock() }
+        guard !descriptorsClosed else {
+            throw Qwen4Error.configuration("the bundled expert streamer has been shut down")
+        }
+        if cached, bypassesFileCache {
+            if let open = cachedDescriptors[reference] { return open }
+            let opened = try container.fileAccess.open(reference)
+            cachedDescriptors[reference] = opened
+            cachedFileOpens += 1
+            return opened
+        }
         if let open = descriptors[reference] { return open }
         let opened = try container.fileAccess.open(reference)
         if bypassesFileCache {
@@ -396,7 +460,8 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
     }
 
     private func readExpertIntoJob(
-        job: PrefetchJob, slot: Int, expert: Int, reference: String, demand: Bool
+        job: PrefetchJob, slot: Int, expert: Int, reference: String, demand: Bool,
+        queued: UInt64, started readStarted: UInt64
     ) throws {
         readTimings?.beginRead()
         var bytesRead = 0
@@ -436,9 +501,17 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         let (dP, dS, dB) = slices(downBuf, job.downLayout)
         let regions = [gP, gS, gB, uP, uS, uB, dP, dS, dB]
 
+        let useCachedFD: Bool
+        if let victimCache, let layer = unitLayerIndex[job.unit] {
+            let isGhostHit = victimCache.checkAndTouchGhost(layer: layer, expert: expert)
+            useCachedFD = victimCache.routeRead(isGhostHit: isGhostHit)
+        } else {
+            useCachedFD = false
+        }
+
         let timed = readTimings != nil
         let started = timed ? MonotonicClock.now() : 0
-        let fd = try descriptor(reference)
+        let fd = try descriptor(reference, cached: useCachedFD)
         let opened = timed ? MonotonicClock.now() : 0
 
         try Qwen4ExpertSlabPool.readExactly(
@@ -459,9 +532,13 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
         }
 
         bytesRead = layout.bundlePayloadBytes
+        let readEnded = MonotonicClock.now()
         stateLock.lock()
         bundleReads += 1
         phaseCounts[phase.rawValue].reads += Qwen4ExpertProjection.allCases.count
+        readLedger.recordRead(
+            bundle: true, bytes: bytesRead, queued: queued, started: readStarted, ended: readEnded)
+        readLedger.recordMissedExpert()
         stateLock.unlock()
         readAccounting.recordExpert(UInt64(bytesRead), didOverflow: false)
     }

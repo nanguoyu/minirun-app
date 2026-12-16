@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXBridge
 import ModelAdapters
 import StorageCore
 
@@ -20,6 +21,18 @@ public struct Qwen4MTPCycle: Codable, Sendable, Equatable {
     public let rollbackSeconds: Double
     /// Distinct routed experts a layer read, the mean over the layers.
     public let meanUnionExperts: Double
+    /// Each draft's top-1 to top-2 logit margin, in the head's order; nil in
+    /// a record made before margins were kept.
+    public var margins: [Float]? = nil
+    /// The native verify pass's walk gaps; nil when the pass did not run the
+    /// native walk timeline.
+    public var verifyWalk: Qwen4WalkGaps? = nil
+    /// Expert pool wait time inside the verify pass, in seconds.
+    public var verifyExpertWaitSeconds: Double? = nil
+    /// Longest suffix match length when this cycle's drafts came from
+    /// ``Qwen4SAMDrafter``; nil when the neural MTP head drafted (or no drafts
+    /// were proposed).
+    public var samMatchLength: Int? = nil
 
     public var seconds: Double { draftSeconds + verifySeconds + rollbackSeconds }
 }
@@ -29,6 +42,11 @@ public struct Qwen4MTPTurn: Codable, Sendable, Equatable {
     /// The depth the turn drafted to: drafts a cycle at most.
     public let depth: Int
     public let cycles: [Qwen4MTPCycle]
+    /// The margin gate the turn's chains stopped by; nil drafts every cycle
+    /// to ``depth``.
+    public var gate: Qwen4MTPGate? = nil
+    /// The draft head's rows; nil is the whole output head.
+    public var draftHeadRows: Int? = nil
 
     /// Ids emitted per main-model pass after the prefill's.
     public var tokensPerPass: Double? {
@@ -56,14 +74,41 @@ public struct Qwen4MTPTurn: Codable, Sendable, Equatable {
 /// model's verified streams.
 public enum Qwen4MTPDecoding {
 
+    /// Maximum pending MTP rows kept before flushing a native `<= 4`-row
+    /// catch-up (`Qwen4NativeMTP.maximumRows == 4`), preventing MLX fallbacks
+    /// and unbounded pending-stream retention across consecutive SAM-bypassed
+    /// cycles.
+    public static let nativeCatchUpRowLimit = 4
+
+    /// Timings returned by ``commitWithTiming(model:state:head:proposal:keeping:)``.
+    public struct CommitResult: Sendable, Equatable {
+        /// Pure rollback of rejected rows (0 when every row was kept).
+        public let rollbackSeconds: Double
+        /// Bounded `<= 4`-row catch-up flushed to keep `head.pendingRows`
+        /// within ``nativeCatchUpRowLimit`` across consecutive SAM hits.
+        public let catchUpSeconds: Double
+
+        public init(rollbackSeconds: Double, catchUpSeconds: Double) {
+            self.rollbackSeconds = rollbackSeconds
+            self.catchUpSeconds = catchUpSeconds
+        }
+    }
+
     /// A cycle's drafts and its verify pass.
     public struct Proposal {
         public let pending: Int
         public let drafts: [Int]
+        /// Each draft's top-1 to top-2 margin as the head computed it (empty
+        /// when ``samMatchLength`` is non-nil or no drafts were proposed).
+        public var margins: [Float] = []
         public let step: Qwen4VerifyStep
         public let draftSeconds: Double
         /// Leading drafts the main model confirmed.
         public let accepted: Int
+        /// Longest suffix match length when drafts came from
+        /// ``Qwen4SAMDrafter``; nil when drafts came from the neural MTP head
+        /// (or when no drafts were proposed).
+        public var samMatchLength: Int? = nil
 
         /// The ids the cycle may emit: the accepted drafts, then the main
         /// model's own id after them.
@@ -78,78 +123,232 @@ public enum Qwen4MTPDecoding {
         public var fed: [Int] { [pending] + drafts }
     }
 
-    /// The head drafts up to `depth` ids after `pending`, and the main model
-    /// verifies `pending` and the drafts in one pass. `depth` 0 verifies the
-    /// pending id alone, a decode step that also gives the head its streams.
+    /// Proposes up to `depth` drafts after `pending` and verifies `pending`
+    /// and the drafts in one main-model pass.
     ///
-    /// `override`, for tests, replaces the head's drafts (given them and the
-    /// pending id's position) before the verify pass; the head runs as it
-    /// would.
+    /// When `sam` is provided and finds a high-confidence suffix match in the
+    /// committed token history, its drafts bypass `model.mtpDraftChain` at
+    /// sub-millisecond CPU cost. When `head` is nil (`model.mtpHead == nil`),
+    /// `sam` drafts standalone (falling back to a 1-row verify pass on a miss).
+    /// `depth` 0 verifies the pending id alone.
+    ///
+    /// `override`, for tests, replaces the proposed drafts (given them and the
+    /// pending id's position) before the verify pass.
     public static func propose(
-        model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState,
+        model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState?,
+        sam: Qwen4SAMDrafter? = nil,
         pending: Int, depth: Int, mode: Qwen4VerifyMode = .batched,
         override: ((_ drafts: [Int], _ position: Int) -> [Int])? = nil,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Proposal {
         let drafted = MonotonicClock.now()
-        var drafts = try model.mtpDraft(&head, depth: depth)
+        // No more rows than the model verifies as its decode steps would
+        // compute them (the native pass's, below the first selecting
+        // position).
+        let depth = Swift.max(0, Swift.min(depth, model.verifyRowLimit(state: state) - 1))
+        MetalCommandTimeline.mark("draft \(depth)")
+        var drafts: [Int] = []
+        var margins: [Float] = []
+        var samMatchLength: Int? = nil
+        if depth > 0 {
+            if let sam,
+                let samMatch = samDraft(sam: sam, head: head, pending: pending, depth: depth)
+            {
+                drafts = samMatch.drafts
+                samMatchLength = samMatch.matchLength
+            } else if head != nil {
+                let chain = try model.mtpDraftChain(&head!, depth: depth)
+                drafts = chain.drafts
+                margins = chain.margins
+            }
+        }
         if let override { drafts = override(drafts, state.position) }
         let draftSeconds = MonotonicClock.seconds(since: drafted)
+        MetalCommandTimeline.mark("draft end")
         let step = try model.verify(
             [pending] + drafts, state: &state, mode: mode, onLayerCompleted: onLayerCompleted)
         var accepted = 0
         while accepted < drafts.count, drafts[accepted] == step.greedy[accepted] { accepted += 1 }
         return Proposal(
-            pending: pending, drafts: drafts, step: step, draftSeconds: draftSeconds,
-            accepted: accepted)
+            pending: pending, drafts: drafts, margins: margins, step: step,
+            draftSeconds: draftSeconds, accepted: accepted, samMatchLength: samMatchLength)
+    }
+
+    /// Convenience overload taking a non-optional `head`.
+    public static func propose(
+        model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState,
+        sam: Qwen4SAMDrafter? = nil,
+        pending: Int, depth: Int, mode: Qwen4VerifyMode = .batched,
+        override: ((_ drafts: [Int], _ position: Int) -> [Int])? = nil,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
+    ) throws -> Proposal {
+        var optionalHead: Qwen4MTPState? = head
+        defer { if let updated = optionalHead { head = updated } }
+        return try propose(
+            model: model, state: &state, head: &optionalHead, sam: sam, pending: pending,
+            depth: depth, mode: mode, override: override, onLayerCompleted: onLayerCompleted)
+    }
+
+    /// Evaluates ``Qwen4SAMDrafter`` under the hybrid or standalone match-length
+    /// gate while honoring `head.gate` and `head.draftHeadRows` constraints.
+    private static func samDraft(
+        sam: Qwen4SAMDrafter, head: Qwen4MTPState?, pending: Int, depth: Int
+    ) -> Qwen4SAMDrafter.Match? {
+        if let head {
+            var samDepth = Swift.min(depth, head.gate?.deepest ?? depth)
+            if let gate = head.gate {
+                var allowed = 1
+                while allowed < samDepth,
+                    allowed - 1 < gate.thresholds.count,
+                    gate.thresholds[allowed - 1] < Float.greatestFiniteMagnitude / 2
+                {
+                    allowed += 1
+                }
+                samDepth = Swift.min(samDepth, allowed)
+            }
+            guard samDepth >= 1 else { return nil }
+            guard let match = sam.draft(
+                after: pending,
+                maxDrafts: samDepth,
+                minMatchLength: Qwen4SAMDrafter.defaultHybridMinMatchLength,
+                minDraftLength: samDepth)
+            else { return nil }
+            if let draftRows = head.draftHeadRows,
+                !match.drafts.allSatisfy({ $0 < draftRows })
+            {
+                return nil
+            }
+            return match
+        } else {
+            return sam.draft(
+                after: pending,
+                maxDrafts: depth,
+                minMatchLength: Qwen4SAMDrafter.defaultStandaloneMinMatchLength,
+                minDraftLength: 1)
+        }
     }
 
     /// Keep the first `kept` of the proposal's candidates (at least one, at
-    /// most all): the main state keeps the verify rows that consumed the
-    /// pending id and the drafts before the last kept candidate, which
-    /// becomes the pending id; the head drops its provisional entries and is
-    /// given the kept rows' verified streams. Returns the rollback's seconds.
+    /// most all): rolls back rejected main-model rows, trims provisional MTP
+    /// entries when `head` is non-nil, and records verified streams into `head`
+    /// while flushing `<= nativeCatchUpRowLimit` batches whenever consecutive
+    /// SAM hits would otherwise push `head.pendingRows` past the native MTP
+    /// row limit.
+    @discardableResult
+    public static func commitWithTiming(
+        model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState?,
+        proposal: Proposal, keeping kept: Int
+    ) throws -> CommitResult {
+        let candidates = proposal.candidates
+        precondition(kept >= 1 && kept <= candidates.count)
+        let started = MonotonicClock.now()
+        MetalCommandTimeline.mark("rollback \(kept)")
+        var arrays = try model.rollbackArrays(&state, keeping: kept, after: proposal.step)
+        if head != nil {
+            arrays += try model.mtpTrimArrays(&head!)
+        }
+        let rollbackSeconds: Double
+        if !arrays.isEmpty {
+            eval(arrays)
+            rollbackSeconds = MonotonicClock.seconds(since: started)
+        } else {
+            rollbackSeconds = 0
+        }
+        MetalCommandTimeline.mark("rollback end")
+        var catchUpSeconds = 0.0
+        if head != nil {
+            catchUpSeconds = try recordAndCatchUp(
+                model: model, head: &head!,
+                streams: proposal.step.preMixerStreams[0..<kept],
+                consumed: Array(proposal.fed[0..<kept]),
+                next: candidates[kept - 1])
+        }
+        return CommitResult(rollbackSeconds: rollbackSeconds, catchUpSeconds: catchUpSeconds)
+    }
+
+    /// Keep the first `kept` of the proposal's candidates (at least one, at
+    /// most all). Returns the rollback's seconds.
     @discardableResult
     public static func commit(
         model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState,
         proposal: Proposal, keeping kept: Int
     ) throws -> Double {
-        let candidates = proposal.candidates
-        precondition(kept >= 1 && kept <= candidates.count)
-        let started = MonotonicClock.now()
-        var arrays = try model.rollbackArrays(&state, keeping: kept, after: proposal.step)
-        arrays += try model.mtpTrimArrays(&head)
-        let seconds: Double
-        if !arrays.isEmpty {
-            eval(arrays)
-            seconds = MonotonicClock.seconds(since: started)
-        } else {
-            seconds = 0
+        var optionalHead: Qwen4MTPState? = head
+        defer { if let updated = optionalHead { head = updated } }
+        return try commitWithTiming(
+            model: model, state: &state, head: &optionalHead, proposal: proposal, keeping: kept
+        ).rollbackSeconds
+    }
+
+    /// Records `kept` verified `(stream, nextToken)` rows into `head`, packing
+    /// up to ``nativeCatchUpRowLimit`` (`4`) rows and flushing with
+    /// `mtpCatchUp(seeding: false)` whenever adding all `kept` rows would
+    /// exceed ``nativeCatchUpRowLimit``.
+    private static func recordAndCatchUp(
+        model: Qwen4Model, head: inout Qwen4MTPState,
+        streams: MLXArray, consumed: [Int], next: Int
+    ) throws -> Double {
+        let kept = consumed.count
+        let limit = nativeCatchUpRowLimit
+        if head.pendingRows + kept <= limit {
+            model.mtpRecord(&head, streams: streams, consumed: consumed)
+            model.mtpResolve(&head, next: next)
+            return 0
         }
-        model.mtpRecord(
-            &head, streams: proposal.step.preMixerStreams[0..<kept],
-            consumed: Array(proposal.fed[0..<kept]))
-        model.mtpResolve(&head, next: candidates[kept - 1])
-        return seconds
+        var nextTokens = Array(consumed.dropFirst())
+        nextTokens.append(next)
+        var offset = 0
+        var catchUpSeconds = 0.0
+        while offset < kept {
+            if head.pendingRows >= limit {
+                let t0 = MonotonicClock.now()
+                MetalCommandTimeline.mark("sam catchup \(head.pendingRows)")
+                try model.mtpCatchUp(&head, seeding: false)
+                MetalCommandTimeline.mark("sam catchup end")
+                catchUpSeconds += MonotonicClock.seconds(since: t0)
+            }
+            let room = Swift.max(1, limit - head.pendingRows)
+            let take = Swift.min(room, kept - offset)
+            let chunkStreams = streams[offset..<(offset + take)]
+            let chunkTargets = nextTokens[offset..<(offset + take)]
+            var chunkConsumed = [Int]()
+            chunkConsumed.reserveCapacity(take)
+            chunkConsumed.append(0)
+            if take > 1 {
+                chunkConsumed.append(contentsOf: chunkTargets.dropLast())
+            }
+            model.mtpRecord(&head, streams: chunkStreams, consumed: chunkConsumed)
+            model.mtpResolve(&head, next: chunkTargets.last!)
+            offset += take
+        }
+        return catchUpSeconds
     }
 
     /// The cycle's record.
-    public static func cycle(_ proposal: Proposal, emitted: Int, rollbackSeconds: Double)
-        -> Qwen4MTPCycle
-    {
+    public static func cycle(
+        _ proposal: Proposal, emitted: Int, rollbackSeconds: Double, catchUpSeconds: Double = 0
+    ) -> Qwen4MTPCycle {
         let unions = proposal.step.unionExperts
+        let walk = proposal.step.timings.walk
         return Qwen4MTPCycle(
             drafted: proposal.drafts.count, accepted: proposal.accepted, emitted: emitted,
-            draftSeconds: proposal.draftSeconds, verifySeconds: proposal.step.seconds,
+            draftSeconds: proposal.draftSeconds + catchUpSeconds,
+            verifySeconds: proposal.step.seconds,
             rollbackSeconds: rollbackSeconds,
             meanUnionExperts: unions.isEmpty
-                ? 0 : Double(unions.reduce(0, +)) / Double(unions.count))
+                ? 0 : Double(unions.reduce(0, +)) / Double(unions.count),
+            margins: proposal.samMatchLength != nil ? nil : proposal.margins,
+            verifyWalk: walk.buffers > 0 ? walk : nil,
+            verifyExpertWaitSeconds: proposal.step.timings.expertWaitSeconds,
+            samMatchLength: proposal.samMatchLength)
     }
 
     /// The depth a turn drafts to: what the caller asks, at most what the
-    /// model's states can roll back and nothing without a head.
+    /// model's states can roll back. Works both with an MTP head and with
+    /// standalone ``Qwen4SAMDrafter`` when `model.mtpHead == nil`; `asked == 0`
+    /// stays strictly off.
     public static func depth(_ asked: Int, model: Qwen4Model, state: Qwen4ModelState) -> Int {
-        guard asked > 0, model.mtpHead != nil, model.options.rollbackWindow == 0 else { return 0 }
+        guard asked > 0, model.options.rollbackWindow == 0 else { return 0 }
         return Swift.max(0, Swift.min(asked, state.attentionRollbackWindow))
     }
 }

@@ -46,6 +46,9 @@ public final class Qwen4ChatSession {
     /// The MTP head's state, while the turns that drafted cover every
     /// consumed position; nil otherwise (``Qwen4MTPDecoding``).
     public private(set) var mtpState: Qwen4MTPState?
+    /// Suffix Automaton drafter over the session's committed tokens
+    /// (``Qwen4SAMDrafter``). Updated only when a turn drafts (`depth > 0`).
+    public private(set) var samDrafter = Qwen4SAMDrafter()
     private var mtpGiven = 0
 
     public init(
@@ -185,9 +188,14 @@ public final class Qwen4ChatSession {
     ///     loop. With a depth the turn emits the same ids, a cycle's ids
     ///     reported one by one after its verify pass, and a stop between two
     ///     cycles leaves the state as a stop between two decode steps does.
+    ///   - mtpGate: stops a cycle's chain early by its drafts' margins
+    ///     (``Qwen4MTPGate``); nil drafts every cycle to the depth.
+    ///   - mtpDraftHeadRows: the output head's first rows a draft step
+    ///     computes; nil is the whole head.
     public func respond(
         model: Qwen4Model, to inputTokenIDs: [Int], maxNewTokens: Int, passTokens: Int?,
-        heldExpertsPerLayer: Int? = nil, mtpDepth: Int = 0, observer: Observer = Observer()
+        heldExpertsPerLayer: Int? = nil, mtpDepth: Int = 0, mtpGate: Qwen4MTPGate? = nil,
+        mtpDraftHeadRows: Int? = nil, observer: Observer = Observer()
     ) throws -> Turn {
         guard isUsable else {
             throw Qwen4Error.configuration("this conversation's state was left part way through a prefill")
@@ -207,11 +215,14 @@ public final class Qwen4ChatSession {
         let fed = fedTokenIDs(for: inputTokenIDs)
         let startPosition = state.position
         let depth = Qwen4MTPDecoding.depth(mtpDepth, model: model, state: state)
-        if depth > 0 {
+        let hasMTPHead = model.mtpHead != nil
+        if depth > 0 && hasMTPHead {
             if mtpState == nil || mtpGiven != state.position || mtpState!.depthCapacity < depth {
                 mtpState = try model.makeMTPState(depth: depth)
                 mtpGiven = state.position
             }
+            mtpState!.gate = mtpGate
+            mtpState!.draftHeadRows = try model.validatedDraftHeadRows(mtpDraftHeadRows)
         } else {
             mtpState = nil
         }
@@ -224,7 +235,7 @@ public final class Qwen4ChatSession {
 
         // With MTP, the head is given each pass's streams and catches up.
         let preMixer: ((MLXArray, [Int]) throws -> Void)? =
-            depth == 0
+            (depth == 0 || !hasMTPHead)
             ? nil
             : { [self] streams, tokens in
                 model.mtpRecord(&mtpState!, streams: streams, consumed: tokens)
@@ -262,14 +273,27 @@ public final class Qwen4ChatSession {
         // The fed ids closed the previous answer.
         pendingTokenID = nil
         if depth > 0 {
-            model.mtpResolve(&mtpState!, next: current.greedyTokenID)
-            mtpGiven = state.position
+            if hasMTPHead {
+                model.mtpResolve(&mtpState!, next: current.greedyTokenID)
+                mtpGiven = state.position
+            }
+            if samDrafter.totalExtended != startPosition {
+                samDrafter.reset()
+                samDrafter.extend(contentsOf: consumedTokenIDs)
+            } else {
+                samDrafter.extend(contentsOf: fed)
+            }
         }
         if let lazy = observer.passCompletedLazy {
             lazy(true, passes.count, prefillSeconds, prefillTimings, current.logitsProvider)
         } else {
             observer.passCompleted(true, passes.count, prefillSeconds, prefillTimings, current.logits)
         }
+        // Once a reply: the first native decode step times one layer of each
+        // kind dispatch by dispatch, for the pass line of the run's record.
+        if model.options.nativeDecode { MLX.Memory.clearCache() }
+        model.requestNativeDispatchProfile()
+        defer { model.requestNativeDispatchProfile(false) }
         if depth > 0 {
             return try respondDrafting(
                 model: model, first: current, depth: depth, maxNewTokens: maxNewTokens,
@@ -355,14 +379,14 @@ public final class Qwen4ChatSession {
             let k = Swift.min(depth, maxNewTokens - generated.count - 1)
             let proposal: Qwen4MTPDecoding.Proposal
             var kept = 0
-            let rollback: Double
+            let commit: Qwen4MTPDecoding.CommitResult
             do {
                 // The verify pass is the cycle's one pass of the model's
                 // layers, so it tells the grid each of them; the draft
                 // head's one layer is not counted among them.
                 proposal = try Qwen4MTPDecoding.propose(
-                    model: model, state: &state, head: &mtpState!, pending: token, depth: k,
-                    onLayerCompleted: observer.layer)
+                    model: model, state: &state, head: &mtpState, sam: samDrafter, pending: token,
+                    depth: k, onLayerCompleted: observer.layer)
                 for (index, candidate) in proposal.candidates.enumerated() {
                     kept = index + 1
                     if stopTokenIDs.contains(candidate) {
@@ -372,17 +396,21 @@ public final class Qwen4ChatSession {
                     }
                     if generated.count + kept >= maxNewTokens { break }
                 }
-                rollback = try Qwen4MTPDecoding.commit(
-                    model: model, state: &state, head: &mtpState!, proposal: proposal,
+                commit = try Qwen4MTPDecoding.commitWithTiming(
+                    model: model, state: &state, head: &mtpState, proposal: proposal,
                     keeping: kept)
             } catch {
                 // A cycle that failed part way leaves no state to continue.
                 isUsable = false
                 throw error
             }
-            consumedTokenIDs += proposal.fed.prefix(kept)
-            mtpGiven = state.position
-            let cycle = Qwen4MTPDecoding.cycle(proposal, emitted: kept, rollbackSeconds: rollback)
+            let committed = proposal.fed.prefix(kept)
+            consumedTokenIDs += committed
+            samDrafter.extend(contentsOf: committed)
+            if mtpState != nil { mtpGiven = state.position }
+            let cycle = Qwen4MTPDecoding.cycle(
+                proposal, emitted: kept, rollbackSeconds: commit.rollbackSeconds,
+                catchUpSeconds: commit.catchUpSeconds)
             cycles.append(cycle)
             var timings = proposal.step.timings
             timings.layers = proposal.step.timings.layers
@@ -412,7 +440,9 @@ public final class Qwen4ChatSession {
             prefillSeconds: prefillSeconds, decodeSeconds: decodeSeconds,
             heldExpertsPerLayer: model.experts.held?.width ?? 0,
             endPosition: state.position)
-        turn.mtp = Qwen4MTPTurn(depth: depth, cycles: cycles)
+        turn.mtp = Qwen4MTPTurn(
+            depth: depth, cycles: cycles, gate: mtpState?.gate,
+            draftHeadRows: mtpState?.draftHeadRows)
         return turn
     }
 }

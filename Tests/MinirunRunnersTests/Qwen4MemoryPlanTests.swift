@@ -200,6 +200,137 @@ final class Qwen4MemoryPlanTests: XCTestCase {
         XCTAssertEqual(state.attention, 173_015_040 + rawWindow)
     }
 
+    /// The native decode pass is priced only when the policy asks for it,
+    /// and then as ``Qwen4NativeDecodeMemory`` states it, at every rung; a
+    /// plan that does not ask encodes as it did before (no key).
+    func testTheNativeDecodePassIsPricedOnlyWhenAsked() throws {
+        let config = try Self.realConfig("a")
+        let census = Self.realCensus("a")
+        var native = Qwen4MemoryPolicy.mac.withContext(4_096)
+        native.nativeDecode = true
+        let priced = UInt64(Qwen4NativeDecodeMemory.bytes(config: config))
+        for rung in [Qwen4MemoryRung.layerDenseAndHead, .everything] {
+            let without = Qwen4MemoryPlan.plan(
+                rung: rung, census: census, config: config, policy: .mac.withContext(4_096))
+            let with = Qwen4MemoryPlan.plan(rung: rung, census: census, config: config, policy: native)
+            XCTAssertNil(without.nativeDecodeBytes)
+            XCTAssertEqual(with.nativeDecodeBytes, priced)
+            XCTAssertEqual(with.derivedBytes, without.derivedBytes + priced, rung.rawValue)
+            if rung == .everything {
+                // Native decode can run at `.everything`, so MLX cache and
+                // unattributed runtime allowances tighten to native ceilings.
+                XCTAssertEqual(with.mlxCacheBytes, Qwen4MemoryPolicy.nativeDecodeMLXCacheBytes)
+                XCTAssertEqual(
+                    with.transientExecutionBytes, Qwen4MemoryPolicy.nativeDecodeUnattributedBytes)
+            } else {
+                // At `.layerDenseAndHead` with `held == 0`, native decode
+                // cannot run (MLX fallback), so allowances stay unchanged.
+                XCTAssertEqual(with.requiredBytes, without.requiredBytes + priced, rung.rawValue)
+            }
+            let encoded = String(decoding: try JSONEncoder().encode(without), as: UTF8.self)
+            XCTAssertFalse(encoded.contains("nativeDecode"))
+        }
+        print("Qwen4 native decode pass, A, priced at \(priced) B")
+        // Under 100 MB, so the pass fits beside held experts on an 8 GB
+        // phone (task `qwen4-native-memory`): the layers share one
+        // workspace, read every weight and the attention cache where they
+        // are, and the pool keeps one Gated DeltaNet state a layer beside
+        // the model's. It was 324,711,040 B from the configuration before.
+        XCTAssertLessThan(priced, 100_000_000)
+    }
+
+    /// When the native Metal decode pass can run (`.layerDenseAndHead` with a
+    /// held pool, or `.everything`), `Qwen4MemoryPlan` reclaims MLX buffer cache
+    /// and unattributed runtime over-reservation without changing non-native
+    /// plans, MLX-fallback rungs (`.floor`, `.layerDense`, or held = 0), or the
+    /// 1/4 device margin. On the 8 GB iPhone profile (`7A2492C5`, declared
+    /// budget 3.48 GB, clean-mapped, native decode active), `heldExpertsPerLayer`
+    /// rises from 18 by +4 or more while keeping `requiredBytes <= budget` and
+    /// preserving the 1/4 margin.
+    func testNativeDecodeReclaimsOverReservationAndIncreasesMobileHeldExperts() throws {
+        let config = try Self.realConfig("a")
+        var census = Qwen4HeldExpertPlanTests.realCensus("a")
+        census.cleanMapping = Qwen4CleanMappingPlanTests.aMapping
+
+        // 8 GB iPhone 16 Pro profile (`7A2492C5`): process limit 6 GiB, physical
+        // 8,016,297,984 B, entry 82,413,552 B, declared budget 3.48 GB.
+        let positions = 30 + 4_096 - 1
+        var phoneBase = Qwen4MemoryPolicy.iPhone8GB
+        phoneBase.maximumBufferBytes = .max
+        // GPU residency ceiling matching `7A2492C5`'s `deviceWidth = 32` without reclamation.
+        let phoneGPUCeiling: UInt64 = 5_666_146_688
+        phoneBase.residencyCeilingBytes = phoneGPUCeiling
+        var phoneNative = phoneBase
+        phoneNative.nativeDecode = true
+
+        let rule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: 8_016_297_984,
+            processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+            entryFootprintBytes: 82_413_552,
+            mappedBytesStayResident: true)
+        let budget: UInt64 = 3_480_000_000
+
+        let mlxLadder = Qwen4DialLadder(
+            census: census, config: config, policy: phoneBase,
+            residencyCeilingBytes: phoneGPUCeiling, heldExpertRule: rule)
+        let nativeLadder = Qwen4DialLadder(
+            census: census, config: config, policy: phoneNative,
+            residencyCeilingBytes: phoneGPUCeiling, heldExpertRule: rule)
+
+        let mlxPlan = try XCTUnwrap(
+            mlxLadder.choice(budgetBytes: budget, positions: positions, blockTokens: 30))
+        let nativePlan = try XCTUnwrap(
+            nativeLadder.choice(budgetBytes: budget, positions: positions, blockTokens: 30))
+
+        // Non-native plan keeps its full MLX cache and unattributed allowance.
+        XCTAssertEqual(mlxPlan.mlxCacheBytes, 256_000_000)
+        XCTAssertEqual(mlxPlan.transientExecutionBytes, Qwen4MemoryPolicy.unattributedBytes)
+        XCTAssertNil(mlxPlan.nativeDecodeBytes)
+
+        // Native plan reclaims MLX cache + unattributed over-reservation and
+        // increases held experts from the 18 baseline by at least +4.
+        XCTAssertNotNil(nativePlan.nativeDecodeBytes)
+        XCTAssertLessThan(nativePlan.mlxCacheBytes, mlxPlan.mlxCacheBytes)
+        XCTAssertLessThan(nativePlan.transientExecutionBytes, mlxPlan.transientExecutionBytes)
+        XCTAssertGreaterThanOrEqual(
+            nativePlan.heldExpertsPerLayer, 22,
+            "8 GB iPhone native held width should increase from 18 by +4..6 (got \(nativePlan.heldExpertsPerLayer))")
+        XCTAssertLessThanOrEqual(nativePlan.requiredBytes, budget)
+        // 1/4 device margin is strictly preserved (including clean-mapped locked bytes).
+        XCTAssertEqual(rule.marginBytes, StatedDeviceCeiling.evidencedProcessLimitBytes / 4)
+        XCTAssertEqual(nativePlan.heldWidthChoice?.bound, .margin)
+        let shortestNative = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: census, config: config,
+            policy: phoneNative.withContext(positions), budgetBytes: 0, blockTokens: 30,
+            heldExpertsPerLayer: nativePlan.heldExpertsPerLayer)
+        XCTAssertLessThanOrEqual(
+            shortestNative.requiredBytes + shortestNative.mappedResidentBytes, rule.ceilingBytes)
+
+        // Rungs where the native pass cannot run (floor, layerDense, or held == 0)
+        // must NOT shrink mlxCacheBytes or transientExecutionBytes.
+        for rung in [Qwen4MemoryRung.floor, .layerDense, .layerDenseAndHead] {
+            let unheldNative = Qwen4MemoryPlan.plan(
+                rung: rung, census: census, config: config,
+                policy: phoneNative.withContext(positions), budgetBytes: 0)
+            XCTAssertEqual(unheldNative.heldExpertsPerLayer, 0, rung.rawValue)
+            XCTAssertEqual(unheldNative.mlxCacheBytes, phoneNative.mlxCacheBytes, rung.rawValue)
+            XCTAssertEqual(
+                unheldNative.transientExecutionBytes, phoneNative.transientExecutionBytes,
+                rung.rawValue)
+        }
+
+        // MTP depth 3 still fits beside the wider held pool on the 8 GB iPhone.
+        let mtpChosen = try XCTUnwrap(
+            nativeLadder.mtpChoice(
+                budgetBytes: budget, positions: positions, blockTokens: 30,
+                holdsExperts: true, enabled: true,
+                evidence: Qwen4MTPEvidence.forHead(
+                    sourceRevision: "b2ba2a33a33b9885ec2795ad418bcf54735499d1", thinking: false)))
+        XCTAssertEqual(mtpChosen.mtp.depth, 3)
+        XCTAssertGreaterThanOrEqual(mtpChosen.plan.heldExpertsPerLayer, 22)
+        XCTAssertLessThanOrEqual(mtpChosen.plan.requiredBytes + mtpChosen.mtp.bytes, budget)
+    }
+
     /// The plan's transient covers the first plans' provisional bound at the
     /// shortest pass, the capacity question's and the long prompt's: the
     /// derived pass transient replaced the stated one (`Qwen4PassTransient`),

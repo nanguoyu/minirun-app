@@ -175,6 +175,35 @@ public enum Qwen4Head {
         return ids.asArray(UInt32.self).map(Int.init)
     }
 
+    /// ``greedyGPU(_:alongside:keepLogits:stream:)``'s ids, and each row's
+    /// top-1 to top-2 margin: the chosen logit minus the largest logit at
+    /// any other column, in float32 of the logits' own values (0 at a tie).
+    /// An MTP draft's margin, which gates the chain's depth
+    /// (``Qwen4MTPGate``).
+    public static func greedyWithMarginGPU(
+        _ logits: MLXArray, stream: StreamOrDevice = .default
+    ) throws -> (ids: [Int], margins: [Float]) {
+        guard logits.ndim == 2, logits.shape[1] > 1 else {
+            throw Qwen4Error.operatorInput("greedy with margin: logits \(logits.shape)")
+        }
+        // The chosen column is masked on the device: a column index built on
+        // the host cost 22 ms a draft over the 248,320-column head.
+        let values = logits.asType(.float32, stream: stream)
+        let chosen = argMax(values, axis: -1, keepDims: true, stream: stream)
+        let ids = chosen.squeezed(axis: -1, stream: stream)
+        let others = putAlong(
+            values, chosen, values: MLXArray(-Float.infinity), axis: -1, stream: stream)
+        let margins = subtract(
+            values.max(axis: -1, stream: stream), others.max(axis: -1, stream: stream),
+            stream: stream)
+        let finite = all(isFinite(logits, stream: stream), stream: stream)
+        eval(ids, margins, finite)
+        guard finite.item(Bool.self) else {
+            throw Qwen4Error.operatorInput("logit is not finite; refusing to choose a token")
+        }
+        return (ids.asArray(UInt32.self).map(Int.init), margins.asArray(Float.self))
+    }
+
     /// The same rule over logits already on the host, float32, row-major
     /// `[rows, vocabulary]`.
     public static func greedy(_ values: [Float], rows: Int) throws -> [Int] {

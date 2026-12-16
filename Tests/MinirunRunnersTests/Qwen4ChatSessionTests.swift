@@ -77,6 +77,29 @@ final class Qwen4ChatSessionTests: XCTestCase {
         }
     }
 
+    /// Each reply asks its decode steps once for a native dispatch profile:
+    /// the request stands from the reply's first decode step until a native
+    /// step takes it, here none (the fixture decodes through MLX's pass), and
+    /// the reply withdraws it when it ends, so no later step outside a reply
+    /// profiles.
+    func testAReplyAsksItsDecodeStepsForOneDispatchProfile() throws {
+        let model = try model("a")
+        let reference = try Qwen4ModelFixture.reference("a")
+        let session = try Qwen4ChatSession(model: model, stopTokenIDs: stops)
+        var asked = [Bool]()
+        let observer = Qwen4ChatSession.Observer(decodeStep: { _ in
+            asked.append(model.nativeDispatchProfileRequested)
+        })
+        for turn in [reference.prompt, [17, 401, 9]] {
+            asked = []
+            XCTAssertFalse(model.nativeDispatchProfileRequested)
+            _ = try session.respond(
+                model: model, to: turn, maxNewTokens: 3, passTokens: nil, observer: observer)
+            XCTAssertEqual(asked, [true, true])
+            XCTAssertFalse(model.nativeDispatchProfileRequested)
+        }
+    }
+
     /// A stop between two decode steps leaves the state a turn that reached
     /// that length leaves: the next turn closes the answer with `<|im_end|>`
     /// and continues it.

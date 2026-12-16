@@ -247,6 +247,17 @@ public struct Qwen4SparseAttentionCache {
         Qwen4BlockRows.float32(valueRows.pieces(at: positions))
     }
 
+    /// The arrays that hold the keys, in position order: every full block,
+    /// then the tail. The native decode step reads them where they are.
+    var heldKeys: [MLXArray] { keyRows.arrays }
+    /// The arrays that hold the values, as ``heldKeys``.
+    var heldValues: [MLXArray] { valueRows.arrays }
+    /// The arrays that hold the compressed group keys, in group order: every
+    /// full block of ``groupBlockRows`` rows, then the tail.
+    var heldGroupKeys: [MLXArray] { groupKeyRows.arrays }
+    /// Compressed group rows per full block (`blockPositions / compressRatio`).
+    var groupBlockRows: Int { groupKeyRows.blockRows }
+
     /// Group keys of groups `range`, `[count, indexer_head_dim]` in float32.
     func float32GroupKeys(_ range: Range<Int>) -> MLXArray {
         Qwen4BlockRows.float32(groupKeyRows.pieces(range))

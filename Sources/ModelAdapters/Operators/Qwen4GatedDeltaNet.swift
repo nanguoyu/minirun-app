@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXBridge
+import Metal
 
 /// Errors the Gated DeltaNet operator raises. Each names the tensor or value
 /// involved; nothing is padded, reshaped or truncated to make it fit.
@@ -254,27 +255,153 @@ public enum Qwen4GatedDeltaNet {
 
     // MARK: - State
 
+    /// Native Metal buffer backing for one Gated DeltaNet layer's state,
+    /// avoiding per-step `MLXArray(rawPointer:)` finalizer allocations across
+    /// consecutive native decode, verify, and rollback passes while preserving
+    /// immutable value semantics and lazy bit-exact `MLXArray` materialization
+    /// on native exit or inspection.
+    final class NativeStateHandle: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var pool: Qwen4NativePass.StatePool?
+        let convBuffer: MTLBuffer
+        let recurrentBuffer: MTLBuffer
+        let convShape: [Int]
+        let convDType: DType
+        let recurrentShape: [Int]
+        let convByteCount: Int
+        let recurrentByteCount: Int
+        private var materialized: (conv: MLXArray, recurrent: MLXArray)?
+        private var ownershipTransferred = false
+        private var nativeBuffersValid = true
+
+        var byteCount: Int { convByteCount + recurrentByteCount }
+
+        var isMaterialized: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return materialized != nil
+        }
+
+        init(
+            pool: Qwen4NativePass.StatePool,
+            convBuffer: MTLBuffer,
+            recurrentBuffer: MTLBuffer,
+            convShape: [Int],
+            convDType: DType,
+            recurrentShape: [Int]
+        ) {
+            self.pool = pool
+            self.convBuffer = convBuffer
+            self.recurrentBuffer = recurrentBuffer
+            self.convShape = convShape
+            self.convDType = convDType
+            self.recurrentShape = recurrentShape
+            self.convByteCount = convShape.reduce(convDType.size, *)
+            self.recurrentByteCount = recurrentShape.reduce(DType.float32.size, *)
+        }
+
+        deinit {
+            if !ownershipTransferred, let pool {
+                pool.releaseLiveHandle(conv: convBuffer, recurrent: recurrentBuffer)
+            }
+        }
+
+        /// Returns `(convBuffer, recurrentBuffer)` for direct Metal binding on
+        /// `device` without materializing `MLXArray`s, or `nil` if the buffers
+        /// are on another device or were already handed back after a copying wrap.
+        func directBuffers(for device: MTLDevice) -> (conv: MTLBuffer, recurrent: MTLBuffer)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard nativeBuffersValid,
+                convBuffer.device === device,
+                recurrentBuffer.device === device
+            else { return nil }
+            return (convBuffer, recurrentBuffer)
+        }
+
+        /// Lazily wraps the native Metal buffers as bit-exact `MLXArray`s,
+        /// transferring pool return ownership from `deinit` to the MLX array
+        /// finalizers. Thread-safe and idempotent.
+        func materialize() -> (conv: MLXArray, recurrent: MLXArray) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let existing = materialized { return existing }
+            let convArray: MLXArray
+            let recArray: MLXArray
+            var convKept = true
+            var recKept = true
+            if let pool {
+                let c = pool.wrapAlreadyLive(convBuffer, convShape, convDType)
+                let r = pool.wrapAlreadyLive(recurrentBuffer, recurrentShape, .float32)
+                convArray = c.array
+                recArray = r.array
+                convKept = c.keptLive
+                recKept = r.keptLive
+            } else {
+                let convHold = Qwen4NativePass.StatePool.Wrapped(convBuffer)
+                let recHold = Qwen4NativePass.StatePool.Wrapped(recurrentBuffer)
+                convArray = MLXArray(rawPointer: convBuffer.contents(), convShape, dtype: convDType) {
+                    _ = convHold.take()
+                }
+                recArray = MLXArray(rawPointer: recurrentBuffer.contents(), recurrentShape, dtype: .float32) {
+                    _ = recHold.take()
+                }
+            }
+            ownershipTransferred = true
+            if !convKept || !recKept { nativeBuffersValid = false }
+            materialized = (convArray, recArray)
+            return (convArray, recArray)
+        }
+    }
+
     /// What a layer carries from one position to the next.
     ///
     /// A value: copying it is the snapshot a session save or an MTP rollback
-    /// needs, and the operator only ever returns new arrays. Both arrays are
-    /// contiguous copies, so a state never keeps a larger buffer alive.
+    /// needs, and the operator only ever returns new arrays (or native Metal
+    /// state handles that materialize lazily into bit-exact arrays on demand).
     public struct State {
+        enum Backing {
+            case mlx(convInputs: MLXArray, recurrent: MLXArray)
+            case native(NativeStateHandle)
+        }
+
+        let backing: Backing
+        /// Positions consumed since the zero state.
+        public let positions: Int
+
         /// `[convKernel - 1, convChannels]` in the activation dtype: the last
         /// `K - 1` pre-convolution inputs (the `in_proj_qkv` rows), oldest
         /// first, zero before the sequence start. mlx-lm and mlx-vlm keep the
         /// same `K - 1`; transformers keeps `K`, whose oldest is never read.
-        public let convInputs: MLXArray
+        public var convInputs: MLXArray {
+            switch backing {
+            case .mlx(let conv, _): return conv
+            case .native(let handle): return handle.materialize().conv
+            }
+        }
+
         /// `[valueHeads, keyHeadDim, valueHeadDim]` float32, K-first as in
         /// transformers (`initial_state` of `torch_recurrent_gated_delta_rule`).
         /// mlx-lm and mlx-vlm hold the transpose, `[Hv, Dv, Dk]`.
-        public let recurrent: MLXArray
-        /// Positions consumed since the zero state.
-        public let positions: Int
+        public var recurrent: MLXArray {
+            switch backing {
+            case .mlx(_, let rec): return rec
+            case .native(let handle): return handle.materialize().recurrent
+            }
+        }
+
+        var nativeHandle: NativeStateHandle? {
+            if case .native(let handle) = backing { return handle }
+            return nil
+        }
 
         public init(convInputs: MLXArray, recurrent: MLXArray, positions: Int) {
-            self.convInputs = convInputs
-            self.recurrent = recurrent
+            self.backing = .mlx(convInputs: convInputs, recurrent: recurrent)
+            self.positions = positions
+        }
+
+        init(nativeHandle: NativeStateHandle, positions: Int) {
+            self.backing = .native(nativeHandle)
             self.positions = positions
         }
 
@@ -290,31 +417,59 @@ public enum Qwen4GatedDeltaNet {
         }
 
         /// Bytes this state holds, as stored.
-        public var byteCount: Int { convInputs.nbytes + recurrent.nbytes }
+        public var byteCount: Int {
+            switch backing {
+            case .mlx(let conv, let rec): return conv.nbytes + rec.nbytes
+            case .native(let handle): return handle.byteCount
+            }
+        }
 
         /// Evaluate both arrays, so a kept state is data rather than a graph
         /// that still references the pass that produced it.
         public func evaluated() -> State {
-            eval(convInputs, recurrent)
-            return self
+            switch backing {
+            case .mlx(let conv, let rec):
+                eval(conv, rec)
+                return self
+            case .native:
+                return self
+            }
         }
 
         func validate(geometry: Geometry, dtype: DType) throws {
             let convShape = [geometry.convKernel - 1, geometry.convChannels]
-            guard convInputs.shape == convShape else {
-                throw Qwen4GatedDeltaNetError.state(
-                    "conv inputs are \(convInputs.shape), the geometry needs \(convShape)")
-            }
-            guard convInputs.dtype == dtype else {
-                throw Qwen4GatedDeltaNetError.state(
-                    "conv inputs are \(convInputs.dtype) and the activations \(dtype); a state "
-                        + "carries the activation dtype it was made with")
-            }
             let recurrentShape = [geometry.valueHeads, geometry.keyHeadDim, geometry.valueHeadDim]
-            guard recurrent.shape == recurrentShape, recurrent.dtype == .float32 else {
-                throw Qwen4GatedDeltaNetError.state(
-                    "recurrent state is \(recurrent.dtype) \(recurrent.shape), the geometry needs "
-                        + "float32 \(recurrentShape)")
+            switch backing {
+            case .mlx(let convInputs, let recurrent):
+                guard convInputs.shape == convShape else {
+                    throw Qwen4GatedDeltaNetError.state(
+                        "conv inputs are \(convInputs.shape), the geometry needs \(convShape)")
+                }
+                guard convInputs.dtype == dtype else {
+                    throw Qwen4GatedDeltaNetError.state(
+                        "conv inputs are \(convInputs.dtype) and the activations \(dtype); a state "
+                            + "carries the activation dtype it was made with")
+                }
+                guard recurrent.shape == recurrentShape, recurrent.dtype == .float32 else {
+                    throw Qwen4GatedDeltaNetError.state(
+                        "recurrent state is \(recurrent.dtype) \(recurrent.shape), the geometry needs "
+                            + "float32 \(recurrentShape)")
+                }
+            case .native(let handle):
+                guard handle.convShape == convShape else {
+                    throw Qwen4GatedDeltaNetError.state(
+                        "conv inputs are \(handle.convShape), the geometry needs \(convShape)")
+                }
+                guard handle.convDType == dtype else {
+                    throw Qwen4GatedDeltaNetError.state(
+                        "conv inputs are \(handle.convDType) and the activations \(dtype); a state "
+                            + "carries the activation dtype it was made with")
+                }
+                guard handle.recurrentShape == recurrentShape else {
+                    throw Qwen4GatedDeltaNetError.state(
+                        "recurrent state is float32 \(handle.recurrentShape), the geometry needs "
+                            + "float32 \(recurrentShape)")
+                }
             }
             guard positions >= 0 else {
                 throw Qwen4GatedDeltaNetError.state("positions must not be negative")

@@ -585,7 +585,10 @@ struct BudgetPlan: Equatable, Sendable {
     var floorBytes: UInt64 {
         if strategy == .rungLadder {
             guard let plan = qwen4Plan else { return 0 }
-            return plan.requiredBytes - plan.pinnedBytes - plan.heldExpertBytes
+            // What the budget pays for besides the weights it holds. The
+            // weights mapped clean are not among them: the plan does not
+            // charge them (`Qwen4MemoryPlan.mappedResidentBytes`).
+            return plan.requiredBytes.minus(Self.qwen4ChargedPinnedBytes(plan) + plan.heldExpertBytes)
         }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
@@ -629,8 +632,18 @@ struct BudgetPlan: Equatable, Sendable {
     /// byte it outranks every other candidate, which is why raising the budget
     /// buys layers long before it buys anything else.
     var pinnedBytes: UInt64 {
-        if let plan = qwen4Plan { return plan.pinnedBytes - plan.pinnedExpertBytes }
+        if let plan = qwen4Plan {
+            return Self.qwen4ChargedPinnedBytes(plan).minus(plan.pinnedExpertBytes)
+        }
         return pinPlan?.pinnedBytes ?? 0
+    }
+
+    /// The pinned weights a Qwen4 plan charges to its budget: every pinned
+    /// byte but those mapped clean from the container, which are the file's
+    /// pages, outside the footprint the budget bounds. Every pinned byte on
+    /// storage that is not internal, where nothing is mapped.
+    static func qwen4ChargedPinnedBytes(_ plan: Qwen4MemoryPlan) -> UInt64 {
+        plan.pinnedBytes.minus(plan.mappedResidentBytes)
     }
 
     var pinnedLayerCount: Int {
@@ -741,7 +754,7 @@ struct BudgetPlan: Equatable, Sendable {
     var freeBytes: UInt64 {
         if strategy == .rungLadder {
             guard let plan = qwen4Plan else { return 0 }
-            return budgetBytes - plan.requiredBytes
+            return budgetBytes.minus(plan.requiredBytes)
         }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
@@ -1096,6 +1109,15 @@ struct BudgetPlan: Equatable, Sendable {
     /// fit. Generous is all the device offers: every routed expert where it
     /// holds them, the longest conversation where it does not. A preset above
     /// the ceiling is shown disabled with its deficit, as every model's is.
+    ///
+    /// Every preset, and the refusal line Floor and Generous rest on, is
+    /// priced without the native decode pass
+    /// (``Qwen4DialProfile/presetLadder``), so the Development switch moves
+    /// no preset and no rung: a run with the pass takes its bytes out of
+    /// what the budget holds at that rung, or decodes through MLX where they
+    /// do not fit. Balanced's rungs are priced with their weights mapped
+    /// clean counted (``Qwen4DialProfile/presetSnapPoints``), so the mapping
+    /// does not lower it: it holds more at the same budget instead.
     private func rungBudget(for preset: Preset) -> UInt64 {
         switch preset {
         case .floor:
@@ -1105,7 +1127,8 @@ struct BudgetPlan: Equatable, Sendable {
             // stays the conversation's own minimum, which the dial reaches.
             guard let qwen4 = profile.qwen4 else { return profile.refusalThresholdBytes }
             return max(
-                profile.refusalThresholdBytes, qwen4.ladder.floorPreset(positions: qwen4.positions))
+                profile.refusalThresholdBytes,
+                qwen4.presetLadder.floorPreset(positions: qwen4.positions))
         case .balanced:
             let shared = qwen4ShareBalancedBudget
             return qwen4PoolBalancedBudget(above: shared) ?? shared
@@ -1119,16 +1142,30 @@ struct BudgetPlan: Equatable, Sendable {
     /// that rung priced for a conversation of
     /// `qwen4BalancedConversationTokens`, or, where the share cannot hold
     /// that, the share itself, which is the longest chat the share holds at
-    /// that rung. A rung is never dropped to keep the length.
+    /// that rung; when `holdsExperts` is active at ``Qwen4MemoryRung/layerDenseAndHead``
+    /// and the share exceeds that conversation price, Balanced spends the full
+    /// share on the held-expert pool. A rung is never dropped to keep the length.
+    ///
+    /// Every price here counts the weights mapped clean and leaves out the
+    /// native pass (``Qwen4DialProfile/presetSnapPoints``): what the share
+    /// buys is the rung and conversation it bought with nothing mapped, and
+    /// what the mapping frees goes to the held pool at that budget.
     private var qwen4ShareBalancedBudget: UInt64 {
         let share = balancedShareBytes
-        let rungBytes = boundary(in: snapPoints, atOrBelow: share, fallbackIndex: 1)
-        guard rungBytes <= share, let qwen4 = profile.qwen4,
-            let rung = qwen4.snapPoints.first(where: { $0.bytes == rungBytes })?.rung
+        guard let qwen4 = profile.qwen4 else {
+            return boundary(in: snapPoints, atOrBelow: share, fallbackIndex: 1)
+        }
+        let points = qwen4.presetSnapPoints
+        let rungBytes = boundary(in: points.map(\.bytes), atOrBelow: share, fallbackIndex: 1)
+        guard rungBytes <= share,
+            let rung = points.first(where: { $0.bytes == rungBytes })?.rung
         else { return rungBytes }
-        let conversation = qwen4.ladder.plan(
-            rung, positions: max(qwen4.positions, Self.qwen4BalancedConversationTokens)
-        ).requiredBytes
+        let conversation = Qwen4DialProfile.unmappedBytes(
+            qwen4.presetLadder.plan(
+                rung, positions: max(qwen4.positions, Self.qwen4BalancedConversationTokens)))
+        if qwen4.holdsExperts, rung == .layerDenseAndHead, share > conversation {
+            return share
+        }
         return max(rungBytes, min(conversation, share))
     }
 
@@ -1136,18 +1173,20 @@ struct BudgetPlan: Equatable, Sendable {
     /// and head but funds no held experts, and the device's rule allows a
     /// pool its margin sets: the smallest budget that funds that pool
     /// (`Qwen4DialLadder.marginFundedBudget`), never above the ceiling. The
-    /// owner's decision of 2026-12-07; on the 8 GB iPhone it is the dense
-    /// weights and head and 19 experts a layer, 4.67 GB, at the records'
-    /// 96 MB entry (14 and 4.32 GB before the margin became a quarter of the
-    /// device's memory on 2026-12-10). Nil everywhere else: where
-    /// Balanced already holds a pool (the iPad mini) or the pool is off, it
-    /// is the share's.
+    /// owner's decision of 2026-12-07; on the 8 GB iPhone with nothing mapped
+    /// it is the dense weights and head and 19 experts a layer, 4.67 GB, at
+    /// the records' 96 MB entry (14 and 4.32 GB before the margin became a
+    /// quarter of the device's memory on 2026-12-10). Nil everywhere else:
+    /// where Balanced already holds a pool (the iPad mini, and the phone
+    /// with its weights mapped clean, whose share holds 19 a layer) or the
+    /// pool is off, it is the share's. Priced without the native pass, as
+    /// the share is.
     private func qwen4PoolBalancedBudget(above shared: UInt64) -> UInt64? {
         guard let qwen4 = profile.qwen4, qwen4.holdsExperts,
-            let current = qwen4.ladder.choice(
+            let current = qwen4.presetLadder.choice(
                 budgetBytes: shared, positions: qwen4.positions, holdsExperts: true),
             current.rung == .layerDenseAndHead, current.heldExpertsPerLayer == 0,
-            let funded = qwen4.ladder.marginFundedBudget(
+            let funded = qwen4.presetLadder.marginFundedBudget(
                 positions: qwen4.positions, ceilingBytes: deviceCeilingBytes),
             funded.bytes > shared
         else { return nil }
@@ -1219,21 +1258,53 @@ struct Qwen4DialProfile: Equatable, Sendable {
     let holdsExperts: Bool
     /// The smallest budget of each rung the device offers, in order.
     let snapPoints: [SnapPoint]
+    /// The ladder the presets are priced on: ``ladder`` without the native
+    /// decode pass (`Qwen4DialLadder.withoutNativePass`), as its rungs, its
+    /// refusal and its conversation lengths are, so the Development switch
+    /// changes no preset's budget and no rung. A run with the pass takes its
+    /// bytes out of what the budget holds at that rung, or decodes through
+    /// MLX where they do not fit (`Qwen4DialLadder.choice`).
+    let presetLadder: Qwen4DialLadder
+    /// Each offered rung's smallest budget on ``presetLadder``, with the
+    /// weights it maps clean counted (``unmappedBytes(_:)``): the price it
+    /// had with nothing mapped, which Balanced chooses its rung by.
+    let presetSnapPoints: [SnapPoint]
 
     init(
         ladder: Qwen4DialLadder,
         positions: Int,
         holdsExperts: Bool = Qwen4ExpertPoolSetting.defaultValue
     ) {
+        let positions = max(1, positions)
         self.ladder = ladder
-        self.positions = max(1, positions)
+        self.positions = positions
         self.holdsExperts = holdsExperts
-        self.snapPoints = ladder.snapPoints(positions: max(1, positions)).map {
+        self.snapPoints = ladder.snapPoints(positions: positions).map {
             SnapPoint(rung: $0.rung, bytes: $0.bytes)
         }
+        let presetLadder = ladder.withoutNativePass
+        self.presetLadder = presetLadder
+        self.presetSnapPoints = presetLadder.offeredRungs.map {
+            SnapPoint(
+                rung: $0, bytes: Self.unmappedBytes(presetLadder.plan($0, positions: positions)))
+        }
+    }
+
+    /// What `plan` would require with nothing mapped clean: its budget and
+    /// the pinned bytes it maps, which it does not charge.
+    static func unmappedBytes(_ plan: Qwen4MemoryPlan) -> UInt64 {
+        plan.requiredBytes + plan.mappedResidentBytes
     }
 
     /// The floor rung's budget at the dial's positions: the least that runs
     /// and the dial's lowest position. The Floor preset sits above it.
     var floorBytes: UInt64 { snapPoints.first?.bytes ?? 0 }
+}
+
+extension UInt64 {
+    /// `self - other`, or zero where `other` is larger: a figure on a screen
+    /// never traps.
+    fileprivate func minus(_ other: UInt64) -> UInt64 {
+        self > other ? self - other : 0
+    }
 }

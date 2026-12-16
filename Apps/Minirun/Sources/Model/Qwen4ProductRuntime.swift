@@ -142,7 +142,8 @@ enum Qwen4ProductRuntimeProvider {
                     // budget that would hold it.
                     promptTokenCeiling: container.config.maximumPositionCount - 1,
                     // The reply the conversation's budget holds after its
-                    // prompt, from the same ladder the run admits against.
+                    // prompt, from the same ladder the run admits against;
+                    // the native pass moves no conversation length.
                     responseTokenCeiling: { budget, promptTokens in
                         ladder.replyCeiling(budgetBytes: budget, promptTokens: promptTokens)
                     })
@@ -160,9 +161,13 @@ enum Qwen4ProductRuntimeProvider {
     }
 
     /// The runner of one turn of `conversation`: the chat's own Draft ahead,
-    /// and Qwen4's memory settings as they stand now (``Qwen4MemorySettings``:
+    /// Qwen4's memory settings as they stand now (``Qwen4MemorySettings``:
     /// the Development page's on a Mac, the defaults on an iPhone and an
-    /// iPad).
+    /// iPad), and the native decode pass where the Development page's switch
+    /// asks for it, on every platform (``Qwen4NativeDecodeSetting``), with
+    /// its overlap of expert reads where that page's switch asks for it
+    /// (``Qwen4NativeHitWhileMissSetting``). Native expert prefetch is always
+    /// off in the App.
     @MainActor
     static func runner(
         for conversation: Conversation, chat: Qwen4ChatContext?,
@@ -177,7 +182,10 @@ enum Qwen4ProductRuntimeProvider {
                 legacySwitch: Qwen4MTPSetting.isEnabled(in: defaults)),
             locksResidentWeights: memory.locksResidentWeights,
             locksHeldExperts: memory.locksHeldExperts,
-            heldExpertsByHand: memory.heldExpertsByHand)
+            heldExpertsByHand: memory.heldExpertsByHand,
+            nativeDecode: Qwen4NativeDecodeSetting.isEnabled(in: defaults),
+            nativeHitWhileMiss: Qwen4NativeHitWhileMissSetting.isEnabled(in: defaults),
+            nativePrefetch: false)
     }
 
     /// What a turn tells the runner about its conversation (``Qwen4ChatContext``):

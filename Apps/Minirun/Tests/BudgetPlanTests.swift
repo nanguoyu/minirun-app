@@ -1,5 +1,6 @@
 import MinirunKit
 import MinirunRunners
+import ModelAdapters
 import XCTest
 
 @testable import MinirunApp
@@ -1315,5 +1316,124 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(refused.pinnedBytes, 0)
         XCTAssertEqual(refused.hotSetBytes, 0)
         XCTAssertEqual(refused.freeBytes, 0)
+    }
+
+    // MARK: Qwen4 Balanced spending its share on the held-expert pool
+
+    /// On any device where `holdsExperts` is active at `layerDenseAndHead` and
+    /// Balanced's three-fifths share exceeds the 32,768-token conversation
+    /// price (e.g., the 12 GB iPad mini `194CCE2B` profile: ceiling 11.60 GB,
+    /// share 6.96 GB vs 4.14 GB conversation), Balanced spends the full share
+    /// on the held-expert pool (moving `4.14 GB (held 41) -> 6.96 GB (held 73)`).
+    /// Devices where `share <= conversation` (8 GB iPhone), configurations with
+    /// `holdsExperts == false`, and devices that reach `.everything` stay
+    /// unchanged.
+    @MainActor
+    func testQwen4BalancedSpendsShareOnHeldPoolWhenShareExceedsConversation() throws {
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        var mappedCensus = CatalogFixtures.qwen4PreviewCensus
+        mappedCensus.cleanMapping = Qwen4CleanMappingCensus(
+            layerDenseBytes: 2_291_466_240 - 413_204_480, headBytes: 413_204_480)
+        let positions = Qwen4DecodeRunner.defaultNewTokens
+
+        // 12 GB iPad mini profile (`194CCE2B`): ceiling 11.60 GB, physical
+        // 12,380,192,768 B, process limit 12,884,901,888 B, entry 115,034,192 B,
+        // GPU ceiling holding 73 experts/layer.
+        let iPadCeiling = StatedDeviceCeiling.iPadMiniBytes
+        var iPadPolicy = Qwen4MemoryPolicy.iPadMini
+        iPadPolicy.maximumBufferBytes = .max
+        // GPU residency ceiling at which non-native layerDenseAndHead holds 73
+        // experts/layer (matching `194CCE2B`'s `deviceWidth = 73`).
+        let iPadGPUCeiling =
+            Qwen4MemoryPlan.plan(
+                rung: .layerDenseAndHead, census: mappedCensus, config: config,
+                policy: iPadPolicy.withContext(positions), budgetBytes: 0,
+                heldExpertsPerLayer: 73
+            ).requiredBytes + mappedCensus.mappedBytes(pinsDense: true, pinsHead: true)
+        iPadPolicy.residencyCeilingBytes = iPadGPUCeiling
+        let iPadRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: 12_380_192_768,
+            processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+            entryFootprintBytes: 115_034_192)
+        let iPadLadder = Qwen4DialLadder(
+            census: mappedCensus, config: config, policy: iPadPolicy,
+            residencyCeilingBytes: iPadGPUCeiling, heldExpertRule: iPadRule)
+
+        let iPadOn = BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: iPadLadder, positions: positions, holdsExperts: true)),
+            budgetBytes: 0, maximumNewTokens: positions, deviceCeilingBytes: iPadCeiling,
+            residencyCeilingBytes: iPadGPUCeiling, readAheadDepth: 0)
+        let iPadOff = BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: iPadLadder, positions: positions, holdsExperts: false)),
+            budgetBytes: 0, maximumNewTokens: positions, deviceCeilingBytes: iPadCeiling,
+            residencyCeilingBytes: iPadGPUCeiling, readAheadDepth: 0)
+
+        let iPadShare = iPadOn.balancedShareBytes
+        XCTAssertEqual(iPadShare, 6_960_000_000)
+        // With holdsExperts off, Balanced stays at the 32K conversation price (~4.14 GB).
+        let conversationBudget = iPadOff.budget(for: .balanced)
+        XCTAssertEqual(MRFormat.bytesDecimal(conversationBudget), "4.14 GB")
+        XCTAssertLessThan(conversationBudget, iPadShare)
+        // With holdsExperts on and share > conversation, Balanced spends the full share.
+        XCTAssertEqual(iPadOn.budget(for: .balanced), iPadShare)
+        XCTAssertFalse(iPadOn.balancedFundsTheRulesPool)
+        XCTAssertNil(iPadOn.presetDeficit(.balanced))
+        XCTAssertEqual(
+            AppModel.newChatPreset(
+                for: .qwen4_35BA3B,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+                plan: iPadOn),
+            .balanced)
+        let iPadBalanced = iPadOn.with(budgetBytes: iPadOn.budget(for: .balanced))
+        XCTAssertEqual(iPadBalanced.qwen4Plan?.rung, .layerDenseAndHead)
+        XCTAssertEqual(iPadBalanced.qwen4HeldExpertsPerLayer, 73)
+        XCTAssertTrue(iPadBalanced.tiersAccountForBudget)
+
+        // 8 GB iPhone profile (`share = 3.48 GB <= conversation 4.14 GB`): unchanged.
+        let phoneCeiling = StatedDeviceCeiling.iPhone8GBBytes
+        var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
+        phonePolicy.maximumBufferBytes = .max
+        let phoneRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: 8_016_297_984,
+            processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+            entryFootprintBytes: 82_413_552)
+        let phoneLadder = Qwen4DialLadder(
+            census: mappedCensus, config: config, policy: phonePolicy,
+            residencyCeilingBytes: phoneCeiling, heldExpertRule: phoneRule)
+        let phoneOn = BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: phoneLadder, positions: positions, holdsExperts: true)),
+            budgetBytes: 0, maximumNewTokens: positions, deviceCeilingBytes: phoneCeiling,
+            residencyCeilingBytes: phoneCeiling, readAheadDepth: 0)
+        XCTAssertEqual(phoneOn.budget(for: .balanced), 3_480_000_000)
+
+        // 64 GiB Mac reaching `.everything`: Balanced stays at conversation price even
+        // if holdsExperts is enabled, because `.everything` already pins every expert.
+        let mac64: UInt64 = 64 << 30
+        var macPolicy = Qwen4MemoryPolicy.forMac(memoryBytes: mac64)
+        macPolicy.maximumBufferBytes = .max
+        let macLadder = Qwen4DialLadder(
+            census: mappedCensus, config: config, policy: macPolicy, residencyCeilingBytes: nil)
+        let macOn = BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: macLadder, positions: positions, holdsExperts: true)),
+            budgetBytes: 0, maximumNewTokens: positions, deviceCeilingBytes: mac64,
+            residencyCeilingBytes: nil, readAheadDepth: 0)
+        let macOff = BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: macLadder, positions: positions, holdsExperts: false)),
+            budgetBytes: 0, maximumNewTokens: positions, deviceCeilingBytes: mac64,
+            residencyCeilingBytes: nil, readAheadDepth: 0)
+        XCTAssertEqual(
+            macOn.with(budgetBytes: macOn.budget(for: .balanced)).qwen4Plan?.rung, .everything)
+        XCTAssertEqual(macOn.budget(for: .balanced), macOff.budget(for: .balanced))
+        XCTAssertLessThan(macOn.budget(for: .balanced), macOn.balancedShareBytes)
     }
 }

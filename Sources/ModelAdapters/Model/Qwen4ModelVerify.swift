@@ -31,6 +31,7 @@ public enum Qwen4VerifyMode: String, Codable, Sendable, CaseIterable {
 final class Qwen4LazyHostRowLogits: @unchecked Sendable {
     private let lock = NSLock()
     private var array: MLXArray?
+    private var nativeBuffer: Qwen4NativeLogitsBuffer?
     private let rowCount: Int
     private let vocabularySize: Int
     private var cachedRows: [Int: [Float]] = [:]
@@ -48,11 +49,27 @@ final class Qwen4LazyHostRowLogits: @unchecked Sendable {
         self.vocabularySize = vocabularySize
     }
 
+    init(nativeBuffer: Qwen4NativeLogitsBuffer) {
+        self.nativeBuffer = nativeBuffer
+        self.rowCount = nativeBuffer.rows
+        self.vocabularySize = nativeBuffer.vocabularySize
+    }
+
     func row(_ index: Int) -> [Float] {
         lock.lock()
         defer { lock.unlock() }
         if let cachedAll { return cachedAll[index] }
         if let cached = cachedRows[index] { return cached }
+        if let nativeBuffer {
+            let values = nativeBuffer.row(index)
+            cachedRows[index] = values
+            if cachedRows.count == rowCount {
+                cachedAll = (0..<rowCount).map { cachedRows[$0]! }
+                cachedRows.removeAll()
+                self.nativeBuffer = nil
+            }
+            return values
+        }
         guard let array else { return [] }
         let values = array[index].asType(.float32).asArray(Float.self)
         cachedRows[index] = values
@@ -63,6 +80,13 @@ final class Qwen4LazyHostRowLogits: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         if let cachedAll { return cachedAll }
+        if let nativeBuffer {
+            let rows = nativeBuffer.allRows()
+            cachedAll = rows
+            cachedRows.removeAll()
+            self.nativeBuffer = nil
+            return rows
+        }
         guard let array else { return [] }
         let flat = array.asType(.float32).asArray(Float.self)
         let v = vocabularySize
@@ -100,13 +124,17 @@ public struct Qwen4VerifyStep {
     let gatedDeltaNet: [Int: (before: Qwen4GatedDeltaNet.State, rows: [Qwen4GatedDeltaNet.RowInputs])]
     /// The PLE state after each row.
     let pleStates: [Qwen4PLE.State]
+    /// A pass of several rows through the native layers: what its rollback
+    /// replays from (``Qwen4NativePass/rollback(_:keeping:layers:)``) in
+    /// place of ``gatedDeltaNet``.
+    let native: Qwen4NativePass.VerifyRollback?
 
     init(
         logitsStorage: Qwen4LazyHostRowLogits, greedy: [Int], preMixerStreams: MLXArray,
         routing: [[[Int]]], unionExperts: [Int], seconds: Double,
         timings: Qwen4PassTimings = Qwen4PassTimings(), start: Int,
         gatedDeltaNet: [Int: (before: Qwen4GatedDeltaNet.State, rows: [Qwen4GatedDeltaNet.RowInputs])],
-        pleStates: [Qwen4PLE.State]
+        pleStates: [Qwen4PLE.State], native: Qwen4NativePass.VerifyRollback? = nil
     ) {
         self.logitsStorage = logitsStorage
         self.greedy = greedy
@@ -118,6 +146,7 @@ public struct Qwen4VerifyStep {
         self.start = start
         self.gatedDeltaNet = gatedDeltaNet
         self.pleStates = pleStates
+        self.native = native
     }
 
     public var rows: Int { greedy.count }
@@ -153,11 +182,32 @@ extension Qwen4Model {
     /// to the rows the walk accepted. `onLayerCompleted` is told each layer's
     /// boundary after its own evaluation, as ``decode(_:state:onLayerCompleted:)``
     /// tells a decode step's.
+    ///
+    /// With ``Qwen4ModelOptions/nativeDecode``, the rows go through
+    /// ``Qwen4NativePass`` as decode steps there would take them, whatever
+    /// `mode` says: one row as a native step, several in one native pass
+    /// (``Qwen4NativePass/verify(hidden:tokens:state:model:clock:)``). Rows
+    /// that reach the first selecting position, where a decode step leaves
+    /// the native pass, go through MLX's (``verifyRowLimit(state:)``).
+    ///
+    /// Either way, once prepared, the pass is followed by one FMA sample
+    /// after its seconds were taken, as a decode step is.
     public func verify(
         _ tokens: [Int], state: inout Qwen4ModelState, mode: Qwen4VerifyMode = .batched,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Qwen4VerifyStep {
+        var step = try verifyPass(tokens, state: &state, mode: mode, onLayerCompleted: onLayerCompleted)
+        samplePassFMA(into: &step.timings)
+        return step
+    }
+
+    /// ``verify(_:state:mode:onLayerCompleted:)`` without its FMA sample.
+    private func verifyPass(
+        _ tokens: [Int], state: inout Qwen4ModelState, mode: Qwen4VerifyMode,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
+    ) throws -> Qwen4VerifyStep {
         let started = MonotonicClock.now()
+        MetalCommandTimeline.mark("pass verify \(tokens.count)")
         let readerAtStart = streamReadAhead
         let clock = Qwen4PassClock()
         let config = self.config
@@ -181,6 +231,15 @@ extension Qwen4Model {
         }
         experts.countingPhase = .decode
         passPhase = "verify"
+        if options.nativeDecode {
+            if rows <= Qwen4NativeLayerRowsKernels.maximumRows, try usesNativeDecode(state: state)
+            {
+                return try nativeVerify(
+                    tokens, state: &state, started: started, clock: clock, readerAtStart: readerAtStart,
+                    onLayerCompleted: onLayerCompleted)
+            }
+            nativeVerifyFallbackPasses += 1
+        }
         let dtype = options.activationDType
         let convention = container.behaviour.normConvention
         let eps = config.rmsNormEpsilon
@@ -349,9 +408,11 @@ extension Qwen4Model {
                 }
             }
             clock.timings.layers += 1
+            MetalCommandTimeline.mark("layer \(layer)")
             onLayerCompleted?(layer + 1, plan.layers.count)
         }
 
+        MetalCommandTimeline.mark("head")
         let finalMixer: Qwen4GatedResidual.Weights
         if let pinnedFinalMixer {
             finalMixer = pinnedFinalMixer
@@ -416,6 +477,7 @@ extension Qwen4Model {
                     phase: "verify", tokens: rows,
                     layers: routing.map { Array(Set($0.flatMap { $0 })).sorted() }))
         }
+        MetalCommandTimeline.mark("end")
         var step = Qwen4VerifyStep(
             logitsStorage: Qwen4LazyHostRowLogits(
                 array: logits, rows: rows, vocabularySize: config.vocabularySize),
@@ -457,9 +519,18 @@ extension Qwen4Model {
         let target = step.start + rows
         guard target < state.position else { return [] }
         var arrays = [MLXArray]()
+        if let native = step.native {
+            // The native pass replays its Gated DeltaNet layers in place,
+            // computed by the time it returns.
+            guard let nativePass else {
+                throw Qwen4Error.operatorInput("a native verify pass's rollback without its pass")
+            }
+            try nativePass.rollback(native, keeping: rows, layers: &state.layers)
+        }
         for (layer, entry) in state.layers.enumerated() {
             switch entry {
             case .gatedDeltaNet:
+                if step.native != nil { continue }
                 guard let kept = step.gatedDeltaNet[layer] else {
                     throw Qwen4Error.operatorInput("layer \(layer) kept no replay inputs")
                 }
@@ -481,6 +552,160 @@ extension Qwen4Model {
         return arrays
     }
 
+    /// ``verify(_:state:mode:onLayerCompleted:)`` through ``Qwen4NativePass``:
+    /// the same embedding, final mixer, head, greedy choice and record as the
+    /// MLX verify's batched form, the layers native. One row is a native
+    /// decode step (``Qwen4NativePass/step(hidden:state:model:token:clock:profile:)``);
+    /// several, one native pass of them.
+    private func nativeVerify(
+        _ tokens: [Int], state: inout Qwen4ModelState, started: UInt64, clock: Qwen4PassClock,
+        readerAtStart: Qwen4StreamReadAhead?, onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
+    ) throws -> Qwen4VerifyStep {
+        guard let native = nativePass, let finalMixer = pinnedFinalMixer else {
+            throw Qwen4Error.operatorInput("native verify: the pass was not made")
+        }
+        let config = self.config
+        let rows = tokens.count
+        let start = state.position
+        let hidden: MLXArray?
+        let stagedEmbedding: Qwen4NativeEmbedding.Staged?
+        if let nativeEmbedding = native.nativeEmbedding {
+            let raw = try container.readRawEmbeddingRows(tokens)
+            stagedEmbedding = try nativeEmbedding.stage(
+                raw, streams: config.hyperConnectionCount, mode: options.rowDequantization)
+            hidden = nil
+        } else {
+            let embedded = Qwen4AffineRows.dequantize(
+                try container.embeddingRows(tokens), mode: options.rowDequantization
+            ).asType(options.activationDType)
+            let h = try Qwen4Embedding.streams(embedded, count: config.hyperConnectionCount)
+            eval(h)
+            hidden = h
+            stagedEmbedding = nil
+        }
+
+        let streams: MLXArray
+        let layers: [Qwen4ModelState.Layer]
+        let ple: Qwen4PLE.State
+        let pleAlreadyEvaluated: Bool
+        var pleStates = [Qwen4PLE.State]()
+        let routing: [[[Int]]]
+        let unions: [Int]
+        let pending: [MLXArray]
+        var rollback: Qwen4NativePass.VerifyRollback?
+        if rows == 1 {
+            // One row is a decode step, its held layers' missed reads
+            // overlapped as a step's are under the switch.
+            let output = try nativeOneRow(
+                native, hidden: hidden, stagedEmbedding: stagedEmbedding, state: state,
+                token: tokens[0], clock: clock)
+            streams = output.hidden
+            layers = output.layers
+            ple = output.ple
+            pleAlreadyEvaluated = output.pleAlreadyEvaluated
+            routing = output.routing.map { [$0] }
+            unions = output.routing.map { Set($0).count }
+            pending = output.pending
+        } else {
+            try ensureNativeVerifyRows(on: native, rows: rows)
+            native.overlapsMissedReads = options.nativeHitWhileMiss
+            let output = try native.verify(
+                hidden: hidden, stagedEmbedding: stagedEmbedding, tokens: tokens, state: state,
+                model: self, clock: clock, profile: nativePassProfileSink != nil)
+            nativeOverlappedLayers += output.overlappedLayers
+            streams = output.hidden
+            layers = output.layers
+            ple = output.ple
+            pleAlreadyEvaluated = output.pleAlreadyEvaluated
+            pleStates = output.pleStates
+            routing = output.routing
+            unions = output.unions
+            pending = output.pending
+            rollback = output.rollback
+        }
+        clock.timings.layers += plan.layers.count
+        for layer in plan.layers.indices {
+            onLayerCompleted?(layer + 1, plan.layers.count)
+        }
+
+        MetalCommandTimeline.mark("head")
+        let logitsStorage: Qwen4LazyHostRowLogits
+        let greedy: [Int]
+        if let nativeHead, rows <= Qwen4NativeHead.maximumRows {
+            let headStarted = MonotonicClock.now()
+            let lastLayer = native.layers[native.layers.count - 1]
+            let streamsRef: Qwen4NativeLayer.Ref
+            if rows == 1 {
+                streamsRef = Qwen4NativeLayer.Ref(lastLayer.hiddenOut)
+            } else {
+                guard let rowsOut = lastLayer.rows?.hiddenOut else {
+                    throw Qwen4Error.operatorInput("native verify: missing multi-row output buffer")
+                }
+                streamsRef = Qwen4NativeLayer.Ref(rowsOut)
+            }
+            let headResult = try nativeHead.run(
+                streams: streamsRef, rows: rows,
+                alongside: { if !pending.isEmpty { eval(pending) } })
+            clock.add(\.headComputeSeconds, nanoseconds: MonotonicClock.now() &- headStarted)
+            greedy = headResult.greedy
+            logitsStorage = Qwen4LazyHostRowLogits(nativeBuffer: headResult.logitsBuffer)
+        } else {
+            let mixed = try Qwen4GatedResidual.mix(
+                streams, weights: finalMixer, convention: container.behaviour.normConvention,
+                eps: config.rmsNormEpsilon
+            ).mixed
+            let headStarted = MonotonicClock.now()
+            let logits = try headLogits(mixed, clock: clock)
+            guard logits.ndim == 2, logits.shape[0] == rows, logits.shape[1] == config.vocabularySize else {
+                throw Qwen4Error.operatorInput("a verify pass of \(rows) rows gave logits of shape \(logits.shape)")
+            }
+            greedy = try Qwen4Head.greedyGPU(logits, alongside: pending, keepLogits: true)
+            clock.add(\.headComputeSeconds, nanoseconds: MonotonicClock.now() &- headStarted)
+            logitsStorage = Qwen4LazyHostRowLogits(array: logits, rows: rows, vocabularySize: config.vocabularySize)
+        }
+
+        state.layers = layers
+        if pleAlreadyEvaluated {
+            state.ple = ple
+        } else {
+            state.ple = Qwen4PLE.State(ngram: ple.ngram, convolution: ple.convolution.map { contiguous($0) })
+            if let convolution = state.ple.convolution { eval(convolution) }
+        }
+        state.position = start + rows
+        if options.recordsRouting {
+            appendRouting(
+                Qwen4PassRouting(
+                    phase: "verify", tokens: rows,
+                    layers: routing.map { Array(Set($0.flatMap { $0 })).sorted() }))
+        }
+        nativeVerifyPasses += 1
+        MetalCommandTimeline.mark("end")
+        var step = Qwen4VerifyStep(
+            logitsStorage: logitsStorage,
+            greedy: greedy, preMixerStreams: streams, routing: routing, unionExperts: unions,
+            seconds: MonotonicClock.seconds(since: started), timings: clock.timings, start: start,
+            gatedDeltaNet: [:], pleStates: pleStates, native: rollback)
+        if let before = readerAtStart, let after = streamReadAhead {
+            step.streamReader = Qwen4StreamReaderPass(
+                busySeconds: after.busySeconds - before.busySeconds,
+                bytes: after.bytesRead - before.bytesRead,
+                waitSeconds: after.waitSeconds - before.waitSeconds,
+                reads: after.itemsRead - before.itemsRead)
+        }
+        nativePassProfileSink?(
+            NativePassProfile(rows: rows, seconds: step.seconds, timings: clock.timings, unions: unions))
+        return step
+    }
+
+    /// The most rows a verify pass at `state` takes so that each row is
+    /// computed as a decode step at its position is: with the native pass
+    /// on, at most ``Qwen4NativeLayerRowsKernels/maximumRows``; otherwise any.
+    public func verifyRowLimit(state: Qwen4ModelState) -> Int {
+        _ = state
+        guard options.nativeDecode else { return Int.max }
+        return Qwen4NativeLayerRowsKernels.maximumRows
+    }
+
     /// The routed and shared experts of a verify pass's `K` rows: each row
     /// routed alone, the union's experts read once, each (row, slot) product
     /// a one-row gather as in a decode step.
@@ -497,12 +722,17 @@ extension Qwen4Model {
                 arithmetic: self.container.behaviour.routerArithmetic)
         }
         let selections = try clock.map { try $0.time(\.routerSeconds, select) } ?? select()
+        MetalCommandTimeline.mark("router")
         let ids = selections.flatMap(\.ids)
         let union = Array(Set(ids.flatMap { $0 })).sorted()
         var stacks: Qwen4MoE.ExpertStacks?
         var local = [MLXArray]()
         var leased: Qwen4ExpertOperand?
         var majorOutputs: MLXArray?
+        // The shared expert, per mode, built before the routed gathers only
+        // when the held experts may go to the GPU while the missing ones are
+        // read.
+        var earlyShared: [MLXArray]?
         if experts.isResident {
             stacks = try experts.stacks(unit: unit, experts: [0]).stacks
             local = selections.map(\.indices)
@@ -513,11 +743,33 @@ extension Qwen4Model {
             majorOutputs = try expertMajorOutputs(x, ids: ids, unit: unit, clock: clock)
         } else {
             try experts.prefetch(unit: unit, experts: union)
-            let operand = try experts.operand(
-                unit: unit, experts: union, profile: nil, clock: clock, prefetched: true)
-            stacks = operand.stacks
-            local = ids.map { row in MLXArray(row.map { operand.slot[$0]! }, [1, topK]) }
-            leased = operand
+            var allHeld: Qwen4ExpertOperand?
+            if splitsHeldGathers {
+                let shared =
+                    mode == .batched
+                    ? [try Qwen4MoE.shared(x, expert: weights.shared)]
+                    : try xRows.map { try Qwen4MoE.shared($0, expert: weights.shared) }
+                earlyShared = shared
+                switch try heldGather(
+                    x, ids: ids, union: union, unit: unit, launching: shared, clock: clock)
+                {
+                case .allHeld(let operand):
+                    allHeld = operand
+                case .split(let assembled, let operand):
+                    // `.rows` takes each row's slice, as from the expert-major walk.
+                    majorOutputs = assembled
+                    leased = operand
+                }
+            }
+            if majorOutputs == nil {
+                let operand = try allHeld
+                    ?? experts.operand(
+                        unit: unit, experts: union, profile: nil, clock: clock, prefetched: true)
+                MetalCommandTimeline.mark("experts")
+                stacks = operand.stacks
+                local = ids.map { row in MLXArray(row.map { operand.slot[$0]! }, [1, topK]) }
+                leased = operand
+            }
         }
         let output: MLXArray
         switch mode {
@@ -532,7 +784,7 @@ extension Qwen4Model {
                 ? selections[0].weights : concatenated(selections.map(\.weights), axis: 0)
             let routed = (outputs * expandedDimensions(routingWeights, axis: -1))
                 .sum(axis: 1).asType(x.dtype)
-            output = routed + (try Qwen4MoE.shared(x, expert: weights.shared))
+            output = routed + (try earlyShared?[0] ?? Qwen4MoE.shared(x, expert: weights.shared))
         case .rows:
             var parts = [MLXArray]()
             for (j, row) in xRows.enumerated() {
@@ -542,7 +794,8 @@ extension Qwen4Model {
                 leased?.fence([outputs])
                 let routed = (outputs * expandedDimensions(selections[j].weights, axis: -1))
                     .sum(axis: 1).asType(row.dtype)
-                parts.append(routed + (try Qwen4MoE.shared(row, expert: weights.shared)))
+                parts.append(
+                    routed + (try earlyShared?[j] ?? Qwen4MoE.shared(row, expert: weights.shared)))
             }
             output = parts.count == 1 ? parts[0] : concatenated(parts, axis: 0)
         }
@@ -553,7 +806,7 @@ extension Qwen4Model {
     /// each step's n-gram context for rollback), fetches all `K` rows from
     /// `ngramTable` in one deduplicated read + one `eval`, and steps the PLE
     /// operator row by row so every row is bit-identical to `decode`.
-    private func runPLEVerify(
+    func runPLEVerify(
         hidden: MLXArray, tokens: [Int], weights: Qwen4PLE.Weights, state: Qwen4PLE.State
     ) throws -> (hidden: MLXArray, state: Qwen4PLE.State, states: [Qwen4PLE.State]) {
         var context = state.ngram
@@ -630,19 +883,48 @@ extension Qwen4Model {
 
     /// The head's logits of `hidden` with the head read on this thread when
     /// it streams, outside the read-ahead's cycle: an MTP draft step's head.
-    func headLogitsOutsideCycle(_ hidden: MLXArray) throws -> MLXArray {
+    /// With `rows`, only the head's first `rows` rows (the draft head's row
+    /// subset, ``validatedDraftHeadRows(_:)``): the same products as the
+    /// first `rows` columns of the whole head's, and a streamed head reads
+    /// only the windows that hold them.
+    func headLogitsOutsideCycle(_ hidden: MLXArray, rows: Int? = nil) throws -> MLXArray {
+        let rows = try validatedDraftHeadRows(rows)
         if let pinnedHead {
-            return try Qwen4Head.logits(hidden, head: pinnedHead)
+            guard let rows else { return try Qwen4Head.logits(hidden, head: pinnedHead) }
+            // Leading rows of a row-major matrix: views, nothing copied.
+            let subset = try AffineWeights(
+                packed: pinnedHead.packed[0..<rows], scales: pinnedHead.scales[0..<rows],
+                biases: pinnedHead.biases[0..<rows], groupSize: pinnedHead.groupSize,
+                bits: pinnedHead.bits)
+            return try Qwen4Head.logits(hidden, head: subset)
         }
+        let tileRows = container.headLayout.geometry.rows
+        let neededTiles = rows.map { $0 / tileRows } ?? container.headTileCount
         var parts = [MLXArray]()
         for index in firstHeadItem..<streamItems.count {
+            guard case .headWindow(let first, let count) = streamItems[index], first < neededTiles
+            else { continue }
             try autoreleasepool {
                 let tiles = try container.headTiles(readOutsideCycle(index))
+                    .prefix(Swift.min(count, neededTiles - first))
                 let window = try tiles.map { try Qwen4Head.logits(hidden, head: $0) }
                 eval(window)
                 parts += window
             }
         }
         return concatenated(parts, axis: -1)
+    }
+
+    /// A draft head's row count as asked, nil for the whole head: whole
+    /// head tiles (rows a multiple of the container's tile rows), at least
+    /// one tile and fewer rows than the vocabulary.
+    public func validatedDraftHeadRows(_ rows: Int?) throws -> Int? {
+        guard let rows, rows < config.vocabularySize else { return nil }
+        let tileRows = container.headLayout.geometry.rows
+        guard rows >= tileRows, rows % tileRows == 0 else {
+            throw Qwen4Error.configuration(
+                "a draft head of \(rows) rows: it takes whole head tiles of \(tileRows) rows")
+        }
+        return rows
     }
 }

@@ -252,6 +252,185 @@ final class RunTraceRecorderTests: XCTestCase {
             "a pass line holds no token id")
     }
 
+    /// A pass line of Qwen4's native pass carries the GPU's seconds executing
+    /// its layers and the command buffers the host waited for, beside the
+    /// pass under `nativeLayerGPU`; a pass line of MLX's pass has neither,
+    /// and a line written before the field still reads.
+    func testANativePassLineCarriesTheGPUSecondsAndTheWaits() throws {
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(
+                directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        let inside = [
+            RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.094, count: 40),
+            RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.031),
+        ]
+        recorder.record(
+            RunTraceRecorder.Pass(
+                RunPhaseSummary(
+                    passKind: .decode, passIndex: 4, passSeconds: 0.2,
+                    terms: inside + [
+                        RunPhaseTerm(
+                            name: "nativeLayerGPU", seconds: 0.071, count: 40,
+                            isInsidePass: false)
+                    ])))
+        recorder.record(
+            RunTraceRecorder.Pass(
+                RunPhaseSummary(passKind: .decode, passIndex: 5, passSeconds: 0.2, terms: inside)))
+
+        let objects = try lines(in: recorder.url)
+        XCTAssertEqual(objects.map { $0["kind"] as? String }, ["start", "pass", "pass"])
+        let native = objects[1]
+        let beside = try XCTUnwrap(native["beside"] as? [String: Double])
+        XCTAssertEqual(try XCTUnwrap(beside["nativeLayerGPU"]), 0.071, accuracy: 1e-9)
+        let counts = try XCTUnwrap(native["besideCounts"] as? [String: Int])
+        XCTAssertEqual(counts, ["nativeLayerGPU": 40])
+        let terms = try XCTUnwrap(native["terms"] as? [String: Double])
+        XCTAssertEqual(Set(terms.keys), ["gpuWait", "expertIOWait"])
+        XCTAssertNil(objects[2]["beside"], "MLX's pass measures no GPU seconds")
+        XCTAssertNil(objects[2]["besideCounts"])
+
+        // A pass line written before the field.
+        let older = """
+            {"kind":"pass","index":7,"prefill":false,"seconds":0.51,\
+            "terms":{"gpuWait":0.231},"beside":{"stagedRead":0.1}}
+            """
+        let decoded = try JSONDecoder().decode(RunTraceRecorder.Pass.self, from: Data(older.utf8))
+        XCTAssertEqual(decoded.beside, ["stagedRead": 0.1])
+    }
+
+    /// A reply's first native decode pass carries one layer of each kind
+    /// dispatch by dispatch, each dispatch's name, GPU seconds and bytes
+    /// read; the reply's other passes carry none, and a line written before
+    /// the field still reads.
+    func testAProfiledPassLineCarriesItsLayersDispatches() throws {
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(
+                directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        let terms = [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.094, count: 42)]
+        let profiles = [
+            RunDispatchProfile(
+                layer: 20, kind: "gatedDeltaNet",
+                dispatches: [
+                    .init(name: "Gated DeltaNet in", gpuSeconds: 0.000_098, readBytes: 26_900_000),
+                    .init(name: "top k", gpuSeconds: 0.000_012, readBytes: 512),
+                ]),
+            RunDispatchProfile(
+                layer: 23, kind: "sparseAttention",
+                dispatches: [.init(name: "QSA attention", gpuSeconds: 0.000_021, readBytes: 65_536)]),
+        ]
+        recorder.record(
+            RunTraceRecorder.Pass(
+                RunPhaseSummary(
+                    passKind: .decode, passIndex: 1, passSeconds: 0.2, terms: terms,
+                    dispatchProfiles: profiles)))
+        recorder.record(
+            RunTraceRecorder.Pass(RunPhaseSummary(passKind: .decode, passIndex: 2, passSeconds: 0.2, terms: terms)))
+
+        let objects = try lines(in: recorder.url)
+        XCTAssertEqual(objects.map { $0["kind"] as? String }, ["start", "pass", "pass"])
+        let written = try XCTUnwrap(objects[1]["dispatchProfiles"] as? [[String: Any]])
+        XCTAssertEqual(written.map { $0["layer"] as? Int }, [20, 23])
+        XCTAssertEqual(written.map { $0["kind"] as? String }, ["gatedDeltaNet", "sparseAttention"])
+        let dispatches = try XCTUnwrap(written[0]["dispatches"] as? [[String: Any]])
+        XCTAssertEqual(dispatches.map { $0["name"] as? String }, ["Gated DeltaNet in", "top k"])
+        XCTAssertEqual(try XCTUnwrap(dispatches[0]["gpuSeconds"] as? Double), 0.000_098, accuracy: 1e-12)
+        XCTAssertEqual(dispatches[0]["readBytes"] as? Int, 26_900_000)
+        XCTAssertNil(objects[2]["dispatchProfiles"], "only the profiled pass carries a profile")
+        let decoded = try JSONDecoder().decode(
+            RunTraceRecorder.Pass.self, from: JSONSerialization.data(withJSONObject: objects[1]))
+        XCTAssertEqual(decoded.dispatchProfiles, profiles)
+
+        let older = """
+            {"kind":"pass","index":7,"prefill":false,"seconds":0.51,"terms":{"gpuWait":0.231}}
+            """
+        XCTAssertNil(try JSONDecoder().decode(RunTraceRecorder.Pass.self, from: Data(older.utf8)).dispatchProfiles)
+    }
+
+    /// A decode pass line carries the FMA sample run after the pass: its
+    /// FMAs, GPU seconds, rate and host seconds; a pass without one has no
+    /// such key, and a
+    /// line written before the field reads with none.
+    func testADecodePassLineCarriesItsFMASample() throws {
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(
+                directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        let terms = [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.04, count: 40)]
+        let sample = RunFMASample(fmas: 335_544_320, gpuSeconds: 0.000_1, hostSeconds: 0.000_3)
+        recorder.record(
+            RunTraceRecorder.Pass(RunPhaseSummary(passKind: .prefill, passIndex: 0, passSeconds: 1.5, terms: terms)))
+        recorder.record(
+            RunTraceRecorder.Pass(
+                RunPhaseSummary(passKind: .decode, passIndex: 1, passSeconds: 0.045, terms: terms, fmaSample: sample)))
+
+        let objects = try lines(in: recorder.url)
+        XCTAssertEqual(objects.map { $0["kind"] as? String }, ["start", "pass", "pass"])
+        XCTAssertNil(objects[1]["fmaSample"])
+        let written = try XCTUnwrap(objects[2]["fmaSample"] as? [String: Any])
+        XCTAssertEqual(written["fmas"] as? Int, 335_544_320)
+        XCTAssertEqual(try XCTUnwrap(written["gpuSeconds"] as? Double), 0.000_1, accuracy: 1e-15)
+        XCTAssertEqual(try XCTUnwrap(written["gigaFMAsPerSecond"] as? Double), 3_355.443_2, accuracy: 1e-6)
+        XCTAssertEqual(try XCTUnwrap(written["hostSeconds"] as? Double), 0.000_3, accuracy: 1e-15)
+        let decoded = try JSONDecoder().decode(
+            RunTraceRecorder.Pass.self, from: JSONSerialization.data(withJSONObject: objects[2]))
+        XCTAssertEqual(decoded.fmaSample, sample)
+
+        let older = """
+            {"kind":"pass","index":7,"prefill":false,"seconds":0.51,"terms":{"gpuWait":0.231}}
+            """
+        XCTAssertNil(try JSONDecoder().decode(RunTraceRecorder.Pass.self, from: Data(older.utf8)).fmaSample)
+    }
+
+    /// A pass line says how the pass's experts were read when the runner
+    /// counted it, and has no such key when it did not; a pass line written
+    /// before the field existed still reads.
+    func testAPassLineCarriesHowItsExpertsWereRead() throws {
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(
+                directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        let reads = RunExpertReads(
+            tileReads: 0, bundleReads: 190, missedExperts: 190, bytes: 339_000_000,
+            readSeconds: 0.74, queueSeconds: 0.11, maxInFlight: 18)
+        let terms = [RunPhaseTerm(name: RunPhaseTermName.expertIOWait, seconds: 0.23)]
+        recorder.record(
+            RunTraceRecorder.Pass(
+                RunPhaseSummary(
+                    passKind: .decode, passIndex: 5, passSeconds: 0.51, terms: terms,
+                    expertReads: reads)))
+        recorder.record(
+            RunTraceRecorder.Pass(
+                RunPhaseSummary(passKind: .decode, passIndex: 6, passSeconds: 0.5, terms: terms)))
+
+        let objects = try lines(in: recorder.url)
+        XCTAssertEqual(objects.map { $0["kind"] as? String }, ["start", "pass", "pass"])
+        let written = try XCTUnwrap(objects[1]["expertReads"] as? [String: Any])
+        XCTAssertEqual(written["bundleReads"] as? Int, 190)
+        XCTAssertEqual(written["tileReads"] as? Int, 0)
+        XCTAssertEqual(written["missedExperts"] as? Int, 190)
+        XCTAssertEqual(written["bytes"] as? Int, 339_000_000)
+        XCTAssertEqual(try XCTUnwrap(written["readSeconds"] as? Double), 0.74, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(written["queueSeconds"] as? Double), 0.11, accuracy: 1e-9)
+        XCTAssertEqual(written["maxInFlight"] as? Int, 18)
+        XCTAssertNil(objects[2]["expertReads"], "not counted is absent")
+        XCTAssertEqual(RunTraceRecorder.contents(of: recorder.url), .noTokenIDs)
+
+        // The pass line of the 2026-12-11 phone record, before the field.
+        let older = """
+            {"kind":"pass","index":7,"prefill":false,"seconds":0.51,\
+            "terms":{"expertIOWait":0.231},"drafted":1,"accepted":1}
+            """
+        let decoded = try JSONDecoder().decode(RunTraceRecorder.Pass.self, from: Data(older.utf8))
+        XCTAssertEqual(decoded.index, 7)
+        XCTAssertNil(decoded.expertReads)
+        let roundTrip = try JSONDecoder().decode(
+            RunTraceRecorder.Pass.self,
+            from: JSONSerialization.data(withJSONObject: objects[1]))
+        XCTAssertEqual(roundTrip.expertReads, reads)
+    }
+
     /// The knobs a run was accepted with, the dense read-ahead among them, so
     /// a record says whether the read-ahead ran.
     func testARecordSaysWhatReadAheadTheRunWasAcceptedWith() throws {
@@ -977,5 +1156,198 @@ final class RunTraceRecorderTests: XCTestCase {
         XCTAssertEqual(objects[2]["heldExpertsPerLayer"] as? Int, 34)
         XCTAssertEqual(objects[2]["expertCachePolicy"] as? String, "per-layer-lru")
         XCTAssertEqual(objects[2]["expertBytesPerToken"] as? UInt64, 395_000_000)
+    }
+
+    /// The end line names the pass a Qwen4 reply's decode steps took, as
+    /// the run's summary states it: native or MLX's, this reply's native
+    /// steps and those left to MLX, the verify passes, and the native pass's
+    /// bytes against its plan's. A run whose summary states none writes none.
+    @MainActor
+    func testTheEndLineNamesTheDecodePassAndItsSteps() throws {
+        func snapshot(_ pass: RunDecodePass?) -> RunSnapshot {
+            var snapshot = RunSnapshot()
+            snapshot.elapsed = 3
+            let telemetry = telemetry(stage: .terminal, phase: "finished")
+            snapshot.telemetry = telemetry
+            var summary = RunSummary(
+                handle: RunHandleID(), model: .qwen4_35BA3B, tokenIDs: [10, 11, 12], text: nil,
+                wallSeconds: 3, tokensPerSecond: 2, finalTelemetry: telemetry,
+                peakFootprintBytes: 1_600, budgetRespected: true, thermalTrail: [],
+                resultJSON: nil, resultJSONFilename: nil, headline: "Qwen4 generated 3 token(s)",
+                lines: [], gitRevision: "test", finishReason: "length")
+            summary.decodePass = pass
+            snapshot.summary = summary
+            return snapshot
+        }
+        let native = RunDecodePass(
+            pass: .native, nativeSteps: 37, fallbackSteps: 2, verifyPasses: 5,
+            nativeBytes: 81_920_000, plannedNativeBytes: 96_000_000)
+        let end = RunController.traceEnd(
+            from: snapshot(native), outcome: "finished", budgetRespected: true, namedError: nil,
+            recordsTokenIDs: false)
+        XCTAssertEqual(end.decodePass, native)
+        let none = RunController.traceEnd(
+            from: snapshot(nil), outcome: "finished", budgetRespected: true, namedError: nil,
+            recordsTokenIDs: false)
+        XCTAssertNil(none.decodePass)
+
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        recorder.record(end)
+        let objects = try lines(in: recorder.url)
+        let pass = try XCTUnwrap(objects[1]["decodePass"] as? [String: Any])
+        XCTAssertEqual(pass["pass"] as? String, "native")
+        XCTAssertEqual(pass["nativeSteps"] as? Int, 37)
+        XCTAssertEqual(pass["fallbackSteps"] as? Int, 2)
+        XCTAssertEqual(pass["verifyPasses"] as? Int, 5)
+        XCTAssertEqual(pass["nativeBytes"] as? UInt64, 81_920_000)
+        XCTAssertEqual(pass["plannedNativeBytes"] as? UInt64, 96_000_000)
+        let written = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(none)) as? [String: Any])
+        XCTAssertNil(written["decodePass"])
+    }
+
+    /// A reply whose steps took the native pass carries, once, on its end
+    /// line's decode pass, the read probe it made after its last decode
+    /// step: the bytes each repeat read, each repeat's GPU seconds and GB/s,
+    /// and the FMA rates in FP32, FP16 and both, with each round's ratios
+    /// over FP32. The pass lines carry none,
+    /// and an end line written before the field reads with none.
+    @MainActor
+    func testTheEndLineCarriesTheReadProbeOnce() throws {
+        var native = RunDecodePass(
+            pass: .native, nativeSteps: 36, fallbackSteps: 0, verifyPasses: 0,
+            nativeBytes: 81_920_000, plannedNativeBytes: 96_000_000)
+        native.readProbe = RunReadProbe(
+            bytes: 67_108_864, gpuSeconds: [0.002_1, 0.001_9, 0.002], fmaWarmUpSeconds: 0.02,
+            fma: RunReadProbe.FMA.Precision.allCases.map {
+                RunReadProbe.FMA(precision: $0, fmas: 1 << 31, gpuSeconds: [0.000_45, 0.000_41, 0.000_42])
+            })
+        var snapshot = RunSnapshot()
+        snapshot.elapsed = 3
+        let telemetry = telemetry(stage: .terminal, phase: "finished")
+        snapshot.telemetry = telemetry
+        var summary = RunSummary(
+            handle: RunHandleID(), model: .qwen4_35BA3B, tokenIDs: [10, 11, 12], text: nil,
+            wallSeconds: 3, tokensPerSecond: 2, finalTelemetry: telemetry,
+            peakFootprintBytes: 1_600, budgetRespected: true, thermalTrail: [],
+            resultJSON: nil, resultJSONFilename: nil, headline: "Qwen4 generated 3 token(s)",
+            lines: [], gitRevision: "test", finishReason: "length")
+        summary.decodePass = native
+        snapshot.summary = summary
+        let end = RunController.traceEnd(
+            from: snapshot, outcome: "finished", budgetRespected: true, namedError: nil,
+            recordsTokenIDs: false)
+
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(start())
+        let terms = [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.094, count: 42)]
+        for index in 1...2 {
+            recorder.record(
+                RunTraceRecorder.Pass(
+                    RunPhaseSummary(passKind: .decode, passIndex: index, passSeconds: 0.2, terms: terms)))
+        }
+        recorder.record(end)
+        let objects = try lines(in: recorder.url)
+        XCTAssertEqual(objects.map { $0["kind"] as? String }, ["start", "pass", "pass", "end"])
+        let probes = objects.compactMap { ($0["decodePass"] as? [String: Any])?["readProbe"] as? [String: Any] }
+        XCTAssertEqual(probes.count, 1, "the end line carries the probe, once")
+        XCTAssertEqual(probes[0]["bytes"] as? Int, 67_108_864)
+        let repeats = try XCTUnwrap(probes[0]["repeats"] as? [[String: Any]])
+        XCTAssertEqual(repeats.compactMap { $0["gpuSeconds"] as? Double }, [0.002_1, 0.001_9, 0.002])
+        let rates = repeats.compactMap { $0["gigabytesPerSecond"] as? Double }
+        XCTAssertEqual(rates.count, 3)
+        XCTAssertEqual(rates[0], 67_108_864 / 0.002_1 / 1e9, accuracy: 1e-9)
+        let fma = try XCTUnwrap(probes[0]["fma"] as? [[String: Any]])
+        XCTAssertEqual(fma.map { $0["precision"] as? String }, ["float", "half", "floatAndHalf"])
+        let fmaRepeats = try XCTUnwrap(fma[0]["repeats"] as? [[String: Any]])
+        XCTAssertEqual(
+            try XCTUnwrap(fmaRepeats[1]["gigaFMAsPerSecond"] as? Double), Double(1 << 31) / 0.000_41 / 1e9,
+            accuracy: 1e-6)
+        let rounds = try XCTUnwrap(probes[0]["fmaRounds"] as? [[String: Any]])
+        XCTAssertEqual(rounds.compactMap { $0["halfOverFloat"] as? Double }, [1, 1, 1])
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(
+            RunTraceRecorder.End.self, from: JSONSerialization.data(withJSONObject: objects[3]))
+        XCTAssertEqual(decoded.decodePass?.readProbe, native.readProbe)
+
+        let older = """
+            {"kind":"end","at":"2026-12-12T10:00:00Z","elapsed":3,"outcome":"finished","tokens":3,\
+            "decodePass":{"pass":"native","nativeSteps":36,"fallbackSteps":0,"verifyPasses":0,\
+            "nativeBytes":81920000,"plannedNativeBytes":96000000}}
+            """
+        let olderEnd = try decoder.decode(RunTraceRecorder.End.self, from: Data(older.utf8))
+        XCTAssertEqual(olderEnd.decodePass?.nativeSteps, 36)
+        XCTAssertNil(olderEnd.decodePass?.readProbe)
+    }
+
+    @MainActor
+    func testTraceLinesCarryWalkGapsUBCVictimCacheAndMetalCapabilities() throws {
+        let gpu = MetalCapabilities(
+            gpuName: "Apple M3 Max", supportsApple9: true, supportsApple10: false,
+            recommendedMaxWorkingSetBytes: 48 << 30, architectureName: "applegpu_g15s")
+        let ubc = RunUBCVictimCacheStats(
+            enabled: true, ghostHits: 9, cachedReads: 8, nocacheReads: 12,
+            breakerTrips: 0, circuitBreakerActive: false, cachedFileOpens: 3,
+            peakCompressedBytes: 64 << 20)
+        let walk1 = RunWalkGaps(buffers: 40, gaps: 39, gpuIdleSeconds: 0.011, waits: 40)
+        let walk2 = RunWalkGaps(buffers: 40, gaps: 39, gpuIdleSeconds: 0.009, waits: 40)
+
+        var startLine = start()
+        startLine.gpuCapabilities = gpu
+
+        var snapshot = RunSnapshot()
+        snapshot.elapsed = 2.5
+        let finalTelemetry = telemetry(stage: .terminal, phase: "finished")
+        snapshot.telemetry = finalTelemetry
+        let terms = [RunPhaseTerm(name: RunPhaseTermName.gpuWait, seconds: 0.094, count: 40)]
+        let pass1 = RunPhaseSummary(
+            passKind: .decode, passIndex: 1, passSeconds: 0.2, terms: terms, walkGaps: walk1)
+        let pass2 = RunPhaseSummary(
+            passKind: .decode, passIndex: 2, passSeconds: 0.2, terms: terms, walkGaps: walk2)
+        snapshot.phaseSummaries = [pass1, pass2]
+        var summary = RunSummary(
+            handle: RunHandleID(), model: .qwen4_35BA3B, tokenIDs: [10, 11, 12], text: nil,
+            wallSeconds: 2.5, tokensPerSecond: 2, finalTelemetry: finalTelemetry,
+            peakFootprintBytes: 1_600, budgetRespected: true, thermalTrail: [],
+            resultJSON: nil, resultJSONFilename: nil, headline: "Qwen4 generated 3 token(s)",
+            lines: [], gitRevision: "test", finishReason: "length")
+        summary.ubcVictimCache = ubc
+        summary.walkGaps = walk1.adding(walk2)
+        summary.gpuCapabilities = gpu
+        snapshot.summary = summary
+
+        let endLine = RunController.traceEnd(
+            from: snapshot, outcome: "finished", budgetRespected: true, namedError: nil,
+            recordsTokenIDs: false)
+        XCTAssertEqual(endLine.ubcVictimCache, ubc)
+        XCTAssertEqual(endLine.walkGaps, walk1.adding(walk2))
+        XCTAssertEqual(endLine.gpuCapabilities, gpu)
+
+        let recorder = try XCTUnwrap(
+            RunTraceRecorder(directory: directory, conversationID: UUID(), startedAt: Date()))
+        recorder.record(startLine)
+        recorder.record(RunTraceRecorder.Pass(pass1))
+        recorder.record(RunTraceRecorder.Pass(pass2))
+        recorder.record(endLine)
+
+        let objects = try lines(in: recorder.url)
+        XCTAssertEqual(objects.map { $0["kind"] as? String }, ["start", "pass", "pass", "end"])
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedStart = try decoder.decode(
+            RunTraceRecorder.Start.self, from: JSONSerialization.data(withJSONObject: objects[0]))
+        let decodedPass1 = try decoder.decode(
+            RunTraceRecorder.Pass.self, from: JSONSerialization.data(withJSONObject: objects[1]))
+        let decodedEnd = try decoder.decode(
+            RunTraceRecorder.End.self, from: JSONSerialization.data(withJSONObject: objects[3]))
+        XCTAssertEqual(decodedStart.gpuCapabilities, gpu)
+        XCTAssertEqual(decodedPass1.walkGaps, walk1)
+        XCTAssertEqual(decodedEnd.ubcVictimCache, ubc)
+        XCTAssertEqual(decodedEnd.walkGaps, walk1.adding(walk2))
+        XCTAssertEqual(decodedEnd.gpuCapabilities, gpu)
     }
 }

@@ -559,3 +559,159 @@ private final class RecordingReplyContinuation: ReplyBackgroundContinuation {
         handler?()
     }
 }
+
+@MainActor
+private final class RecordingAppProcessLifecycle: AppProcessLifecycle {
+    private(set) var workActivityTransitions: [Bool] = []
+    private(set) var idleTimerTransitions: [Bool] = []
+    private(set) var backgroundDrainBeginCount = 0
+    private(set) var backgroundDrainEndCount = 0
+    private var currentWorkActive = false
+    private var currentIdleTimerDisabled = false
+    private var pendingExpiration: (@MainActor () -> Void)?
+
+    var isWorkActivityActive: Bool { currentWorkActive }
+    var isIdleTimerDisabled: Bool { currentIdleTimerDisabled }
+
+    func setWorkActivityActive(_ active: Bool) {
+        guard active != currentWorkActive else { return }
+        currentWorkActive = active
+        workActivityTransitions.append(active)
+    }
+
+    func setIdleTimerDisabled(_ disabled: Bool) {
+        guard disabled != currentIdleTimerDisabled else { return }
+        currentIdleTimerDisabled = disabled
+        idleTimerTransitions.append(disabled)
+    }
+
+    func beginBackgroundDrainTask(
+        name: String,
+        onExpiration: @escaping @MainActor () -> Void
+    ) -> (@MainActor () -> Void)? {
+        backgroundDrainBeginCount += 1
+        pendingExpiration = onExpiration
+        var ended = false
+        return { [weak self] in
+            guard !ended else { return }
+            ended = true
+            self?.pendingExpiration = nil
+            self?.backgroundDrainEndCount += 1
+        }
+    }
+
+    func expireBackgroundDrain() {
+        let handler = pendingExpiration
+        pendingExpiration = nil
+        handler?()
+    }
+}
+
+extension IPadAdaptationTests {
+    func testAppEntitlementStampsIOSProfilesAndKeepsResolvePure() {
+        let rawIOS = DeviceProfile(
+            platform: .iOS, processMemoryBudgetBytes: 12_878_231_928,
+            hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: false,
+            processLimitBytes: 12_884_901_888)
+        // `resolve(base:)` stays pure and preserves whatever entitlement flag it was given.
+        XCTAssertFalse(MinirunDeviceProfile.resolve(base: rawIOS).hasIncreasedMemoryLimitEntitlement)
+
+        let entitledIOS = MinirunDeviceProfile.resolve(
+            base: MinirunDeviceProfile.withAppEntitlement(rawIOS, granted: true))
+        XCTAssertTrue(entitledIOS.hasIncreasedMemoryLimitEntitlement)
+        XCTAssertEqual(entitledIOS.processMemoryBudgetBytes, 11_600_000_000)
+
+        let rawMac = DeviceProfile(
+            platform: .macOS, processMemoryBudgetBytes: 34_359_738_368,
+            hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: false)
+        XCTAssertFalse(
+            MinirunDeviceProfile.withAppEntitlement(rawMac, granted: true)
+                .hasIncreasedMemoryLimitEntitlement)
+    }
+
+    func testTransitionToActiveRefreshesDeviceProfile() {
+        var currentAvailable: UInt64 = 10_000_000_000
+        let defaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!
+        let storage = StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
+        let model = AppModel(
+            entries: CatalogFixtures.all,
+            store: .ephemeral(),
+            userDefaults: defaults,
+            persistsDefaults: false,
+            storage: storage,
+            downloadServices: .unavailable("test"),
+            deviceProfileProvider: {
+                MinirunDeviceProfile.resolve(
+                    base: DeviceProfile(
+                        platform: .iOS,
+                        processMemoryBudgetBytes: currentAvailable,
+                        hasMLXGPU: true,
+                        hasIncreasedMemoryLimitEntitlement: true,
+                        processLimitBytes: 12_884_901_888))
+            },
+            startDiscovery: false)
+        XCTAssertEqual(model.device.processMemoryBudgetBytes, 10_000_000_000)
+
+        currentAvailable = 8_500_000_000
+        model.transitionScene(to: .active)
+        XCTAssertEqual(model.device.processMemoryBudgetBytes, 8_500_000_000)
+    }
+
+    func testProcessLifecycleGuardsWorkActivityIdleTimerAndBackgroundDrain() async throws {
+        let model = AppModel.freshForTests()
+        let lifecycle = RecordingAppProcessLifecycle()
+        model.processLifecycle = lifecycle
+        model.transitionScene(to: .active)
+        let id = try XCTUnwrap(model.newConversation())
+
+        XCTAssertFalse(lifecycle.isWorkActivityActive)
+        XCTAssertFalse(lifecycle.isIdleTimerDisabled)
+
+        model.send("hold activity and idle timer during foreground turn", in: id)
+        XCTAssertTrue(model.run.isRunning)
+        XCTAssertTrue(lifecycle.isWorkActivityActive)
+        XCTAssertTrue(lifecycle.isIdleTimerDisabled)
+
+        // Leaving foreground without background GPU continuation restores idle timer,
+        // begins a background drain task, stops the turn, and ends the drain on completion.
+        model.transitionScene(to: .background)
+        XCTAssertFalse(lifecycle.isIdleTimerDisabled)
+        XCTAssertEqual(lifecycle.backgroundDrainBeginCount, 1)
+
+        for _ in 0..<400 where model.hasActiveRun {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.hasActiveRun)
+        XCTAssertFalse(lifecycle.isWorkActivityActive)
+        XCTAssertFalse(lifecycle.isIdleTimerDisabled)
+        XCTAssertEqual(lifecycle.backgroundDrainEndCount, 1)
+    }
+
+    func testMemoryPressureCleansIdleStateOnlyAndNeverMidTurn() async throws {
+        let model = AppModel.freshForTests()
+        var cleanupCalls = 0
+        model.memoryPressureCleanup = { cleanupCalls += 1 }
+        model.transitionScene(to: .active)
+
+        // Idle: memory pressure triggers cleanup.
+        model.handleMemoryPressure()
+        XCTAssertEqual(cleanupCalls, 1)
+
+        // Mid-turn: memory pressure must NOT drop state or clear cache.
+        let id = try XCTUnwrap(model.newConversation())
+        model.send("do not clean mid-turn", in: id)
+        XCTAssertTrue(model.run.isRunning)
+        model.handleMemoryPressure()
+        XCTAssertEqual(cleanupCalls, 1)
+
+        model.stopTurn()
+        for _ in 0..<400 where model.hasActiveRun {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(model.hasActiveRun)
+
+        // Idle again after turn finishes: cleanup runs.
+        model.handleMemoryPressure()
+        XCTAssertEqual(cleanupCalls, 2)
+    }
+}

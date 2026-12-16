@@ -3,6 +3,9 @@ import Foundation
 #if os(iOS)
     import BackgroundTasks
 #endif
+#if canImport(UIKit)
+    import UIKit
+#endif
 
 /// Keeping a reply running after the operator leaves the app.
 ///
@@ -241,5 +244,114 @@ enum ReplyBackgroundContinuationFactory {
             }
         #endif
         return UnavailableReplyContinuation()
+    }
+}
+
+/// Process-level OS lifecycle hooks owned by `AppModel`:
+/// - macOS App Nap and idle-sleep prevention during active inference, download,
+///   or verification (`ProcessInfo.beginActivity`).
+/// - iOS idle-timer suppression during active foreground inference.
+/// - iOS `beginBackgroundTask` grace window so an in-flight Metal turn can
+///   drain to its safe layer-boundary cancellation point when backgrounded.
+@MainActor
+protocol AppProcessLifecycle: AnyObject {
+    func setWorkActivityActive(_ active: Bool)
+    func setIdleTimerDisabled(_ disabled: Bool)
+    func beginBackgroundDrainTask(
+        name: String,
+        onExpiration: @escaping @MainActor () -> Void
+    ) -> (@MainActor () -> Void)?
+}
+
+@MainActor
+final class SystemAppProcessLifecycle: AppProcessLifecycle {
+    #if os(macOS)
+        nonisolated(unsafe) private var activityToken: (any NSObjectProtocol)?
+    #endif
+    #if os(iOS)
+        private var idleTimerDisabled = false
+    #endif
+
+    nonisolated init() {}
+
+    deinit {
+        #if os(macOS)
+            if let token = activityToken {
+                ProcessInfo.processInfo.endActivity(token)
+            }
+        #endif
+    }
+
+    func setWorkActivityActive(_ active: Bool) {
+        #if os(macOS)
+            if active {
+                guard activityToken == nil else { return }
+                activityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .idleSystemSleepDisabled],
+                    reason: "Active model inference, download, or verification")
+            } else if let token = activityToken {
+                activityToken = nil
+                ProcessInfo.processInfo.endActivity(token)
+            }
+        #endif
+    }
+
+    func setIdleTimerDisabled(_ disabled: Bool) {
+        #if os(iOS)
+            guard idleTimerDisabled != disabled else { return }
+            idleTimerDisabled = disabled
+            UIApplication.shared.isIdleTimerDisabled = disabled
+        #endif
+    }
+
+    func beginBackgroundDrainTask(
+        name: String,
+        onExpiration: @escaping @MainActor () -> Void
+    ) -> (@MainActor () -> Void)? {
+        #if os(iOS)
+            final class Box {
+                var id: UIBackgroundTaskIdentifier = .invalid
+                var expired = false
+            }
+            let box = Box()
+            let end: @MainActor () -> Void = {
+                guard box.id != .invalid else { return }
+                let identifier = box.id
+                box.id = .invalid
+                UIApplication.shared.endBackgroundTask(identifier)
+            }
+            box.id = UIApplication.shared.beginBackgroundTask(withName: name) {
+                MainActor.assumeIsolated {
+                    guard !box.expired else { return }
+                    box.expired = true
+                    onExpiration()
+                    end()
+                }
+            }
+            guard box.id != .invalid else { return nil }
+            return end
+        #else
+            return nil
+        #endif
+    }
+}
+
+/// Cancels a `DispatchSourceMemoryPressure` cleanly on deallocation so
+/// `@MainActor` owners do not have to touch nonisolated sources in `deinit`.
+final class MemoryPressureObserver: @unchecked Sendable {
+    private let source: any DispatchSourceMemoryPressure
+
+    init(
+        mask: DispatchSource.MemoryPressureEvent = [.warning, .critical],
+        handler: @escaping @Sendable () -> Void
+    ) {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: mask, queue: .main)
+        source.setEventHandler(handler: handler)
+        source.resume()
+        self.source = source
+    }
+
+    deinit {
+        source.cancel()
     }
 }

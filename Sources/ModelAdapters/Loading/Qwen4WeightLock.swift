@@ -1,5 +1,35 @@
 import Darwin
 import Foundation
+import StorageCore
+
+/// One file byte range to prefetch into the OS buffer cache via `F_RDADVISE`
+/// before wiring mapped weight pages.
+public struct Qwen4FileAdviseRange: Sendable, Equatable {
+    public var reference: String
+    public var offset: UInt64
+    public var byteCount: Int
+
+    public init(reference: String, offset: UInt64, byteCount: Int) {
+        self.reference = reference
+        self.offset = offset
+        self.byteCount = byteCount
+    }
+}
+
+/// What a parallel `F_RDADVISE` pass submitted to the kernel.
+public struct Qwen4ReadAdviseOutcome: Sendable, Equatable {
+    public let filesAdvised: Int
+    public let rangesAdvised: Int
+    public let advisedBytes: Int
+    public let errors: Int
+
+    public init(filesAdvised: Int, rangesAdvised: Int, advisedBytes: Int, errors: Int) {
+        self.filesAdvised = filesAdvised
+        self.rangesAdvised = rangesAdvised
+        self.advisedBytes = advisedBytes
+        self.errors = errors
+    }
+}
 
 /// The calls that keep a range of pages in physical memory, so the system
 /// neither pages them out nor compresses them. The product uses the system's
@@ -23,6 +53,10 @@ public struct Qwen4MemoryLockCalls: Sendable {
     public var memlockLimit: @Sendable () -> (current: UInt64?, maximum: UInt64?)
     /// Raises the soft limit to `bytes`; whether the system took it.
     public var raiseMemlockLimit: @Sendable (UInt64) -> Bool
+    /// Whether `lock` may be invoked concurrently across worker threads.
+    /// `true` for ``system``; `false` by default for custom test hooks whose
+    /// closures expect sequential invocation.
+    public var supportsConcurrentLock: Bool
 
     public init(
         lock: @escaping @Sendable (UnsafeRawPointer, Int) -> Int32,
@@ -30,12 +64,14 @@ public struct Qwen4MemoryLockCalls: Sendable {
         memlockLimit: @escaping @Sendable () -> (current: UInt64?, maximum: UInt64?) = {
             (nil, nil)
         },
-        raiseMemlockLimit: @escaping @Sendable (UInt64) -> Bool = { _ in false }
+        raiseMemlockLimit: @escaping @Sendable (UInt64) -> Bool = { _ in false },
+        supportsConcurrentLock: Bool = false
     ) {
         self.lock = lock
         self.unlock = unlock
         self.memlockLimit = memlockLimit
         self.raiseMemlockLimit = raiseMemlockLimit
+        self.supportsConcurrentLock = supportsConcurrentLock
     }
 
     public static let system = Qwen4MemoryLockCalls(
@@ -56,7 +92,8 @@ public struct Qwen4MemoryLockCalls: Sendable {
             guard getrlimit(RLIMIT_MEMLOCK, &limit) == 0 else { return false }
             limit.rlim_cur = rlim_t(bytes)
             return setrlimit(RLIMIT_MEMLOCK, &limit) == 0
-        })
+        },
+        supportsConcurrentLock: true)
 }
 
 /// One host allocation an array adopted, which may be kept in memory. Its
@@ -199,27 +236,278 @@ public struct Qwen4WeightLockOutcome: Sendable, Equatable {
 
     public var isComplete: Bool { requestedRegions > 0 && lockedRegions == requestedRegions }
 
+    /// Default upper bound on worker threads for parallel `F_RDADVISE` and
+    /// concurrent `mlock`.
+    public static var defaultConcurrency: Int {
+        Swift.max(1, Swift.min(8, ProcessInfo.processInfo.activeProcessorCount))
+    }
+
+    /// Maximum single `radvisory.ra_count` chunk (1 GiB, well within `Int32.max`).
+    static let maxAdviseChunkBytes = 1 << 30
+
+    /// Issues `fcntl(F_RDADVISE)` for `byteCount` bytes at `offset` on `descriptor`,
+    /// chunking to `maxAdviseChunkBytes`. Returns `0` on success or `errno`.
+    public static func systemReadAdvise(
+        descriptor: Int32, offset: UInt64, byteCount: Int
+    ) -> Int32 {
+        guard byteCount > 0 else { return 0 }
+        var remaining = byteCount
+        var currentOffset = offset
+        while remaining > 0 {
+            let chunk = Swift.min(remaining, maxAdviseChunkBytes)
+            guard let off = off_t(exactly: currentOffset) else { return EINVAL }
+            var advisory = radvisory(ra_offset: off, ra_count: Int32(chunk))
+            if fcntl(descriptor, F_RDADVISE, &advisory) == -1 {
+                return errno
+            }
+            currentOffset += UInt64(chunk)
+            remaining -= chunk
+        }
+        return 0
+    }
+
+    /// Groups `ranges` by file reference, merges adjacent/overlapping spans,
+    /// and optionally caps total advised bytes to `maxBytes` (to stay within a
+    /// finite `RLIMIT_MEMLOCK`).
+    static func coalesceAdviseRanges(
+        _ ranges: [Qwen4FileAdviseRange], maxBytes: Int? = nil
+    ) -> [(reference: String, spans: [(offset: UInt64, byteCount: Int)])] {
+        var order = [String]()
+        var byFile = [String: [(offset: UInt64, byteCount: Int)]]()
+        for range in ranges where range.byteCount > 0 {
+            if byFile[range.reference] == nil { order.append(range.reference) }
+            byFile[range.reference, default: []].append((range.offset, range.byteCount))
+        }
+        var budget = maxBytes
+        var grouped = [(reference: String, spans: [(offset: UInt64, byteCount: Int)])]()
+        grouped.reserveCapacity(order.count)
+        for reference in order {
+            if let remaining = budget, remaining <= 0 { break }
+            let sorted = byFile[reference]!.sorted {
+                $0.offset == $1.offset ? $0.byteCount < $1.byteCount : $0.offset < $1.offset
+            }
+            var merged = [(offset: UInt64, byteCount: Int)]()
+            for span in sorted {
+                let end = span.offset &+ UInt64(span.byteCount)
+                if let last = merged.last {
+                    let lastEnd = last.offset &+ UInt64(last.byteCount)
+                    if span.offset <= lastEnd {
+                        let newEnd = Swift.max(lastEnd, end)
+                        let diff = newEnd &- last.offset
+                        if let clamped = Int(exactly: diff) {
+                            merged[merged.count - 1].byteCount = clamped
+                            continue
+                        }
+                    }
+                }
+                merged.append(span)
+            }
+            var bounded = [(offset: UInt64, byteCount: Int)]()
+            for span in merged {
+                if let remaining = budget {
+                    guard remaining > 0 else { break }
+                    let take = Swift.min(remaining, span.byteCount)
+                    bounded.append((span.offset, take))
+                    budget = remaining - take
+                } else {
+                    bounded.append(span)
+                }
+            }
+            if !bounded.isEmpty {
+                grouped.append((reference, bounded))
+            }
+        }
+        return grouped
+    }
+
+    /// Runs `body(index)` for every index in `0..<count` using at most
+    /// `maxConcurrency` concurrent worker threads.
+    private static func runBounded(
+        count: Int, maxConcurrency: Int, _ body: @escaping @Sendable (Int) -> Void
+    ) {
+        guard count > 0 else { return }
+        let workers = Swift.max(1, Swift.min(maxConcurrency, count))
+        if workers == 1 {
+            for index in 0..<count { body(index) }
+            return
+        }
+        final class Cursor: @unchecked Sendable {
+            private let lock = NSLock()
+            private var next = 0
+            private let limit: Int
+            init(limit: Int) { self.limit = limit }
+            func take() -> Int? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard next < limit else { return nil }
+                let value = next
+                next += 1
+                return value
+            }
+        }
+        let cursor = Cursor(limit: count)
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        for _ in 0..<workers {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                while let index = cursor.take() {
+                    body(index)
+                }
+            }
+        }
+        group.wait()
+    }
+
+    /// Submits `F_RDADVISE` across `ranges` in parallel with bounded concurrency.
+    /// Advisory only: errors are recorded in the returned outcome and never thrown.
+    @discardableResult
+    public static func readAdvise(
+        ranges: [Qwen4FileAdviseRange],
+        fileAccess: ModelFileAccess,
+        maxBytes: Int? = nil,
+        maxConcurrency: Int = defaultConcurrency,
+        advise: @escaping @Sendable (Int32, UInt64, Int) -> Int32 = {
+            Qwen4WeightLockOutcome.systemReadAdvise(descriptor: $0, offset: $1, byteCount: $2)
+        }
+    ) -> Qwen4ReadAdviseOutcome {
+        let grouped = coalesceAdviseRanges(ranges, maxBytes: maxBytes)
+        guard !grouped.isEmpty else {
+            return Qwen4ReadAdviseOutcome(filesAdvised: 0, rangesAdvised: 0, advisedBytes: 0, errors: 0)
+        }
+        final class Accumulator: @unchecked Sendable {
+            let lock = NSLock()
+            var files = 0
+            var spans = 0
+            var bytes = 0
+            var errors = 0
+        }
+        let acc = Accumulator()
+        runBounded(count: grouped.count, maxConcurrency: maxConcurrency) { fileIndex in
+            let item = grouped[fileIndex]
+            var fileSpans = 0
+            var fileBytes = 0
+            var fileErrors = 0
+            var opened = false
+            do {
+                try fileAccess.withDescriptor(item.reference) { descriptor in
+                    opened = true
+                    for span in item.spans {
+                        let rc = advise(descriptor, span.offset, span.byteCount)
+                        if rc == 0 {
+                            fileSpans += 1
+                            fileBytes += span.byteCount
+                        } else {
+                            fileErrors += 1
+                        }
+                    }
+                }
+            } catch {
+                fileErrors += 1
+            }
+            acc.lock.lock()
+            if opened && fileSpans > 0 { acc.files += 1 }
+            acc.spans += fileSpans
+            acc.bytes += fileBytes
+            acc.errors += fileErrors
+            acc.lock.unlock()
+        }
+        return Qwen4ReadAdviseOutcome(
+            filesAdvised: acc.files, rangesAdvised: acc.spans, advisedBytes: acc.bytes,
+            errors: acc.errors)
+    }
+
     /// Wires every live region of `regions` with `calls`, after raising the
     /// soft `RLIMIT_MEMLOCK` to what it needs (these regions and
     /// `alreadyLockedBytes` the process keeps wired by an earlier request)
-    /// where the hard limit allows. A refusal is recorded and the rest are
-    /// still asked for: each region is granted or refused on its own.
+    /// where the hard limit allows. When `adviseRanges` and `fileAccess` are
+    /// supplied, issues parallel `F_RDADVISE` ahead of wiring. Regions that
+    /// fit within the effective `RLIMIT_MEMLOCK` are wired concurrently with
+    /// bounded concurrency when `calls.supportsConcurrentLock` is true; any
+    /// tail beyond a finite `lockLimit` runs sequentially in priority order so
+    /// earlier kinds claim budget first and the first refusal matches input
+    /// order deterministically.
     static func lock(
         _ regions: [Qwen4LockableRegion], calls: Qwen4MemoryLockCalls,
-        alreadyLockedBytes: Int = 0
+        alreadyLockedBytes: Int = 0,
+        adviseRanges: [Qwen4FileAdviseRange] = [],
+        fileAccess: ModelFileAccess? = nil,
+        maxConcurrency: Int = defaultConcurrency
     ) -> Qwen4WeightLockOutcome {
         let live = regions.filter { !$0.isFreed }
         let requested = live.reduce(0) { $0 + $1.byteCount }
-        let needed = UInt64(requested + Swift.max(0, alreadyLockedBytes))
+        let already = UInt64(Swift.max(0, alreadyLockedBytes))
+        let needed = UInt64(requested) &+ already
         var limit = calls.memlockLimit()
         if let current = limit.current, current < needed {
             let wanted = limit.maximum.map { Swift.min($0, needed) } ?? needed
             if wanted > current, calls.raiseMemlockLimit(wanted) { limit = calls.memlockLimit() }
         }
+        let workers = calls.supportsConcurrentLock ? Swift.max(1, maxConcurrency) : 1
+        if !adviseRanges.isEmpty, let fileAccess {
+            let advisableBytes: Int?
+            if let current = limit.current {
+                advisableBytes = current > already ? Int(clamping: current - already) : 0
+            } else {
+                advisableBytes = nil
+            }
+            _ = readAdvise(
+                ranges: adviseRanges, fileAccess: fileAccess, maxBytes: advisableBytes,
+                maxConcurrency: Swift.max(1, maxConcurrency))
+        }
+        // Only regions guaranteed to fit within a finite `RLIMIT_MEMLOCK` run
+        // concurrently so earlier priority kinds never lose budget to later
+        // ones; any tail beyond a finite limit runs sequentially in order.
+        let concurrentCount: Int
+        if workers <= 1 || live.count <= 1 {
+            concurrentCount = 0
+        } else if let current = limit.current, current < needed {
+            var cumulative = already
+            var prefix = 0
+            for region in live {
+                if region.isLocked {
+                    prefix += 1
+                    continue
+                }
+                let next = cumulative.addingReportingOverflow(UInt64(region.byteCount))
+                guard !next.overflow, next.partialValue <= current else { break }
+                cumulative = next.partialValue
+                prefix += 1
+            }
+            concurrentCount = prefix
+        } else {
+            concurrentCount = live.count
+        }
+
+        final class ResultsBox: @unchecked Sendable {
+            let lock = NSLock()
+            var codes: [Int32]
+            init(count: Int) { self.codes = [Int32](repeating: 0, count: count) }
+            func set(_ index: Int, _ code: Int32) {
+                guard code != 0 else { return }
+                lock.lock()
+                codes[index] = code
+                lock.unlock()
+            }
+        }
+        let results = ResultsBox(count: live.count)
+        if concurrentCount > 1 {
+            runBounded(count: concurrentCount, maxConcurrency: workers) { index in
+                results.set(index, live[index].lock(calls))
+            }
+        } else if concurrentCount == 1 {
+            results.set(0, live[0].lock(calls))
+        }
+        if concurrentCount < live.count {
+            for index in concurrentCount..<live.count {
+                results.set(index, live[index].lock(calls))
+            }
+        }
         var firstError: String?
-        for region in live {
-            let result = region.lock(calls)
-            if result != 0, firstError == nil { firstError = describe(result) }
+        for code in results.codes where code != 0 {
+            firstError = describe(code)
+            break
         }
         return state(of: live, error: firstError, memlockLimitBytes: limit.current)
     }

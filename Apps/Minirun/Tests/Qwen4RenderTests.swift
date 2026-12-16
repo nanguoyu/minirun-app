@@ -281,7 +281,7 @@
                 XCTAssertTrue(
                     longest >= target || budget == balanced.balancedShareBytes,
                     "\(name): \(longest) tokens at \(budget) B")
-                if longest >= target {
+                if longest >= target, budget < balanced.balancedShareBytes {
                     // Priced for it, not for more: a byte less holds less.
                     XCTAssertLessThan(
                         try XCTUnwrap(base.with(budgetBytes: budget - 1_000_000)
@@ -325,8 +325,15 @@
                     ladder: ladder, ceiling: ceiling, holdsExperts: true)
                 let offBase = Qwen4DialFixture.plan(
                     ladder: ladder, ceiling: ceiling, holdsExperts: false)
-                // Balanced budget bytes never jump for the elastic pool.
-                XCTAssertEqual(onBase.budget(for: .balanced), offBase.budget(for: .balanced), name)
+                // When `holdsExperts` is active at `layerDenseAndHead`, Balanced
+                // spends its full three-fifths share whenever the share exceeds
+                // the 32K conversation price (iPad mini, 32 GB Mac) and stays
+                // equal where the share does not (8 GB iPhone).
+                if onBase.balancedShareBytes > offBase.budget(for: .balanced) {
+                    XCTAssertEqual(onBase.budget(for: .balanced), onBase.balancedShareBytes, name)
+                } else {
+                    XCTAssertEqual(onBase.budget(for: .balanced), offBase.budget(for: .balanced), name)
+                }
                 XCTAssertEqual(
                     onBase.with(budgetBytes: onBase.budget(for: .balanced)).qwen4Plan?.rung,
                     .layerDenseAndHead, name)

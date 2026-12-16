@@ -1,12 +1,13 @@
 import Darwin
 import Foundation
 import MLX
-import ModelAdapters
+import Metal
 import StorageCore
 import XCTest
 
 @testable import MinirunKit
 @testable import MinirunRunners
+@testable import ModelAdapters
 
 /// New Qwen4 chats one after another through the entry the App calls, and
 /// what each released conversation leaves in the process.
@@ -19,9 +20,11 @@ import XCTest
 /// (`Qwen4HeldConversations.release(except:)` with the new id), and after
 /// each release the arm samples the process: `phys_footprint` and the rest of
 /// `TASK_VM_INFO` (ledger fields included), MLX's active, cache and peak
-/// bytes, the malloc zones' bytes in use and reserved, and whether the
-/// released conversation's model, state, container and expert store are
-/// still alive. On macOS it also writes `vmmap -summary` and `footprint -w`
+/// bytes, the bytes the Metal device has allocated for the process, the
+/// malloc zones' bytes in use and reserved, and whether the released
+/// conversation's model, state, container and expert store, and its native
+/// pass with that pass's kernels, queue and state pool, are still alive.
+/// On macOS it also writes `vmmap -summary`, `footprint -w` and `heap -s`
 /// of its own process beside the record (`residue/`): at the start and after
 /// the last release by default, after every release when asked. A capture
 /// takes seconds, so between conversations it is asked for only when the
@@ -41,7 +44,11 @@ import XCTest
 /// | `MINIRUN_QWEN4_PRODUCT_BUDGET_BYTES` | a budget to state instead |
 /// | `MINIRUN_QWEN4_RESIDUE_LOCK` | `1` (default) locks the resident weights, as an iPhone does; `0` does not |
 /// | `MINIRUN_QWEN4_RESIDUE_HOLD` | `1` holds routed experts where the budget allows, as an iPhone does; `0` (default) streams them |
-/// | `MINIRUN_QWEN4_RESIDUE_TOOLS` | `ends` (default) captures `vmmap` and `footprint` on macOS at the start and after the last release, `every` after every release too, `0` never |
+/// | `MINIRUN_QWEN4_RESIDUE_HELD_EXPERTS` | a held width set by hand (the Development page's), which holds routed experts |
+/// | `MINIRUN_QWEN4_RESIDUE_NATIVE` | `1` decodes through the native pass as the App's switch asks, with the read probe after each reply and the FMA sample after each pass; `0` (default) through MLX |
+/// | `MINIRUN_QWEN4_RESIDUE_MTP` | `1` (default) drafts with the MTP head where the plan holds it; `0` drafts nothing |
+/// | `MINIRUN_QWEN4_RESIDUE_POLICY` | the memory policy the chats are priced by: `mac` (default, the running Mac's), `iphone` or `ipad` |
+/// | `MINIRUN_QWEN4_RESIDUE_TOOLS` | `ends` (default) captures `vmmap`, `footprint` and `heap` on macOS at the start and after the last release, `every` after every release too, `0` never |
 /// | `MINIRUN_QWEN4_RESIDUE_TOLERANCE_BYTES` | how far a later conversation's entry footprint may stand above the first one's, default 128 MiB |
 /// | `MINIRUN_QWEN4_OUT` | where the record lands |
 enum Qwen4ResidueArm {
@@ -54,6 +61,11 @@ enum Qwen4ResidueArm {
         var budgetBytes: UInt64?
         var locksResidentWeights: Bool
         var holdsRoutedExperts: Bool
+        var heldExpertsByHand: Int?
+        var nativeDecode: Bool
+        var draftsWithMTP: Bool
+        var policy: Qwen4MemoryPolicy
+        var policyName: String
         var capturesTools: Bool
         var capturesToolsEveryRelease: Bool
         var toleranceBytes: UInt64
@@ -106,6 +118,22 @@ enum Qwen4ResidueArm {
         guard ["0", "ends", "every"].contains(tools) else {
             throw Qwen4ModelFixture.Failure("MINIRUN_QWEN4_RESIDUE_TOOLS '\(tools)': 0, ends or every")
         }
+        var heldByHand: Int?
+        if let text = environment["MINIRUN_QWEN4_RESIDUE_HELD_EXPERTS"], !text.isEmpty {
+            guard let value = Int(text), value >= 1 else {
+                throw Qwen4ModelFixture.Failure("MINIRUN_QWEN4_RESIDUE_HELD_EXPERTS '\(text)'")
+            }
+            heldByHand = value
+        }
+        let policyName = environment["MINIRUN_QWEN4_RESIDUE_POLICY"].flatMap { $0.isEmpty ? nil : $0 } ?? "mac"
+        let policy: Qwen4MemoryPolicy
+        switch policyName {
+        case "mac": policy = .mac
+        case "iphone": policy = .iPhone8GB
+        case "ipad": policy = .iPadMini
+        default:
+            throw Qwen4ModelFixture.Failure("MINIRUN_QWEN4_RESIDUE_POLICY '\(policyName)': mac, iphone or ipad")
+        }
         var tolerance: UInt64 = 128 << 20
         if let text = environment["MINIRUN_QWEN4_RESIDUE_TOLERANCE_BYTES"], !text.isEmpty {
             guard let value = UInt64(text) else {
@@ -117,7 +145,11 @@ enum Qwen4ResidueArm {
             container: URL(fileURLWithPath: root, isDirectory: true), prompt: parsed.map { $0! },
             newTokens: newTokens, conversations: conversations, rung: rung, budgetBytes: budget,
             locksResidentWeights: try flag("MINIRUN_QWEN4_RESIDUE_LOCK", default: true),
-            holdsRoutedExperts: try flag("MINIRUN_QWEN4_RESIDUE_HOLD", default: false),
+            holdsRoutedExperts: try heldByHand != nil || flag("MINIRUN_QWEN4_RESIDUE_HOLD", default: false),
+            heldExpertsByHand: heldByHand,
+            nativeDecode: try flag("MINIRUN_QWEN4_RESIDUE_NATIVE", default: false),
+            draftsWithMTP: try flag("MINIRUN_QWEN4_RESIDUE_MTP", default: true),
+            policy: policy, policyName: policyName,
             capturesTools: tools != "0", capturesToolsEveryRelease: tools == "every",
             toleranceBytes: tolerance,
             out: environment["MINIRUN_QWEN4_OUT"].map { URL(fileURLWithPath: $0, isDirectory: true) })
@@ -130,6 +162,14 @@ enum Qwen4ResidueArm {
         weak var session: Qwen4ChatSession?
         weak var container: Qwen4Container?
         weak var experts: Qwen4ExpertStore?
+        weak var nativePass: Qwen4NativePass?
+        weak var nativeKernels: Qwen4NativeLayer.Kernels?
+        weak var nativeQueue: (any MTLCommandQueue)?
+        weak var nativePool: Qwen4NativePass.StatePool?
+        /// What the native pass held while the conversation was: bytes
+        /// beside the model's arrays, allocated so far, its state buffers
+        /// the model's state wraps, and its rows buffers.
+        var nativeBytes: [String: Int] = [:]
 
         /// The conversation held now, if any.
         static func ofHeld() -> Survivors {
@@ -139,6 +179,18 @@ enum Qwen4ResidueArm {
                 survivors.session = held.session
                 survivors.container = held.container
                 survivors.experts = held.model.experts
+                if let pass = held.model.nativePass {
+                    survivors.nativePass = pass
+                    survivors.nativeKernels = pass.kernels
+                    survivors.nativeQueue = pass.kernels.queue
+                    survivors.nativePool = pass.pool
+                }
+                survivors.nativeBytes = [
+                    "added": held.model.nativeDecodeBytes,
+                    "allocated": held.model.nativeDecodeAllocatedBytes,
+                    "state": held.model.nativeDecodeStateBytes,
+                    "rows": held.model.nativeVerifyBytes,
+                ]
             }
             return survivors
         }
@@ -146,10 +198,15 @@ enum Qwen4ResidueArm {
         var record: [String: Bool] {
             [
                 "model": model != nil, "session": session != nil, "container": container != nil,
-                "experts": experts != nil,
+                "experts": experts != nil, "nativePass": nativePass != nil,
+                "nativeKernels": nativeKernels != nil, "nativeQueue": nativeQueue != nil,
+                "nativePool": nativePool != nil,
             ]
         }
     }
+
+    /// The device MLX and the native pass allocate on.
+    static let device = MTLCreateSystemDefaultDevice()
 
     /// `TASK_VM_INFO`, every byte field, by its header's name.
     static func taskVMInfo() -> [String: Int64] {
@@ -237,10 +294,14 @@ enum Qwen4ResidueArm {
             "mlxActiveBytes": MLX.Memory.activeMemory,
             "mlxCacheBytes": MLX.Memory.cacheMemory,
             "mlxPeakBytes": MLX.Memory.peakMemory,
+            "metalAllocatedBytes": device?.currentAllocatedSize ?? 0,
             "taskVMInfo": taskVMInfo(),
             "malloc": mallocStatistics(),
         ]
-        if let survivors { record["alive"] = survivors.record }
+        if let survivors {
+            record["alive"] = survivors.record
+            record["nativeBytes"] = survivors.nativeBytes
+        }
         if let tools {
             let pid = "\(ProcessInfo.processInfo.processIdentifier)"
             record["vmmap"] = capture(
@@ -249,11 +310,14 @@ enum Qwen4ResidueArm {
             record["footprint"] = capture(
                 "/usr/bin/footprint", ["-w", pid],
                 to: tools.appendingPathComponent("\(label)-footprint.txt"))
+            record["heap"] = capture(
+                "/usr/bin/heap", ["-s", "-q", pid],
+                to: tools.appendingPathComponent("\(label)-heap.txt"))
         }
         print(
             "qwen4-residue: \(label) footprint \(footprint?.footprintBytes ?? 0) B, MLX active "
-                + "\(MLX.Memory.activeMemory) B, cache \(MLX.Memory.cacheMemory) B, alive "
-                + "\(survivors?.record ?? [:])")
+                + "\(MLX.Memory.activeMemory) B, cache \(MLX.Memory.cacheMemory) B, Metal "
+                + "\(device?.currentAllocatedSize ?? 0) B, alive \(survivors?.record ?? [:])")
         return record
     }
 
@@ -297,7 +361,11 @@ enum Qwen4ResidueArm {
         if let tools {
             try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
         }
-        print("qwen4-residue: \(configuration.conversations) conversations, budget \(budget) B")
+        print(
+            "qwen4-residue: \(configuration.conversations) conversations, budget \(budget) B, policy "
+                + "\(configuration.policyName), native \(configuration.nativeDecode), MTP "
+                + "\(configuration.draftsWithMTP), held by hand "
+                + (configuration.heldExpertsByHand.map(String.init) ?? "none"))
 
         func request() -> RunRequest {
             RunRequest(
@@ -329,15 +397,20 @@ enum Qwen4ResidueArm {
                         conversationID: id, historyKeyBeforeUser: start,
                         historyKeyThroughUser: through, continuationTokenIDs: [],
                         decodeAnswer: decode),
-                    publication: publication,
-                    holdsRoutedExperts: configuration.holdsRoutedExperts, draftsWithMTP: true,
-                    locksResidentWeights: configuration.locksResidentWeights
+                    policy: configuration.policy, publication: publication,
+                    holdsRoutedExperts: configuration.holdsRoutedExperts,
+                    draftsWithMTP: configuration.draftsWithMTP,
+                    locksResidentWeights: configuration.locksResidentWeights,
+                    // An iPhone keeps its held pool's slabs in memory too.
+                    locksHeldExperts: configuration.locksResidentWeights && configuration.holdsRoutedExperts,
+                    heldExpertsByHand: configuration.heldExpertsByHand,
+                    nativeDecode: configuration.nativeDecode
                 ).start(request()))
             if let error = turn.error { throw error }
             if firstTurn == nil { firstTurn = turn }
             let telemetry = turn.summary?.finalTelemetry
             let residency = turn.accepted?.residency
-            conversations.append([
+            var entry: [String: Any] = [
                 "number": number,
                 "generatedTokenIDs": turn.tokens,
                 "prefillSeconds": turn.seconds.first ?? 0,
@@ -351,7 +424,13 @@ enum Qwen4ResidueArm {
                 "heldExpertsPerLayer": residency?.heldExpertsPerLayer ?? 0,
                 "weightLock": residency?.weightLock.map { "\($0)" } ?? "",
                 "lines": turn.summary?.lines ?? [],
-            ])
+            ]
+            let pass = turn.summary?.decodePass
+            entry["decodePass"] = pass?.pass.rawValue ?? ""
+            entry["nativeSteps"] = pass?.nativeSteps ?? 0
+            entry["verifyPasses"] = pass?.verifyPasses ?? 0
+            entry["readProbe"] = pass?.readProbe != nil
+            conversations.append(entry)
             previous = Survivors.ofHeld()
             samples.append(sample("held-\(number)", survivors: previous, tools: nil))
         }
@@ -406,6 +485,10 @@ enum Qwen4ResidueArm {
             "declaredBudgetBytes": budget,
             "locksResidentWeights": configuration.locksResidentWeights,
             "holdsRoutedExperts": configuration.holdsRoutedExperts,
+            "heldExpertsByHand": configuration.heldExpertsByHand ?? 0,
+            "nativeDecode": configuration.nativeDecode,
+            "draftsWithMTP": configuration.draftsWithMTP,
+            "policy": configuration.policyName,
             "promptTokenIDs": configuration.prompt,
             "generatedTokenIDs": first.tokens,
             "decodeSeconds": Array(first.seconds.dropFirst()),

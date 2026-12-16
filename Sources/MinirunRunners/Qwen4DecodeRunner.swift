@@ -172,6 +172,12 @@ public enum Qwen4HeldConversations {
         lock.unlock()
         if dropped { MLX.Memory.clearCache() }
     }
+
+    /// Clears MLX's idle buffer cache directly; invoked alongside
+    /// ``releaseAll()`` under memory pressure when no run is active.
+    public static func clearAcceleratorCache() {
+        MLX.Memory.clearCache()
+    }
 }
 
 /// The footprint a turn that opens its model starts from, once what a
@@ -405,11 +411,29 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     /// the field offers what the chat's budget holds.
     public static let defaultNewTokens = 4_096
 
+    /// What a GPU's residency ceiling leaves for a turn's plan after the
+    /// process's measured baseline footprint (`entryFootprintBytes`): saturates
+    /// at 0 and keeps `nil` as `nil` when the device states no residency limit.
+    ///
+    /// The app's UI, Metal/CoreAnimation surfaces, and runtime allocations
+    /// share the GPU's `recommendedMaxWorkingSetSize` with the model's weights
+    /// and transients. Deducting the live-measured baseline footprint preserves
+    /// GPU headroom below the working-set limit without device-model
+    /// constants (`DECISIONS.md` entry 3).
+    public static func effectiveResidencyCeilingBytes(
+        _ residencyCeilingBytes: UInt64?, entryFootprintBytes: UInt64
+    ) -> UInt64? {
+        guard let ceiling = residencyCeilingBytes else { return nil }
+        return ceiling > entryFootprintBytes ? ceiling - entryFootprintBytes : 0
+    }
+
     public let chat: Qwen4ChatContext?
     /// The most of a plan's pinned weights this device's GPU keeps resident;
     /// nil when it states none.
     public let residencyCeilingBytes: UInt64?
-    let policy: Qwen4MemoryPolicy
+    /// The device's memory policy, pricing the native decode pass when
+    /// ``nativeDecode`` asks for it.
+    public let policy: Qwen4MemoryPolicy
     /// The source a container must repack: artifact A in the product.
     let source: Qwen4ContainerSource
     /// The publication a run's verification evidence must name: the pinned
@@ -432,6 +456,35 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     public let locksHeldExperts: Bool
     /// A held width set by hand in place of the rule's; nil for the rule's.
     public let heldExpertsByHand: Int?
+    /// Whether a turn's decode steps and, when it drafts, its verify passes
+    /// go through the native pass (``Qwen4ModelOptions/nativeDecode``),
+    /// priced in its plan (``Qwen4MemoryPolicy/nativeDecode``) and, for the
+    /// verify passes' rows, in its MTP terms (``Qwen4MTPPlan/verifyTransientBytes``):
+    /// a turn with it off lets go of a pass the held model made. A turn whose
+    /// plan the pass cannot run on (the layers' dense weights streamed, or
+    /// the routed experts streamed with no held pool) or that leaves too
+    /// little for it (``Qwen4DialLadder/choice(budgetBytes:positions:blockTokens:holdsExperts:previousHeldExpertsPerLayer:)``)
+    /// decodes through MLX's pass, at the rung the budget buys without it,
+    /// and its summary says why. The Development page's switch in the App,
+    /// off by default.
+    public let nativeDecode: Bool
+    /// Whether a native turn's steps run a layer's held experts while its
+    /// missed ones are read (``Qwen4ModelOptions/nativeHitWhileMiss``); a
+    /// held model takes each turn's. Means nothing while ``nativeDecode`` is
+    /// off. The Development page's switch in the App, off by default.
+    public let nativeHitWhileMiss: Bool
+    /// Whether a native turn's steps read each layer's guessed experts while
+    /// the layer's attention half runs (``Qwen4ModelOptions/nativePrefetch``),
+    /// the held pool's staging slots priced in the plan
+    /// (``Qwen4MemoryPlan/nativeExpertStagingBytes``); a held model takes
+    /// each turn's. Means nothing while ``nativeDecode`` is off. The
+    /// Development page's switch in the App, off by default.
+    public let nativePrefetch: Bool
+    /// Whether the resident weights are mapped clean from a container on
+    /// internal non-removable storage and priced outside the footprint
+    /// (``Qwen4ModelOptions/mapsCleanResidentTensors``,
+    /// ``Qwen4ByteCensus/cleanMapping``); on in the product.
+    public let mapsCleanResidentWeights: Bool
     /// The device terms of the held-expert rule (``Qwen4HeldExpertRule``),
     /// the running device's in the product; nil sizes the pool by the budget
     /// and the GPU's ceilings alone.
@@ -446,6 +499,18 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     /// turn drafts at, for a container that carries no head the plan prices
     /// (the fixture's). Nil in the product.
     var mtpHeadForTesting: Qwen4MTPHeadForTesting? = nil
+    /// Tests only: the turn's model reads every resident weight the plan
+    /// counts as mapped clean, as when the system refuses the mappings, so
+    /// the turn takes the shortfall path. False in the product.
+    var refusesCleanMappingForTesting = false
+    /// Tests only: bytes the turn counts its model as having mapped fewer
+    /// than it did, as when the system refuses some of the mappings. 0 in
+    /// the product.
+    var mappingShortfallForTesting: UInt64 = 0
+    /// Tests only: when `true`, sets `model.forceNativeFallbackForTesting`
+    /// so runner suites over the 4-expert fixture can exercise native-switch
+    /// lifecycle and MLX fallback reporting. False in the product.
+    var forceNativeFallbackForTesting = false
 
     public init(
         chat: Qwen4ChatContext? = nil,
@@ -458,14 +523,22 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         locksResidentWeights: Bool = Qwen4WeightLockSetting.isEnabled(),
         locksHeldExperts: Bool = Qwen4HeldExpertLockSetting.isEnabled(),
         heldExpertsByHand: Int? = Qwen4HeldWidthSetting.width(),
+        nativeDecode: Bool = false,
+        nativeHitWhileMiss: Bool = false,
+        nativePrefetch: Bool = false,
+        mapsCleanResidentWeights: Bool = true,
         heldExpertDevice: Qwen4HeldExpertRule.Device? = .running,
         memoryLockCalls: Qwen4MemoryLockCalls = .system,
         mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
             Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
         }
     ) {
+        self.nativeDecode = nativeDecode
+        self.nativeHitWhileMiss = nativeHitWhileMiss
+        self.nativePrefetch = nativePrefetch
         self.locksHeldExperts = locksHeldExperts
         self.heldExpertsByHand = heldExpertsByHand
+        self.mapsCleanResidentWeights = mapsCleanResidentWeights
         self.heldExpertDevice = heldExpertDevice
         self.mtpEvidence = mtpEvidence
         self.draftsWithMTP = draftsWithMTP
@@ -473,6 +546,9 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         self.memoryLockCalls = memoryLockCalls
         self.chat = chat
         self.residencyCeilingBytes = residencyCeilingBytes
+        var policy = policy
+        if nativeDecode { policy.nativeDecode = true }
+        if nativeDecode && nativePrefetch { policy.nativePrefetch = true }
         self.policy = policy
         self.source = source
         self.publication = publication
@@ -555,10 +631,15 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             residencyCeilingBytes: residencyCeilingBytes,
             holdsRoutedExperts: holdsRoutedExperts, draftsWithMTP: draftsWithMTP,
             locksResidentWeights: locksResidentWeights, locksHeldExperts: locksHeldExperts,
-            heldExpertsByHand: heldExpertsByHand, heldExpertDevice: heldExpertDevice,
+            heldExpertsByHand: heldExpertsByHand, nativeDecode: nativeDecode,
+            nativeHitWhileMiss: nativeHitWhileMiss, nativePrefetch: nativePrefetch,
+            mapsCleanResidentWeights: mapsCleanResidentWeights, heldExpertDevice: heldExpertDevice,
             memoryLockCalls: memoryLockCalls, mtpEvidence: mtpEvidence, latch: latch,
             reads: reads, payloadFlow: payloadFlow, continuation: continuation)
         engine.mtpHeadForTesting = mtpHeadForTesting
+        engine.refusesCleanMappingForTesting = refusesCleanMappingForTesting
+        engine.mappingShortfallForTesting = mappingShortfallForTesting
+        engine.forceNativeFallbackForTesting = forceNativeFallbackForTesting
         continuation.onTermination = { _ in latch.cancel() }
         let thread = Thread { engine.run() }
         thread.name = "minirun.qwen4-decode"
@@ -607,10 +688,17 @@ final class Qwen4RunEngine: @unchecked Sendable {
     let locksResidentWeights: Bool
     let locksHeldExperts: Bool
     let heldExpertsByHand: Int?
+    let nativeDecode: Bool
+    let nativeHitWhileMiss: Bool
+    let nativePrefetch: Bool
+    let mapsCleanResidentWeights: Bool
     let heldExpertDevice: Qwen4HeldExpertRule.Device?
     let memoryLockCalls: Qwen4MemoryLockCalls
     let mtpEvidence: @Sendable (String, Bool) -> Qwen4MTPEvidence
     var mtpHeadForTesting: Qwen4MTPHeadForTesting?
+    var refusesCleanMappingForTesting = false
+    var mappingShortfallForTesting: UInt64 = 0
+    var forceNativeFallbackForTesting = false
     let latch: RunCancellationLatch
     let continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
     let runReads: Qwen4RunReads
@@ -629,6 +717,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
     private var prefillTileStart = DeepSeekV41ExpertTileCounts()
     private var decodeTileStart = DeepSeekV41ExpertTileCounts()
     private var evictionsStart = 0
+    private var ubcVictimCacheStart: Qwen4UBCVictimCacheStats?
     private var thermalTrail = [ThermalTransition]()
     private var lines = [String]()
     /// The pass in flight, as its layer boundaries name it: the phase's name
@@ -646,6 +735,14 @@ final class Qwen4RunEngine: @unchecked Sendable {
     private var mtpEmitted = 0
     private var mtpDrafted = 0
     private var mtpAccepted = 0
+    /// Which pass the turn's decode steps took, once the turn has run.
+    private var decodePass: RunDecodePass?
+    /// The read probe the turn made after its last decode step, when one of
+    /// its steps took the native pass (``RunDecodePass/readProbe``).
+    private var readProbe: RunReadProbe?
+    /// Aggregate native held-walk command-buffer gaps summed over passes that
+    /// measured them during this turn.
+    private var aggregateWalkGaps: RunWalkGaps?
 
     init(
         request: RunRequest, handle: RunHandleID, chat: Qwen4ChatContext?,
@@ -653,7 +750,9 @@ final class Qwen4RunEngine: @unchecked Sendable {
         publication: HuggingFaceRepoRef, stopTokenIDs: [Int],
         residencyCeilingBytes: UInt64?, holdsRoutedExperts: Bool, draftsWithMTP: Bool = false,
         locksResidentWeights: Bool = false, locksHeldExperts: Bool = false,
-        heldExpertsByHand: Int? = nil, heldExpertDevice: Qwen4HeldExpertRule.Device? = nil,
+        heldExpertsByHand: Int? = nil, nativeDecode: Bool = false, nativeHitWhileMiss: Bool = false,
+        nativePrefetch: Bool = false, mapsCleanResidentWeights: Bool = true,
+        heldExpertDevice: Qwen4HeldExpertRule.Device? = nil,
         memoryLockCalls: Qwen4MemoryLockCalls = .system,
         mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
             Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
@@ -677,6 +776,10 @@ final class Qwen4RunEngine: @unchecked Sendable {
         self.locksResidentWeights = locksResidentWeights
         self.locksHeldExperts = locksHeldExperts
         self.heldExpertsByHand = heldExpertsByHand
+        self.nativeDecode = nativeDecode
+        self.nativeHitWhileMiss = nativeHitWhileMiss
+        self.nativePrefetch = nativePrefetch
+        self.mapsCleanResidentWeights = mapsCleanResidentWeights
         self.heldExpertDevice = heldExpertDevice
         self.memoryLockCalls = memoryLockCalls
         self.mtpEvidence = mtpEvidence
@@ -757,6 +860,24 @@ final class Qwen4RunEngine: @unchecked Sendable {
         return "experts: resized held pool \(previous) -> \(next)/\(total) a layer"
     }
 
+    /// Bytes that stay live in `phys_footprint` during a held-pool resize:
+    /// pinned weights excluding clean file-backed mmap pages, plus the held
+    /// session state, old slabs, one resized layer's overlap, and native
+    /// decode/verify buffers.
+    static func liveBytesDuringHeldResize(
+        pinnedBytes: UInt64,
+        mappedResidentBytes: UInt64,
+        sessionStateBytes: UInt64,
+        currentHeldBytes: UInt64,
+        heldExpertResizeBytes: UInt64,
+        nativeBytes: UInt64
+    ) -> UInt64 {
+        let residentPinnedBytes =
+            pinnedBytes > mappedResidentBytes ? pinnedBytes - mappedResidentBytes : 0
+        return residentPinnedBytes + sessionStateBytes + currentHeldBytes
+            + heldExpertResizeBytes + nativeBytes
+    }
+
     static func runError(_ error: Error) -> Error {
         if error is RunError { return error }
         return RunError.underlying(String(describing: error))
@@ -786,6 +907,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             throw RunError.artifactNotReady("Qwen4 requires a rooted runtime authority")
         }
         let artifactKey = Qwen4ProductArtifact.artifactKey(authority)
+        _ = ProcessFileLimit.raiseIfNeeded()
         phase("preparing", stage: .preparing, detail: "opening the container")
         try checkCancelled()
 
@@ -817,15 +939,34 @@ final class Qwen4RunEngine: @unchecked Sendable {
         let container = try held?.container
             ?? Qwen4ProductArtifact.openContainer(
                 authority, source: source, publication: publication)
-        // How much the device may hold: its terms and this turn's floor.
+        // How much the device may hold: its terms and this turn's floor. The
+        // weights it maps clean stay in physical memory when it locks them;
+        // this runner sets no wired limit that would wire them (its
+        // `recommendedLimitBytes` below is not opted in).
         let heldRule = heldExpertDevice.map {
             Qwen4HeldExpertRule(
                 device: $0, entryFootprintBytes: entryFootprint,
-                availableAtStartBytes: atStart?.availableBytes)
+                availableAtStartBytes: atStart?.availableBytes,
+                mappedBytesStayResident: locksResidentWeights)
         }
+        // A turn that does not take the native pass lets go of the one the
+        // held model made on an earlier turn before its plan is priced, so
+        // the plan, the dial and the reply limit all price by the switch.
+        if !nativeDecode, let model = held?.model, model.nativeDecodeBytes > 0 {
+            model.releaseNativeDecode()
+            lines.append("native: the held model's pass let go; this turn decodes through MLX")
+        }
+        // So do the staging slots of a turn that read guesses ahead.
+        if !(nativeDecode && nativePrefetch), let model = held?.model, model.options.nativePrefetch {
+            try model.setNativePrefetch(false)
+        }
+        let effectiveResidencyCeiling = Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
+            residencyCeilingBytes, entryFootprintBytes: entryFootprint)
         let ladder = try Qwen4DialLadder(
-            container: container, policy: policy, residencyCeilingBytes: residencyCeilingBytes,
-            heldExpertRule: heldRule, heldExpertsByHand: heldExpertsByHand)
+            container: container, policy: policy,
+            residencyCeilingBytes: effectiveResidencyCeiling,
+            heldExpertRule: heldRule, heldExpertsByHand: heldExpertsByHand,
+            mapsCleanFiles: mapsCleanResidentWeights)
 
         // The turn's input and the positions the conversation reaches.
         let continued = held != nil
@@ -854,7 +995,9 @@ final class Qwen4RunEngine: @unchecked Sendable {
             // Refused before anything changed: the held state stays for a
             // budget that holds this turn.
             if let held { Qwen4HeldConversations.hold(held) }
-            let floor = ladder.plan(.floor, positions: positions)
+            // The minimum the dial refuses below: the floor without the
+            // native pass, which admission takes.
+            let floor = ladder.withoutNativePass.plan(.floor, positions: positions)
             if positions > container.config.maximumPositionCount {
                 throw RunError.promptNotSupported(
                     reason: "this conversation would reach \(positions) positions; Qwen4 holds "
@@ -864,7 +1007,32 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 declared: budget, minimum: floor.requiredBytes, model: .qwen4_35BA3B)
         }
         let plan = chosen.plan
+        // The pass where the plan holds it; where it does not, this turn
+        // decodes through MLX at the same rung, and a pass the held model
+        // made is let go, since the plan does not price it.
+        let turnIsNative = nativeDecode && plan.nativeDecodeBytes != nil
+        // Guesses are read ahead only where the plan prices their slots.
+        let turnPrefetches = turnIsNative && nativePrefetch && plan.nativeExpertStagingBytes != nil
+        if nativeDecode, !turnIsNative {
+            let why =
+                ladder.nativePassRefusal(
+                    budgetBytes: budget, positions: positions, blockTokens: block,
+                    holdsExperts: holdsRoutedExperts, previousHeldExpertsPerLayer: previousHeld)
+                ?? "the plan at \(plan.rung.rawValue) prices no pass"
+            if let model = held?.model, model.nativeDecodeBytes > 0 { model.releaseNativeDecode() }
+            lines.append("native: \(why); this turn decodes through MLX")
+            continuation.yield(.log(lines.last!))
+        }
         let mtp = chosen.mtp
+        // A turn that drafts nothing prices no rows buffers for a native
+        // verify pass (`Qwen4MTPPlan.terms`), so those the held model made
+        // on a turn that drafted go: Draft ahead turned off, or the terms no
+        // longer fit.
+        if mtp.depth == 0, let model = held?.model, model.nativeVerifyBytes > 0 {
+            model.releaseNativeVerifyRows()
+            lines.append("native: the held model's verify rows let go; this turn drafts nothing")
+            continuation.yield(.log(lines.last!))
+        }
         let heldNote =
             plan.heldExpertsPerLayer > 0
             ? ", holds \(plan.heldExpertsPerLayer)/\(container.config.routedExpertCount) experts/layer"
@@ -888,6 +1056,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
 
         // The model at the plan's rung: the held one when it is at that rung.
         MLX.Memory.cacheLimit = Int(clamping: plan.mlxCacheBytes)
+        if turnIsNative { MLX.Memory.clearCache() }
         let model: Qwen4Model
         let heldSession = held?.session
         if let current = held, current.rung == plan.rung {
@@ -909,10 +1078,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
             {
                 MLX.Memory.clearCache()
                 if currentHeld > 0, plan.heldExpertsPerLayer > 0 {
-                    let liveWithOldAndNewLayer =
-                        plan.pinnedBytes + UInt64(current.session.state.residentBytes)
-                        + ladder.census.heldExpertBytes(width: currentHeld)
-                        + plan.heldExpertResizeBytes
+                    let liveWithOldAndNewLayer = Self.liveBytesDuringHeldResize(
+                        pinnedBytes: plan.pinnedBytes,
+                        mappedResidentBytes: plan.mappedResidentBytes,
+                        sessionStateBytes: UInt64(current.session.state.residentBytes),
+                        currentHeldBytes: ladder.census.heldExpertBytes(width: currentHeld),
+                        heldExpertResizeBytes: plan.heldExpertResizeBytes,
+                        nativeBytes: UInt64(model.nativeDecodeBytes + model.nativeVerifyBytes))
                     if liveWithOldAndNewLayer > budget {
                         // Budget dropped below what old+one-new-layer hold: free the
                         // old slabs first without dropping pinned dense+head weights.
@@ -958,7 +1130,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
             options.locksHeldExperts = locksHeldExperts
             options.memoryLockCalls = memoryLockCalls
             options.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache
-            options.mapsCleanResidentTensors = container.isOnInternalNonRemovableStorage
+            options.expertsUseUBCVictimCache = policy.resolvedExpertsUseUBCVictimCache
+            options.mapsCleanResidentTensors =
+                mapsCleanResidentWeights && container.isOnInternalNonRemovableStorage
+                && !refusesCleanMappingForTesting
+            options.nativeDecode = turnIsNative
+            options.nativeHitWhileMiss = nativeHitWhileMiss
+            options.nativePrefetch = turnPrefetches
             model = try Qwen4Model(container: container, options: options)
         }
         // A held model takes this turn's switches: its resident weights and
@@ -969,13 +1147,94 @@ final class Qwen4RunEngine: @unchecked Sendable {
         if model.options.locksHeldExperts != locksHeldExperts {
             try model.setLocksHeldExperts(locksHeldExperts)
         }
+        if model.options.nativeDecode != turnIsNative {
+            model.setNativeDecode(turnIsNative)
+        }
+        if model.options.nativeHitWhileMiss != nativeHitWhileMiss {
+            model.setNativeHitWhileMiss(nativeHitWhileMiss)
+        }
+        if model.options.nativePrefetch != turnPrefetches {
+            try model.setNativePrefetch(turnPrefetches)
+        }
+        // The model counts its native and fallback steps, and the layers that
+        // overlapped or guessed, over its life; the record states this turn's.
+        let nativeStepsAtStart = model.nativeDecodeSteps
+        let fallbackStepsAtStart = model.nativeDecodeFallbackSteps
+        let overlappedAtStart = model.nativeOverlappedLayers
+        let prefetchAtStart = Self.expertPrefetch(model)
+        let nativeVerifiesAtStart = model.nativeVerifyPasses
+        let fallbackVerifiesAtStart = model.nativeVerifyFallbackPasses
+        defer {
+            let nativeVerifies = model.nativeVerifyPasses - nativeVerifiesAtStart
+            var pass = RunDecodePass(
+                // The pass that ran: native once a step or a verify took it.
+                pass: model.nativeDecodeSteps > nativeStepsAtStart || nativeVerifies > 0 ? .native : .mlx,
+                nativeSteps: model.nativeDecodeSteps - nativeStepsAtStart,
+                fallbackSteps: model.nativeDecodeFallbackSteps - fallbackStepsAtStart,
+                verifyPasses: mtpCycles, nativeBytes: UInt64(model.nativeDecodeBytes),
+                plannedNativeBytes: plan.nativeDecodeBytes ?? 0,
+                overlappedLayers: nativeDecode && nativeHitWhileMiss
+                    ? model.nativeOverlappedLayers - overlappedAtStart : nil)
+            pass.readProbe = readProbe
+            if turnPrefetches {
+                pass.prefetch = Self.expertPrefetch(model).subtracting(prefetchAtStart)
+            }
+            decodePass = pass
+            if nativeDecode {
+                lines.append(
+                    "native: \(pass.nativeSteps) decode steps, \(pass.fallbackSteps) through MLX, "
+                        + "\(pass.verifyPasses) verify passes, \(nativeVerifies) native and "
+                        + "\(model.nativeVerifyFallbackPasses - fallbackVerifiesAtStart) through MLX; "
+                        + "\(pass.nativeBytes) B held (planned \(pass.plannedNativeBytes) B), rows "
+                        + "\(model.nativeVerifyBytes) B"
+                        + (pass.overlappedLayers.map { "; held experts ran during reads at \($0) layers" } ?? "")
+                        + (pass.prefetch.map {
+                            "; guesses read ahead at \($0.guessedLayers) layers (\($0.ledLayers) before "
+                                + "the layer's front finished), \($0.guessReads) experts read, "
+                                + "\($0.covered) of \($0.misses) misses covered, \($0.skipped) skipped"
+                        } ?? ""))
+            }
+        }
+        // The plan left out of the budget what the census says the model maps
+        // clean. Whatever was read into memory instead (a mapping the system
+        // refused, a pointer MLX would not wrap) is paid for out of the held
+        // pool before the first pass fills it, or the turn is refused.
+        let plannedMapped =
+            plan.mappedResidentBytes + (mtp.depth > 0 ? ladder.census.cleanMapping.mtpDenseBytes : 0)
+        let modelMapped = UInt64(model.mappedResidentBytes)
+        let mapped = modelMapped > mappingShortfallForTesting ? modelMapped - mappingShortfallForTesting : 0
+        if mapped < plannedMapped {
+            let shortfall = plannedMapped - mapped
+            guard
+                let width = Self.heldWidthCoveringMappingShortfall(
+                    plan: plan, mtpBytes: mtp.bytes, census: ladder.census, budgetBytes: budget,
+                    shortfallBytes: shortfall)
+            else {
+                throw RunError.budgetBelowMinimum(
+                    declared: budget, minimum: plan.requiredBytes + mtp.bytes + shortfall,
+                    model: .qwen4_35BA3B)
+            }
+            if width != plan.heldExpertsPerLayer {
+                MLX.Memory.clearCache()
+                try model.setHeldExpertsPerLayer(width, streamingSlots: streamingSlots)
+            }
+            lines.append(
+                "storage: clean mmap \(mapped) B of the \(plannedMapped) B planned; "
+                    + "\(shortfall) B read into memory, held experts \(plan.heldExpertsPerLayer) -> "
+                    + "\(width) a layer")
+            continuation.yield(.log(lines.last!))
+        }
+        let wiredResidencyCeiling =
+            effectiveResidencyCeiling
+            ?? Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
+                GPUResidencyLimits.current().residencyCeilingBytes,
+                entryFootprintBytes: entryFootprint)
         let wiredLimitTarget = Qwen4WiredMemory.recommendedLimitBytes(
-            pinnedBytes: plan.pinnedBytes + (mtp.depth > 0 ? mtp.headDenseBytes : 0),
+            pinnedBytes: plan.pinnedBytes + (mtp.depth > 0 ? ladder.census.mtpDenseBytes : 0),
             heldExpertBytes: plan.heldExpertBytes,
             mlxCacheBytes: plan.mlxCacheBytes,
             holdsRoutedExperts: plan.heldExpertsPerLayer > 0,
-            residencyCeilingBytes: residencyCeilingBytes
-                ?? GPUResidencyLimits.current().residencyCeilingBytes,
+            residencyCeilingBytes: wiredResidencyCeiling,
             budgetBytes: budget,
             isGPU: Device.defaultDevice().deviceType == .gpu)
         let wiredLease = Qwen4WiredMemoryLease.acquire(bytes: wiredLimitTarget)
@@ -988,19 +1247,37 @@ final class Qwen4RunEngine: @unchecked Sendable {
             lines.append(Self.heldExpertLockLine(model.experts.heldExpertLock))
             continuation.yield(.log(lines.last!))
         }
+        let ubcEnabled = model.experts.ubcVictimCacheStats?.enabled == true
         lines.append(
             "storage: expert F_NOCACHE \(model.experts.expertsBypassFileCache ? "on" : "off"), "
-                + "clean mmap \(model.mappedResidentBytes) B, "
+                + "UBC victim cache \(ubcEnabled ? "on" : "off"), "
+                + "clean mmap \(model.mappedResidentBytes) B (planned \(plannedMapped) B), "
                 + "wired limit \(wiredLease?.appliedBytes ?? 0) B")
         continuation.yield(.log(lines.last!))
         if let head = mtpHeadForTesting, model.mtpHead == nil {
             try head.install(model)
         }
+        model.forceNativeFallbackForTesting = forceNativeFallbackForTesting
+        // Build the native decode pass, fused head, and (when drafting) multi-row
+        // verify + native MTP pipelines during `preparing` so p[0]/p[1] incur no
+        // cold Metal compilation stall.
+        let effectiveMTPDepth = mtpHeadForTesting?.depth ?? mtp.depth
+        let firstDecodePosition =
+            (heldSession?.state.position ?? 0)
+            + (heldSession?.fedTokenIDs(for: input).count ?? input.count)
+        if turnIsNative, request.maximumNewTokens > 1 {
+            try model.prepareNativeDecode(
+                withMTP: effectiveMTPDepth > 0, startPosition: firstDecodePosition)
+        }
         expertStore = model.experts
+        // The first pass line counts the reads from here on, not an earlier
+        // turn's.
+        _ = model.experts.takeExpertReadWindow()
         routedLayerCount = container.config.numberOfLayers
         prefillTileStart = model.experts.tileCounts(.prefill) ?? DeepSeekV41ExpertTileCounts()
         decodeTileStart = model.experts.tileCounts(.decode) ?? DeepSeekV41ExpertTileCounts()
         evictionsStart = model.experts.tileEvictions
+        ubcVictimCacheStart = model.experts.ubcVictimCacheStats
         lines.append(Self.streamLine(plan, schedule: model.streamSchedule))
         continuation.yield(.log(lines.last!))
         continuation.yield(
@@ -1050,7 +1327,19 @@ final class Qwen4RunEngine: @unchecked Sendable {
             "prefill", stage: .prefill, fraction: 0, detail: "pass 1 of \(passCount)",
             promptPass: passPrompt)
         let decode = chat?.decodeAnswer
+        // Before the turn's clock starts: the short FMA chain each decode
+        // pass runs after its seconds, for the pass lines. A device it does
+        // not compile on is named, and the reply goes on without it.
+        do {
+            try model.preparePassFMASample()
+        } catch {
+            lines.append("FMA sample: \(error)")
+            continuation.yield(.log(lines.last!))
+        }
         var turnStarted = MonotonicClock.now()
+        // The FMA samples' host seconds so far: each token's seconds leave
+        // out those taken since the token before.
+        var sampledAtPreviousToken = model.fmaSampleHostSeconds
         // The stream reader's counters at the turn's start: each token states
         // what the reader did since the one before.
         var readerAtPreviousToken = model.streamReadAhead
@@ -1079,7 +1368,10 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 }
                 readerAtPreviousToken = reader
                 let now = MonotonicClock.now()
-                let seconds = MonotonicClock.seconds(since: turnStarted)
+                let sampled = model.fmaSampleHostSeconds
+                let seconds = max(
+                    0, MonotonicClock.seconds(since: turnStarted) - (sampled - sampledAtPreviousToken))
+                sampledAtPreviousToken = sampled
                 turnStarted = now
                 generated.append(tokenID)
                 if index == 0 {
@@ -1111,10 +1403,14 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 lastLogitsProvider = logitsProvider
                 let cycle = prefill ? nil : pendingCycle
                 pendingCycle = nil
+                if let walk = Self.runWalkGaps(timings.walk) {
+                    aggregateWalkGaps = aggregateWalkGaps.map { $0.adding(walk) } ?? walk
+                }
+                let reads = expertStore?.takeExpertReadWindow().map(Self.runExpertReads)
                 if let summary = Self.phaseSummary(
                     prefill: prefill, passIndex: prefill ? 0 : generated.count, passes: passes,
                     seconds: seconds, timings: timings, drafted: cycle?.drafted,
-                    accepted: cycle?.accepted)
+                    accepted: cycle?.accepted, expertReads: reads)
                 {
                     continuation.yield(.phaseSummary(summary))
                 }
@@ -1130,8 +1426,9 @@ final class Qwen4RunEngine: @unchecked Sendable {
         do {
             turn = try session.respond(
                 model: model, to: input, maxNewTokens: request.maximumNewTokens,
-                passTokens: plan.passTokens, mtpDepth: mtpHeadForTesting?.depth ?? mtp.depth,
-                observer: observer)
+                passTokens: plan.passTokens,
+                mtpDepth: mtpHeadForTesting?.depth ?? mtp.depth,
+                mtpGate: mtpHeadForTesting.map(\.gate) ?? mtp.gate, observer: observer)
         } catch let stopped as Qwen4ChatSession.Stopped {
             // Stopped between two steps the state is whole, and the chat will
             // record what was generated; keep it for the next turn.
@@ -1148,6 +1445,16 @@ final class Qwen4RunEngine: @unchecked Sendable {
             throw stopped
         }
         finishReason = turn.finishReason
+        // Once the reply's last decode step is done and its last id
+        // reported: a plain read of what the native pass reads and the FMA
+        // probes, for the record's end line. A failed probe is named and
+        // leaves the reply.
+        do {
+            readProbe = try Self.replyReadProbe(model: model, nativeStepsAtStart: nativeStepsAtStart)
+        } catch {
+            lines.append("read probe: \(error)")
+            continuation.yield(.log(lines.last!))
+        }
         lines.append(
             "turn \(turn.index + 1): fed \(turn.fedTokenIDs.count) ids in passes \(turn.passes), "
                 + "generated \(turn.generatedTokenIDs.count) (\(turn.finishReason)), positions "
@@ -1209,6 +1516,29 @@ final class Qwen4RunEngine: @unchecked Sendable {
             heldExpertRule: plan.heldWidthChoice?.record)
     }
 
+    /// The held width a turn takes when its model mapped `shortfallBytes`
+    /// fewer clean than its plan left out of the budget: the plan's own when
+    /// the budget holds the shortfall beside the plan and `mtpBytes`;
+    /// otherwise the widest narrower pool whose saving covers the excess,
+    /// down to one token's experts; nil when none does (no pool, or not
+    /// enough of one).
+    static func heldWidthCoveringMappingShortfall(
+        plan: Qwen4MemoryPlan, mtpBytes: UInt64, census: Qwen4ByteCensus, budgetBytes: UInt64,
+        shortfallBytes: UInt64
+    ) -> Int? {
+        let need = plan.requiredBytes + mtpBytes + shortfallBytes
+        guard need > budgetBytes else { return plan.heldExpertsPerLayer }
+        let excess = need - budgetBytes
+        let width = plan.heldExpertsPerLayer
+        guard width > census.expertsPerToken else { return nil }
+        let held = census.heldExpertBytes(width: width)
+        for narrower in stride(from: width - 1, through: census.expertsPerToken, by: -1)
+        where held - census.heldExpertBytes(width: narrower) >= excess {
+            return narrower
+        }
+        return nil
+    }
+
     /// The run log's line for the held width: what it is, the bound that set
     /// it, and what each bound allowed.
     static func heldWidthLine(_ choice: Qwen4HeldWidthChoice, total: Int) -> String {
@@ -1225,8 +1555,8 @@ final class Qwen4RunEngine: @unchecked Sendable {
     /// The run log's line for drafting.
     static func mtpLine(_ mtp: Qwen4MTPPlan) -> String {
         mtp.depth > 0
-            ? "mtp: depth \(mtp.depth), \(mtp.bytes) B priced (head \(mtp.headDenseBytes) B); "
-                + mtp.reason
+            ? "mtp: depth \(mtp.depth)" + (mtp.gate.map { ", gate \($0)" } ?? "")
+                + ", \(mtp.bytes) B priced (head \(mtp.headDenseBytes) B); " + mtp.reason
             : "mtp: off; " + mtp.reason
     }
 
@@ -1267,12 +1597,86 @@ final class Qwen4RunEngine: @unchecked Sendable {
             + "\(outcome.error ?? "refused"); the run goes on without it"
     }
 
+    /// The read probe a reply makes once its last decode step is done, when
+    /// one of its steps took the native pass (``Qwen4Model/probeNativeRead()``);
+    /// nil when none did.
+    static func replyReadProbe(model: Qwen4Model, nativeStepsAtStart: Int) throws -> RunReadProbe? {
+        model.nativeDecodeSteps > nativeStepsAtStart ? try model.probeNativeRead() : nil
+    }
+
+    /// What `model`'s native steps read ahead of their layers' routing over
+    /// its life (``Qwen4ModelOptions/nativePrefetch``): its layer counts and
+    /// its held pool's staging counts.
+    static func expertPrefetch(_ model: Qwen4Model) -> RunExpertPrefetch {
+        let staged = model.experts.stagingCounts ?? Qwen4ExpertSlabPool.StagingCounts()
+        return RunExpertPrefetch(
+            guessedLayers: model.nativeGuessedLayers, ledLayers: model.nativeLedLayers,
+            guessReads: staged.reads, skipped: staged.skipped, failed: staged.failed,
+            misses: staged.misses, covered: staged.covered)
+    }
+
+    /// The pass line's form of a pool's read window.
+    static func runExpertReads(_ window: Qwen4ExpertReadWindow) -> RunExpertReads {
+        RunExpertReads(
+            tileReads: window.tileReads, bundleReads: window.bundleReads,
+            missedExperts: window.missedExperts, bytes: window.bytes,
+            readSeconds: window.readSeconds, queueSeconds: window.queueSeconds,
+            maxInFlight: window.maxInFlight)
+    }
+
+    /// Converts a pass's ``Qwen4WalkGaps`` into ``RunWalkGaps``, or `nil` when
+    /// no native held walk ran during the pass.
+    static func runWalkGaps(_ walk: Qwen4WalkGaps) -> RunWalkGaps? {
+        guard walk.buffers > 0 || walk.gaps > 0 || walk.waits > 0 || walk.aheadBuffers > 0 else {
+            return nil
+        }
+        return RunWalkGaps(
+            buffers: walk.buffers,
+            gaps: walk.gaps,
+            gpuIdleSeconds: walk.gpuIdleSeconds,
+            waits: walk.waits,
+            wakeSeconds: walk.wakeSeconds,
+            settleSeconds: walk.settleSeconds,
+            routingSeconds: walk.routingSeconds,
+            prefetchSeconds: walk.prefetchSeconds,
+            operandSeconds: walk.operandSeconds,
+            bindSeconds: walk.bindSeconds,
+            hitsSeconds: walk.hitsSeconds,
+            pleSeconds: walk.pleSeconds,
+            encodeSeconds: walk.encodeSeconds,
+            commitSeconds: walk.commitSeconds,
+            aheadBuffers: walk.aheadBuffers,
+            aheadSeconds: walk.aheadSeconds,
+            launchSeconds: walk.launchSeconds)
+    }
+
+    /// Converts a turn's ``Qwen4UBCVictimCacheStats`` delta into
+    /// ``RunUBCVictimCacheStats``.
+    static func runUBCVictimCacheStats(
+        _ stats: Qwen4UBCVictimCacheStats, cachedFileOpens: Int
+    ) -> RunUBCVictimCacheStats {
+        RunUBCVictimCacheStats(
+            enabled: stats.enabled,
+            ghostHits: stats.ghostHits,
+            cachedReads: stats.cachedReads,
+            nocacheReads: stats.nocacheReads,
+            breakerTrips: stats.breakerTrips,
+            circuitBreakerActive: stats.circuitBreakerActive,
+            cachedFileOpens: cachedFileOpens,
+            peakCompressedBytes: stats.peakCompressedBytes)
+    }
+
     /// Where a pass's time went, from ``Qwen4PassTimings``: the brackets the
     /// pass has without profiling, each its own term, and the rest left as
-    /// the residual. Nil when no bracket measured anything.
+    /// the residual, with how its experts were read where the pool counted
+    /// it, and beside the pass, for the native pass, the GPU's seconds
+    /// executing its layers and its host waits
+    /// (``RunPhaseTermName/nativeLayerGPU``), and the layers it timed
+    /// dispatch by dispatch (``RunPhaseSummary/dispatchProfiles``). Nil when
+    /// no bracket measured anything.
     static func phaseSummary(
         prefill: Bool, passIndex: Int, passes: Int, seconds: Double, timings: Qwen4PassTimings,
-        drafted: Int? = nil, accepted: Int? = nil
+        drafted: Int? = nil, accepted: Int? = nil, expertReads: RunExpertReads? = nil
     ) -> RunPhaseSummary? {
         guard seconds.isFinite, seconds > 0 else { return nil }
         let layers = timings.layers > 0 ? timings.layers : nil
@@ -1284,19 +1688,42 @@ final class Qwen4RunEngine: @unchecked Sendable {
             (RunPhaseTermName.routingWithScoreWait, timings.routerSeconds, layers),
             (RunPhaseTermName.expertIOWait, timings.expertWaitSeconds, nil),
             (RunPhaseTermName.expertStackCopy, timings.expertCopySeconds, nil),
-            (RunPhaseTermName.gpuWait, timings.layerEvalSeconds, layers),
+            (
+                RunPhaseTermName.gpuWait, timings.layerEvalSeconds,
+                timings.layerWaits > 0 ? timings.layerWaits : layers
+            ),
             (RunPhaseTermName.outputHeadCompute, timings.headComputeSeconds, nil),
             (RunPhaseTermName.mtpDraft, timings.mtpDraftSeconds, nil),
             (RunPhaseTermName.mtpRollback, timings.mtpRollbackSeconds, nil),
         ]
-        let terms = candidates.filter { $0.1.isFinite && $0.1 > 0 }.map {
+        var terms = candidates.filter { $0.1.isFinite && $0.1 > 0 }.map {
             RunPhaseTerm(name: $0.0, seconds: $0.1, count: $0.2)
         }
         guard !terms.isEmpty else { return nil }
+        // The native pass's own GPU seconds and the command buffers the host
+        // waited for, beside the pass: they overlap the brackets above.
+        // Absent on MLX's pass, which measures neither.
+        if timings.layerGPUSeconds.isFinite, timings.layerGPUSeconds > 0 || timings.layerWaits > 0 {
+            terms.append(
+                RunPhaseTerm(
+                    name: RunPhaseTermName.nativeLayerGPU, seconds: timings.layerGPUSeconds,
+                    count: timings.layerWaits, isInsidePass: false))
+        }
+        // A reply's first native decode pass: one layer of each kind,
+        // dispatch by dispatch.
+        let profiles = timings.nativeDispatchProfiles.map { profile in
+            RunDispatchProfile(
+                layer: profile.layer, kind: profile.kind,
+                dispatches: zip(profile.names, zip(profile.gpuSeconds, profile.readBytes)).map {
+                    RunDispatchProfile.Dispatch(name: $0.0, gpuSeconds: $0.1.0, readBytes: $0.1.1)
+                })
+        }
         return RunPhaseSummary(
             passKind: prefill ? .prefill : .decode, passIndex: passIndex,
             passCount: max(1, passes), passSeconds: seconds, terms: terms,
-            draftedTokens: drafted, acceptedDrafts: accepted)
+            draftedTokens: drafted, acceptedDrafts: accepted, expertReads: expertReads,
+            dispatchProfiles: profiles.isEmpty ? nil : profiles, fmaSample: timings.fmaSample,
+            walkGaps: Self.runWalkGaps(timings.walk))
     }
 
     /// SHA-256 over the float32 logits, little-endian, in vocabulary order:
@@ -1401,6 +1828,17 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 "budget: added \(sentry.addedBytes) B above \(sentry.floorBytes) B, "
                     + "\(sentry.samples) checks")
         }
+        var ubcVictimCache: RunUBCVictimCacheStats?
+        if let ubcRaw = expertStore?.ubcVictimCacheStats, ubcRaw.enabled {
+            let ubc = ubcVictimCacheStart.map { ubcRaw.subtracting($0) } ?? ubcRaw
+            ubcVictimCache = Self.runUBCVictimCacheStats(ubc, cachedFileOpens: ubcRaw.cachedFileOpens)
+            let pct = String(format: "%.1f%%", ubc.ghostHitRate * 100)
+            lines.append(
+                "ubc-victim: ghost hits \(ubc.ghostHits)/\(ubc.totalReads) (\(pct)), "
+                    + "cached \(ubc.cachedReads), nocache \(ubc.nocacheReads), "
+                    + "cached FDs \(ubcRaw.cachedFileOpens), breaker trips \(ubc.breakerTrips)"
+                    + (ubc.circuitBreakerActive ? " (active)" : ""))
+        }
         // The digest of the logits the last id was chosen from, computed once
         // here from the array the pass already read back.
         let finalLogits = cancelled ? [] : (lastLogitsProvider?() ?? [])
@@ -1408,7 +1846,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
         let digest = !cancelled && !finalLogits.isEmpty && !generated.isEmpty
             ? RunLogitsDigest(tokenIndex: generated.count - 1, hex: Self.logitsDigest(finalLogits))
             : nil
-        return RunSummary(
+        var summary = RunSummary(
             handle: handle, model: .qwen4_35BA3B, tokenIDs: generated, text: nil,
             wallSeconds: wall,
             tokensPerSecond: decodeTokens > 0 && decodeSeconds > 0
@@ -1425,6 +1863,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
             lines: lines,
             gitRevision: BuildInfo.gitRevision,
             finishReason: cancelled ? nil : finishReason)
+        summary.decodePass = decodePass
+        summary.ubcVictimCache = ubcVictimCache
+        summary.walkGaps = aggregateWalkGaps
+        summary.gpuCapabilities = MetalCapabilities.current()
+        return summary
     }
 }
 
@@ -1432,5 +1875,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
 /// on the turn's model, and the depth the turn drafts at.
 struct Qwen4MTPHeadForTesting: Sendable {
     var depth: Int
+    /// The margin gate the turn's chains stop by; nil drafts to the depth.
+    var gate: Qwen4MTPGate? = nil
     var install: @Sendable (Qwen4Model) throws -> Void
 }

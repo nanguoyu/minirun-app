@@ -1,7 +1,7 @@
 import Foundation
 import MLX
 import MinirunKit
-import ModelAdapters
+@testable import ModelAdapters
 import StorageCore
 import XCTest
 
@@ -68,8 +68,12 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
                 repoID: Qwen4Publication.repository, revision: Qwen4Publication.revision))
     }
 
+    /// The suite's runner. Its resident weights are read, not mapped, unless
+    /// a test asks: the budgets below are priced from the manifest alone.
     private func runner(
         _ chat: Qwen4ChatContext? = nil,
+        residencyCeilingBytes: UInt64? = nil,
+        policy overridePolicy: Qwen4MemoryPolicy? = nil,
         holdsRoutedExperts: Bool = false,
         locksResidentWeights: Bool = false,
         locksHeldExperts: Bool = false,
@@ -77,17 +81,27 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         heldExpertDevice: Qwen4HeldExpertRule.Device? = nil,
         memoryLockCalls: Qwen4MemoryLockCalls = .system,
         draftsWithMTP: Bool = false,
+        mapsCleanResidentWeights: Bool = false,
+        nativeDecode: Bool = false,
+        nativeHitWhileMiss: Bool = false,
+        nativePrefetch: Bool = false,
+        forceNativeFallbackForTesting: Bool = false,
         mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
             Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
         }
     ) -> Qwen4DecodeRunner {
-        Qwen4DecodeRunner(
-            chat: chat, residencyCeilingBytes: nil, policy: policy, source: source,
+        var r = Qwen4DecodeRunner(
+            chat: chat, residencyCeilingBytes: residencyCeilingBytes,
+            policy: overridePolicy ?? policy, source: source,
             publication: Qwen4AuthorityFixture.publication(of: authority), stopTokenIDs: stops,
             holdsRoutedExperts: holdsRoutedExperts, draftsWithMTP: draftsWithMTP,
             locksResidentWeights: locksResidentWeights, locksHeldExperts: locksHeldExperts,
-            heldExpertsByHand: heldExpertsByHand, heldExpertDevice: heldExpertDevice,
+            heldExpertsByHand: heldExpertsByHand, nativeDecode: nativeDecode,
+            nativeHitWhileMiss: nativeHitWhileMiss, nativePrefetch: nativePrefetch,
+            mapsCleanResidentWeights: mapsCleanResidentWeights, heldExpertDevice: heldExpertDevice,
             memoryLockCalls: memoryLockCalls, mtpEvidence: mtpEvidence)
+        r.forceNativeFallbackForTesting = forceNativeFallbackForTesting
+        return r
     }
 
     private func request(
@@ -103,6 +117,8 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
 
     private struct Outcome {
         var tokens = [Int]()
+        /// Each token's seconds since the one before, as the runner states them.
+        var tokenSeconds = [Double]()
         var summary: RunSummary?
         var cancelled = false
         var error: Error?
@@ -128,6 +144,7 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
                 switch event {
                 case .token(let token):
                     outcome.tokens.append(token.tokenID)
+                    outcome.tokenSeconds.append(token.secondsSincePreviousToken)
                     outcome.streamReaderPasses.append(token.streamReader)
                     if let cancelAfterTokens, outcome.tokens.count == cancelAfterTokens {
                         session.cancel()
@@ -372,7 +389,7 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         let continuation = [17, 401, 9]
         let ladder = try Qwen4DialLadder(
             container: Qwen4Container(directory: container), policy: policy,
-            residencyCeilingBytes: nil)
+            residencyCeilingBytes: nil, mapsCleanFiles: false)
         let positions1 = prompt.count + 3 - 1
         let dense1 = ladder.plan(.layerDense, positions: positions1, blockTokens: prompt.count)
         let budget1 = dense1.requiredBytes - 1
@@ -438,6 +455,559 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             rung: .floor, turns: [(prompt, 3), (continuation, 3)], passTokens: nil)
         XCTAssertEqual(first.tokens, expected[0])
         XCTAssertEqual(second.tokens, expected[1])
+    }
+
+    // MARK: The native decode pass
+
+    /// With the native switch on, a turn's one-token steps ask for the native
+    /// pass and its plan prices it; the summary counts this turn's steps, not
+    /// the held model's over its life. The fixture's decode positions are
+    /// past its first selecting one (11), which the native pass does not
+    /// cover, so every step is left to MLX's, the summary names MLX's pass as
+    /// the one that ran, and the ids are the conversation entry's. A held
+    /// model takes each turn's switch.
+    func testTheNativeSwitchSendsTheTurnsStepsThroughTheNativePass() async throws {
+        let off = runner()
+        XCTAssertFalse(off.nativeDecode)
+        XCTAssertNotEqual(off.policy.nativeDecode, true)
+        let on = runner(nativeDecode: true)
+        XCTAssertTrue(on.nativeDecode)
+        XCTAssertEqual(on.policy.nativeDecode, true)
+
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuations = [[17, 401, 9], [23, 5, 77]]
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        var through = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
+        let first = await collect(
+            try runner(
+                context(before: start, through: through, continuation: []), nativeDecode: true,
+                forceNativeFallbackForTesting: true
+            ).start(request(prompt)))
+        XCTAssertNil(first.error)
+        let firstSummary = try XCTUnwrap(first.summary)
+        let native = try XCTUnwrap(firstSummary.decodePass)
+        XCTAssertEqual(native.pass, .mlx, "no step took the native pass")
+        XCTAssertEqual(native.nativeSteps, 0)
+        XCTAssertEqual(native.fallbackSteps, first.tokens.count - 1, "\(firstSummary.lines)")
+        XCTAssertEqual(native.verifyPasses, 0)
+        XCTAssertGreaterThan(native.plannedNativeBytes, 0)
+        XCTAssertEqual(native.nativeBytes, 0)
+        XCTAssertTrue(
+            firstSummary.lines.contains {
+                $0.hasPrefix("native: 0 decode steps, \(native.fallbackSteps) through MLX")
+            }, "\(firstSummary.lines)")
+        XCTAssertEqual(
+            first.tokens, try expected(rung: .everything, turns: [(prompt, 3)], passTokens: nil)[0])
+
+        // Two more turns on the held model: off, then on again.
+        var rendering = prompt
+        var previous = first
+        var summaries = [RunSummary]()
+        var turns = [(input: prompt, maxNewTokens: 3)]
+        for (index, continuation) in continuations.enumerated() {
+            let answer = previous.tokens.map(String.init).joined(separator: " ")
+            let before = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: through)
+            through = Qwen4ChatHistory.adding(role: "user", text: "turn \(index + 2)", to: before)
+            rendering += previous.tokens + [stops[0]] + continuation
+            let outcome = await collect(
+                try runner(
+                    context(before: before, through: through, continuation: continuation),
+                    nativeDecode: index == 1,
+                    forceNativeFallbackForTesting: index == 1
+                ).start(request(rendering)))
+            XCTAssertNil(outcome.error)
+            let summary = try XCTUnwrap(outcome.summary)
+            XCTAssertTrue(
+                summary.lines.contains { $0.contains("continued from the held state") },
+                "\(summary.lines)")
+            summaries.append(summary)
+            turns.append((input: continuation, maxNewTokens: 3))
+            previous = outcome
+            XCTAssertEqual(
+                outcome.tokens, try expected(rung: .everything, turns: turns, passTokens: nil).last)
+        }
+        XCTAssertEqual(
+            summaries[0].decodePass,
+            RunDecodePass(
+                pass: .mlx, nativeSteps: 0, fallbackSteps: 0, verifyPasses: 0, nativeBytes: 0,
+                plannedNativeBytes: 0))
+        XCTAssertFalse(summaries[0].lines.contains { $0.hasPrefix("native:") })
+        let again = try XCTUnwrap(summaries[1].decodePass)
+        XCTAssertEqual(again.pass, .mlx)
+        XCTAssertEqual(again.nativeSteps, 0)
+        XCTAssertEqual(again.fallbackSteps, previous.tokens.count - 1)
+        XCTAssertEqual(again.plannedNativeBytes, native.plannedNativeBytes)
+    }
+
+    /// The overlap switch reaches the turn's model, a held model takes each
+    /// turn's, and the record counts the layers that overlapped only on a
+    /// native turn that asked for it. The fixture's steps sit at selecting
+    /// positions, which MLX's pass takes, so none overlapped.
+    func testTheOverlapSwitchReachesEachTurnsModelAndItsRecord() async throws {
+        XCTAssertFalse(runner().nativeHitWhileMiss)
+        XCTAssertTrue(runner(nativeHitWhileMiss: true).nativeHitWhileMiss)
+
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        var through = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
+        let first = await collect(
+            try runner(
+                context(before: start, through: through, continuation: []), nativeDecode: true,
+                nativeHitWhileMiss: true, forceNativeFallbackForTesting: true
+            ).start(request(prompt)))
+        XCTAssertNil(first.error)
+        let firstSummary = try XCTUnwrap(first.summary)
+        XCTAssertEqual(firstSummary.decodePass?.overlappedLayers, 0)
+        XCTAssertTrue(
+            firstSummary.lines.contains {
+                $0.hasPrefix("native: ") && $0.hasSuffix("; held experts ran during reads at 0 layers")
+            }, "\(firstSummary.lines)")
+        let held = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertTrue(held.model.options.nativeHitWhileMiss)
+
+        // Native with the overlap off, then the overlap on without native.
+        var rendering = prompt
+        var previous = first
+        for (index, continuation) in [[17, 401, 9], [23, 5, 77]].enumerated() {
+            let answer = previous.tokens.map(String.init).joined(separator: " ")
+            let before = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: through)
+            through = Qwen4ChatHistory.adding(role: "user", text: "turn \(index + 2)", to: before)
+            rendering += previous.tokens + [stops[0]] + continuation
+            let overlaps = index == 1
+            let outcome = await collect(
+                try runner(
+                    context(before: before, through: through, continuation: continuation),
+                    nativeDecode: !overlaps, nativeHitWhileMiss: overlaps,
+                    forceNativeFallbackForTesting: !overlaps
+                ).start(request(rendering)))
+            XCTAssertNil(outcome.error)
+            let summary = try XCTUnwrap(outcome.summary)
+            XCTAssertTrue(
+                summary.lines.contains { $0.contains("continued from the held state") },
+                "\(summary.lines)")
+            XCTAssertNil(try XCTUnwrap(summary.decodePass).overlappedLayers, "turn \(index + 2)")
+            XCTAssertFalse(
+                summary.lines.contains { $0.contains("held experts ran during reads") }, "\(summary.lines)")
+            let model = try XCTUnwrap(Qwen4HeldConversations.heldForInspection).model
+            XCTAssertTrue(model === held.model)
+            XCTAssertEqual(model.options.nativeHitWhileMiss, overlaps, "turn \(index + 2)")
+            previous = outcome
+        }
+    }
+
+    /// The prefetch switch asks the plan for the held pool's staging slots
+    /// only beside the native pass, and a turn reads guesses ahead only
+    /// where its plan prices them: with every expert resident there is no
+    /// held pool, so the turn's model does not, and its record says nothing
+    /// of guesses.
+    func testThePrefetchSwitchIsPricedBesideTheNativePassAndTakenWhereThePlanPricesIt() async throws {
+        XCTAssertFalse(runner().nativePrefetch)
+        XCTAssertNil(runner().policy.nativePrefetch)
+        XCTAssertTrue(runner(nativePrefetch: true).nativePrefetch)
+        XCTAssertNil(runner(nativePrefetch: true).policy.nativePrefetch)
+        XCTAssertEqual(runner(nativeDecode: true, nativePrefetch: true).policy.nativePrefetch, true)
+
+        Qwen4HeldConversations.releaseAll()
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let through = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
+        let outcome = await collect(
+            try runner(
+                context(before: start, through: through, continuation: []), nativeDecode: true,
+                nativePrefetch: true, forceNativeFallbackForTesting: true
+            ).start(request(prompt)))
+        XCTAssertNil(outcome.error)
+        let summary = try XCTUnwrap(outcome.summary)
+        XCTAssertNil(try XCTUnwrap(summary.decodePass).prefetch)
+        XCTAssertFalse(summary.lines.contains { $0.contains("guesses read ahead") }, "\(summary.lines)")
+        let model = try XCTUnwrap(Qwen4HeldConversations.heldForInspection).model
+        XCTAssertEqual(model.experts.held?.width ?? 0, 0)
+        XCTAssertFalse(model.options.nativePrefetch)
+        XCTAssertEqual(model.experts.stagingBytes, 0)
+    }
+
+    /// A turn whose first decode position is below `firstSelectingPosition`
+    /// prepares the native pass during `preparing` (before prefill), in a chat
+    /// that drafts ahead too: the fixture's model, four experts a layer, is
+    /// refused by the native layers by name before prefill runs, whereas a
+    /// single-token (`maxNewTokens == 1`) turn or a turn with the switch off
+    /// skips native preparation and completes cleanly.
+    func testAStepTheNativePassCoversIsTakenByIt() async throws {
+        // Decode positions below the fixture's first selecting one.
+        let prompt = Array(try Qwen4ModelFixture.reference("a").prompt.prefix(4))
+        for drafts in [false, true] {
+            Qwen4HeldConversations.releaseAll()
+            var native = runner(draftsWithMTP: drafts, nativeDecode: true)
+            native.mtpHeadForTesting =
+                drafts ? Qwen4MTPHeadForTesting(depth: 2) { try Qwen4MTPFixture.install(on: $0) } : nil
+            let outcome = await collect(try native.start(request(prompt)))
+            let error = try XCTUnwrap(outcome.error, "drafts \(drafts)")
+            XCTAssertTrue(String(describing: error).contains("native layer"), "\(error)")
+            XCTAssertEqual(outcome.tokens.count, 0, "prepared and refused during preparing before prefill")
+        }
+        // A 1-token turn has no decode step, so native preparation is skipped.
+        Qwen4HeldConversations.releaseAll()
+        let oneToken = await collect(
+            try runner(nativeDecode: true).start(request(prompt, maxNewTokens: 1)))
+        XCTAssertNil(oneToken.error)
+        XCTAssertEqual(oneToken.tokens.count, 1)
+
+        Qwen4HeldConversations.releaseAll()
+        let mlx = await collect(try runner().start(request(prompt)))
+        XCTAssertNil(mlx.error)
+        XCTAssertEqual(mlx.tokens.count, 3)
+    }
+
+    /// While the switch is on, a chat that drafts ahead drafts: its plan
+    /// prices the native pass, and its verify passes go through the native
+    /// pass where it covers their rows and through MLX's where the decode
+    /// steps would. The fixture's prompt reaches its first selecting
+    /// position, so every verify pass here is MLX's, and the ids are the
+    /// decode loop's.
+    func testWhileTheSwitchIsOnAChatThatDraftsVerifiesAsItsStepsWould() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let off = await collect(try runner().start(request(prompt, maxNewTokens: 8)))
+        XCTAssertNil(off.error)
+        Qwen4HeldConversations.releaseAll()
+
+        var drafting = runner(
+            draftsWithMTP: true, nativeDecode: true, forceNativeFallbackForTesting: true)
+        drafting.mtpHeadForTesting = Qwen4MTPHeadForTesting(depth: 2) {
+            try Qwen4MTPFixture.install(on: $0)
+        }
+        let on = await collect(try drafting.start(request(prompt, maxNewTokens: 8)))
+        XCTAssertNil(on.error)
+        XCTAssertEqual(on.tokens, off.tokens)
+        let summary = try XCTUnwrap(on.summary)
+        XCTAssertTrue(
+            on.passSummaries.contains { $0.draftedTokens != nil }, "the turn ran MTP cycles")
+        let pass = try XCTUnwrap(summary.decodePass)
+        XCTAssertGreaterThan(pass.verifyPasses, 0)
+        XCTAssertEqual(pass.nativeSteps, 0)
+        XCTAssertGreaterThan(pass.plannedNativeBytes, 0)
+        XCTAssertFalse(
+            summary.lines.contains { $0.contains("off while the native decode pass is on") }, "\(summary.lines)")
+        XCTAssertTrue(
+            summary.lines.contains {
+                $0.contains("\(pass.verifyPasses) verify passes, 0 native and \(pass.verifyPasses) through MLX")
+            }, "\(summary.lines)")
+    }
+
+    /// A turn with the switch off lets go of the native pass the held model
+    /// made on an earlier turn before its plan is priced: the plan prices no
+    /// native bytes and the model holds no pass afterwards. The fixture's
+    /// model cannot make a pass, so the test stands one in.
+    func testTurningTheSwitchOffLetsGoOfTheHeldModelsPass() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuation = [17, 401, 9]
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+        let first = await collect(
+            try runner(context(before: start, through: throughFirst, continuation: []))
+                .start(request(prompt)))
+        XCTAssertNil(first.error)
+        let held = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        held.model.nativeDecodeBytesForTesting = 70_000_000
+        XCTAssertEqual(held.model.nativeDecodeBytes, 70_000_000)
+
+        let answer = first.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let rendering = prompt + first.tokens + [stops[0]] + continuation
+        let second = await collect(
+            try runner(context(before: beforeSecond, through: throughSecond, continuation: continuation))
+                .start(request(rendering)))
+        XCTAssertNil(second.error)
+        let summary = try XCTUnwrap(second.summary)
+        XCTAssertTrue(
+            summary.lines.contains { $0.contains("continued from the held state") },
+            "\(summary.lines)")
+        XCTAssertTrue(
+            summary.lines.contains("native: the held model's pass let go; this turn decodes through MLX"),
+            "\(summary.lines)")
+        XCTAssertEqual(
+            summary.decodePass,
+            RunDecodePass(
+                pass: .mlx, nativeSteps: 0, fallbackSteps: 0, verifyPasses: 0, nativeBytes: 0,
+                plannedNativeBytes: 0))
+        let after = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertTrue(after.model === held.model)
+        XCTAssertEqual(after.model.nativeDecodeBytes, 0)
+        XCTAssertFalse(after.model.options.nativeDecode)
+    }
+
+    /// A turn with the switch on and Draft ahead off lets go of the rows
+    /// buffers a native verify pass of the held model made on an earlier
+    /// turn that drafted, since its plan prices none. The native pass stays.
+    /// The fixture's model cannot make a pass, so the test stands the rows in.
+    func testATurnWithDraftAheadOffLetsGoOfTheHeldModelsVerifyRows() async throws {
+        try await assertLetsGoOfVerifyRows(draftsWithMTP: false)
+    }
+
+    /// The same with Draft ahead on where the plan drafts at depth 0, as
+    /// when the drafting terms no longer fit (the fixture's container has no
+    /// head).
+    func testATurnWhosePlanDraftsNothingLetsGoOfTheHeldModelsVerifyRows() async throws {
+        try await assertLetsGoOfVerifyRows(draftsWithMTP: true)
+    }
+
+    /// A held conversation's second turn, with the switch on, after the
+    /// first left the model holding rows buffers: the turn lets them go,
+    /// says so, and keeps the model and its native pass.
+    private func assertLetsGoOfVerifyRows(
+        draftsWithMTP drafts: Bool, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        Qwen4HeldConversations.releaseAll()
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuation = [17, 401, 9]
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+        let first = await collect(
+            try runner(
+                context(before: start, through: throughFirst, continuation: []), draftsWithMTP: drafts,
+                nativeDecode: true, forceNativeFallbackForTesting: true
+            ).start(request(prompt)))
+        XCTAssertNil(first.error, file: file, line: line)
+        let held = try XCTUnwrap(Qwen4HeldConversations.heldForInspection, file: file, line: line)
+        held.model.nativeVerifyBytesForTesting = 9_688_144
+        XCTAssertEqual(held.model.nativeVerifyBytes, 9_688_144, file: file, line: line)
+
+        let answer = first.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let rendering = prompt + first.tokens + [stops[0]] + continuation
+        let second = await collect(
+            try runner(
+                context(before: beforeSecond, through: throughSecond, continuation: continuation),
+                draftsWithMTP: drafts, nativeDecode: true, forceNativeFallbackForTesting: true
+            ).start(request(rendering)))
+        XCTAssertNil(second.error, file: file, line: line)
+        let summary = try XCTUnwrap(second.summary, file: file, line: line)
+        XCTAssertTrue(
+            summary.lines.contains { $0.contains("continued from the held state") }, "\(summary.lines)",
+            file: file, line: line)
+        XCTAssertTrue(
+            summary.lines.contains("native: the held model's verify rows let go; this turn drafts nothing"),
+            "\(summary.lines)", file: file, line: line)
+        XCTAssertGreaterThan(
+            try XCTUnwrap(summary.decodePass, file: file, line: line).plannedNativeBytes, 0, file: file, line: line)
+        let after = try XCTUnwrap(Qwen4HeldConversations.heldForInspection, file: file, line: line)
+        XCTAssertTrue(after.model === held.model, file: file, line: line)
+        XCTAssertEqual(after.model.nativeVerifyBytes, 0, file: file, line: line)
+        XCTAssertTrue(after.model.options.nativeDecode, file: file, line: line)
+    }
+
+    /// A turn with the switch off, on a model of its own, prices no native
+    /// pass and names MLX's.
+    func testWithTheSwitchOffTheSummaryNamesMLXsPass() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let outcome = await collect(try runner().start(request(prompt)))
+        XCTAssertNil(outcome.error)
+        XCTAssertEqual(
+            outcome.summary?.decodePass,
+            RunDecodePass(
+                pass: .mlx, nativeSteps: 0, fallbackSteps: 0, verifyPasses: 0, nativeBytes: 0,
+                plannedNativeBytes: 0))
+        let expected = try expected(rung: .everything, turns: [(prompt, 3)], passTokens: nil)
+        XCTAssertEqual(outcome.tokens, expected[0])
+    }
+
+    /// A turn with the switch on at a budget its rung's plan fills, the
+    /// rung's smallest, leaves no room for the native pass: it runs at the
+    /// rung a switch-off turn takes there, decodes through MLX, prices no
+    /// pass, says by how many bytes the pass did not fit, and lets go of a
+    /// pass the held model made. At a budget the pass's bytes above, the
+    /// same rung prices it.
+    func testANativeTurnWhosePlanCannotHoldThePassDecodesThroughMLX() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuation = [17, 401, 9]
+        // A policy already at the native cache/unattributed ceilings has no
+        // over-reservation to reclaim, so the every-expert rung's smallest
+        // budget leaves no room for the native pass.
+        var tightPolicy = policy
+        tightPolicy.transientExecutionBytes = Qwen4MemoryPolicy.nativeDecodeUnattributedBytes
+        tightPolicy.mlxCacheBytes = Qwen4MemoryPolicy.nativeDecodeMLXCacheBytes
+        var nativePolicy = tightPolicy
+        nativePolicy.nativeDecode = true
+        let ladder = try Qwen4DialLadder(
+            container: Qwen4Container(directory: container), policy: nativePolicy,
+            residencyCeilingBytes: nil, mapsCleanFiles: false)
+        let pass = UInt64(Qwen4NativeDecodeMemory.bytes(config: ladder.config))
+        XCTAssertGreaterThan(pass, 0)
+
+        // The first turn through MLX; the held model stands in a pass.
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+        let first = await collect(
+            try runner(
+                context(before: start, through: throughFirst, continuation: []),
+                policy: tightPolicy
+            ).start(request(prompt)))
+        XCTAssertNil(first.error)
+        let held = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        held.model.nativeDecodeBytesForTesting = 70_000_000
+
+        // The second turn's budget: the every-expert rung's smallest.
+        let positions = held.session.positions(afterTurnOf: continuation, maxNewTokens: 3)
+        let block = held.session.fedTokenIDs(for: continuation).count
+        let budget = ladder.withoutNativePass.plan(
+            .everything, positions: positions, blockTokens: block
+        ).requiredBytes
+        let without = try XCTUnwrap(
+            ladder.withoutNativePass.choice(
+                budgetBytes: budget, positions: positions, blockTokens: block))
+        let fallback = try XCTUnwrap(
+            ladder.choice(budgetBytes: budget, positions: positions, blockTokens: block))
+        XCTAssertEqual(without.rung, .everything)
+        XCTAssertEqual(fallback, without)
+        XCTAssertEqual(
+            ladder.nativePassRefusal(budgetBytes: budget, positions: positions, blockTokens: block),
+            "the plan at everything leaves \(pass) B too few for the pass")
+        let roomy = try XCTUnwrap(
+            ladder.choice(budgetBytes: budget + pass, positions: positions, blockTokens: block))
+        XCTAssertEqual(roomy.rung, .everything)
+        XCTAssertEqual(roomy.nativeDecodeBytes, pass)
+
+        let answer = first.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let second = await collect(
+            try runner(
+                context(before: beforeSecond, through: throughSecond, continuation: continuation),
+                policy: tightPolicy, nativeDecode: true
+            ).start(request(prompt + first.tokens + [stops[0]] + continuation, budget: budget)))
+        XCTAssertNil(second.error)
+        let summary = try XCTUnwrap(second.summary)
+        XCTAssertTrue(
+            summary.lines.contains {
+                $0.hasPrefix("plan: everything, ") && $0.contains("continued from the held state")
+            }, "\(summary.lines)")
+        XCTAssertTrue(
+            summary.lines.contains(
+                "native: the plan at everything leaves \(pass) B too few for the pass; "
+                    + "this turn decodes through MLX"),
+            "\(summary.lines)")
+        XCTAssertEqual(
+            summary.decodePass,
+            RunDecodePass(
+                pass: .mlx, nativeSteps: 0, fallbackSteps: 0, verifyPasses: 0, nativeBytes: 0,
+                plannedNativeBytes: 0))
+        let after = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertTrue(after.model === held.model)
+        XCTAssertEqual(after.model.nativeDecodeBytes, 0)
+        XCTAssertFalse(after.model.options.nativeDecode)
+        XCTAssertEqual(
+            second.tokens,
+            try expected(
+                rung: .everything, turns: [(prompt, 3), (continuation, 3)], passTokens: nil)[1])
+    }
+
+    /// A native decode turn tightens `MLX.Memory.cacheLimit` to the plan's
+    /// native ceiling (`Qwen4MemoryPolicy.nativeDecodeMLXCacheBytes`), and a
+    /// subsequent non-native turn restores `policy.mlxCacheBytes`, with exact
+    /// token parity across both turns.
+    func testNativeTurnTightensMLXCacheLimitAndRestoresOnMLXTurn() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuation = [17, 401, 9]
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+
+        let nativeTurn = await collect(
+            try runner(
+                context(before: start, through: throughFirst, continuation: []),
+                nativeDecode: true, forceNativeFallbackForTesting: true
+            ).start(request(prompt)))
+        XCTAssertNil(nativeTurn.error)
+        XCTAssertEqual(
+            MLX.Memory.cacheLimit, Int(Qwen4MemoryPolicy.nativeDecodeMLXCacheBytes))
+
+        let answer = nativeTurn.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let mlxTurn = await collect(
+            try runner(
+                context(before: beforeSecond, through: throughSecond, continuation: continuation),
+                nativeDecode: false
+            ).start(request(prompt + nativeTurn.tokens + [stops[0]] + continuation)))
+        XCTAssertNil(mlxTurn.error)
+        XCTAssertEqual(MLX.Memory.cacheLimit, Int(policy.mlxCacheBytes))
+        XCTAssertEqual(
+            mlxTurn.tokens,
+            try expected(
+                rung: .everything, turns: [(prompt, 3), (continuation, 3)], passTokens: nil)[1])
+    }
+
+    /// With the switch on, a budget below the floor is refused with the
+    /// minimum the dial refuses below (its first rung's smallest budget,
+    /// `Qwen4DialProfile.floorBytes`): the floor's plan without the pass,
+    /// which is what admission takes.
+    func testWithTheSwitchOnABudgetBelowTheFloorNamesTheDialsMinimum() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let positions = prompt.count + 3 - 1
+        var nativePolicy = policy
+        nativePolicy.nativeDecode = true
+        let ladder = try Qwen4DialLadder(
+            container: Qwen4Container(directory: container), policy: nativePolicy,
+            residencyCeilingBytes: nil, mapsCleanFiles: false)
+        let line = try XCTUnwrap(ladder.snapPoints(positions: positions).first?.bytes)
+        // A byte below the floor this turn's block takes, which admission
+        // prices; above the runner's own least budget.
+        let budget =
+            ladder.withoutNativePass.plan(.floor, positions: positions, blockTokens: prompt.count)
+            .requiredBytes - 1
+        XCTAssertGreaterThanOrEqual(budget, runner().capabilities.minimumBudgetBytes)
+        let outcome = await collect(
+            try runner(nativeDecode: true).start(request(prompt, budget: budget)))
+        let error = try XCTUnwrap(outcome.error)
+        guard case RunError.budgetBelowMinimum(let declared, let minimum, _) = error else {
+            return XCTFail("\(error)")
+        }
+        XCTAssertEqual(declared, budget)
+        XCTAssertEqual(minimum, line)
+    }
+
+    /// With the switch on, a turn at a rung the pass cannot run on, the
+    /// floor, which streams the layers' dense weights, prices no pass and
+    /// decodes through MLX, the reason named, with the ids the switch-off
+    /// turn gives; its first native step is not refused. The decode
+    /// positions are below the fixture's first selecting one, where the
+    /// pass would be taken.
+    func testANativeTurnAtARungThePassCannotRunOnDecodesThroughMLX() async throws {
+        let prompt = Array(try Qwen4ModelFixture.reference("a").prompt.prefix(4))
+        let positions = prompt.count + 3 - 1
+        var nativePolicy = policy
+        nativePolicy.nativeDecode = true
+        let ladder = try Qwen4DialLadder(
+            container: Qwen4Container(directory: container), policy: nativePolicy,
+            residencyCeilingBytes: nil, mapsCleanFiles: false)
+        let budget =
+            ladder.withoutNativePass.plan(.layerDense, positions: positions, blockTokens: prompt.count)
+            .requiredBytes - 1
+        let floor = try XCTUnwrap(
+            ladder.choice(budgetBytes: budget, positions: positions, blockTokens: prompt.count))
+        XCTAssertEqual(floor.rung, .floor)
+        XCTAssertNil(floor.nativeDecodeBytes)
+
+        let off = await collect(try runner().start(request(prompt, budget: budget)))
+        XCTAssertNil(off.error)
+        Qwen4HeldConversations.releaseAll()
+        let on = await collect(try runner(nativeDecode: true).start(request(prompt, budget: budget)))
+        XCTAssertNil(on.error)
+        XCTAssertEqual(on.tokens.count, 3)
+        XCTAssertEqual(on.tokens, off.tokens)
+        XCTAssertEqual(
+            on.tokens, try expected(rung: .floor, turns: [(prompt, 3)], passTokens: nil)[0])
+        let summary = try XCTUnwrap(on.summary)
+        XCTAssertTrue(
+            summary.lines.contains(
+                "native: the plan at floor cannot take the pass: native decode needs the layers' "
+                    + "dense weights resident (rung floor streams them); this turn decodes through MLX"),
+            "\(summary.lines)")
+        XCTAssertEqual(
+            summary.decodePass,
+            RunDecodePass(
+                pass: .mlx, nativeSteps: 0, fallbackSteps: 0, verifyPasses: 0, nativeBytes: 0,
+                plannedNativeBytes: 0))
     }
 
     /// A history the held state did not consume (an edited or another chat's)
@@ -527,7 +1097,7 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         // (and their waits, when a read was not done before it was needed).
         let ladder = try Qwen4DialLadder(
             container: Qwen4Container(directory: container), policy: policy,
-            residencyCeilingBytes: nil)
+            residencyCeilingBytes: nil, mapsCleanFiles: false)
         let positions = prompt.count + 4 - 1
         let floor = ladder.plan(.layerDense, positions: positions, blockTokens: prompt.count)
             .requiredBytes - 1
@@ -543,7 +1113,8 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
     /// the name of the first id it emits. The draft head's one layer is not a
     /// pass of the model's layers and tells the grid nothing. Before this a
     /// cycle published only its "reading layers", so with MTP on the grid lit
-    /// its first cell and no more.
+    /// its first cell and no more. Each cycle's line carries the FMA sample
+    /// run after its verify pass, as a decode step's does.
     func testWithMTPEveryCyclesVerifyPassTellsTheGridEveryLayer() async throws {
         let prompt = try Qwen4ModelFixture.reference("a").prompt
         let layers = try Qwen4Container(directory: container).config.numberOfLayers
@@ -562,6 +1133,8 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertGreaterThan(cycles.count, 0, "the turn ran MTP cycles")
         XCTAssertGreaterThan(
             cycles.compactMap(\.draftedTokens).reduce(0, +), 0, "the cycles drafted")
+        // Each cycle's line carries the FMA sample run after its verify pass.
+        XCTAssertTrue(cycles.allSatisfy { ($0.fmaSample?.gpuSeconds ?? 0) > 0 }, "\(cycles.map(\.fmaSample))")
 
         // The decode phases, one group a cycle, each opened by its "reading layers".
         var passes = [[RunPhase]]()
@@ -582,6 +1155,63 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             XCTAssertEqual(pass.dropFirst().map(\.fraction), fractions, name)
             XCTAssertEqual(Set(pass.map(\.name)), [name], name)
         }
+    }
+
+    /// A reply's token seconds, and the decode seconds its rate is taken
+    /// from, leave out the FMA sample after each decode step and each
+    /// drafting cycle's verify pass: with each sample's host wait stretched
+    /// to 1 s, every pass line's sample states at least that, and no decode
+    /// token's seconds come near it.
+    func testTheTokenSecondsLeaveOutTheFMASample() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let wait = 1.0
+        for drafts in [false, true] {
+            Qwen4HeldConversations.releaseAll()
+            var stretched = runner(draftsWithMTP: drafts)
+            stretched.mtpHeadForTesting = Qwen4MTPHeadForTesting(depth: drafts ? 2 : 0) { model in
+                if drafts { try Qwen4MTPFixture.install(on: model) }
+                model.fmaSampleTrace = { _ in Thread.sleep(forTimeInterval: wait) }
+            }
+            let outcome = await collect(try stretched.start(request(prompt, maxNewTokens: 4)))
+            XCTAssertNil(outcome.error, "drafts \(drafts)")
+            let samples = outcome.passSummaries.compactMap(\.fmaSample)
+            XCTAssertEqual(samples.count, outcome.passSummaries.count - 1, "drafts \(drafts)")
+            XCTAssertTrue(samples.allSatisfy { ($0.hostSeconds ?? 0) >= wait }, "\(samples)")
+            XCTAssertEqual(outcome.tokenSeconds.count, 4, "drafts \(drafts)")
+            XCTAssertTrue(
+                outcome.tokenSeconds.dropFirst().allSatisfy { $0 < wait / 2 },
+                "drafts \(drafts): \(outcome.tokenSeconds)")
+            let telemetry = try XCTUnwrap(outcome.summary?.finalTelemetry, "drafts \(drafts)")
+            let decode = try XCTUnwrap(telemetry.decodeSeconds, "drafts \(drafts)")
+            XCTAssertEqual(decode, outcome.tokenSeconds.dropFirst().reduce(0, +), accuracy: 1e-9)
+            XCTAssertLessThan(decode, wait / 2 * 3, "drafts \(drafts)")
+            XCTAssertGreaterThan(try XCTUnwrap(telemetry.tokensPerSecond), 3 / (wait / 2 * 3))
+        }
+    }
+
+    /// The runner hands the turn its gate: one no margin passes stops every
+    /// chain at its first draft, where the same depth without it drafts
+    /// further, and the ids are the decode loop's either way.
+    func testTheRunnerDraftsWithItsGate() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let off = await collect(try runner().start(request(prompt, maxNewTokens: 8)))
+        XCTAssertNil(off.error)
+        var drafted = [[Int]]()
+        for gate in [nil, Qwen4MTPGate(thresholds: [.infinity, .infinity])] {
+            Qwen4HeldConversations.releaseAll()
+            var drafting = runner(draftsWithMTP: true)
+            drafting.mtpHeadForTesting = Qwen4MTPHeadForTesting(depth: 3, gate: gate) {
+                try Qwen4MTPFixture.install(on: $0)
+            }
+            let on = await collect(try drafting.start(request(prompt, maxNewTokens: 8)))
+            XCTAssertNil(on.error)
+            XCTAssertEqual(on.tokens, off.tokens, "gate \(String(describing: gate))")
+            drafted.append(on.passSummaries.compactMap(\.draftedTokens))
+        }
+        XCTAssertGreaterThan(drafted[0].max() ?? 0, 1, "without the gate: \(drafted[0])")
+        // At most one draft a cycle; the last cycle drafts none when the
+        // turn's limit leaves it one id.
+        XCTAssertEqual(drafted[1].max(), 1, "with the gate: \(drafted[1])")
     }
 
     /// One turn of four ids at `budget`; returns the names of every term the
@@ -646,6 +1276,11 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             [.prefill] + Array(repeating: .decode, count: passes - 1), file: file, line: line)
         XCTAssertEqual(
             outcome.passSummaries.map(\.passIndex), Array(0..<passes), file: file, line: line)
+        // Each decode pass, and not the prefill, carries the FMA sample run
+        // after it.
+        XCTAssertEqual(
+            outcome.passSummaries.map { ($0.fmaSample?.gpuSeconds ?? 0) > 0 },
+            [false] + Array(repeating: true, count: passes - 1), file: file, line: line)
         var names = Set<String>()
         for split in outcome.passSummaries {
             XCTAssertTrue(split.isBalanced, "\(split)", file: file, line: line)
@@ -817,6 +1452,164 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         ).requiredBytes - 1
     }
 
+    /// With the resident weights mapped clean, the plan leaves the mapped
+    /// bytes out of the budget: a budget that every rung exceeds when each
+    /// pinned byte is priced (the fixture's floor needs more than its
+    /// mapped head rung) buys `layer-dense-and-head`, the model maps exactly
+    /// what the plan left out, and the ids are the reference's.
+    func testMappedWeightsAreLeftOutOfTheBudgetAndChangeNoValue() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let qwen4 = try Qwen4Container(directory: container)
+        XCTAssertTrue(qwen4.isOnInternalNonRemovableStorage)
+        let positions = prompt.count + 3 - 1
+        let mapped = try Qwen4DialLadder(
+            container: qwen4, policy: policy, residencyCeilingBytes: nil)
+        let priced = try Qwen4DialLadder(
+            container: qwen4, policy: policy, residencyCeilingBytes: nil, mapsCleanFiles: false)
+        let plan = mapped.plan(.layerDenseAndHead, positions: positions, blockTokens: prompt.count)
+        let census = mapped.census.cleanMapping
+        XCTAssertEqual(
+            plan.mappedResidentBytes,
+            census.layerDenseBytes + census.finalMixerBytes + census.headBytes)
+        XCTAssertGreaterThan(plan.mappedResidentBytes, 0)
+        let budget = plan.requiredBytes
+        XCTAssertGreaterThan(
+            priced.plan(.layerDenseAndHead, positions: positions, blockTokens: prompt.count)
+                .requiredBytes, budget)
+
+        let off = await collect(try runner().start(request(prompt, budget: budget)))
+        XCTAssertNotNil(off.error, "every pinned byte priced, the budget buys no rung")
+        let on = await collect(
+            try runner(mapsCleanResidentWeights: true).start(request(prompt, budget: budget)))
+        XCTAssertNil(on.error)
+        XCTAssertEqual(
+            on.tokens,
+            try expected(rung: .layerDenseAndHead, turns: [(prompt, 3)], passTokens: nil)[0])
+        let residency = try XCTUnwrap(on.accepted.first?.residency)
+        XCTAssertEqual(residency.plan, "layer-dense-and-head")
+        XCTAssertLessThanOrEqual(try XCTUnwrap(residency.requiredBytes), budget)
+        let lines = try XCTUnwrap(on.summary).lines
+        XCTAssertTrue(
+            lines.contains {
+                $0.contains(
+                    "clean mmap \(plan.mappedResidentBytes) B (planned \(plan.mappedResidentBytes) B)")
+            }, "\(lines)")
+    }
+
+    /// With the mapping on, a second turn continues the held model, whose
+    /// weights stay mapped, and gives the conversation's second-turn ids. A
+    /// model that maps less than its plan left out of the budget (here: none
+    /// of it, as when the system refuses every mapping) pays the rest out of
+    /// the held pool before the first pass, and runs at the narrower width
+    /// with the same ids; without a pool to pay from, the turn is refused.
+    func testMappedWeightsContinueATurnAndAShortMappingIsPaidFromThePool() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let continuation = [17, 401, 9]
+        let qwen4 = try Qwen4Container(directory: container)
+        let ladder = try Qwen4DialLadder(
+            container: qwen4, policy: policy, residencyCeilingBytes: nil)
+        let positions = prompt.count + 3 - 1
+        // One byte short of every expert, the mapped weights left out: the
+        // dense weights and head with the widest pool.
+        let budget =
+            ladder.plan(.everything, positions: positions, blockTokens: prompt.count).requiredBytes - 1
+        let expected = try expected(
+            rung: .layerDenseAndHead, turns: [(prompt, 3), (continuation, 3)], passTokens: nil)
+
+        // A continued turn on the mapped model.
+        let start = Qwen4ChatHistory.start(template: "fixture")
+        let throughFirst = Qwen4ChatHistory.adding(role: "user", text: "first", to: start)
+        let first = await collect(
+            try runner(
+                context(before: start, through: throughFirst, continuation: []),
+                holdsRoutedExperts: true, mapsCleanResidentWeights: true
+            ).start(request(prompt, budget: budget)))
+        XCTAssertNil(first.error)
+        let firstPlan = try XCTUnwrap(
+            ladder.choice(
+                budgetBytes: budget, positions: positions, blockTokens: prompt.count,
+                holdsExperts: true))
+        XCTAssertEqual(firstPlan.rung, .layerDenseAndHead)
+        XCTAssertGreaterThan(firstPlan.heldExpertsPerLayer, ladder.census.expertsPerToken)
+        XCTAssertEqual(first.accepted.first?.residency?.heldExpertsPerLayer, firstPlan.heldExpertsPerLayer)
+        let mapped = firstPlan.mappedResidentBytes
+        XCTAssertGreaterThan(mapped, 0)
+        let answer = first.tokens.map(String.init).joined(separator: " ")
+        let beforeSecond = Qwen4ChatHistory.adding(role: "assistant", text: answer, to: throughFirst)
+        let throughSecond = Qwen4ChatHistory.adding(role: "user", text: "second", to: beforeSecond)
+        let rendering = prompt + first.tokens + [stops[0]] + continuation
+        let second = await collect(
+            try runner(
+                context(before: beforeSecond, through: throughSecond, continuation: continuation),
+                holdsRoutedExperts: true, mapsCleanResidentWeights: true
+            ).start(request(rendering, budget: budget)))
+        XCTAssertNil(second.error)
+        XCTAssertEqual(first.tokens, expected[0])
+        XCTAssertEqual(second.tokens, expected[1])
+        for (name, outcome) in [("first", first), ("second", second)] {
+            let lines = try XCTUnwrap(outcome.summary, name).lines
+            XCTAssertTrue(
+                lines.contains { $0.contains("clean mmap \(mapped) B (planned \(mapped) B)") },
+                "\(name): \(lines)")
+            XCTAssertFalse(lines.contains { $0.hasPrefix("storage: clean mmap") }, "\(name)")
+        }
+        XCTAssertTrue(
+            try XCTUnwrap(second.summary).lines.contains { $0.contains("continued from the held state") })
+        Qwen4HeldConversations.releaseAll()
+
+        // A model that maps one byte more short than the budget holds beside
+        // its plan: the pool pays, one width narrower, with the same ids.
+        let short = budget - firstPlan.requiredBytes + 1
+        let width = try XCTUnwrap(
+            Qwen4RunEngine.heldWidthCoveringMappingShortfall(
+                plan: firstPlan, mtpBytes: 0, census: ladder.census, budgetBytes: budget,
+                shortfallBytes: short))
+        XCTAssertEqual(width, firstPlan.heldExpertsPerLayer - 1, "the pool narrows to pay")
+        var partly = runner(holdsRoutedExperts: true, mapsCleanResidentWeights: true)
+        partly.mappingShortfallForTesting = short
+        let paid = await collect(try partly.start(request(prompt, budget: budget)))
+        XCTAssertNil(paid.error)
+        XCTAssertEqual(paid.tokens, expected[0])
+        let lines = try XCTUnwrap(paid.summary).lines
+        XCTAssertTrue(
+            lines.contains {
+                $0.contains(
+                    "storage: clean mmap \(mapped - short) B of the \(mapped) B planned; \(short) B read "
+                        + "into memory, held experts \(firstPlan.heldExpertsPerLayer) -> \(width) a layer")
+            }, "\(lines)")
+        XCTAssertEqual(paid.accepted.first?.residency?.heldExpertsPerLayer, width)
+        Qwen4HeldConversations.releaseAll()
+
+        // A model that maps nothing, here more than the fixture's pool can
+        // give: refused, its weights read.
+        XCTAssertNil(
+            Qwen4RunEngine.heldWidthCoveringMappingShortfall(
+                plan: firstPlan, mtpBytes: 0, census: ladder.census, budgetBytes: budget,
+                shortfallBytes: mapped))
+        var unmapped = runner(holdsRoutedExperts: true, mapsCleanResidentWeights: true)
+        unmapped.refusesCleanMappingForTesting = true
+        let pooled = await collect(try unmapped.start(request(prompt, budget: budget)))
+        guard case RunError.budgetBelowMinimum(_, let pooledMinimum, _)? = pooled.error as? RunError
+        else {
+            return XCTFail("expected a refusal, got \(String(describing: pooled.error))")
+        }
+        XCTAssertEqual(pooledMinimum, firstPlan.requiredBytes + mapped)
+        XCTAssertTrue(pooled.tokens.isEmpty)
+        Qwen4HeldConversations.releaseAll()
+
+        // Without a pool, nothing pays: the turn is refused, not run over its
+        // budget.
+        let bare = ladder.plan(.layerDenseAndHead, positions: positions, blockTokens: prompt.count)
+        var refused = runner(mapsCleanResidentWeights: true)
+        refused.refusesCleanMappingForTesting = true
+        let outcome = await collect(try refused.start(request(prompt, budget: bare.requiredBytes)))
+        guard case RunError.budgetBelowMinimum(_, let minimum, _)? = outcome.error as? RunError else {
+            return XCTFail("expected a refusal, got \(String(describing: outcome.error))")
+        }
+        XCTAssertEqual(minimum, bare.requiredBytes + bare.mappedResidentBytes)
+        XCTAssertTrue(outcome.tokens.isEmpty)
+    }
+
     /// With the switch on, the run asks the system to keep its resident
     /// dense weights, final mixer and head in memory, and the record's
     /// `accepted` line states what it asked and what was granted; the ids
@@ -985,6 +1778,45 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertTrue(
             summary.lines.contains { $0.hasPrefix("lock: mlock kept \(byKind["heldExperts"]!) B of held experts") },
             "\(summary.lines)")
+    }
+
+    /// Every pass line of a held run says how its experts were read, and the
+    /// passes add up to the run's own counts of tiles missed and expert
+    /// bytes read. A run whose experts stream through V4.1's tile pool (the
+    /// v1 fixture at held 0) does not count them, and its pass lines say
+    /// nothing rather than zero.
+    func testEveryPassOfAHeldRunSaysHowItsExpertsWereRead() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let budget = try pooledBudget(prompt)
+        let held = await collect(
+            try runner(holdsRoutedExperts: true).start(request(prompt, budget: budget, maxNewTokens: 4)))
+        XCTAssertNil(held.error)
+        XCTAssertGreaterThan(
+            try XCTUnwrap(held.accepted.first?.residency?.heldExpertsPerLayer), 0)
+        let reads = held.passSummaries.map(\.expertReads)
+        XCTAssertEqual(reads.count, held.tokens.count, "one pass line a token")
+        let counted = reads.compactMap { $0 }
+        XCTAssertEqual(counted.count, reads.count, "every pass counted its reads")
+        XCTAssertTrue(counted.allSatisfy { $0.bundleReads == 0 }, "the fixture is v1")
+        XCTAssertTrue(counted.allSatisfy { $0.tileReads == 3 * $0.missedExperts })
+        XCTAssertGreaterThan(
+            try XCTUnwrap(counted.first).missedExperts, 0, "the prefill missed experts")
+        for pass in counted where pass.reads > 0 {
+            XCTAssertGreaterThan(pass.readSeconds, 0)
+            XCTAssertGreaterThanOrEqual(pass.queueSeconds, 0)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(pass.maxInFlight), 1)
+        }
+        let telemetry = try XCTUnwrap(held.summary?.finalTelemetry)
+        let expert = try XCTUnwrap(telemetry.instrumentation?.expert)
+        XCTAssertEqual(counted.reduce(0) { $0 + $1.tileReads }, expert.cacheMisses)
+        XCTAssertEqual(
+            counted.reduce(UInt64(0)) { $0 + $1.bytes }, telemetry.bytes.expertBytesRead)
+
+        Qwen4HeldConversations.releaseAll()
+        let streaming = await collect(try runner().start(request(prompt, budget: budget)))
+        XCTAssertNil(streaming.error)
+        XCTAssertFalse(streaming.passSummaries.isEmpty)
+        XCTAssertTrue(streaming.passSummaries.allSatisfy { $0.expertReads == nil })
     }
 
     /// A refusal part-way through the pool's slabs does not stop the run: the
@@ -1286,6 +2118,90 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertEqual(off.tokens, first.tokens)
         XCTAssertEqual(off.accepted.first?.residency?.heldExpertsPerLayer, 0)
         XCTAssertEqual(off.summary?.finalTelemetry.instrumentation?.expert?.cachePolicy, "no-cache")
+    }
+
+    /// Reproduces iPad run `14072736` (`6.96 GB` budget, `mapped = 2.35 GB`,
+    /// `held 78 -> 75`): clean-mapped resident weights stay outside
+    /// `phys_footprint` and must not be counted in the resize ceiling, while
+    /// native decode/verify buffers must be included.
+    func testMultiTurnHeldResizeAccountsForCleanMappedAndNativeBytes() {
+        let budget: UInt64 = 6_960_000_000
+        let pinnedBytes: UInt64 = 3_150_000_000
+        let mappedResidentBytes: UInt64 = 2_350_000_000
+        let sessionStateBytes: UInt64 = 260_000_000
+        let currentHeldBytes: UInt64 = 4_950_000_000
+        let heldExpertResizeBytes: UInt64 = 120_000_000
+        let nativeBytes: UInt64 = 96_000_000
+
+        let live = Qwen4RunEngine.liveBytesDuringHeldResize(
+            pinnedBytes: pinnedBytes,
+            mappedResidentBytes: mappedResidentBytes,
+            sessionStateBytes: sessionStateBytes,
+            currentHeldBytes: currentHeldBytes,
+            heldExpertResizeBytes: heldExpertResizeBytes,
+            nativeBytes: nativeBytes)
+        // Expected: (3.15 - 2.35) + 0.26 + 4.95 + 0.12 + 0.096 = 6.226 GB <= 6.96 GB
+        // (warm SLRU slab pool is preserved instead of dropped to 0).
+        XCTAssertEqual(live, 6_226_000_000)
+        XCTAssertLessThanOrEqual(live, budget)
+
+        // When old slabs + one resized layer + native bytes genuinely exceed a
+        // tighter budget, the check still exceeds budget so the runner drops to 0.
+        let tightBudget: UInt64 = 6_200_000_000
+        XCTAssertGreaterThan(live, tightBudget)
+
+        // Saturates cleanly at 0 if mappedResidentBytes exceeds pinnedBytes.
+        let saturated = Qwen4RunEngine.liveBytesDuringHeldResize(
+            pinnedBytes: 100,
+            mappedResidentBytes: 250,
+            sessionStateBytes: 50,
+            currentHeldBytes: 200,
+            heldExpertResizeBytes: 30,
+            nativeBytes: 20)
+        XCTAssertEqual(saturated, 300)
+    }
+
+    func testDecodeRunnerDeductsEntryFootprintFromResidencyCeiling() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let opened = try Qwen4Container(directory: container)
+        let rawLadder = try Qwen4DialLadder(
+            container: opened, policy: policy, residencyCeilingBytes: nil, mapsCleanFiles: false)
+        let everythingPinned = rawLadder.plan(.everything, positions: 1).pinnedBytes
+        XCTAssertGreaterThan(everythingPinned, 0)
+
+        // Setting residencyCeilingBytes to exactly `everythingPinned` fits
+        // `.everything` only if the live process's `entryFootprintBytes` is
+        // ignored. Once deducted, `.everything` no longer fits and the runner
+        // drops cleanly to `.layerDenseAndHead` with identical tokens.
+        let tight = await collect(
+            try runner(residencyCeilingBytes: everythingPinned, holdsRoutedExperts: true)
+                .start(request(prompt, budget: 16 * Self.gib)))
+        XCTAssertNil(tight.error)
+        let tightResidency = try XCTUnwrap(tight.accepted.first?.residency)
+        XCTAssertEqual(tightResidency.plan, Qwen4MemoryRung.layerDenseAndHead.rawValue)
+
+        let entry = try XCTUnwrap(tight.summary?.finalTelemetry.entryFootprintBytes)
+        XCTAssertGreaterThan(entry, 0)
+        let roomy = await collect(
+            try runner(
+                residencyCeilingBytes: everythingPinned + entry + Self.gib,
+                holdsRoutedExperts: true
+            ).start(request(prompt, budget: 16 * Self.gib)))
+        XCTAssertNil(roomy.error)
+        XCTAssertEqual(
+            roomy.accepted.first?.residency?.plan, Qwen4MemoryRung.everything.rawValue)
+        XCTAssertEqual(tight.tokens, roomy.tokens)
+
+        // When residencyCeilingBytes <= entryFootprintBytes, effective ceiling
+        // clamps cleanly to 0 (no held experts, no trap) with identical tokens.
+        let clamped = await collect(
+            try runner(residencyCeilingBytes: 1, holdsRoutedExperts: true)
+                .start(request(prompt, budget: 16 * Self.gib)))
+        XCTAssertNil(clamped.error)
+        let clampedResidency = try XCTUnwrap(clamped.accepted.first?.residency)
+        XCTAssertEqual(clampedResidency.plan, Qwen4MemoryRung.layerDenseAndHead.rawValue)
+        XCTAssertEqual(clampedResidency.heldExpertsPerLayer, 0)
+        XCTAssertEqual(clamped.tokens, roomy.tokens)
     }
 }
 

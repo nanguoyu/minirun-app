@@ -6,6 +6,7 @@
 	<array>
 		<string>wang.wangdongdong.minirun.verification.*</string>
 		<string>wang.wangdongdong.minirun.reply.*</string>
+		<string>wang.wangdongdong.minirun.download.*</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>

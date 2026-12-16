@@ -1,3 +1,4 @@
+import StorageCore
 import SwiftUI
 
 #if os(macOS)
@@ -177,6 +178,7 @@ struct MinirunApp: App {
     #endif
 
     init() {
+        _ = ProcessFileLimit.raiseIfNeeded()
         let arguments = ProcessInfo.processInfo.arguments
         let isUnitTestHost = MinirunProcessContext.isUnitTestHost(
             environment: ProcessInfo.processInfo.environment)

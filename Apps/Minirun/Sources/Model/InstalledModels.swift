@@ -162,7 +162,16 @@ final class InstalledModels {
     var hasLocation: Bool { !locationKeys.isEmpty }
 
     /// A verification the operator started, and how far it has got.
-    private(set) var verificationInFlight: String?
+    private(set) var verificationInFlight: String? {
+        didSet {
+            let wasActive = oldValue != nil
+            let isActive = verificationInFlight != nil
+            if wasActive != isActive {
+                onVerificationStateChanged?(isActive)
+            }
+        }
+    }
+    var onVerificationStateChanged: ((Bool) -> Void)?
     private(set) var verificationProgress: ArtifactVerificationProgress?
     /// The last check's result per root path, as the verifier or the error
     /// stated it. A diagnostic: Copy Details and tests read it, and the

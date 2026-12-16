@@ -348,9 +348,13 @@ enum Qwen4VerifyArm {
             options.expertPoolSlots = Swift.max(
                 plan.expertPoolSlots, 3 * container.config.expertsPerToken * widest)
         }
-        MLX.GPU.set(cacheLimit: Int(stated.policy.mlxCacheBytes))
+        MLX.GPU.set(cacheLimit: Int(plan.mlxCacheBytes))
         MLX.Memory.clearCache()
         let model = try Qwen4Model(container: container, options: options)
+        if options.nativeDecode {
+            try model.prepareNativeDecode(
+                withMTP: widest > 1, startPosition: stated.promptTokenIDs.count)
+        }
         let record = try measure(
             model: model, prompt: stated.promptTokenIDs, passTokens: plan.passTokens,
             configuration: configuration, statedRunTokenIDs: statedRunTokenIDs

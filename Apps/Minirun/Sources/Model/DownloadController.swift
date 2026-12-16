@@ -14,8 +14,12 @@ final class DownloadController {
     let model: ModelID
     private(set) var state: DownloadState = .notStarted {
         didSet {
-            if case .failed = state { return }
+            if case .failed = state {
+                onStateChanged?(state)
+                return
+            }
             failureReason = nil
+            onStateChanged?(state)
         }
     }
     /// Why the download failed, when the engine said, while ``state`` is
@@ -75,7 +79,18 @@ final class DownloadController {
     /// record.
     private(set) var fileActivity: [String: DownloadFileActivity] = [:]
 
+    /// True from the person's Download, Resume or Download Again until an
+    /// event sets the job's state: a transfer the manager accepted and has
+    /// not yet reported running or stopped. The background continuation
+    /// holds it meanwhile.
+    private(set) var isAwaitingTransfer = false
+
     var onJobRegistered: ((DownloadJobID) -> Void)?
+    var onStateChanged: ((DownloadState) -> Void)?
+    /// The person's Download, Resume or Download Again was accepted. The App
+    /// asks the system to continue the download in the background here,
+    /// because the system takes that request only from a person's action.
+    var onTransferRequested: (() -> Void)?
     /// A transfer whose closing verification passed, the folder it wrote into,
     /// and — when the transfer can prove it file by file — the evidence the
     /// verification ledger can record without reading the artifact again
@@ -241,6 +256,7 @@ final class DownloadController {
         operationError = nil
         actionNotice = nil
 
+        isAwaitingTransfer = true
         do {
             // Ownership of the live grant transfers to the manager with this
             // call. A paused or restored job re-resolves its persisted per-job
@@ -253,8 +269,10 @@ final class DownloadController {
             updatedAt = createdAt
             onJobRegistered?(id)
             subscribe(to: id, plan: plan)
+            onTransferRequested?()
             return true
         } catch let error as DownloadError {
+            isAwaitingTransfer = false
             // `DownloadManaging` owns the grant after the call begins, but a
             // fail-closed or test conformer may reject before retaining it.
             // Release is idempotent, so this closes both implementations.
@@ -266,6 +284,7 @@ final class DownloadController {
             failureReason = TransferFailureReason(error)
             return false
         } catch {
+            isAwaitingTransfer = false
             scope?.release()
             operationError = String(describing: error)
             actionNotice = DestinationRefusal.startFailed(detail: operationError ?? "").notice
@@ -303,20 +322,26 @@ final class DownloadController {
         }
     }
 
-    func resume() async {
+    /// `askedByPerson` is false only for the App's own resume when it is back
+    /// on screen, which asks the system for nothing.
+    func resume(askedByPerson: Bool = true) async {
         guard let jobID else { return }
         operationError = nil
         actionNotice = nil
+        isAwaitingTransfer = true
         do {
             // Restored jobs re-resolve their durable per-job bookmark. No
             // plain path or stale UI scope is offered as a fallback.
             try await manager.resume(jobID, scope: nil)
             if let plan { subscribe(to: jobID, plan: plan) }
+            if askedByPerson { onTransferRequested?() }
         } catch let error as DownloadError {
+            isAwaitingTransfer = false
             lastError = error
             operationError = error.description
             actionNotice = .actionFailed(details: operationError)
         } catch {
+            isAwaitingTransfer = false
             operationError = String(describing: error)
             actionNotice = .actionFailed(details: operationError)
         }
@@ -330,6 +355,7 @@ final class DownloadController {
             try await manager.cancel(jobID, keepPartialFiles: true)
             // The event stream normally supplies this state. Set it here too
             // because cancellation is already durable when the await returns.
+            isAwaitingTransfer = false
             state = .cancelled(
                 state.progress
                     ?? ProgressSnapshot.empty(
@@ -513,15 +539,19 @@ final class DownloadController {
         defer { isRepairing = false }
         operationError = nil
         actionNotice = nil
+        isAwaitingTransfer = true
         do {
             let repaired = try await manager.repair(jobID, from: report)
             self.jobID = repaired
             subscribe(to: repaired, plan: plan)
+            onTransferRequested?()
         } catch let error as DownloadError {
+            isAwaitingTransfer = false
             lastError = error
             operationError = error.description
             actionNotice = .actionFailed(details: operationError)
         } catch {
+            isAwaitingTransfer = false
             operationError = String(describing: error)
             actionNotice = .actionFailed(details: operationError)
         }
@@ -580,6 +610,7 @@ final class DownloadController {
         verificationTask = nil
         verificationToken = nil
         stateBeforeVerification = nil
+        isAwaitingTransfer = false
         jobID = nil
         plan = nil
         report = nil
@@ -604,6 +635,10 @@ final class DownloadController {
 
     private func apply(_ event: DownloadEvent, plan: DownloadPlan) {
         updatedAt = Date()
+        // Only an event that sets the job's state answers the request. Download
+        // Again restarts with a file starting while the state still reads
+        // incomplete, and the download must stay held until it runs or stops.
+        if Self.setsState(event) { isAwaitingTransfer = false }
         // Any event invalidates the last look at the drive. A job that stops
         // schedules a new one below; a job that keeps running has no business
         // showing kept-file counts at all.
@@ -736,6 +771,18 @@ final class DownloadController {
 
         case .preflight:
             break
+        }
+    }
+
+    /// Whether `apply` moves ``state`` for this event. File-level events and
+    /// the preflight do not.
+    private static func setsState(_ event: DownloadEvent) -> Bool {
+        switch event {
+        case .planned, .progress, .paused, .resumed, .cancelled, .failed, .finished,
+            .verificationStarted, .verificationProgress, .verificationFinished:
+            return true
+        case .preflight, .fileStarted, .fileVerified, .fileFailed:
+            return false
         }
     }
 

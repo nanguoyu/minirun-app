@@ -21,13 +21,31 @@ import StorageCore
 /// - **The margin** is a quarter of the device's memory: what that least
 ///   must stay above.
 ///
-/// A held width is then allowed when its plan requires at most
+/// ## Which bytes each bound counts
+///
+/// A width is bound three ways, and takes the least
+/// (``Qwen4MemoryPlan/heldWidthChoice(after:census:config:policy:budgetBytes:rule:statedWidth:previousHeldExpertsPerLayer:)``):
+///
+/// - **The budget** counts the footprint: what the system's per-process
+///   limit and the budget sentry see. Weights mapped clean from the
+///   container (``Qwen4MemoryPlan/mappedResidentBytes``) are the file's
+///   pages, not the process's, and are left out.
+/// - **The margin** counts the physical memory the turn keeps: the plan's
+///   bytes and, when they stay resident (``mappedBytesStayResident``), the
+///   mapped ones. They stay resident when the run locks its resident weights
+///   (`mlock`, ``Qwen4ModelOptions/locksResidentWeights``) or wires them
+///   through a wired limit; mapped pages that are neither can be dropped and
+///   read back, and are left out. The run's code path says which, not the
+///   platform: the margin was set from runs whose every byte was physical,
+///   and keeps meaning that.
+/// - **The GPU's residency ceiling** counts every array the GPU holds,
+///   mapped ones included, and its largest buffer the widest held array.
+///
+/// A held width is allowed by the margin when its plan requires at most
 /// ``ceilingBytes``, the device's memory less the entry footprint and the
-/// margin. The budget, the GPU's residency ceiling and buffer limit bound it
-/// as before; the width is the least of them
-/// (``Qwen4MemoryPlan/heldWidthChoice(after:census:config:policy:budgetBytes:rule:statedWidth:previousHeldExpertsPerLayer:)``).
-/// Nothing else moves: the rung, the refusal and the longest conversation
-/// are the budget's.
+/// margin, less what of the plan is mapped and stays resident
+/// (``marginCeilingBytes(mappedBytes:)``). Nothing else moves: the rung, the
+/// refusal and the longest conversation are the budget's.
 ///
 /// ## Why a quarter of the device's memory
 ///
@@ -66,15 +84,21 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
     /// `os_proc_available_memory()` when the turn started, for the record;
     /// the rule computes with the limit and the entry footprint.
     public var availableAtStartBytes: UInt64?
+    /// Whether the turn keeps the weights it maps clean in physical memory:
+    /// it locks its resident weights, or a wired limit wires them. The
+    /// margin then counts them (``marginCeilingBytes(mappedBytes:)``).
+    /// True unless the caller states its code path keeps neither.
+    public var mappedBytesStayResident: Bool
 
     public init(
         physicalMemoryBytes: UInt64, processLimitBytes: UInt64?, entryFootprintBytes: UInt64,
-        availableAtStartBytes: UInt64? = nil
+        availableAtStartBytes: UInt64? = nil, mappedBytesStayResident: Bool = true
     ) {
         self.physicalMemoryBytes = physicalMemoryBytes
         self.processLimitBytes = processLimitBytes
         self.entryFootprintBytes = entryFootprintBytes
         self.availableAtStartBytes = availableAtStartBytes
+        self.mappedBytesStayResident = mappedBytesStayResident
     }
 
     /// What the rule keeps available: a quarter of the device's memory.
@@ -92,6 +116,15 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
         let taken = entryFootprintBytes.addingReportingOverflow(marginBytes)
         guard !taken.overflow, deviceBytes > taken.partialValue else { return 0 }
         return deviceBytes - taken.partialValue
+    }
+
+    /// The most a plan may require with the margin kept when `mappedBytes`
+    /// of it are mapped clean outside its footprint: ``ceilingBytes`` less
+    /// them when they stay resident (``mappedBytesStayResident``), else
+    /// ``ceilingBytes``; 0 when that is negative.
+    public func marginCeilingBytes(mappedBytes: UInt64) -> UInt64 {
+        guard mappedBytesStayResident else { return ceilingBytes }
+        return ceilingBytes > mappedBytes ? ceilingBytes - mappedBytes : 0
     }
 
     /// The device's own terms: its physical memory and the per-process limit
@@ -115,25 +148,35 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
 
     /// `device`'s terms at `entryFootprintBytes`.
     public init(
-        device: Device, entryFootprintBytes: UInt64, availableAtStartBytes: UInt64? = nil
+        device: Device, entryFootprintBytes: UInt64, availableAtStartBytes: UInt64? = nil,
+        mappedBytesStayResident: Bool = true
     ) {
         self.init(
             physicalMemoryBytes: device.physicalMemoryBytes,
             processLimitBytes: device.processLimitBytes, entryFootprintBytes: entryFootprintBytes,
-            availableAtStartBytes: availableAtStartBytes)
+            availableAtStartBytes: availableAtStartBytes,
+            mappedBytesStayResident: mappedBytesStayResident)
     }
 
     /// The running device's terms, at `entryFootprintBytes`: by default the
     /// held conversation's floor when one is held, otherwise the footprint
-    /// now (what the dial sees before a turn).
-    public static func running(entryFootprintBytes: UInt64? = nil) -> Qwen4HeldExpertRule {
+    /// now (what the dial sees before a turn). Mapped weights stay resident
+    /// as the run's lock setting keeps them (``Qwen4WeightLockSetting``):
+    /// the product's runs set no wired limit
+    /// (``Qwen4WiredMemory/recommendedLimitBytes(pinnedBytes:heldExpertBytes:mlxCacheBytes:holdsRoutedExperts:residencyCeilingBytes:budgetBytes:isGPU:optIn:)``
+    /// without `optIn`).
+    public static func running(
+        entryFootprintBytes: UInt64? = nil,
+        mappedBytesStayResident: Bool = Qwen4WeightLockSetting.isEnabled()
+    ) -> Qwen4HeldExpertRule {
         let footprint = ProcessFootprint.current()
         let entry =
             entryFootprintBytes ?? Qwen4HeldConversations.heldEntryFootprintBytes
             ?? footprint?.footprintBytes ?? 0
         return Qwen4HeldExpertRule(
             device: .running, entryFootprintBytes: entry,
-            availableAtStartBytes: footprint?.availableBytes)
+            availableAtStartBytes: footprint?.availableBytes,
+            mappedBytesStayResident: mappedBytesStayResident)
     }
 }
 
@@ -217,7 +260,11 @@ extension Qwen4MemoryPlan {
         }
         let budget = widest(budgetBytes)
         let device = widest(.max)
-        let margin = rule.map { widest($0.ceilingBytes) }
+        // The margin counts the mapped bytes that stay resident; the budget
+        // and the device count what they count (``Qwen4HeldExpertRule``).
+        let margin = rule.map {
+            widest($0.marginCeilingBytes(mappedBytes: plan.mappedResidentBytes))
+        }
         if let statedWidth, statedWidth > 0 {
             let stated = heldWidth(statedWidth, census: census)
             let width = Swift.min(stated, budget)

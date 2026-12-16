@@ -152,7 +152,8 @@ final class Qwen4AppTests: XCTestCase {
     /// memory settings, what an earlier build stored under them has no
     /// effect: a turn holds experts at the rule's width with the weights and
     /// the held experts locked, and a new chat starts where it starts with
-    /// nothing stored (on the 8 GB iPhone, Balanced, 4.67 GB, 19 a layer).
+    /// nothing stored (on the 8 GB iPhone with nothing mapped, Balanced, 4.67 GB,
+    /// 19 a layer).
     /// On a Mac the page keeps them, and what is stored is what a turn takes.
     func testAPhoneAndAnIPadRunAtTheDefaultsWhateverWasStored() throws {
         #if os(iOS)
@@ -259,6 +260,317 @@ final class Qwen4AppTests: XCTestCase {
             for: .qwen4_35BA3B, processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
             plan: base)
         return (preset, base.with(budgetBytes: base.budget(for: preset)))
+    }
+
+    // MARK: The clean mapping and the native pass on the 8 GB iPhone
+
+    /// A's clean mapping as the M1 Max's run 48911816955 recorded it, the
+    /// census of the container on internal storage that the phone runs
+    /// (`docs/experiments/2026-12-12-qwen4-mmap-pool.md`): 2,291,466,240 B
+    /// of the 2,351,791,360 B the dense weights, the final mixer and the
+    /// head pin, the head's 413,204,480 B among them.
+    static let aCleanMapping = Qwen4CleanMappingCensus(
+        layerDenseBytes: 2_291_466_240 - 413_204_480, headBytes: 413_204_480)
+
+    /// The phone's GPU residency ceiling the record priced: the least at
+    /// which its 33 a layer of 2026-12-10 holds with nothing mapped.
+    static let phoneGPUCeilingBytes: UInt64 = 5_666_146_688
+
+    /// The dial of a new Qwen4 chat on the 8 GB iPhone 16 Pro over `census`,
+    /// as `AppModel.qwen4BudgetPlan` builds it there: the phone's policy
+    /// (with no Metal buffer limit of the host's), its GPU ceiling, the
+    /// held rule at the records' 96 MB entry with the weights locked (the
+    /// iOS default), the pool on, and the native decode pass priced when
+    /// `native` (the Development switch). At budget 0; `with(budgetBytes:)`
+    /// moves it.
+    static func phoneDial(
+        census: Qwen4ByteCensus, config: Qwen4Config, native: Bool,
+        positions: Int = Qwen4DecodeRunner.defaultNewTokens
+    ) -> BudgetPlan {
+        var policy = Qwen4MemoryPolicy.iPhone8GB
+        policy.maximumBufferBytes = .max
+        if native { policy.nativeDecode = true }
+        let ladder = Qwen4DialLadder(
+            census: census, config: config, policy: policy,
+            residencyCeilingBytes: phoneGPUCeilingBytes,
+            heldExpertRule: Qwen4HeldExpertRule(
+                physicalMemoryBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                entryFootprintBytes: 96_290_872))
+        return BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: ladder, positions: positions, holdsExperts: true)),
+            budgetBytes: 0, maximumNewTokens: positions,
+            deviceCeilingBytes: StatedDeviceCeiling.iPhone8GBBytes,
+            residencyCeilingBytes: phoneGPUCeilingBytes, readAheadDepth: 0)
+    }
+
+    /// The budgets a person can put a Qwen4 dial at, `dial` at any of them:
+    /// every preset, every rung's smallest budget, the refusal line, the
+    /// ceiling, and every 100 MB between the line and the ceiling.
+    static func dialBudgets(_ dial: BudgetPlan) -> [UInt64] {
+        var budgets = BudgetPlan.Preset.allCases.map { dial.budget(for: $0) }
+        budgets += dial.snapPoints
+        budgets += [dial.profile.refusalThresholdBytes, dial.deviceCeilingBytes]
+        var budget = dial.profile.refusalThresholdBytes
+        while budget < dial.deviceCeilingBytes {
+            budgets.append(budget)
+            budget += 100_000_000
+        }
+        return Array(Set(budgets)).sorted()
+    }
+
+    /// Every figure the dial, Instruments' Memory plan and its words read off
+    /// `plan`, as text. A figure that traps stops the test where it is read.
+    static func everyFigure(_ plan: BudgetPlan) -> [String] {
+        var words = [
+            plan.floorBytes, plan.stagedBytes, plan.pinnedBytes, plan.hotSetBytes, plan.freeBytes,
+            plan.bytesReadPerToken, plan.bytesSavedPerToken, plan.nextPinBudgetBytes ?? 0,
+            plan.qwen4HeldExpertBytes,
+        ].map { "\($0)" }
+        words += [
+            plan.residentUnitsLabel, MemoryDialText.spokenValue(plan),
+            MemoryPlanText.spoken(plan), MemoryPlanText.nextStep(plan) ?? "",
+            plan.nextPinSentence ?? "", "\(MemoryPlanText.expertsLimitedByGPU(plan))",
+            "\(plan.conversationTokenCeiling ?? -1)", "\(plan.qwen4HeldExpertsPerLayer)",
+            "\(plan.tiersAccountForBudget)", "\(plan.balancedFundsTheRulesPool)",
+        ]
+        words += MemoryDialText.outcomes(plan).map {
+            "\($0.label) \($0.value) \($0.spokenValue ?? "")"
+        }
+        words += MemoryPlanText.parts(plan).map {
+            "\($0.name) \(MemoryPlanText.size($0.bytes)) \(MemoryPlanText.share($0, of: plan))"
+        }
+        for preset in BudgetPlan.Preset.allCases {
+            words.append("\(preset) \(plan.budget(for: preset)) \(plan.presetDeficit(preset) ?? 0)")
+        }
+        return words
+    }
+
+    /// Reads every figure of `dial` at every budget of ``dialBudgets(_:)``
+    /// and holds the Memory plan to the budget: its parts account for it
+    /// exactly, and its Layers part is what the budget pays for the
+    /// weights it pins, the mapped ones left out. Returns how many plans
+    /// mapped weights clean.
+    @discardableResult
+    static func readEveryFigure(of dial: BudgetPlan, _ name: String) -> Int {
+        var mapping = 0
+        for budget in dialBudgets(dial) {
+            let plan = dial.with(budgetBytes: budget)
+            XCTAssertFalse(everyFigure(plan).isEmpty, "\(name) at \(budget) B")
+            guard plan.isRunnable, let qwen4 = plan.qwen4Plan else { continue }
+            if qwen4.mappedResidentBytes > 0 { mapping += 1 }
+            XCTAssertTrue(plan.tiersAccountForBudget, "\(name) at \(budget) B")
+            XCTAssertEqual(
+                plan.pinnedBytes,
+                qwen4.pinnedBytes - qwen4.mappedResidentBytes - qwen4.pinnedExpertBytes,
+                "\(name) at \(budget) B")
+            XCTAssertEqual(
+                MemoryPlanText.parts(plan).reduce(UInt64(0)) { $0 + $1.bytes }, budget,
+                "\(name) at \(budget) B")
+        }
+        return mapping
+    }
+
+    /// The census of the phone's container, from the fixture's geometry
+    /// (``CatalogFixtures/qwen4PreviewCensus``), mapped as A maps on
+    /// internal storage, or not.
+    static func phoneCensus(mapped: Bool) -> Qwen4ByteCensus {
+        var census = CatalogFixtures.qwen4PreviewCensus
+        census.cleanMapping = mapped ? aCleanMapping : .none
+        return census
+    }
+
+    /// The owner's phone stopped at the end of every reply on build
+    /// 2026121201: Instruments read the Memory plan's working memory,
+    /// `requiredBytes - pinnedBytes - heldExpertBytes`, and a plan that maps
+    /// its weights clean leaves them out of the first and keeps them in the
+    /// second. Every figure the dial, Instruments and their words show is
+    /// read here at every budget of a dial that maps clean, with the native
+    /// pass and without, and the Memory plan accounts for the budget.
+    func testEveryFigureOfAPlanThatMapsCleanReadsOnThePhone() throws {
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        for native in [false, true] {
+            let mapped = Self.phoneDial(
+                census: Self.phoneCensus(mapped: true), config: config, native: native)
+            XCTAssertGreaterThan(Self.readEveryFigure(of: mapped, "mapped, native \(native)"), 0)
+            Self.readEveryFigure(
+                of: Self.phoneDial(
+                    census: Self.phoneCensus(mapped: false), config: config, native: native),
+                "nothing mapped, native \(native)")
+        }
+    }
+
+    /// Balanced on the 8 GB iPhone with the weights mapped clean is the
+    /// budget it was with nothing mapped: three fifths of the ceiling,
+    /// 3.48 GB, the rung and the conversation it bought then. Mapping frees
+    /// footprint inside it, which the held pool takes: 19 a layer, what the
+    /// rule's margin allows, the width the 4.67 GB Balanced that funds the
+    /// margin's pool gives with nothing mapped (design section 19.7). Build
+    /// 2026121201 showed 1.85 GB and 11 a layer, and 1.92 GB with the native
+    /// switch on.
+    func testTheCleanMappingKeepsBalancedOnThePhone() throws {
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        for native in [false, true] {
+            let unmapped = Self.phoneDial(
+                census: Self.phoneCensus(mapped: false), config: config, native: native)
+            let mapped = Self.phoneDial(
+                census: Self.phoneCensus(mapped: true), config: config, native: native)
+            let share = mapped.balancedShareBytes
+            XCTAssertEqual(MRFormat.bytesDecimal(share), "3.48 GB")
+
+            let balanced = mapped.with(budgetBytes: mapped.budget(for: .balanced))
+            XCTAssertEqual(balanced.budgetBytes, share, "native \(native)")
+            XCTAssertEqual(
+                AppModel.newChatPreset(
+                    for: .qwen4_35BA3B,
+                    processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes, plan: mapped),
+                .balanced)
+            let plan = try XCTUnwrap(balanced.qwen4Plan)
+            XCTAssertEqual(plan.rung, .layerDenseAndHead)
+            XCTAssertEqual(plan.mappedResidentBytes, 2_291_466_240)
+            // Native decode reclaims MLX cache + unattributed over-reservation
+            // beyond its own pass buffers, widening the held pool under the
+            // same 1/4 margin; non-native keeps 19 a layer.
+            if native {
+                XCTAssertGreaterThanOrEqual(plan.heldExpertsPerLayer, 22)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
+            } else {
+                XCTAssertEqual(plan.heldExpertsPerLayer, 19)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
+            }
+            XCTAssertFalse(balanced.balancedFundsTheRulesPool)
+
+            // With nothing mapped the share funds no pool, and Balanced is
+            // the budget that funds the margin's: unchanged.
+            let before = unmapped.with(budgetBytes: unmapped.budget(for: .balanced))
+            XCTAssertEqual(
+                MRFormat.bytesDecimal(before.budgetBytes), "4.67 GB", "native \(native)")
+            XCTAssertTrue(before.balancedFundsTheRulesPool)
+            if !native { XCTAssertEqual(before.qwen4HeldExpertsPerLayer, plan.heldExpertsPerLayer) }
+            XCTAssertEqual(
+                unmapped.with(budgetBytes: share).qwen4HeldExpertsPerLayer, 0, "native \(native)")
+            print(
+                "[qwen4-phone-balanced] native \(native): mapped \(balanced.budgetBytes) B, "
+                    + "\(plan.heldExpertsPerLayer) a layer (\(plan.heldWidthChoice?.bound.rawValue ?? "-")); "
+                    + "nothing mapped \(before.budgetBytes) B, \(before.qwen4HeldExpertsPerLayer) a layer; "
+                    + "Memory plan " + MemoryPlanText.parts(balanced).map {
+                        "\($0.name) \($0.bytes) B"
+                    }.joined(separator: ", "))
+        }
+    }
+
+    /// A Qwen4 dial on a Mac of `memoryBytes` over `census`, as
+    /// `AppModel.qwen4BudgetPlan` builds it there: the Mac's policy (with no
+    /// Metal buffer limit of the host's), no GPU ceiling stated, the held rule at the records' 96 MB entry, the pool
+    /// on, and the native decode pass priced when `native`.
+    static func macDial(
+        memoryBytes: UInt64, census: Qwen4ByteCensus, config: Qwen4Config, native: Bool,
+        positions: Int = Qwen4DecodeRunner.defaultNewTokens
+    ) -> BudgetPlan {
+        var policy = Qwen4MemoryPolicy.forMac(memoryBytes: memoryBytes)
+        policy.maximumBufferBytes = .max
+        if native { policy.nativeDecode = true }
+        let ladder = Qwen4DialLadder(
+            census: census, config: config, policy: policy,
+            heldExpertRule: Qwen4HeldExpertRule(
+                physicalMemoryBytes: memoryBytes, processLimitBytes: nil,
+                entryFootprintBytes: 96_290_872))
+        return BudgetPlan(
+            model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: ladder, positions: positions, holdsExperts: true)),
+            budgetBytes: 0, maximumNewTokens: positions,
+            deviceCeilingBytes: policy.resolvedCeilingBytes, residencyCeilingBytes: nil,
+            readAheadDepth: 0)
+    }
+
+    /// The native decode pass (the Development switch) changes no preset's
+    /// budget and no rung, on the 8 GB iPhone mapped and not and on a 16 GB
+    /// and a 32 GB Mac, at a new chat's length, Balanced's 32,768, 108,000,
+    /// 156,000 and 176,000 (where Floor and Generous moved with it), and the
+    /// longest conversation the device holds. At every budget the dial
+    /// reaches, the plan with the pass is at the plan without it's rung, and
+    /// either prices the pass within the budget (reclaiming MLX cache and
+    /// unattributed headroom into the held pool), or leaves it out and says why
+    /// (that turn decodes through MLX). It is
+    /// priced only on a plan it runs on: every expert, or dense and head
+    /// with a held pool, never one the pass empties. At a new chat's length
+    /// every preset whose plan the pass runs on holds it.
+    func testTheNativeSwitchMovesNoPresetAndNoRung() throws {
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        var dials = [(name: String, make: (Bool, Int) -> BudgetPlan)]()
+        for mapped in [false, true] {
+            let census = Self.phoneCensus(mapped: mapped)
+            dials.append((
+                "phone, mapped \(mapped)",
+                { Self.phoneDial(census: census, config: config, native: $0, positions: $1) }
+            ))
+        }
+        for gib: UInt64 in [16, 32] {
+            let census = Self.phoneCensus(mapped: false)
+            dials.append((
+                "\(gib) GB Mac",
+                {
+                    Self.macDial(
+                        memoryBytes: gib << 30, census: census, config: config, native: $0,
+                        positions: $1)
+                }
+            ))
+        }
+        var fallbacks = 0
+        for (name, make) in dials {
+            let probe = make(false, 1)
+            let longest = try XCTUnwrap(
+                probe.profile.qwen4?.ladder.largestContext(budgetBytes: probe.deviceCeilingBytes),
+                name)
+            let lengths = [Qwen4DecodeRunner.defaultNewTokens, 32_768, 108_000, 156_000, 176_000]
+                .filter { $0 < longest } + [longest]
+            for positions in lengths {
+                let off = make(false, positions)
+                let on = make(true, positions)
+                let ladder = try XCTUnwrap(on.profile.qwen4?.ladder)
+                XCTAssertEqual(on.profile.refusalThresholdBytes, off.profile.refusalThresholdBytes)
+                for preset in BudgetPlan.Preset.allCases {
+                    let key = "\(name), \(positions) positions, \(preset)"
+                    let budget = off.budget(for: preset)
+                    XCTAssertEqual(on.budget(for: preset), budget, key)
+                    guard positions == Qwen4DecodeRunner.defaultNewTokens else { continue }
+                    let without = try XCTUnwrap(off.with(budgetBytes: budget).qwen4Plan, key)
+                    let with = try XCTUnwrap(on.with(budgetBytes: budget).qwen4Plan, key)
+                    if without.rung == .everything || without.heldExpertsPerLayer > 0 {
+                        XCTAssertGreaterThan(try XCTUnwrap(with.nativeDecodeBytes, key), 0, key)
+                    } else {
+                        XCTAssertNil(with.nativeDecodeBytes, key)
+                    }
+                }
+                for budget in Self.dialBudgets(off) {
+                    let key = "\(name), \(positions) positions, \(budget) B"
+                    let without = off.with(budgetBytes: budget).qwen4Plan
+                    let with = on.with(budgetBytes: budget).qwen4Plan
+                    XCTAssertEqual(with?.rung, without?.rung, key)
+                    guard let with, let without else { continue }
+                    XCTAssertNil(without.nativeDecodeBytes, key)
+                    if with.nativeDecodeBytes != nil {
+                        XCTAssertLessThanOrEqual(with.requiredBytes, budget, key)
+                        XCTAssertTrue(with.rung == .everything || with.heldExpertsPerLayer > 0, key)
+                        XCTAssertGreaterThanOrEqual(
+                            with.heldExpertsPerLayer, without.heldExpertsPerLayer, key)
+                    } else {
+                        fallbacks += 1
+                        XCTAssertEqual(with, without, key)
+                        XCTAssertNotNil(
+                            ladder.nativePassRefusal(
+                                budgetBytes: budget, positions: positions, holdsExperts: true),
+                            key)
+                    }
+                }
+            }
+        }
+        // The floor's budgets and the rungs' smallest are among those read:
+        // there the pass does not run or does not fit.
+        XCTAssertGreaterThan(fallbacks, 0)
     }
 
     // MARK: The download on an iPhone
@@ -680,5 +992,104 @@ enum Qwen4ContainerFixture {
                         && path != "LICENSE"))
         }
         return files.sorted { $0.path < $1.path }
+    }
+}
+
+/// The 8 GB iPhone's dial over the real Qwen4 container's census, as the
+/// phone builds it from a copy on its own storage: the manifest's byte
+/// census and what the loader maps clean
+/// (`Qwen4Model.cleanMappingCensus(container:)`). Opening the container
+/// reads its configuration, its manifest and its files' headers; no weight.
+///
+/// Skipped without the container. It is the directory in
+/// `MINIRUN_QWEN4_DIAL_CONTAINER` (with `xcodebuild`, set
+/// `TEST_RUNNER_MINIRUN_QWEN4_DIAL_CONTAINER`), or else the published A
+/// (`b2ba2a33`, container v2) in the local model cache, stamped by its
+/// `verified.json`: `<cache>/containers/` and ``containerName``, the cache
+/// being `MINIRUN_MODEL_CACHE` or `/var/minirun-models`.
+///
+/// Its summary must say 1 test, none skipped.
+@MainActor
+final class Qwen4RealContainerDialTests: XCTestCase {
+    static let containerName =
+        "mlx-community--Qwen4-35B-A3B-oQ4e-mtp@b2ba2a33a33b9885ec2795ad418bcf54735499d1-v2"
+
+    /// The container this run reads, or nil.
+    static func containerDirectory() -> URL? {
+        let environment = ProcessInfo.processInfo.environment
+        if let stated = environment["MINIRUN_QWEN4_DIAL_CONTAINER"], !stated.isEmpty {
+            return URL(fileURLWithPath: stated, isDirectory: true)
+        }
+        let cache = environment["MINIRUN_MODEL_CACHE"] ?? "/var/minirun-models"
+        let directory = URL(fileURLWithPath: cache, isDirectory: true)
+            .appendingPathComponent("containers", isDirectory: true)
+            .appendingPathComponent(containerName, isDirectory: true)
+        let stamp = directory.appendingPathComponent("verified.json").path
+        return FileManager.default.fileExists(atPath: stamp) ? directory : nil
+    }
+
+    /// Every figure of the dial reads at every budget, with the native pass
+    /// and without; the container maps what the M1 Max's run recorded;
+    /// Balanced is 3.48 GB, with 19 a layer by the margin without the
+    /// native pass and no more with it; and no preset and no preset's rung
+    /// moves with the native switch.
+    func testThePhonesDialOverTheRealContainer() throws {
+        guard let directory = Self.containerDirectory() else {
+            throw XCTSkip(
+                "no Qwen4 container: set MINIRUN_QWEN4_DIAL_CONTAINER, or run on the M1 Max")
+        }
+        let container = try Qwen4Container(directory: directory)
+        var census = try Qwen4ByteCensus(manifest: container.manifest, config: container.config)
+        census.cleanMapping = try Qwen4Model.cleanMappingCensus(container: container)
+        let mapping = census.cleanMapping
+        XCTAssertEqual(
+            mapping.layerDenseBytes + mapping.finalMixerBytes + mapping.headBytes, 2_291_466_240)
+        XCTAssertEqual(mapping.headBytes, 413_204_480)
+
+        var lines = ["container \(directory.path)", "mapped \(mapping)"]
+        for native in [false, true] {
+            let dial = Qwen4AppTests.phoneDial(
+                census: census, config: container.config, native: native)
+            XCTAssertGreaterThan(
+                Qwen4AppTests.readEveryFigure(of: dial, "native \(native)"), 0, "native \(native)")
+            let balanced = dial.with(budgetBytes: dial.budget(for: .balanced))
+            XCTAssertEqual(
+                MRFormat.bytesDecimal(balanced.budgetBytes), "3.48 GB", "native \(native)")
+            XCTAssertEqual(balanced.budgetBytes, balanced.balancedShareBytes, "native \(native)")
+            let plan = try XCTUnwrap(balanced.qwen4Plan, "native \(native)")
+            XCTAssertEqual(plan.rung, .layerDenseAndHead, "native \(native)")
+            // Native decode reclaims MLX cache + unattributed over-reservation
+            // beyond its own pass buffers, widening the held pool under the
+            // same 1/4 margin; non-native keeps 19 a layer.
+            if native {
+                XCTAssertGreaterThanOrEqual(plan.heldExpertsPerLayer, 22)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
+            } else {
+                XCTAssertEqual(plan.heldExpertsPerLayer, 19)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
+            }
+            XCTAssertEqual(
+                AppModel.newChatPreset(
+                    for: .qwen4_35BA3B,
+                    processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes, plan: dial),
+                .balanced)
+            for preset in BudgetPlan.Preset.allCases {
+                let at = dial.with(budgetBytes: dial.budget(for: preset))
+                lines.append(
+                    "native \(native) \(preset): \(at.budgetBytes) B, "
+                        + "\(at.qwen4HeldExpertsPerLayer) a layer: "
+                        + Qwen4AppTests.everyFigure(at).joined(separator: " | "))
+            }
+        }
+        let off = Qwen4AppTests.phoneDial(census: census, config: container.config, native: false)
+        let on = Qwen4AppTests.phoneDial(census: census, config: container.config, native: true)
+        for preset in BudgetPlan.Preset.allCases {
+            XCTAssertEqual(on.budget(for: preset), off.budget(for: preset), "\(preset)")
+            let budget = off.budget(for: preset)
+            XCTAssertEqual(
+                on.with(budgetBytes: budget).qwen4Plan?.rung,
+                off.with(budgetBytes: budget).qwen4Plan?.rung, "\(preset)")
+        }
+        print("[qwen4-real-dial]\n" + lines.joined(separator: "\n"))
     }
 }

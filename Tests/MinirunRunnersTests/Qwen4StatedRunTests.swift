@@ -1,9 +1,10 @@
 import Foundation
 import MLX
-import ModelAdapters
+import MinirunKit
 import XCTest
 
 @testable import MinirunRunners
+@testable import ModelAdapters
 
 /// The stated Qwen4 run: on the fixture always, on a real container only
 /// when `MINIRUN_QWEN4_ARTIFACT` names one (run it through a built bundle
@@ -137,20 +138,22 @@ final class Qwen4StatedRunTests: XCTestCase {
         XCTAssertEqual(plain.promptTokenIDs, [1, 2, 3])
         XCTAssertEqual(plain.rung, .floor)
         XCTAssertEqual(plain.newTokens, 16)
-        XCTAssertTrue(plain.options.verifiesTileDigests)
+        // The App reads expert tiles without their digests; so does a stated
+        // run unless it asks for them.
+        XCTAssertFalse(plain.options.verifiesTileDigests)
         XCTAssertEqual(plain.options.activationDType, .bfloat16)
         XCTAssertEqual(plain.policy, .mac)
         let stated = try XCTUnwrap(
             try Qwen4StatedRun.Configuration.load(
                 environment: base.merging([
                     "MINIRUN_QWEN4_RUNG": "layer-dense-and-head", "MINIRUN_QWEN4_POLICY": "iphone",
-                    "MINIRUN_QWEN4_EXPECTED_IDS": "7,8", "MINIRUN_QWEN4_TILE_DIGESTS": "0",
+                    "MINIRUN_QWEN4_EXPECTED_IDS": "7,8", "MINIRUN_QWEN4_TILE_DIGESTS": "1",
                     "MINIRUN_QWEN4_NEW_TOKENS": "2", "MINIRUN_QWEN4_EXPERT_SLOTS": "48",
                 ]) { $1 }))
         XCTAssertEqual(stated.rung, .layerDenseAndHead)
         XCTAssertEqual(stated.policy, .iPhone8GB)
         XCTAssertEqual(stated.expectedTokenIDs, [7, 8])
-        XCTAssertFalse(stated.options.verifiesTileDigests)
+        XCTAssertTrue(stated.options.verifiesTileDigests)
         XCTAssertEqual(stated.options.expertPoolSlots, 48)
         XCTAssertNil(plain.policy.statedReadAheadDepth)
         XCTAssertNil(plain.policy.statedHeadWindowTiles)
@@ -867,15 +870,28 @@ final class Qwen4StatedRunTests: XCTestCase {
                 + "\(plan.expertPoolSlots) expert slots, \(plan.readBytesPerToken) B read a decode token, "
                 + "head windows of \(plan.headWindowTiles) tiles, read-ahead depth \(plan.readAheadDepth) "
                 + "(\(plan.readAheadBytes) B)")
-        var required = plan.requiredBytes
+        let container = try Qwen4Container(directory: configuration.containerDirectory)
+        let census = try Qwen4ByteCensus(
+            container: container,
+            mapsCleanFiles: configuration.options.mapsCleanResidentTensors)
+        let mapping = census.cleanMapping
+        print(
+            "Qwen4 clean mapping (internal storage: \(container.isOnInternalNonRemovableStorage)): "
+                + "layer dense \(mapping.layerDenseBytes) of \(census.layerDenseBytes) B, "
+                + "final mixer \(mapping.finalMixerBytes) of \(census.finalMixerBytes) B, "
+                + "head \(mapping.headBytes) of \(census.headBytes) B, "
+                + "MTP dense \(mapping.mtpDenseBytes) of \(census.mtpDenseBytes) B; the plan holds "
+                + "\(plan.mappedResidentBytes) B mapped outside its \(plan.requiredBytes) B, "
+                + "\(plan.heldExpertsPerLayer) experts a layer held")
+        // What the machine must have: the footprint the plan states and the
+        // mapped pages beside it.
+        var required = plan.requiredBytes + plan.mappedResidentBytes
         if let arms = try Qwen4MTPArm.load(defaultTokens: configuration.newTokens) {
-            let container = try Qwen4Container(directory: configuration.containerDirectory)
             let terms = Qwen4MTPPlan.terms(
-                depth: Swift.max(1, arms.maximumDepth), plan: plan,
-                census: try Qwen4ByteCensus(manifest: container.manifest, config: container.config),
+                depth: Swift.max(1, arms.maximumDepth), plan: plan, census: census,
                 config: container.config)
             print("Qwen4 plan with MTP at depth \(terms.depth): \(terms.bytes) B more")
-            required += terms.bytes
+            required += terms.bytes + census.cleanMapping.mtpDenseBytes
         }
         print("qwen4-plan-required-bytes \(required)")
     }
@@ -898,7 +914,51 @@ final class Qwen4StatedRunTests: XCTestCase {
         guard let configuration = try Qwen4StatedRun.Configuration.load() else {
             throw XCTSkip("MINIRUN_QWEN4_ARTIFACT is unset; no real container is touched")
         }
-        let record = try Qwen4StatedRun.run(configuration)
+        // `MINIRUN_QWEN4_GPU_TIMELINE`, `MINIRUN_QWEN4_XCTRACE`: what the GPU
+        // did in every pass below (`Qwen4PassProbe`).
+        let probe = try Qwen4PassProbe.load()
+        try probe?.begin()
+        defer {
+            for line in probe?.finish() ?? [] { print(line) }
+        }
+        // `MINIRUN_QWEN4_NEXT_LAYER_PREDICTION=1`: every layer's routes and
+        // the predictors of them, recorded from the stated run's own passes
+        // (`Qwen4NextLayerPredictionArm`). The arms below get the
+        // configuration without it.
+        var armed = configuration
+        let prediction = try Qwen4NextLayerPredictionArm.load()
+        if let prediction {
+            armed.preparesModel = { try prediction.attach(to: $0) }
+        }
+        // `MINIRUN_QWEN4_PERF_STATES=1`: the GPU's clock over each decode
+        // pass, an interval from the FMA sample after the pass before it to
+        // the one after it, then over the same probe made once more on the
+        // run's model after the run (`Qwen4PerfStateSampler`).
+        let kept = KeptModel()
+        #if os(macOS)
+            let sampler = try Qwen4PerfStateSampler.load()
+            if let sampler {
+                kept.sampler = sampler
+                let prepares = armed.preparesModel
+                armed.preparesModel = { model in
+                    try prepares?(model)
+                    kept.model = model
+                    model.fmaSampleTrace = { _ in
+                        kept.samples += 1
+                        kept.sampler?.mark("pass \(kept.samples + 1)")
+                    }
+                }
+                sampler.begin()
+            }
+        #endif
+        defer { kept.model = nil }
+        let record = try Qwen4StatedRun.run(armed)
+        if let prediction {
+            let predicted = try prediction.finish(stated: record)
+            XCTAssertNotEqual(
+                predicted.routedMatchesRecordRouting, false,
+                "next-layer prediction: the routes it saw are not the record's")
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         print(String(decoding: try encoder.encode(record), as: UTF8.self))
@@ -906,6 +966,116 @@ final class Qwen4StatedRunTests: XCTestCase {
             if let matches = turn.matchesExpected {
                 XCTAssertTrue(matches, "turn \(turn.index + 1) generated \(turn.generatedTokenIDs)")
             }
+        }
+        // The native pass allocated no more than it counts, and counts no
+        // more than the plan priced.
+        if let native = record.nativeDecode {
+            XCTAssertLessThanOrEqual(native.allocatedBytes ?? .max, native.addedBytes)
+            XCTAssertLessThanOrEqual(UInt64(native.addedBytes), native.plannedBytes)
+            // A run whose steps took the native pass read memory once after
+            // a turn's last decode step.
+            if native.steps > 0 {
+                XCTAssertTrue(record.turns.contains { $0.nativeReadProbe != nil }, "no read probe")
+            }
+            for turn in record.turns {
+                guard let probe = turn.nativeReadProbe else { continue }
+                for line in Self.probeLines(probe, label: "turn \(turn.index + 1)") { print(line) }
+            }
+        }
+        // Each decode pass's FMA sample, MLX's pass and the native pass's:
+        // its rate, and its host and GPU seconds over the pass's.
+        func median(_ values: [Double]) -> Double {
+            let sorted = values.sorted()
+            return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+        }
+        for turn in record.turns {
+            let lines = (turn.decodePassLines ?? []).filter { $0.fmaSample?.gigaFMAsPerSecond != nil }
+            let rates = lines.compactMap { $0.fmaSample?.gigaFMAsPerSecond }
+            guard let low = rates.min(), let high = rates.max() else { continue }
+            let host = lines.compactMap { line in line.fmaSample?.hostSeconds.map { $0 / line.passSeconds } }
+            let gpu = lines.compactMap { line in line.fmaSample.map { $0.gpuSeconds / line.passSeconds } }
+            print(
+                "qwen4-fma-sample turn \(turn.index + 1): \(rates.count) of "
+                    + "\(turn.decodePassLines?.count ?? 0) decode passes, 10^9 FMAs a second median "
+                    + String(format: "%.0f, least %.0f, most %.0f", median(rates), low, high)
+                    + String(
+                        format: "; over the pass's seconds, host median %.2f%%, most %.2f%%, GPU median %.2f%%",
+                        100 * (host.isEmpty ? .nan : median(host)), 100 * (host.max() ?? .nan),
+                        100 * median(gpu)))
+        }
+        // The native held walk's passes from the fourth decode pass on:
+        // where the time between its command buffers went, median a pass.
+        for turn in record.turns {
+            let walks = (turn.decodePassLayers ?? []).dropFirst(3).compactMap(\.walk)
+            guard !walks.isEmpty else { continue }
+            func ms(_ term: KeyPath<Qwen4WalkGaps, Double>) -> String {
+                String(format: "%.3f", 1000 * median(walks.map { $0[keyPath: term] }))
+            }
+            let lines = turn.decodePassLines?.dropFirst(3) ?? []
+            let seconds = lines.map(\.passSeconds)
+            let waits = walks.map { Double($0.waits) }
+            print(
+                "qwen4-held-walk turn \(turn.index + 1): \(walks.count) decode passes from the 4th, medians a pass: "
+                    + "pass \(String(format: "%.4f", seconds.isEmpty ? .nan : median(seconds))) s, "
+                    + "buffers \(median(walks.map { Double($0.buffers) })), host waits \(median(waits)), "
+                    + "GPU idle \(ms(\.gpuIdleSeconds)) ms over \(median(walks.map { Double($0.gaps) })) gaps; "
+                    + "ms: wake \(ms(\.wakeSeconds)), settle \(ms(\.settleSeconds)), routing \(ms(\.routingSeconds)), "
+                    + "prefetch \(ms(\.prefetchSeconds)), operand \(ms(\.operandSeconds)), bind \(ms(\.bindSeconds)), "
+                    + "hits \(ms(\.hitsSeconds)), PLE \(ms(\.pleSeconds)), encode \(ms(\.encodeSeconds)), "
+                    + "commit \(ms(\.commitSeconds)), launch \(ms(\.launchSeconds)); "
+                    + "encoded ahead \(median(walks.map { Double($0.aheadBuffers) })) buffers in "
+                    + "\(ms(\.aheadSeconds)) ms")
+        }
+        #if os(macOS)
+            if let sampler {
+                let model = try XCTUnwrap(kept.model, "the run's model")
+                kept.model = nil
+                model.fmaSampleTrace = nil
+                try Self.probeAfterTheRun(model: model, sampler: sampler)
+            }
+        #endif
+        // `MINIRUN_QWEN4_NATIVE_LAYER=<layers>`: those layers as native Metal
+        // kernels against MLX's same layer, on a model of its own
+        // (`Qwen4NativeLayerArm`).
+        if let native = try Qwen4NativeLayerArm.load() {
+            let arm = try Qwen4NativeLayerArm.run(native, stated: configuration)
+            for layer in arm.layers {
+                XCTAssertTrue(layer.expertsSameSet, "native layer \(layer.index): routed experts differ")
+            }
+        }
+        // `MINIRUN_QWEN4_NATIVE_CHAIN=<first>-<last>`: that span of layers as
+        // one native command buffer against MLX's same layers in turn, on a
+        // model of its own (`Qwen4NativeChainArm`).
+        if let chain = try Qwen4NativeChainArm.load() {
+            let arm = try Qwen4NativeChainArm.run(chain, stated: configuration)
+            XCTAssertEqual(arm.nativeWeightBytesCopied < 16 << 20, true, "native chain: weights copied")
+        }
+        // `MINIRUN_QWEN4_NATIVE_PASS=<rounds>`: the decode pass through the
+        // native layers against MLX's, every expert resident, on a model of
+        // its own (`Qwen4NativePassArm`).
+        if let rounds = try Qwen4NativePassArm.load() {
+            let arm = try Qwen4NativePassArm.run(rounds: rounds, stated: configuration)
+            for round in arm.rounds where round.matchesExpected == false {
+                XCTFail("native pass, \(round.pass) round: first divergence at step \(round.firstDivergence ?? -1)")
+            }
+        }
+        // `MINIRUN_QWEN4_NATIVE_TRACE=<first>-<last>`: where the native pass
+        // leaves MLX's ids, at the stated rung, on a model of its own
+        // (`Qwen4NativeTraceArm`). A diagnostic: it records, it does not fail.
+        if let span = try Qwen4NativeTraceArm.load() {
+            _ = try Qwen4NativeTraceArm.run(span, stated: configuration)
+        }
+        // `MINIRUN_QWEN4_NATIVE_CHECK=1`: every native operator of every
+        // decode step against a float32 reference, MLX's beside it
+        // (`Qwen4NativeCheckArm`). A diagnostic: it records, it does not fail.
+        if Qwen4NativeCheckArm.enabled() {
+            _ = try Qwen4NativeCheckArm.run(stated: configuration)
+        }
+        // `MINIRUN_QWEN4_REFERENCE_CHECK=<prompt>`: MLX's pass and the native
+        // one teacher-forced on a recorded reference run, each held to it
+        // at every step (`Qwen4ReferenceCheckArm`). Records, does not fail.
+        if let reference = try Qwen4ReferenceCheckArm.load() {
+            _ = try Qwen4ReferenceCheckArm.run(reference, stated: configuration)
         }
         // `MINIRUN_QWEN4_VERIFY=1`: stage 1 of the MTP design after the
         // stated run, on a model of its own (`Qwen4VerifyArm`).
@@ -919,8 +1089,133 @@ final class Qwen4StatedRunTests: XCTestCase {
         // `MINIRUN_QWEN4_MTP_ARMS`: MTP off and on in alternation on one model
         // after the stated run (`Qwen4MTPArm`).
         if let arms = try Qwen4MTPArm.load(defaultTokens: configuration.newTokens) {
-            let result = try Qwen4MTPArm.run(arms, stated: configuration)
-            XCTAssertTrue(result.identical, "MTP arms: ids or step scores differ from MTP off")
+            // `MINIRUN_QWEN4_MTP_PROMPT_SET`: the arms on each prompt of a set
+            // in turn, in place of the stated prompt.
+            if let prompts = try Qwen4MTPArm.promptSet(
+                containerDirectory: configuration.containerDirectory)
+            {
+                for prompt in prompts {
+                    var stated = configuration
+                    stated.promptTokenIDs = prompt.promptTokenIDs
+                    let effortArms =
+                        try Qwen4MTPArm.load(
+                            defaultTokens: configuration.newTokens,
+                            reasoningEffort: prompt.reasoningEffort) ?? arms
+                    let result = try Qwen4MTPArm.run(effortArms, stated: stated, prompt: prompt)
+                    XCTAssertTrue(
+                        result.identical,
+                        "MTP arms on \(prompt.name), reasoning \(prompt.reasoningEffort): ids or "
+                            + "step scores differ from MTP off")
+                }
+            } else {
+                let result = try Qwen4MTPArm.run(arms, stated: configuration)
+                XCTAssertTrue(result.identical, "MTP arms: ids or step scores differ from MTP off")
+            }
         }
     }
 }
+
+/// The run's model, held from its making to the probe after the run.
+private final class KeptModel: @unchecked Sendable {
+    var model: Qwen4Model?
+    /// The decode passes' FMA samples so far.
+    var samples = 0
+    #if os(macOS)
+        var sampler: Qwen4PerfStateSampler?
+    #endif
+}
+
+extension Qwen4StatedRunTests {
+    /// A read and FMA probe's lines: each read repeat's GPU seconds and
+    /// GB/s, each FMA kernel's rates and median, each round's ratios over
+    /// FP32, and the probe's GPU seconds in all.
+    static func probeLines(_ probe: RunReadProbe, label: String) -> [String] {
+        func format(_ values: [Double?], _ pattern: String) -> String {
+            "[" + values.map { $0.map { String(format: pattern, $0) } ?? "-" }.joined(separator: ", ") + "]"
+        }
+        var lines = [
+            "qwen4-read-probe \(label): \(probe.bytes) B a repeat, GPU seconds \(probe.repeats.map(\.gpuSeconds)), "
+                + "GB/s \(format(probe.repeats.map(\.gigabytesPerSecond), "%.1f"))"
+        ]
+        for fma in probe.fma {
+            lines.append(
+                "qwen4-fma-probe \(label): \(fma.precision), \(fma.fmas) FMAs a repeat, GPU seconds "
+                    + "\(fma.repeats.map(\.gpuSeconds)), 10^9 FMAs a second "
+                    + "\(format(fma.repeats.map(\.gigaFMAsPerSecond), "%.0f")), median "
+                    + format([fma.medianGigaFMAsPerSecond], "%.0f"))
+        }
+        let total =
+            probe.repeats.map(\.gpuSeconds).reduce(0, +) + probe.fmaWarmUpSeconds
+            + probe.fma.flatMap { $0.repeats.map(\.gpuSeconds) }.reduce(0, +)
+        lines.append(
+            "qwen4-fma-rounds \(label): warm-up " + String(format: "%.1f ms", 1e3 * probe.fmaWarmUpSeconds)
+                + ", FP16 over FP32 \(format(probe.fmaRounds.map(\.halfOverFloat), "%.3f")), both over FP32 "
+                + "\(format(probe.fmaRounds.map(\.bothOverFloat), "%.3f")); the probe's GPU in all "
+                + String(format: "%.1f ms", 1e3 * total))
+        return lines
+    }
+}
+
+#if os(macOS)
+    extension Qwen4StatedRunTests {
+        /// After the run, on a sampler that took every decode pass: on a run
+        /// with the native pass, the probe once more on its model, then its
+        /// FMA rounds alone, each an interval of the GPU's states of its own:
+        /// the active share, the states and the MHz over each, each FMA
+        /// kernel's median in FMAs a clock at that MHz, and the same in
+        /// `<MINIRUN_QWEN4_OUT>/perf/probe-after-run.json`. The rounds alone
+        /// follow the probe without a warm-up and read 1 MiB, so their
+        /// interval holds the FMA rounds and little else.
+        fileprivate static func probeAfterTheRun(model: Qwen4Model, sampler: Qwen4PerfStateSampler) throws {
+            guard let pass = model.nativePass, let layers = model.pinnedLayers else {
+                for line in sampler.finish() { print(line) }
+                return
+            }
+            var kernels: Qwen4NativeReadProbe.Kernels? = try Qwen4NativeReadProbe.Kernels(pass.kernels.device)
+            sampler.mark("probe", waits: true)
+            let probe = try model.probeNativeRead()
+            sampler.mark("rounds", waits: true)
+            let alone = try Qwen4NativeReadProbe.measure(
+                layers: layers, pass: pass, kernels: &kernels, bytesPerRepeat: 1 << 20, repeats: 1,
+                warmUpSeconds: 0
+            ).probe
+            for line in sampler.finish() { print(line) }
+
+            struct Part: Encodable {
+                let label: String
+                let probe: RunReadProbe?
+                let gpuActiveMHz: Double?
+                let gpuActiveShare: Double?
+                let gpuStates: [String: Int64]?
+                let seconds: Double?
+            }
+            var parts = [Part]()
+            let measured: [(String, RunReadProbe?)] = [("probe", probe), ("rounds", alone)]
+            for (name, made) in measured {
+                let over = sampler.closed.first { $0.pass == name }
+                let mhz = over?.gpuActiveMHz
+                let states = over?.states.first { $0.key.hasPrefix("GPU Stats/") }?.value.filter { $0.value > 0 }
+                parts.append(
+                    Part(
+                        label: name, probe: made, gpuActiveMHz: mhz, gpuActiveShare: over?.gpuActiveShare,
+                        gpuStates: states, seconds: over.map { $0.end - $0.begin }))
+                print(
+                    "qwen4-probe-clock \(name): GPU active "
+                        + String(format: "%.1f%% at %.0f MHz", 100 * (over?.gpuActiveShare ?? .nan), mhz ?? .nan)
+                        + ", " + String(format: "%.1f ms", 1e3 * (over.map { $0.end - $0.begin } ?? .nan))
+                        + "; GPU state residency \(states?.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" } ?? [])")
+                guard let made else { continue }
+                for line in probeLines(made, label: "after the run, \(name)") { print(line) }
+                for fma in made.fma {
+                    guard let rate = fma.medianGigaFMAsPerSecond, let mhz, mhz > 0 else { continue }
+                    print(
+                        "qwen4-probe-clock \(name): \(fma.precision) median "
+                            + String(format: "%.0f FMAs a clock at %.0f MHz", rate * 1e3 / mhz, mhz))
+                }
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(parts).write(to: sampler.output.appendingPathComponent("probe-after-run.json"))
+        }
+    }
+#endif

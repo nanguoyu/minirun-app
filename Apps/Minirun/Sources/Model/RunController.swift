@@ -535,6 +535,13 @@ final class RunController {
             end.draftedTokens = drafting.reduce(0) { $0 + ($1.draftedTokens ?? 0) }
             end.acceptedDrafts = drafting.reduce(0) { $0 + ($1.acceptedDrafts ?? 0) }
         }
+        end.decodePass = snapshot.summary?.decodePass
+        end.ubcVictimCache = snapshot.summary?.ubcVictimCache
+        end.walkGaps =
+            snapshot.summary?.walkGaps
+            ?? RunPhaseSummary.aggregate(snapshot.phaseSummaries.filter { $0.passKind == .decode })?
+            .walkGaps
+        end.gpuCapabilities = snapshot.summary?.gpuCapabilities
         return end
     }
 

@@ -245,6 +245,8 @@ final class RunTraceRecorder: @unchecked Sendable {
         /// The prompt as the runner received it, only when
         /// `containsTokenIDs`.
         var promptTokenIDs: [Int]? = nil
+        /// Metal GPU capability snapshot captured when the run starts.
+        var gpuCapabilities: MetalCapabilities? = nil
     }
 
     /// One token, as the runner produced it. Format 2.
@@ -343,15 +345,44 @@ final class RunTraceRecorder: @unchecked Sendable {
         /// Terms reported beside the pass (work that overlapped it), absent
         /// when there are none.
         var beside: [String: Double]? = nil
+        /// How many times each term of `beside` ran, for those the runner
+        /// counted: Qwen4's native pass counts its host waits under
+        /// `nativeLayerGPU`, whose seconds are the GPU's. Absent when none
+        /// counted. Written since 2026-12-13.
+        var besideCounts: [String: Int]? = nil
         /// A speculative pass's drafts and the leading drafts it accepted
         /// (Qwen4's MTP cycle); absent for a pass that verified none.
         /// Written since 2026-12-07.
         var drafted: Int? = nil
         var accepted: Int? = nil
+        /// How the pass's routed experts were read: reads of each kind
+        /// (`tileReads` v1, `bundleReads` v2), `missedExperts`, `bytes`, the
+        /// summed `readSeconds` and `queueSeconds`, and `maxInFlight`. Absent
+        /// where the runner does not count them. Written since 2026-12-11.
+        var expertReads: RunExpertReads? = nil
+        /// Layers the pass timed dispatch by dispatch: each dispatch's name,
+        /// the GPU seconds of the command buffer it ran in alone, and the
+        /// bytes it read. Qwen4's native pass writes one layer of each kind
+        /// on a reply's first native decode pass; absent on every other
+        /// pass. Written since 2026-12-13.
+        var dispatchProfiles: [RunDispatchProfile]? = nil
+        /// A short FP32 FMA chain run right after the pass, outside its
+        /// `seconds` and the token's: its FMAs, its command buffer's GPU
+        /// seconds, its rate, which follows the GPU's clock, and the host's
+        /// seconds for it. Qwen4's decode passes; absent on the prefill.
+        /// Written since 2026-12-13.
+        var fmaSample: RunFMASample? = nil
+        /// Native held-walk inter-command-buffer gaps measured beside the pass;
+        /// absent when no native held walk ran.
+        var walkGaps: RunWalkGaps? = nil
 
         init(_ summary: RunPhaseSummary) {
+            walkGaps = summary.walkGaps
+            fmaSample = summary.fmaSample
+            dispatchProfiles = summary.dispatchProfiles
             drafted = summary.draftedTokens
             accepted = summary.acceptedDrafts
+            expertReads = summary.expertReads
             index = summary.passIndex
             prefill = summary.passKind == .prefill
             seconds = summary.passSeconds
@@ -361,6 +392,10 @@ final class RunTraceRecorder: @unchecked Sendable {
                 $0[$1.name, default: 0] += $1.seconds
             }
             beside = outside.isEmpty ? nil : outside
+            let counted = summary.besideTerms.reduce(into: [String: Int]()) {
+                if let count = $1.count { $0[$1.name, default: 0] += count }
+            }
+            besideCounts = counted.isEmpty ? nil : counted
         }
     }
 
@@ -419,6 +454,35 @@ final class RunTraceRecorder: @unchecked Sendable {
         var tokensPerMainPass: Double? = nil
         var draftedTokens: Int? = nil
         var acceptedDrafts: Int? = nil
+        /// Which pass the reply's decode steps took, for a runner that has
+        /// more than one (Qwen4): `native` when a step went through the native
+        /// pass the Development switch asks for, else `mlx`; the one-token
+        /// steps through the native pass and those it left to MLX's, the
+        /// verify passes of drafting ahead (MLX's, none while the switch is
+        /// on), and the bytes the native pass held against its plan's.
+        /// Written since 2026-12-12. With the switch Overlap expert reads
+        /// (Qwen4) on as well (on by default on iPhone and iPad, off on the
+        /// Mac), `overlappedLayers`: the layers whose held experts ran while
+        /// their missing ones were read, summed over the reply's native steps;
+        /// absent with it off. Written since 2026-12-13. `prefetch` is absent
+        /// from App replies (kept in the schema for package runs and older
+        /// records). With a native step,
+        /// the probe made after the reply's
+        /// last decode step (`readProbe`): the bytes each read repeat read,
+        /// each repeat's GPU seconds and GB/s, and the FMA rates in FP32,
+        /// FP16 and both interleaved, five rounds after a warm-up. Each
+        /// round's FP16 over FP32 and interleaved over FP32 are what a phone
+        /// run of it is for: whether a half-precision kernel can be faster
+        /// on that GPU. Written since 2026-12-13.
+        var decodePass: RunDecodePass? = nil
+        /// Cumulative Dual-FD Selective UBC Victim Cache stats for this turn;
+        /// absent when disabled or unsupported by the runner.
+        var ubcVictimCache: RunUBCVictimCacheStats? = nil
+        /// Aggregate native held-walk gaps summed across this turn's native
+        /// passes; absent when no pass measured walk gaps.
+        var walkGaps: RunWalkGaps? = nil
+        /// Metal GPU capability snapshot reported at run end.
+        var gpuCapabilities: MetalCapabilities? = nil
     }
 
     // MARK: Location

@@ -65,12 +65,13 @@ let package = Package(
                 "BenchScenarios",
                 "ModelAdapters",
                 "StorageCore",
+                "MLXBridge",
                 .product(name: "MLX", package: "mlx-swift"),
             ]
         ),
         .testTarget(
             name: "MinirunRunnersTests",
-            dependencies: ["MinirunRunners", "ModelAdapters", "StorageCore"]
+            dependencies: ["MinirunRunners", "ModelAdapters", "StorageCore", "MLXBridge"]
         ),
         .plugin(name: "EmbedGitRevision", capability: .buildTool()),
     ]

@@ -35,15 +35,24 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
     /// census was stated without them, and then a held slot is priced at
     /// ``expertBytes`` with no allocator rounding.
     public var expertTiles: [Qwen4ExpertTileBytes]
+    /// What a resident model maps clean and read-only from the container
+    /// instead of reading into memory of its own, by class
+    /// (``Qwen4CleanMappingCensus``): outside the process's footprint, so a
+    /// plan does not charge it to the budget (``Qwen4MemoryPlan/mappedResidentBytes``).
+    /// ``Qwen4CleanMappingCensus/none`` for a container on removable or
+    /// external storage, or with the mapping off: every pinned byte priced.
+    public var cleanMapping: Qwen4CleanMappingCensus
 
     public init(
         layers: Int, expertsPerToken: Int, routedExperts: Int, layerDenseBytes: UInt64,
         largestLayerDenseBytes: UInt64, finalMixerBytes: UInt64, headBytes: UInt64,
         headTileBytes: UInt64, embeddingRowBytes: UInt64, ngramPageBytes: UInt64, ngramHeads: Int,
         routedExpertBytes: UInt64, expertBytes: UInt64, largestExpertTileBytes: UInt64,
-        mtpDenseBytes: UInt64, mtpExpertBytes: UInt64, expertTiles: [Qwen4ExpertTileBytes] = []
+        mtpDenseBytes: UInt64, mtpExpertBytes: UInt64, expertTiles: [Qwen4ExpertTileBytes] = [],
+        cleanMapping: Qwen4CleanMappingCensus = .none
     ) {
         self.expertTiles = expertTiles
+        self.cleanMapping = cleanMapping
         self.layers = layers
         self.expertsPerToken = expertsPerToken
         self.routedExperts = routedExperts
@@ -117,6 +126,25 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
             mtpDenseBytes: Self.carriesMTPHead(manifest) ? families["mtp_dense"] ?? 0 : 0,
             mtpExpertBytes: Self.carriesMTPHead(manifest) ? families["mtp_routed_expert"] ?? 0 : 0,
             expertTiles: tiles)
+    }
+
+    /// The census of an opened container: the manifest's figures, and what a
+    /// resident model maps clean where the container is on internal
+    /// non-removable storage and `mapsCleanFiles` (the model's
+    /// ``Qwen4ModelOptions/mapsCleanResidentTensors``) is on; elsewhere
+    /// nothing is mapped and every pinned byte is priced.
+    public init(container: Qwen4Container, mapsCleanFiles: Bool = true) throws {
+        try self.init(manifest: container.manifest, config: container.config)
+        if mapsCleanFiles, container.isOnInternalNonRemovableStorage {
+            cleanMapping = try Qwen4Model.cleanMappingCensus(container: container)
+        }
+    }
+
+    /// Pinned bytes a rung holds as clean file mappings: the dense weights'
+    /// and the final mixer's when it pins them, the head's when it pins it.
+    public func mappedBytes(pinsDense: Bool, pinsHead: Bool) -> UInt64 {
+        (pinsDense ? cleanMapping.layerDenseBytes + cleanMapping.finalMixerBytes : 0)
+            + (pinsHead ? cleanMapping.headBytes : 0)
     }
 
     /// Whether the manifest holds a whole MTP head the runner drafts with:
@@ -336,6 +364,18 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// sets `true`; ``forMac(memoryBytes:)`` leaves it off so large-RAM Macs
     /// keep warm OS file cache across turns.
     public var expertsBypassFileCache: Bool?
+    /// Enable the Dual-FD Selective UBC Victim Cache when `F_NOCACHE` is active
+    /// on v2 `EXPB` expert bundles; nil defaults to ``resolvedExpertsBypassFileCache``
+    /// (on for iOS/iPadOS, off on Mac where `F_NOCACHE` is already off).
+    public var expertsUseUBCVictimCache: Bool? = nil
+    /// Price the native decode pass (``Qwen4ModelOptions/nativeDecode``):
+    /// ``Qwen4MemoryPlan/nativeDecodeBytes``. Nil or false prices none.
+    public var nativeDecode: Bool? = nil
+    /// Price the native pass's reads of guessed experts
+    /// (``Qwen4ModelOptions/nativePrefetch``): the held pool's staging slots,
+    /// ``Qwen4MemoryPlan/nativeExpertStagingBytes``. Means nothing without
+    /// ``nativeDecode`` and a held pool; nil or false prices none.
+    public var nativePrefetch: Bool? = nil
 
     public init(
         name: String, transientExecutionBytes: UInt64, mlxCacheBytes: UInt64,
@@ -363,6 +403,12 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// Whether routed-expert reads open tile files with `F_NOCACHE`.
     public var resolvedExpertsBypassFileCache: Bool {
         expertsBypassFileCache ?? false
+    }
+
+    /// Whether v2 routed-expert bundle misses use the Dual-FD Selective UBC
+    /// Victim Cache (only takes effect when ``resolvedExpertsBypassFileCache`` is true).
+    public var resolvedExpertsUseUBCVictimCache: Bool {
+        expertsUseUBCVictimCache ?? resolvedExpertsBypassFileCache
     }
 
     /// The same policy priced for a context of `positions`.
@@ -405,6 +451,20 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// The allowance for what no operator allocates, the same on every
     /// device; provisional until an arm measures it.
     public static let unattributedBytes: UInt64 = 256_000_000
+
+    /// The MLX buffer cache ceiling when the native Metal decode pass runs:
+    /// MLX executes only prefill and lightweight step glue while decode and
+    /// verify steps run on pre-allocated native Metal buffers
+    /// (``Qwen4MemoryPlan/nativeDecodeBytes``). Runners enforce this limit via
+    /// `MLX.Memory.cacheLimit` and clear the MLX cache after prefill so idle
+    /// buffers do not accumulate during native decode.
+    public static let nativeDecodeMLXCacheBytes: UInt64 = 32_000_000
+
+    /// The unattributed runtime allowance when the native Metal decode pass
+    /// runs: the native pass prices its own buffers explicitly, and measured
+    /// iOS and M1 Max native runs stay >400 MB below `requiredBytes` even with
+    /// MTP depth 3.
+    public static let nativeDecodeUnattributedBytes: UInt64 = 128_000_000
 
     /// An iPhone or iPad whose process limit is `processLimitBytes`
     /// (`os_proc_available_memory() + phys_footprint`): the ceiling is the
@@ -513,6 +573,13 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
     public let pinnedHeadBytes: UInt64
     public let pinnedMTPDenseBytes: UInt64
     public let pinnedExpertBytes: UInt64
+    /// Of the pinned bytes, those held as clean read-only file mappings
+    /// (``Qwen4ByteCensus/cleanMapping``): resident while the GPU reads them,
+    /// but the file's pages, not the process's, so the system counts them
+    /// outside its footprint and ``derivedBytes`` does not charge them. They
+    /// still count against the GPU's residency ceiling. 0 where the
+    /// container is not on internal non-removable storage.
+    public let mappedResidentBytes: UInt64
 
     // Streamed working sets: what a pass holds of what it reads.
     /// One layer's dense tensors, while that layer runs (zero when pinned).
@@ -595,6 +662,16 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
     /// found in the pool.
     public let readBytesPerToken: UInt64
 
+    /// The native decode pass's buffers (``Qwen4NativeDecodeMemory``), when
+    /// the policy asks for it; nil otherwise, and in older records.
+    public var nativeDecodeBytes: UInt64? = nil
+    /// The held pool's staging slots for the native pass's guesses, `k`
+    /// experts as one layer's slab of that width reserves them
+    /// (``Qwen4ByteCensus/heldExpertLayerBytes(width:)``), when the policy
+    /// asks for them on a plan with the native pass and held experts; nil
+    /// otherwise, and in older records.
+    public var nativeExpertStagingBytes: UInt64? = nil
+
     /// How the held width was chosen, when the plan sized it
     /// (``heldWidthChoice(after:census:config:policy:budgetBytes:rule:statedWidth:previousHeldExpertsPerLayer:)``);
     /// nil for a stated width or none.
@@ -606,10 +683,11 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
     }
 
     public var derivedBytes: UInt64 {
-        pinnedBytes + streamedLayerDenseBytes + headTileBufferBytes + readAheadBytes
+        pinnedBytes - mappedResidentBytes + streamedLayerDenseBytes + headTileBufferBytes + readAheadBytes
             + expertPoolBytes + liveGatherOperandBytes + heldExpertBytes + heldExpertResizeBytes
             + recurrentStateBytes + pleStateBytes
             + attentionCacheBytes + attentionAppendBytes + passTransient.totalBytes + rollbackBytes
+            + (nativeDecodeBytes ?? 0) + (nativeExpertStagingBytes ?? 0)
     }
 
     /// The model's options for this plan's streamed reads.
@@ -756,7 +834,8 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
         // The context the base plan priced, then the pass with the experts
         // held, under the residency ceiling too: held experts are GPU arrays.
         let ceiling = Swift.min(
-            budgetBytes ?? policy.resolvedCeilingBytes, policy.resolvedResidencyCeilingBytes)
+            budgetBytes ?? policy.resolvedCeilingBytes,
+            residencyRoom(rung: rung, census: census, policy: policy))
         var held = plan(
             rung: rung, census: census, config: config, policy: base.policy,
             budgetBytes: ceiling, expertPoolSlots: expertPoolSlots, mtp: mtp,
@@ -764,6 +843,19 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             previousHeld: previousHeldExpertsPerLayer)
         held.heldWidthChoice = choice
         return held
+    }
+
+    /// What the GPU's residency ceiling leaves for a plan's footprint at
+    /// `rung`: the ceiling less the pinned bytes the rung maps clean, which
+    /// the footprint does not count but the GPU keeps resident too.
+    static func residencyRoom(
+        rung: Qwen4MemoryRung, census: Qwen4ByteCensus, policy: Qwen4MemoryPolicy
+    ) -> UInt64 {
+        let ceiling = policy.resolvedResidencyCeilingBytes
+        let mapped = census.mappedBytes(
+            pinsDense: rung != .floor,
+            pinsHead: rung == .layerDenseAndHead || rung == .mtpDense || rung == .everything)
+        return ceiling > mapped ? ceiling - mapped : 0
     }
 
     /// A stated held width as a plan takes it: 0 stays 0; anything else is at
@@ -785,7 +877,8 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
         after plan: Qwen4MemoryPlan, census: Qwen4ByteCensus, config: Qwen4Config,
         policy: Qwen4MemoryPolicy, budgetBytes: UInt64, previousHeldExpertsPerLayer: Int = 0
     ) -> Int? {
-        let ceiling = Swift.min(budgetBytes, policy.resolvedResidencyCeilingBytes)
+        let ceiling = Swift.min(
+            budgetBytes, residencyRoom(rung: plan.rung, census: census, policy: policy))
         let buffer = policy.resolvedMaximumBufferBytes
         let minWidth = census.expertsPerToken
         let maxWidth = census.routedExperts
@@ -854,7 +947,9 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
         census: Qwen4ByteCensus, config: Qwen4Config, policy: Qwen4MemoryPolicy
     ) -> [Qwen4MemoryPlan] {
         let stated = policy.maximumPositions == nil ? policy.withContext(1) : policy
-        let ceiling = Swift.min(stated.resolvedCeilingBytes, stated.resolvedResidencyCeilingBytes)
+        let ceiling = Swift.min(
+            stated.resolvedCeilingBytes,
+            residencyRoom(rung: .layerDenseAndHead, census: census, policy: stated))
         return heldExpertWidths(census: census).map {
             plan(
                 rung: .layerDenseAndHead, census: census, config: config, policy: stated,
@@ -1073,6 +1168,7 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
         let pinsMTP = mtp && (rung == .mtpDense || rung == .everything)
         let pinsExperts = rung == .everything
         let slots = expertPoolSlots ?? 3 * config.expertsPerToken
+        let mapped = census.mappedBytes(pinsDense: pinsDense, pinsHead: pinsHead)
 
         let positions = policy.maximumPositions ?? 1
         let pass = Swift.min(passTokens, positions)
@@ -1090,6 +1186,21 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             census: census, pinsDense: pinsDense, pinsHead: pinsHead, window: window)
         let depth = streams.step == 0 ? 0 : Swift.max(0, readAheadDepth)
 
+        let usesNativeDecode =
+            policy.nativeDecode == true
+            && rung.residency.map {
+                Qwen4NativeDecodeMemory.refusal(residency: $0, heldExpertsPerLayer: held) == nil
+            } == true
+        let effectiveTransient =
+            usesNativeDecode
+            ? Swift.min(
+                policy.transientExecutionBytes, Qwen4MemoryPolicy.nativeDecodeUnattributedBytes)
+            : policy.transientExecutionBytes
+        let effectiveMLXCache =
+            usesNativeDecode
+            ? Swift.min(policy.mlxCacheBytes, Qwen4MemoryPolicy.nativeDecodeMLXCacheBytes)
+            : policy.mlxCacheBytes
+
         return Qwen4MemoryPlan(
             rung: rung, policy: policy, expertPoolSlots: pinsExperts || held > 0 ? 0 : slots,
             pinnedLayerDenseBytes: pinsDense ? census.layerDenseBytes : 0,
@@ -1097,6 +1208,7 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             pinnedHeadBytes: pinsHead ? census.headBytes : 0,
             pinnedMTPDenseBytes: pinsMTP ? census.mtpDenseBytes : 0,
             pinnedExpertBytes: pinsExperts ? census.routedExpertBytes + (pinsMTP ? census.mtpExpertBytes : 0) : 0,
+            mappedResidentBytes: mapped,
             streamedLayerDenseBytes: pinsDense ? 0 : census.largestLayerDenseBytes,
             headTileBufferBytes: UInt64(window) * census.headTileBytes,
             headWindowTiles: window, readAheadStepBytes: streams.step,
@@ -1113,8 +1225,12 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             blockTokens: Swift.min(blockTokens ?? positions, positions), passLimit: passLimit,
             passTransient: transient, maximumBufferBytes: policy.resolvedMaximumBufferBytes,
             rollbackBytes: state.rollback,
-            transientExecutionBytes: policy.transientExecutionBytes,
-            mlxCacheBytes: policy.mlxCacheBytes, readBytesPerToken: reads)
+            transientExecutionBytes: effectiveTransient,
+            mlxCacheBytes: effectiveMLXCache, readBytesPerToken: reads,
+            nativeDecodeBytes: policy.nativeDecode == true
+                ? UInt64(Qwen4NativeDecodeMemory.bytes(config: config)) : nil,
+            nativeExpertStagingBytes: policy.nativeDecode == true && policy.nativePrefetch == true
+                && held > 0 ? census.heldExpertLayerBytes(width: config.expertsPerToken) : nil)
     }
 
     /// The plan, refused when it does not fit `budgetBytes` (the policy's

@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MinirunKit
 import ModelAdapters
 import StorageCore
 
@@ -115,6 +116,10 @@ public enum Qwen4StatedRun {
         public var evictsFileCache = false
         /// How MLX's Metal wired limit is configured for the run.
         public var wiredLimit: WiredLimitSetting = .disabled
+        /// Tests only: given the run's model once it is made, before its
+        /// first pass, so an arm can attach a seam of the model's to the
+        /// stated run itself. Nil in every other run.
+        var preparesModel: (@Sendable (Qwen4Model) throws -> Void)? = nil
 
         public init(
             containerDirectory: URL, promptTokenIDs: [Int], newTokens: Int,
@@ -179,23 +184,28 @@ public enum Qwen4StatedRun {
         /// | `MINIRUN_QWEN4_READS_IN_FLIGHT` | reads the stream reader keeps in flight; default the plan's (at most its depth) |
         /// | `MINIRUN_QWEN4_STREAM_NOCACHE` | `1` reads streamed items with the file cache off (`F_NOCACHE`), `0` with it; default the plan's |
         /// | `MINIRUN_QWEN4_EXPERT_NOCACHE` | `1` opens expert tile descriptors with `F_NOCACHE`, `0` without; default the policy's (`true` on iOS, `false` on Mac) |
+        /// | `MINIRUN_QWEN4_UBC_VICTIM_CACHE` | `1` enables the Dual-FD Selective UBC Victim Cache on v2 bundles when `F_NOCACHE` is active, `0` forces pure `F_NOCACHE`; default the policy's |
         /// | `MINIRUN_QWEN4_WIRED_LIMIT` | `0` (default) leaves MLX's Metal wired limit off, `1` opts in to sizing it for held-expert runs, or a positive byte limit clamped to the device ceiling |
         /// | `MINIRUN_QWEN4_MMAP_RESIDENT` | `1` (default) uses clean read-only file-backed `mmap` for pinned whole-page stream tensors on internal non-removable storage, `0` reads them with `pread` |
         /// | `MINIRUN_QWEN4_EVICT_FILE_CACHE` | `1` drops the container's pages from the file cache before the run (`msync(MS_INVALIDATE)` over a read-only mapping of each file) and records how many were resident before and after |
         /// | `MINIRUN_QWEN4_HEAD_WINDOW` | the widest head window allowed, in tiles; default the widest the plan holds; `1` is one tile an evaluation |
         /// | `MINIRUN_QWEN4_EXPECTED_IDS` | ids the run is held to, comma-separated |
         /// | `MINIRUN_QWEN4_OUT` | directory for the record |
-        /// | `MINIRUN_QWEN4_TILE_DIGESTS` | `1` (default) checks every expert tile's SHA-256; `0` reads the two runs only |
+        /// | `MINIRUN_QWEN4_TILE_DIGESTS` | `0` (default, as the App runs) reads the two runs only; `1` checks every expert tile's SHA-256 |
         /// | `MINIRUN_QWEN4_EXPERT_SLOTS` | pool slots in tiles, default `3 x num_experts_per_tok` |
         /// | `MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH` | the pool's reader threads, default 4 |
         /// | `MINIRUN_QWEN4_HELD_EXPERTS` | routed experts each layer holds across tokens (``Qwen4ExpertSlabPool``), at `layer-dense-and-head` only: `0` (default) streams them; `num_experts_per_tok` to every routed expert holds that many |
         /// | `MINIRUN_QWEN4_EXPERT_CACHE_POLICY` | held slab eviction policy: `slru` / `per-layer-slru` (default) or `lru` / `per-layer-lru` |
         /// | `MINIRUN_QWEN4_INTERLAYER_ASYNC` | `1` (default) pipelines pinned-layer passes with inter-layer `asyncEval` when experts are held or resident (`profile == nil`), `0` keeps synchronous per-layer `eval` |
+        /// | `MINIRUN_QWEN4_HIT_WHILE_MISS` | `1` (default) submits a layer's held experts and its shared expert to the GPU while its missing experts are read, over a held pool (``Qwen4ModelOptions/hitWhileMiss``); `0` waits for every expert first |
         /// | `MINIRUN_QWEN4_BUDGET_BYTES` | optional byte budget; at `layer-dense-and-head` with `MINIRUN_QWEN4_HELD_EXPERTS` unset, sizes held experts elastically per turn |
         /// | `MINIRUN_QWEN4_PROFILE` | `off` (default), `timed` or `forced`: profile each decode token (``Qwen4DecodeProfile``) |
         /// | `MINIRUN_QWEN4_ROUTING` | `1` keeps every pass's routed experts in the record (`routing`); `0` or unset does not |
         /// | `MINIRUN_QWEN4_ACTIVATION` | `bf16` (default, the references') or `f32` |
         /// | `MINIRUN_QWEN4_MTP` | must be `0` or unset: this runner has no drafter (ADR 0026 decision 6) |
+        /// | `MINIRUN_QWEN4_NATIVE` | `1` decodes through the native layers (``Qwen4ModelOptions/nativeDecode``), priced in the plan; `0` or unset through MLX's pass |
+        /// | `MINIRUN_QWEN4_NATIVE_HIT_WHILE_MISS` | `1` has the native layers run a layer's held experts while its missed ones are read, over a held pool (``Qwen4ModelOptions/nativeHitWhileMiss``); `0` or unset waits for every expert first. Means nothing without `MINIRUN_QWEN4_NATIVE=1` |
+        /// | `MINIRUN_QWEN4_NATIVE_PREFETCH` | `1` has the native layers guess each layer's experts once the layer before it has run and read the guesses not held while the layer's attention half runs, over a held pool, the staging slots priced in the plan (``Qwen4ModelOptions/nativePrefetch``); `0` or unset does not. Means nothing without `MINIRUN_QWEN4_NATIVE=1` |
         /// | `MINIRUN_QWEN4_DEVICE` | `gpu` (default) or `cpu`: the MLX device the whole run computes on |
         /// | `MINIRUN_QWEN4_FORCED_IDS` | ids fed after each step whatever the arg max, comma-separated |
         /// | `MINIRUN_QWEN4_STOP_AT_EOS` | `1` (default) ends a free turn at 248046 or 248044; `0` is the gate's fixed length, every turn to its count |
@@ -333,6 +343,18 @@ public enum Qwen4StatedRun {
             case let other?:
                 throw Qwen4Error.configuration("MINIRUN_QWEN4_EXPERT_NOCACHE '\(other)'")
             }
+            switch environment["MINIRUN_QWEN4_UBC_VICTIM_CACHE"] {
+            case nil, "":
+                options.expertsUseUBCVictimCache = policy.resolvedExpertsUseUBCVictimCache
+            case "1":
+                policy.expertsUseUBCVictimCache = true
+                options.expertsUseUBCVictimCache = true
+            case "0":
+                policy.expertsUseUBCVictimCache = false
+                options.expertsUseUBCVictimCache = false
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_UBC_VICTIM_CACHE '\(other)'")
+            }
             switch environment["MINIRUN_QWEN4_MMAP_RESIDENT"] {
             case nil, "", "1":
                 options.mapsCleanResidentTensors = true
@@ -357,6 +379,14 @@ public enum Qwen4StatedRun {
             case let other?:
                 throw Qwen4Error.configuration("MINIRUN_QWEN4_INTERLAYER_ASYNC '\(other)'")
             }
+            switch environment["MINIRUN_QWEN4_HIT_WHILE_MISS"] {
+            case nil, "", "1":
+                options.hitWhileMiss = true
+            case "0":
+                options.hitWhileMiss = false
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_HIT_WHILE_MISS '\(other)'")
+            }
             let wiredLimit: WiredLimitSetting
             switch environment["MINIRUN_QWEN4_WIRED_LIMIT"] {
             case nil, "", "0":
@@ -369,7 +399,7 @@ public enum Qwen4StatedRun {
                 }
                 wiredLimit = .bytes(bytes)
             }
-            switch environment["MINIRUN_QWEN4_TILE_DIGESTS"] ?? "1" {
+            switch environment["MINIRUN_QWEN4_TILE_DIGESTS"] ?? "0" {
             case "1": options.verifiesTileDigests = true
             case "0": options.verifiesTileDigests = false
             case let other: throw Qwen4Error.configuration("MINIRUN_QWEN4_TILE_DIGESTS '\(other)'")
@@ -423,6 +453,28 @@ public enum Qwen4StatedRun {
                 options.activationDType = .float32
                 options.rowDequantization = .float32
             case let other: throw Qwen4Error.configuration("MINIRUN_QWEN4_ACTIVATION '\(other)'")
+            }
+            switch environment["MINIRUN_QWEN4_NATIVE"] {
+            case nil, "", "0": break
+            case "1":
+                options.nativeDecode = true
+                policy.nativeDecode = true
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_NATIVE '\(other)'")
+            }
+            switch environment["MINIRUN_QWEN4_NATIVE_HIT_WHILE_MISS"] {
+            case nil, "", "0": break
+            case "1": options.nativeHitWhileMiss = true
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_NATIVE_HIT_WHILE_MISS '\(other)'")
+            }
+            switch environment["MINIRUN_QWEN4_NATIVE_PREFETCH"] {
+            case nil, "", "0": break
+            case "1":
+                options.nativePrefetch = true
+                policy.nativePrefetch = true
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_NATIVE_PREFETCH '\(other)'")
             }
             var evicts = false
             switch environment["MINIRUN_QWEN4_EVICT_FILE_CACHE"] {
@@ -578,6 +630,10 @@ public enum Qwen4StatedRun {
         public var fileCacheEviction: FileCacheEviction? = nil
         /// Whether expert tile descriptors bypassed the OS file cache (`F_NOCACHE`).
         public var expertsBypassFileCache: Bool? = nil
+        /// Dual-FD Selective UBC Victim Cache telemetry, when active on v2 bundles.
+        public var ubcVictimCache: Qwen4UBCVictimCacheStats? = nil
+        /// Process VM compressed bytes at run completion (`task_vm_info.compressed`).
+        public var compressedBytes: UInt64? = nil
         /// Bytes of pinned resident tensors backed by clean read-only file `mmap`.
         public var mappedResidentBytes: Int? = nil
         /// MLX Metal `MTLResidencySet` wired limit applied for the run, in bytes.
@@ -587,6 +643,49 @@ public enum Qwen4StatedRun {
         public var expertCachePolicy: String? = nil
         /// Whether inter-layer `asyncEval` pipelining was enabled in model options.
         public var interLayerAsyncEval: Bool? = nil
+        /// Whether the decode steps multiplied held experts while missing
+        /// ones were read (``Qwen4Model/decodeSplitsHeldGathers``): false
+        /// with the option off, without a held pool or under a decode
+        /// profile; nil in older records.
+        public var hitWhileMiss: Bool? = nil
+        /// What the native decode pass did, when ``Qwen4ModelOptions/nativeDecode``
+        /// asked for it; nil otherwise.
+        public var nativeDecode: NativeDecode? = nil
+    }
+
+    /// The native decode pass in a run (``Qwen4ModelOptions/nativeDecode``).
+    public struct NativeDecode: Codable, Equatable, Sendable {
+        /// Decode steps through the native layers.
+        public let steps: Int
+        /// Decode steps at a selecting position, through MLX's pass.
+        public let mlxSteps: Int
+        /// Bytes the pass held beside the model's arrays, of which weights
+        /// copied; and what the plan priced for it.
+        public let addedBytes: Int
+        public let copiedWeightBytes: Int
+        public let plannedBytes: UInt64
+        /// Bytes the pass had allocated at the run's end; nil in records
+        /// before it was kept. Since `qwen4-native-memory` it leaves out the
+        /// pass's state buffers that the model's Gated DeltaNet states wrap
+        /// (``stateBytes``); before, it counted every state buffer.
+        public let allocatedBytes: Int?
+        /// Whether the experts were resident (else a held pool's slabs).
+        public let expertsResident: Bool
+        /// Bytes of the pass's state buffers that the model's states wrapped
+        /// at the run's end: the model's state, which the plan prices as
+        /// such. Nil in records before it was kept.
+        public var stateBytes: Int? = nil
+        /// With ``Qwen4ModelOptions/nativeHitWhileMiss``, the layers whose
+        /// held experts ran while their missed ones were read, over the
+        /// run's native steps; nil with it off and in older records.
+        public var overlappedLayers: Int? = nil
+        /// With ``Qwen4ModelOptions/nativePrefetch``, what the reads of
+        /// guessed experts did over the run's native steps, what the held
+        /// pool's staging slots reserved at the run's end, and what the plan
+        /// priced for them; nil with it off and in older records.
+        public var prefetch: RunExpertPrefetch? = nil
+        public var stagingBytes: UInt64? = nil
+        public var plannedStagingBytes: UInt64? = nil
     }
 
     /// Run on the configuration's device: every MLX operation of the run is
@@ -621,7 +720,8 @@ public enum Qwen4StatedRun {
         positions overridePositions: Int? = nil, blockTokens overrideBlockTokens: Int? = nil,
         previousHeldExpertsPerLayer: Int = 0
     ) throws -> Qwen4MemoryPlan {
-        let census = try Qwen4ByteCensus(manifest: container.manifest, config: container.config)
+        let census = try Qwen4ByteCensus(
+            container: container, mapsCleanFiles: configuration.options.mapsCleanResidentTensors)
         var policy = configuration.policy
         policy.activationBytes = configuration.options.activationDType == .float32 ? 4 : 2
         // The plan for this run: the whole conversation's length when no
@@ -678,8 +778,9 @@ public enum Qwen4StatedRun {
                         + "a positive pass")
             }
         }
-        // Before the container is opened: what a cold run reads comes from
-        // storage, and the record says how much was resident.
+        // Before the container is opened: capture the process's baseline
+        // footprint and drop cached container pages when requested.
+        let entryFootprint = ProcessFootprint.current()?.footprintBytes ?? 0
         let eviction = configuration.evictsFileCache
             ? try FileCacheEviction.evict(directory: configuration.containerDirectory) : nil
         let opened = MonotonicClock.now()
@@ -701,17 +802,32 @@ public enum Qwen4StatedRun {
         let plan = try Self.plan(
             for: configuration, container: container, positions: firstPositions,
             blockTokens: firstBlock)
+        MLX.GPU.set(cacheLimit: Int(clamping: plan.mlxCacheBytes))
+        if plan.nativeDecodeBytes != nil { MLX.Memory.clearCache() }
         var maxPlanRequiredBytes = plan.requiredBytes
         var options = configuration.options
         options.residency = residency
         options.heldExpertsPerLayer = plan.heldExpertsPerLayer
         options.streamSchedule = plan.streamSchedule
         let model = try Qwen4Model(container: container, options: options)
+        if options.nativeDecode, firstSteps > 1 {
+            try model.prepareNativeDecode(
+                withMTP: false, startPosition: configuration.promptTokenIDs.count)
+        }
         let openSeconds = MonotonicClock.seconds(since: opened)
+        try configuration.preparesModel?(model)
+        // The plan left the census's clean mappings out of the budget; a run
+        // that read any of them into memory instead is not the run planned.
+        guard model.mappedResidentBytes >= plan.mappedResidentBytes else {
+            throw Qwen4Error.configuration(
+                "the model mapped \(model.mappedResidentBytes) B clean; its plan left "
+                    + "\(plan.mappedResidentBytes) B out of the budget")
+        }
 
-        let residencyCeiling =
+        let residencyCeiling = Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
             configuration.policy.residencyCeilingBytes
-            ?? GPUResidencyLimits.current().residencyCeilingBytes
+                ?? GPUResidencyLimits.current().residencyCeilingBytes,
+            entryFootprintBytes: entryFootprint)
         let isGPU = configuration.device == .gpu
         let wiredLimitTarget: UInt64
         switch configuration.wiredLimit {
@@ -739,11 +855,18 @@ public enum Qwen4StatedRun {
 
         let conversation = try Qwen4Conversation(
             model: model, passTokens: plan.passTokens, stopTokenIDs: configuration.stopTokenIDs)
+        // Before the first turn's clock: the short FMA chain each decode pass
+        // runs after its seconds, for the pass lines (as the App's reply).
+        try model.preparePassFMASample()
         var turnStarted = MonotonicClock.now()
+        var nativeStepsAtStart = model.nativeDecodeSteps
         var first = try conversation.respond(
             to: configuration.promptTokenIDs, maxNewTokens: configuration.newTokens,
             stop: configuration.freeStopRule, forcedTokenIDs: forced)
         var turnWallSeconds = [MonotonicClock.seconds(since: turnStarted)]
+        // After the turn's seconds, as the App's reply does it.
+        first.nativeReadProbe = try Qwen4RunEngine.replyReadProbe(
+            model: model, nativeStepsAtStart: nativeStepsAtStart)
         first.hold(to: configuration.expectedTokenIDs)
         var turns = [first]
         for following in configuration.followingTurns {
@@ -758,6 +881,8 @@ public enum Qwen4StatedRun {
                     for: configuration, container: container, positions: positions,
                     blockTokens: turnBlock,
                     previousHeldExpertsPerLayer: model.experts.held?.width ?? 0)
+                MLX.GPU.set(cacheLimit: Int(clamping: turnPlan.mlxCacheBytes))
+                if turnPlan.nativeDecodeBytes != nil { MLX.Memory.clearCache() }
                 maxPlanRequiredBytes = Swift.max(maxPlanRequiredBytes, turnPlan.requiredBytes)
                 turnPass = following.passTokens ?? turnPlan.passTokens
                 turnHeld = turnPlan.heldExpertsPerLayer
@@ -766,11 +891,14 @@ public enum Qwen4StatedRun {
                 turnHeld = nil
             }
             turnStarted = MonotonicClock.now()
+            nativeStepsAtStart = model.nativeDecodeSteps
             var turn = try conversation.respond(
                 to: following.inputTokenIDs, maxNewTokens: following.newTokens,
                 stop: configuration.freeStopRule, forcedTokenIDs: following.forcedTokenIDs,
                 passTokens: turnPass, heldExpertsPerLayer: turnHeld)
             turnWallSeconds.append(MonotonicClock.seconds(since: turnStarted))
+            turn.nativeReadProbe = try Qwen4RunEngine.replyReadProbe(
+                model: model, nativeStepsAtStart: nativeStepsAtStart)
             turn.hold(to: following.expectedTokenIDs)
             turns.append(turn)
         }
@@ -787,7 +915,7 @@ public enum Qwen4StatedRun {
             hits["\(phase)"] = counts.hits
         }
         let behaviour = container.behaviour
-        let record = Record(
+        var record = Record(
             codeRevision: BuildInfo.gitRevision,
             containerPath: configuration.containerDirectory.path,
             sourceRepository: container.manifest.sourceRepository,
@@ -829,11 +957,29 @@ public enum Qwen4StatedRun {
             routing: options.recordsRouting ? model.routingLog : nil,
             fileCacheEviction: eviction,
             expertsBypassFileCache: model.experts.expertsBypassFileCache,
+            ubcVictimCache: model.experts.ubcVictimCacheStats,
+            compressedBytes: footprint?.compressedBytes,
             mappedResidentBytes: model.mappedResidentBytes,
             wiredLimitBytes: wiredLease?.appliedBytes ?? 0,
             expertCachePolicy: model.experts.heldCachePolicy?.rawValue
                 ?? (model.experts.isResident ? "resident" : "no-cache"),
-            interLayerAsyncEval: options.interLayerAsyncEval)
+            interLayerAsyncEval: options.interLayerAsyncEval,
+            hitWhileMiss: model.decodeSplitsHeldGathers)
+        if options.nativeDecode {
+            record.nativeDecode = NativeDecode(
+                steps: model.nativeDecodeSteps, mlxSteps: model.nativeDecodeFallbackSteps,
+                addedBytes: model.nativeDecodeBytes,
+                copiedWeightBytes: model.nativeDecodeCopiedWeightBytes,
+                plannedBytes: plan.nativeDecodeBytes ?? 0,
+                allocatedBytes: model.nativeDecodeAllocatedBytes,
+                expertsResident: model.experts.isResident, stateBytes: model.nativeDecodeStateBytes,
+                overlappedLayers: options.nativeHitWhileMiss ? model.nativeOverlappedLayers : nil)
+            if options.nativePrefetch {
+                record.nativeDecode?.prefetch = Qwen4RunEngine.expertPrefetch(model)
+                record.nativeDecode?.stagingBytes = model.experts.stagingBytes
+                record.nativeDecode?.plannedStagingBytes = plan.nativeExpertStagingBytes ?? 0
+            }
+        }
         if let directory = configuration.outputDirectory {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
@@ -859,6 +1005,7 @@ public enum Qwen4StatedRun {
         }
         if record.heldExpertsPerLayer > 0 { name += "-held\(record.heldExpertsPerLayer)" }
         if let profile = record.decodeProfile { name += "-profile-\(profile.mode.rawValue)" }
+        if record.nativeDecode != nil { name += "-native" }
         let counts = record.turns.isEmpty
             ? [record.generatedTokenIDs.count] : record.turns.map(\.generatedTokenIDs.count)
         return name + counts.map { "-\($0)tok" }.joined() + ".json"
