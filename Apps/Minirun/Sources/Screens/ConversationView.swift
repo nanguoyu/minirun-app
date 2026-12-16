@@ -1626,6 +1626,10 @@ struct ComposerThinkingControl: View {
     private var size = ComposerControlSize()
     @Environment(\.dynamicTypeSize) private var typeSize
 
+    init(thinking: ComposerThinking) {
+        self.thinking = thinking
+    }
+
     var body: some View {
         Button {
             isOpen = true
@@ -1746,6 +1750,24 @@ struct ComposerSendStopButton: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var controlSize = ComposerControlSize()
+
+    init(
+        isRunning: Bool,
+        isStopping: Bool,
+        canSend: Bool,
+        progress: ComposerProgress = ComposerProgress(),
+        isStalled: Bool = false,
+        onSend: @escaping () -> Void,
+        onStop: @escaping () -> Void
+    ) {
+        self.isRunning = isRunning
+        self.isStopping = isStopping
+        self.canSend = canSend
+        self.progress = progress
+        self.isStalled = isStalled
+        self.onSend = onSend
+        self.onStop = onStop
+    }
 
     private var size: CGFloat { controlSize.diameter }
     /// The touch target: the circle, and never less than 44 points.
