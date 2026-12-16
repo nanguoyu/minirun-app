@@ -50,6 +50,45 @@ struct ConversationView: View {
     private var isStopping: Bool { model.isStopping(conversationID) }
 
     var body: some View {
+        observedContent
+            .onChange(of: isRunning) { wasRunning, running in
+                guard wasRunning, !running else { return }
+                announceFinishedReply()
+            }
+            .task(id: StallClock(isRunning: isRunning, snapshot: snapshot)) {
+                layerIsStalled = false
+                guard isRunning else { return }
+                try? await Task.sleep(for: .seconds(MRMotion.stallThreshold))
+                if !Task.isCancelled { layerIsStalled = true }
+            }
+            .sheet(isPresented: $showingInstrumentsSheet) { instrumentsSheet }
+            .sheet(isPresented: $showingSettingsSheet) { settingsSheet }
+            #if DEBUG
+                .task { await runReviewAutomation() }
+            #endif
+            .sheet(
+                isPresented: Binding(
+                    get: { downloadPageModel != nil },
+                    set: { if !$0 { downloadPageModel = nil } })
+            ) {
+                if let id = downloadPageModel { downloadPage(id) }
+            }
+            .alert(
+                fileCheckTitle,
+                isPresented: fileCheckPresented,
+                presenting: pendingFileCheck
+            ) { artifact in
+                Button("Check Files") {
+                    pendingFileCheck = nil
+                    Task { await model.installed.verify(artifact, .full) }
+                }
+                Button("Cancel", role: .cancel) { pendingFileCheck = nil }
+            } message: { artifact in
+                Text("This reads \(MRFormat.size(artifact.expectedBytes ?? artifact.bytesOnDisk)).")
+            }
+    }
+
+    private var observedContent: some View {
         content
             .background(MRColor.background)
             .navigationTitle(displayTitle)
@@ -125,63 +164,33 @@ struct ConversationView: View {
                         ? .impact(weight: .light) : nil
                 }
             #endif
-            .onChange(of: isRunning) { wasRunning, running in
-                guard wasRunning, !running else { return }
-                announceFinishedReply()
-            }
-            .task(id: StallClock(isRunning: isRunning, snapshot: snapshot)) {
-                layerIsStalled = false
-                guard isRunning else { return }
-                try? await Task.sleep(for: .seconds(MRMotion.stallThreshold))
-                if !Task.isCancelled { layerIsStalled = true }
-            }
-            .sheet(isPresented: $showingInstrumentsSheet) { instrumentsSheet }
-            .sheet(isPresented: $showingSettingsSheet) { settingsSheet }
-            #if DEBUG
-                .task {
-                    // `-MinirunReviewChatSettings YES` opens Chat Settings for
-                    // review, as the chat's title does.
-                    guard !UserDefaults.standard.bool(forKey: "MinirunReviewChatSettings") else {
-                        try? await Task.sleep(for: .seconds(1))
-                        showChatSettings()
-                        return
-                    }
-                    // `-MinirunReviewInstruments YES` opens Instruments for
-                    // review, as the bar's button does; with
-                    // `-MinirunReviewInstrumentsReply <n>` on the chat's
-                    // n-th reply, as that reply's own button does.
-                    guard UserDefaults.standard.bool(forKey: "MinirunReviewInstruments") else { return }
-                    try? await Task.sleep(for: .seconds(1))
-                    let n = UserDefaults.standard.integer(forKey: "MinirunReviewInstrumentsReply")
-                    let replies = conversation?.messages.filter { $0.role == .assistant } ?? []
-                    if n > 0, n <= replies.count {
-                        model.showReplyInInstruments(replies[n - 1].id)
-                    } else {
-                        openInstruments()
-                    }
-                }
-            #endif
-            .sheet(
-                isPresented: Binding(
-                    get: { downloadPageModel != nil },
-                    set: { if !$0 { downloadPageModel = nil } })
-            ) {
-                if let id = downloadPageModel { downloadPage(id) }
-            }
-            .alert(
-                fileCheckTitle,
-                isPresented: fileCheckPresented,
-                presenting: pendingFileCheck
-            ) { artifact in
-                Button("Check Files") {
-                    pendingFileCheck = nil
-                    Task { await model.installed.verify(artifact, .full) }
-                }
-                Button("Cancel", role: .cancel) { pendingFileCheck = nil }
-            } message: { artifact in
-                Text("This reads \(MRFormat.size(artifact.expectedBytes ?? artifact.bytesOnDisk)).")
-            }
     }
+
+    #if DEBUG
+        private func runReviewAutomation() async {
+            // `-MinirunReviewChatSettings YES` opens Chat Settings for
+            // review, as the chat's title does.
+            guard !UserDefaults.standard.bool(forKey: "MinirunReviewChatSettings") else {
+                try? await Task.sleep(for: .seconds(1))
+                showChatSettings()
+                return
+            }
+            // `-MinirunReviewInstruments YES` opens Instruments for
+            // review, as the bar's button does; with
+            // `-MinirunReviewInstrumentsReply <n>` on the chat's
+            // n-th reply, as that reply's own button does.
+            guard UserDefaults.standard.bool(forKey: "MinirunReviewInstruments") else { return }
+            try? await Task.sleep(for: .seconds(1))
+            let n = UserDefaults.standard.integer(forKey: "MinirunReviewInstrumentsReply")
+            let replies: [Message] =
+                conversation?.messages.filter { $0.role == .assistant } ?? []
+            if n > 0, n <= replies.count {
+                model.showReplyInInstruments(replies[n - 1].id)
+            } else {
+                openInstruments()
+            }
+        }
+    #endif
 
     // MARK: Content
 
