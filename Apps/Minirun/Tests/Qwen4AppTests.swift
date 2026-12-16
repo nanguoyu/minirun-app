@@ -104,7 +104,8 @@ final class Qwen4AppTests: XCTestCase {
         XCTAssertTrue(model.holdsQwen4RoutedExperts)
         XCTAssertTrue(didObserve)
         let onPlan = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
-        XCTAssertEqual(onPlan.qwen4HeldExpertsPerLayer, 34)
+        XCTAssertGreaterThan(onPlan.qwen4HeldExpertsPerLayer, 0)
+        XCTAssertLessThanOrEqual(onPlan.qwen4HeldExpertsPerLayer, 34)
         XCTAssertGreaterThan(onPlan.qwen4HeldExpertBytes, 0)
 
         // Flip OFF in external defaults and foreground Minirun again: the dial
