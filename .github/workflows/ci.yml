@@ -52,6 +52,13 @@ jobs:
             -scheme Minirun-macOS -configuration Release -destination 'platform=macOS' \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build-mac.log | tail -40
 
+      - name: Build the iOS app (Simulator)
+        run: |
+          set -o pipefail
+          xcodebuild build -project Apps/Minirun/Minirun.xcodeproj $XCODEBUILD_FLAGS \
+            -scheme Minirun-iOS -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build-ios.log | tail -40
+
       - name: App tests (macOS)
         run: |
           set -o pipefail
@@ -68,7 +75,7 @@ jobs:
       - name: Failing tests or build errors, if any
         if: failure()
         run: |
-          grep -hE "error:|signal|Killed|segmentation|Assertion|BUILD FAILED" build-mac.log 2>/dev/null | head -80 || true
+          grep -hE "error:|signal|Killed|segmentation|Assertion|BUILD FAILED" build-mac.log build-ios.log 2>/dev/null | head -80 || true
           grep -hE "error: -\[|' failed \(|Executed [0-9]+ tests" app-tests.log package-tests.log 2>/dev/null | sed 's/^.*Test Case/Test Case/' | sort -u | head -80 || true
 
       - name: Upload test logs
@@ -78,13 +85,8 @@ jobs:
           name: xcodebuild-logs
           path: |
             build-mac.log
+            build-ios.log
             app-tests.log
             package-tests.log
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Build the iOS app (Simulator)
-        run: |
-          xcodebuild build -project Apps/Minirun/Minirun.xcodeproj $XCODEBUILD_FLAGS \
-            -scheme Minirun-iOS -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tail -20
