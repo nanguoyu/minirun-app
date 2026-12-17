@@ -2210,7 +2210,7 @@ public enum DeepSeekV41SessionState {
                         field: name, detail: "non-zero padding bits in bit-packed mask")
                 }
             }
-            return bits.data.withUnsafeBytes { raw in
+            return bits.data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> [[Bool]] in
                 var result = [[Bool]]()
                 result.reserveCapacity(counts.count)
                 var bitIndex = 0
