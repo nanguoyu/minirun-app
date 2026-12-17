@@ -128,9 +128,16 @@ public enum DeepSeekV41Router {
             throw DeepSeekV41Error.experts(
                 "router: gate temperature must be finite and positive")
         }
-        let product = matmul(
-            hidden.asType(.float32), gateWeight.asType(.float32).transposed(1, 0),
-            stream: stream)
+        let product: MLXArray
+        if let fused = DeepSeekV41MetalKernels.bf16MatvecF32(
+            hidden, weight: gateWeight, stream: stream)
+        {
+            product = fused
+        } else {
+            product = matmul(
+                hidden.asType(.float32), gateWeight.asType(.float32).transposed(1, 0),
+                stream: stream)
+        }
         return gateTemperature == 1 ? product : product / MLXArray(gateTemperature)
     }
 
@@ -246,44 +253,22 @@ public enum DeepSeekV41Router {
         gaps.reserveCapacity(tokenCount)
 
         for token in 0..<tokenCount {
-            let start = token * expertCount
-            // Descending ranked score; ties to the lower expert id. The rule is
-            // the port's, not the reference's, because the reference has none.
-            let order = (0..<expertCount).sorted { left, right in
-                let lhs = rankedValues[start + left]
-                let rhs = rankedValues[start + right]
-                return lhs == rhs ? left < right : lhs > rhs
-            }
-            let chosen = Array(order.prefix(expertsPerToken))
-            let selectedBoundary = rankedValues[start + order[expertsPerToken - 1]]
-            let rejectedBoundary = rankedValues[start + order[expertsPerToken]]
-            let scale = max(abs(Double(selectedBoundary)), abs(Double(rejectedBoundary)))
-            margins.append(
-                scale > 0 ? (Double(selectedBoundary) - Double(rejectedBoundary)) / scale : 0)
-            gaps.append(floatSteps(selectedBoundary, rejectedBoundary))
-
-            let row = chosen.map { scoreValues[start + $0] }
-            // Sequential float32 accumulation, stated rather than delegated:
-            // this is the step no two libraries agree on, so the port owns its
-            // order instead of inheriting a reduction's.
-            var denominator: Float = 0
-            for value in row { denominator += value }
-            denominators.append(denominator)
-
-            var weights = row
-            if normalizeSelectedWeights, expertsPerToken > 1 {
-                let divisor = denominator + normalizationEpsilon
-                guard divisor.isFinite, divisor > 0 else {
-                    throw DeepSeekV41Error.experts(
-                        "router: selected scores for token \(token) cannot be normalized")
+            let chosen = try scoreValues.withUnsafeBufferPointer { scoreBuffer in
+                try rankedValues.withUnsafeBufferPointer { rankedBuffer in
+                    try selectToken(
+                        scoreValues: scoreBuffer, rankedValues: rankedBuffer,
+                        start: token * expertCount, expertCount: expertCount,
+                        expertsPerToken: expertsPerToken,
+                        normalizeSelectedWeights: normalizeSelectedWeights,
+                        routingScale: routingScale, token: token)
                 }
-                weights = weights.map { $0 / divisor }
             }
-            weights = weights.map { $0 * routingScale }
-
-            ids.append(chosen)
-            gathered.append(row)
-            weightValues.append(weights)
+            margins.append(chosen.margin)
+            gaps.append(chosen.gap)
+            denominators.append(chosen.denominator)
+            ids.append(chosen.ids)
+            gathered.append(chosen.gathered)
+            weightValues.append(chosen.weights)
         }
 
         return Selection(
@@ -296,6 +281,68 @@ public enum DeepSeekV41Router {
             ranked: ranked,
             relativeMargins: margins,
             boundaryGapULPs: gaps)
+    }
+
+    /// One token's top-k on the host: the selection ``select(logits:bias:expertCount:expertsPerToken:normalizeSelectedWeights:routingScale:phaseAccounting:stream:)``
+    /// makes from the token's scores and biased scores at `start`, and the
+    /// native layer chain (``DeepSeekV41NativeChain``) makes from the ones it
+    /// reads back.
+    static func selectToken(
+        scoreValues: UnsafeBufferPointer<Float>, rankedValues: UnsafeBufferPointer<Float>,
+        start: Int, expertCount: Int, expertsPerToken: Int, normalizeSelectedWeights: Bool,
+        routingScale: Float, token: Int
+    ) throws -> (
+        ids: [Int], gathered: [Float], denominator: Float, weights: [Float], margin: Double,
+        gap: Int
+    ) {
+        let topCount = expertsPerToken + 1
+        var topIDs = [Int](repeating: 0, count: topCount)
+        var topScores = [Float](repeating: -.infinity, count: topCount)
+        // O(expertCount * (expertsPerToken + 1)) partial top-k scan in
+        // ascending expert id order. Because candidate ids increase
+        // strictly, a strict `>` comparison breaks ties in favor of the
+        // lower expert id — bit-identical to a full descending sort.
+        var filled = 0
+        for expert in 0..<expertCount {
+            let score = rankedValues[start + expert]
+            if filled == topCount && score <= topScores[topCount - 1] {
+                continue
+            }
+            var pos = filled < topCount ? filled : topCount - 1
+            if filled < topCount { filled += 1 }
+            while pos > 0 && score > topScores[pos - 1] {
+                topScores[pos] = topScores[pos - 1]
+                topIDs[pos] = topIDs[pos - 1]
+                pos -= 1
+            }
+            topScores[pos] = score
+            topIDs[pos] = expert
+        }
+        let chosen = Array(topIDs[0..<expertsPerToken])
+        let selectedBoundary = topScores[expertsPerToken - 1]
+        let rejectedBoundary = topScores[expertsPerToken]
+        let scale = max(abs(Double(selectedBoundary)), abs(Double(rejectedBoundary)))
+        let margin = scale > 0 ? (Double(selectedBoundary) - Double(rejectedBoundary)) / scale : 0
+        let gap = floatSteps(selectedBoundary, rejectedBoundary)
+
+        let row = chosen.map { scoreValues[start + $0] }
+        // Sequential float32 accumulation, stated rather than delegated:
+        // this is the step no two libraries agree on, so the port owns its
+        // order instead of inheriting a reduction's.
+        var denominator: Float = 0
+        for value in row { denominator += value }
+
+        var weights = row
+        if normalizeSelectedWeights, expertsPerToken > 1 {
+            let divisor = denominator + normalizationEpsilon
+            guard divisor.isFinite, divisor > 0 else {
+                throw DeepSeekV41Error.experts(
+                    "router: selected scores for token \(token) cannot be normalized")
+            }
+            weights = weights.map { $0 / divisor }
+        }
+        weights = weights.map { $0 * routingScale }
+        return (chosen, row, denominator, weights, margin, gap)
     }
 
     /// Representable float32 values between two finite numbers, or `Int.max`

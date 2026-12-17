@@ -159,6 +159,13 @@ public struct Qwen4ModelOptions: Sendable {
     /// ``nativeDecode``; not in a step that profiles its dispatches, nor in
     /// a verify pass of several rows.
     public var nativePrefetch = false
+    /// Physical non-weight GPU working-set headroom kept unpinned inside
+    /// `MTLDevice.recommendedMaxWorkingSetSize` by ``Qwen4NativePass``'s
+    /// queue-level `MTLResidencySet`. Runners populate this with
+    /// ``Qwen4GPUResidencyAccounting/totalReservedHeadroomBytes(entryFootprintBytes:entryGPUAllocatedBytes:nonWeightReserveBytes:)``
+    /// so the residency set and planner share the same physical ceiling.
+    public var residencyReservedHeadroomBytes: UInt64 =
+        Qwen4GPUResidencyAccounting.nonWeightWorkingSetReserveBytes
 
     public init() {}
 }
@@ -1501,11 +1508,13 @@ public final class Qwen4Model {
             stacks.append(found.stacks)
             resident = found.resident
         }
+        var driverConfig = Qwen4NativeDriverConfig.fromEnvironment()
+        driverConfig.residencyReservedHeadroomBytes = options.residencyReservedHeadroomBytes
         let made = try Qwen4NativePass(
             layerWeights: layers, experts: stacks, resident: resident ?? true,
             geometry: gatedDeltaNetGeometry, attention: attentionGeometry,
             topK: config.expertsPerToken, behaviour: container.behaviour, eps: config.rmsNormEpsilon,
-            enableNativeEmbedding: true)
+            driverConfig: driverConfig, enableNativeEmbedding: true)
         let head: Qwen4NativeHead?
         if let finalMixer = pinnedFinalMixer, let pinnedHead,
             Qwen4NativeHead.supports(finalMixer: finalMixer, head: pinnedHead)
@@ -1591,6 +1600,13 @@ public final class Qwen4Model {
             }
         }
         return nativeMTP
+    }
+
+    /// Drops dead (`owner == nil`) zero-copy KV cache `MTLBuffer` wrappers
+    /// held by the native pass's shared `Kernels` instance (e.g. after a
+    /// verify rollback, MTP cache trim, or KV tail replacement).
+    public func pruneNativeKVWrappers() {
+        nativePass?.kernels.pruneDeadKVWrappers()
     }
 
     /// Bytes the native decode pass holds beside the model's arrays, once
@@ -1725,6 +1741,7 @@ public final class Qwen4Model {
             checkpoints.append(.init(position: start, gatedDeltaNet: gatedDeltaNet, ple: state.ple))
         }
         state.layers = output.layers
+        pruneNativeKVWrappers()
         if output.pleAlreadyEvaluated {
             state.ple = output.ple
         } else {

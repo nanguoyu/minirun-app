@@ -116,6 +116,9 @@ public enum Qwen4StatedRun {
         public var evictsFileCache = false
         /// How MLX's Metal wired limit is configured for the run.
         public var wiredLimit: WiredLimitSetting = .disabled
+        /// Optional held-expert rule (margin and optional adaptive cost profile)
+        /// used when `sizesHeldExpertsByBudget` is true.
+        public var heldExpertRule: Qwen4HeldExpertRule? = nil
         /// Tests only: given the run's model once it is made, before its
         /// first pass, so an arm can attach a seam of the model's to the
         /// stated run itself. Nil in every other run.
@@ -296,6 +299,15 @@ public enum Qwen4StatedRun {
             var policy: Qwen4MemoryPolicy
             switch environment["MINIRUN_QWEN4_POLICY"] ?? "mac" {
             case "mac": policy = .mac
+            case "mac16":
+                policy = .forDevice(
+                    physicalMemoryBytes: 16 << 30, processLimitBytes: nil, name: "Mac 16 GB")
+            case "mac32":
+                policy = .forDevice(
+                    physicalMemoryBytes: 32 << 30, processLimitBytes: nil, name: "Mac 32 GB")
+            case "mac64":
+                policy = .forDevice(
+                    physicalMemoryBytes: 64 << 30, processLimitBytes: nil, name: "Mac 64 GB")
             case "iphone": policy = .iPhone8GB
             case "ipad": policy = .iPadMini
             case let other: throw Qwen4Error.configuration("MINIRUN_QWEN4_POLICY '\(other)'")
@@ -483,6 +495,55 @@ public enum Qwen4StatedRun {
             case let other?:
                 throw Qwen4Error.configuration("MINIRUN_QWEN4_EVICT_FILE_CACHE '\(other)'")
             }
+            var costProfile: Qwen4HeldCostProfile? = nil
+            let rateText = environment["MINIRUN_QWEN4_READ_RATE_GBS"] ?? ""
+            let computeText = environment["MINIRUN_QWEN4_COMPUTE_MS"] ?? ""
+            if !rateText.isEmpty || !computeText.isEmpty {
+                let rateGBs: Double
+                if !rateText.isEmpty {
+                    guard let value = Double(rateText), value.isFinite, value > 0 else {
+                        throw Qwen4Error.configuration("MINIRUN_QWEN4_READ_RATE_GBS '\(rateText)'")
+                    }
+                    rateGBs = value
+                } else {
+                    rateGBs = 3.5
+                }
+                let computeMs: Double
+                if !computeText.isEmpty {
+                    guard let value = Double(computeText), value.isFinite, value > 0 else {
+                        throw Qwen4Error.configuration("MINIRUN_QWEN4_COMPUTE_MS '\(computeText)'")
+                    }
+                    computeMs = value
+                } else {
+                    computeMs = 50.0
+                }
+                costProfile = Qwen4HeldCostProfile(
+                    readRateBytesPerSecond: rateGBs * 1e9,
+                    computeSecondsPerPass: computeMs / 1e3)
+            }
+            var heldRule: Qwen4HeldExpertRule? = nil
+            switch environment["MINIRUN_QWEN4_HELD_RULE"] {
+            case nil, "":
+                if costProfile != nil {
+                    heldRule = Qwen4HeldExpertRule(
+                        physicalMemoryBytes: policy.resolvedPhysicalMemoryBytes,
+                        processLimitBytes: policy.processLimitBytes,
+                        entryFootprintBytes: 0,
+                        mappedBytesStayResident: false,
+                        costProfile: costProfile)
+                }
+            case "0":
+                heldRule = nil
+            case "1":
+                heldRule = Qwen4HeldExpertRule(
+                    physicalMemoryBytes: policy.resolvedPhysicalMemoryBytes,
+                    processLimitBytes: policy.processLimitBytes,
+                    entryFootprintBytes: 0,
+                    mappedBytesStayResident: false,
+                    costProfile: costProfile)
+            case let other?:
+                throw Qwen4Error.configuration("MINIRUN_QWEN4_HELD_RULE '\(other)'")
+            }
             var configuration = Configuration(
                 containerDirectory: URL(fileURLWithPath: root, isDirectory: true),
                 promptTokenIDs: prompt, newTokens: newTokens, rung: rung, policy: policy,
@@ -494,7 +555,24 @@ public enum Qwen4StatedRun {
                 followingTurns: following)
             configuration.evictsFileCache = evicts
             configuration.wiredLimit = wiredLimit
+            configuration.heldExpertRule = heldRule
             return configuration
+        }
+
+        /// Resolves `options` against `census.routedExpertBytes` so capability-
+        /// driven `F_NOCACHE` and Dual-FD UBC activate when `routedExpertBytes`
+        /// exceeds the policy's physical memory without overriding explicit
+        /// caller or environment settings.
+        func resolvedModelOptions(for census: Qwen4ByteCensus) -> Qwen4ModelOptions {
+            var resolved = options
+            if policy.expertsBypassFileCache == nil, !resolved.expertsBypassFileCache {
+                resolved.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache(
+                    routedExpertBytes: census.routedExpertBytes)
+            }
+            if policy.expertsUseUBCVictimCache == nil, !resolved.expertsUseUBCVictimCache {
+                resolved.expertsUseUBCVictimCache = resolved.expertsBypassFileCache
+            }
+            return resolved
         }
     }
 
@@ -651,6 +729,8 @@ public enum Qwen4StatedRun {
         /// What the native decode pass did, when ``Qwen4ModelOptions/nativeDecode``
         /// asked for it; nil otherwise.
         public var nativeDecode: NativeDecode? = nil
+        /// How the held width was chosen when sized by budget/rule; nil otherwise.
+        public var heldWidthChoice: Qwen4HeldWidthChoice? = nil
     }
 
     /// The native decode pass in a run (``Qwen4ModelOptions/nativeDecode``).
@@ -745,7 +825,8 @@ public enum Qwen4StatedRun {
             expertPoolSlots: configuration.options.expertPoolSlots,
             blockTokens: block, heldExpertsPerLayer: held,
             sizesHeldExpertsByBudget: sizesHeld,
-            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer,
+            heldExpertRule: configuration.heldExpertRule)
         if !sizesHeld, let held {
             guard plan.heldExpertsPerLayer == held else {
                 throw Qwen4Error.configuration(
@@ -779,8 +860,10 @@ public enum Qwen4StatedRun {
             }
         }
         // Before the container is opened: capture the process's baseline
-        // footprint and drop cached container pages when requested.
+        // footprint and live Metal allocations, and drop cached container pages
+        // when requested.
         let entryFootprint = ProcessFootprint.current()?.footprintBytes ?? 0
+        let entryGPUAllocated = Qwen4GPUResidencyAccounting.currentGPUAllocatedBytes()
         let eviction = configuration.evictsFileCache
             ? try FileCacheEviction.evict(directory: configuration.containerDirectory) : nil
         let opened = MonotonicClock.now()
@@ -805,10 +888,16 @@ public enum Qwen4StatedRun {
         MLX.GPU.set(cacheLimit: Int(clamping: plan.mlxCacheBytes))
         if plan.nativeDecodeBytes != nil { MLX.Memory.clearCache() }
         var maxPlanRequiredBytes = plan.requiredBytes
-        var options = configuration.options
+        let census = try Qwen4ByteCensus(
+            container: container, mapsCleanFiles: configuration.options.mapsCleanResidentTensors)
+        var options = configuration.resolvedModelOptions(for: census)
         options.residency = residency
         options.heldExpertsPerLayer = plan.heldExpertsPerLayer
         options.streamSchedule = plan.streamSchedule
+        options.residencyReservedHeadroomBytes =
+            Qwen4GPUResidencyAccounting.totalReservedHeadroomBytes(
+                entryFootprintBytes: entryFootprint,
+                entryGPUAllocatedBytes: entryGPUAllocated)
         let model = try Qwen4Model(container: container, options: options)
         if options.nativeDecode, firstSteps > 1 {
             try model.prepareNativeDecode(
@@ -827,7 +916,8 @@ public enum Qwen4StatedRun {
         let residencyCeiling = Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
             configuration.policy.residencyCeilingBytes
                 ?? GPUResidencyLimits.current().residencyCeilingBytes,
-            entryFootprintBytes: entryFootprint)
+            entryFootprintBytes: entryFootprint,
+            entryGPUAllocatedBytes: entryGPUAllocated)
         let isGPU = configuration.device == .gpu
         let wiredLimitTarget: UInt64
         switch configuration.wiredLimit {
@@ -964,7 +1054,8 @@ public enum Qwen4StatedRun {
             expertCachePolicy: model.experts.heldCachePolicy?.rawValue
                 ?? (model.experts.isResident ? "resident" : "no-cache"),
             interLayerAsyncEval: options.interLayerAsyncEval,
-            hitWhileMiss: model.decodeSplitsHeldGathers)
+            hitWhileMiss: model.decodeSplitsHeldGathers,
+            heldWidthChoice: plan.heldWidthChoice)
         if options.nativeDecode {
             record.nativeDecode = NativeDecode(
                 steps: model.nativeDecodeSteps, mlxSteps: model.nativeDecodeFallbackSteps,

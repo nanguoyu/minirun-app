@@ -380,14 +380,15 @@ final class BudgetPlanTests: XCTestCase {
 
     // MARK: V4.1's ladder
 
-    /// V4.1's dial floor: the 5.2 GB transient envelope of a run that **pins**
-    /// (phase 3's stated arm, not the 3.2 GB the floor arm measured with nothing
-    /// resident), the 20-slot routed-expert pool at one expert's half-tile, the
-    /// saturated 512 MiB MLX cache, the stated 256 MiB pin margin, and since
-    /// 2026-12-04 the 73,850,880 B of host buffers a run keeps between reads
-    /// (five spare entries, the stack scratch and the scale scratch).
+    /// V4.1's dial floor: the 4.0 GB transient envelope of a run that **pins**
+    /// (recalibrated 2026-12-16 from bounded macOS pinning runs, down from
+    /// phase 3's pre-bounded 5.2 GB), the 20-slot routed-expert pool at one
+    /// expert's half-tile, the saturated 512 MiB MLX cache, the stated 256 MiB
+    /// pin margin, and since 2026-12-04 the 73,850,880 B of host buffers a run
+    /// keeps between reads (five spare entries, the stack scratch and the scale
+    /// scratch).
     private let v41LadderFloor: UInt64 =
-        5_200_000_000 + 20 * 6_266_880 + 536_870_912 + 268_435_456 + 73_850_880
+        4_000_000_000 + 20 * 6_266_880 + 536_870_912 + 268_435_456 + 73_850_880
     /// Every dense block, as the loaded `BlockFP8Weights` form — the column the
     /// dial spends budget on. The phase 3 record's 8,729,882,048 B of resident
     /// weights at 15 GB is this plus the head below.
@@ -451,8 +452,8 @@ final class BudgetPlanTests: XCTestCase {
         XCTAssertEqual(points.last, v41FullResidencyBudget + 120 * v41ExpertPartBytes)
         let reachable = v41Profile.snapPoints(
             residencyCeilingBytes: AppModel.testHostResidencyCeilingBytes)
-        XCTAssertEqual(reachable.count, 42 + 4)
-        XCTAssertEqual(reachable.last, v41FullResidencyBudget + 4 * v41ExpertPartBytes)
+        XCTAssertEqual(reachable.count, 42 + 5)
+        XCTAssertEqual(reachable.last, v41FullResidencyBudget + 5 * v41ExpertPartBytes)
         XCTAssertEqual(
             points[41],
             DeepSeekV41MemoryDialInputs.budgetThatPinsEverything(
@@ -505,7 +506,7 @@ final class BudgetPlanTests: XCTestCase {
         let candidate = v41Plan(budget: DeepSeekV41ProductMemoryBudget.minimumBudgetBytes)
 
         XCTAssertEqual(candidate.budget(for: .floor), 3_410_000_000)
-        XCTAssertEqual(v41FullResidencyBudget, 14_934_376_896)
+        XCTAssertEqual(v41FullResidencyBudget, 13_734_376_896)
         XCTAssertEqual(candidate.budget(for: .balanced), v41FullResidencyBudget)
         XCTAssertEqual(candidate.budget(for: .generous), 34_400_000_000)
         XCTAssertLessThan(
@@ -1137,11 +1138,11 @@ final class BudgetPlanTests: XCTestCase {
         // Both floors stay where they were.
         XCTAssertEqual(iOSNow.minimumBudgetBytes, 1_900_000_000)
         XCTAssertEqual(mac.minimumBudgetBytes, 3_410_000_000)
-        // The Mac does not move: 14.93 GB still holds every block and the head.
+        // The Mac does not move between iOS pricings: 13.73 GB holds every block and the head.
         for name in ["Mac 16 GiB", "Mac 32 GiB"] {
             XCTAssertEqual(results[name]?["before"]?.balanced, results[name]?["after"]?.balanced)
         }
-        XCTAssertEqual(results["Mac 32 GiB"]?["after"]?.balanced, 14_934_376_896)
+        XCTAssertEqual(results["Mac 32 GiB"]?["after"]?.balanced, 13_734_376_896)
         // The 8 GB iPhone's Balanced becomes a stop inside its 3.48 GB share,
         // three blocks, and a new chat starts there by the share rule.
         XCTAssertEqual(results["8 GB iPhone"]?["before"]?.newChat, 1_900_000_000)
@@ -1374,9 +1375,10 @@ final class BudgetPlanTests: XCTestCase {
 
         let iPadShare = iPadOn.balancedShareBytes
         XCTAssertEqual(iPadShare, 6_960_000_000)
-        // With holdsExperts off, Balanced stays at the 32K conversation price (~4.14 GB).
+        // With holdsExperts off, Balanced stays at the 32K conversation price
+        // (~3.97 GB with chunked QSA prefill, down from 4.14 GB before).
         let conversationBudget = iPadOff.budget(for: .balanced)
-        XCTAssertEqual(MRFormat.bytesDecimal(conversationBudget), "4.14 GB")
+        XCTAssertEqual(MRFormat.bytesDecimal(conversationBudget), "3.97 GB")
         XCTAssertLessThan(conversationBudget, iPadShare)
         // With holdsExperts on and share > conversation, Balanced spends the full share.
         XCTAssertEqual(iPadOn.budget(for: .balanced), iPadShare)
@@ -1435,5 +1437,94 @@ final class BudgetPlanTests: XCTestCase {
             macOn.with(budgetBytes: macOn.budget(for: .balanced)).qwen4Plan?.rung, .everything)
         XCTAssertEqual(macOn.budget(for: .balanced), macOff.budget(for: .balanced))
         XCTAssertLessThan(macOn.budget(for: .balanced), macOn.balancedShareBytes)
+    }
+
+    /// Across 8/12/16/32/64 GB simulated devices, `Qwen4DialProfile` derives
+    /// `holdsExperts` from capability (on for 8/12/16/32 GB where `.everything`
+    /// does not fit Balanced, off for 64 GB where `.everything` fits) and
+    /// `BudgetPlan` surfaces monotonic adaptive held widths under varying
+    /// headroom and read-rate/compute ratios.
+    func testCapabilityDefaultsAndAdaptiveHeldWidthAcrossDeviceMatrix() throws {
+        let gib: UInt64 = 1 << 30
+        let positions = 4_096
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        let census = CatalogFixtures.qwen4PreviewCensus
+
+        struct DeviceCase {
+            let name: String
+            let physicalBytes: UInt64
+            let processLimitBytes: UInt64?
+            let residencyCeilingBytes: UInt64
+            let expectHoldsExperts: Bool
+            let expectBalancedRung: Qwen4MemoryRung
+        }
+
+        let devices: [DeviceCase] = [
+            DeviceCase(
+                name: "8 GB", physicalBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                residencyCeilingBytes: StatedDeviceCeiling.iPhone8GBBytes,
+                expectHoldsExperts: true, expectBalancedRung: .layerDenseAndHead),
+            DeviceCase(
+                name: "12 GB", physicalBytes: 12_380_192_768,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+                residencyCeilingBytes: StatedDeviceCeiling.iPadMiniBytes,
+                expectHoldsExperts: true, expectBalancedRung: .layerDenseAndHead),
+            DeviceCase(
+                name: "16 GB", physicalBytes: 16 * gib, processLimitBytes: nil,
+                residencyCeilingBytes: 12 * gib,
+                expectHoldsExperts: true, expectBalancedRung: .layerDenseAndHead),
+            DeviceCase(
+                name: "32 GB", physicalBytes: 32 * gib, processLimitBytes: nil,
+                residencyCeilingBytes: 24 * gib,
+                expectHoldsExperts: true, expectBalancedRung: .layerDenseAndHead),
+            DeviceCase(
+                name: "64 GB", physicalBytes: 64 * gib, processLimitBytes: nil,
+                residencyCeilingBytes: 48 * gib,
+                expectHoldsExperts: false, expectBalancedRung: .everything),
+        ]
+
+        let cost = Qwen4HeldCostProfile(
+            readRateBytesPerSecond: 12.0e9, computeSecondsPerPass: 0.12)
+        var previousHeld = 0
+        for item in devices {
+            var policy = Qwen4MemoryPolicy.forDevice(
+                physicalMemoryBytes: item.physicalBytes,
+                processLimitBytes: item.processLimitBytes, name: item.name)
+            policy.maximumBufferBytes = .max
+            policy.residencyCeilingBytes = item.residencyCeilingBytes
+            let ceiling = policy.resolvedCeilingBytes
+            let rule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: item.physicalBytes,
+                processLimitBytes: item.processLimitBytes,
+                entryFootprintBytes: 96_290_872,
+                mappedBytesStayResident: item.processLimitBytes != nil,
+                costProfile: cost)
+            let ladder = Qwen4DialLadder(
+                census: census, config: config, policy: policy,
+                residencyCeilingBytes: item.residencyCeilingBytes,
+                heldExpertRule: rule)
+            let dial = Qwen4DialProfile(ladder: ladder, positions: positions)
+            XCTAssertEqual(dial.holdsExperts, item.expectHoldsExperts, item.name)
+
+            let basePlan = BudgetPlan(
+                model: .qwen4_35BA3B, modelName: "Qwen4 35B-A3B",
+                profile: .forQwen4(dial), budgetBytes: 0, maximumNewTokens: positions,
+                deviceCeilingBytes: ceiling,
+                residencyCeilingBytes: item.residencyCeilingBytes, readAheadDepth: 0)
+            let balanced = basePlan.with(budgetBytes: basePlan.budget(for: .balanced))
+            XCTAssertEqual(balanced.qwen4Plan?.rung, item.expectBalancedRung, item.name)
+            XCTAssertTrue(balanced.tiersAccountForBudget, item.name)
+
+            if item.expectBalancedRung == .layerDenseAndHead {
+                let choice = try XCTUnwrap(balanced.qwen4HeldWidthChoice, item.name)
+                XCTAssertNotNil(choice.adaptiveWidth, item.name)
+                XCTAssertGreaterThan(balanced.qwen4HeldExpertsPerLayer, 0, item.name)
+                XCTAssertGreaterThanOrEqual(
+                    balanced.qwen4HeldExpertsPerLayer, previousHeld,
+                    "\(item.name): held width must be monotonic with device memory")
+                previousHeld = balanced.qwen4HeldExpertsPerLayer
+            }
+        }
     }
 }

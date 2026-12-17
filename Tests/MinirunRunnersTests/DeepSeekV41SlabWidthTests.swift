@@ -104,12 +104,12 @@ final class DeepSeekV41SlabWidthTests: XCTestCase {
             (
                 Budget.macOSProductPolicy,
                 [3_410_000_000, 3_485_202_560, 3_500_000_000, 3_635_607_680, 15_000_000_000],
-                49_187_614
+                54_510_278
             ),
             (
                 Budget.iOSProductPolicy,
                 [1_900_000_000, 1_975_202_560, 2_000_000_000, 2_125_607_680, 8_000_000_000],
-                141_265_438
+                145_468_998
             ),
         ]
         for (policy, budgets, floorPadding) in cases {
@@ -136,10 +136,10 @@ final class DeepSeekV41SlabWidthTests: XCTestCase {
     /// moves each step by its size once it no longer fits in the padding.
     func testACacheInThePlanMovesTheSteps() throws {
         let policy = Budget.macOSProductPolicy
-        // 3,360,812,386 + 100,000,000 = 3,460,812,386 required at eight slots
-        // (the context transient priced since 2026-12-05).
-        XCTAssertEqual(try width(3_536_014_945, policy, cache: 100_000_000), 8)
-        XCTAssertEqual(try width(3_536_014_946, policy, cache: 100_000_000), 12)
+        // 3,355,489,722 + 100,000,000 = 3,455,489,722 required at eight slots
+        // with native packed KV caches (down from 3,460,812,386 before packed KV).
+        XCTAssertEqual(try width(3_530_692_281, policy, cache: 100_000_000), 8)
+        XCTAssertEqual(try width(3_530_692_282, policy, cache: 100_000_000), 12)
     }
 
     // MARK: - Explicit against budget-derived
@@ -232,6 +232,266 @@ final class DeepSeekV41SlabWidthTests: XCTestCase {
         XCTAssertEqual(record.prefill.reads + record.decode.reads, record.totals.reads)
         XCTAssertEqual(record.prefill.hits + record.decode.hits, record.totals.hits)
         XCTAssertEqual(record.totals, DeepSeekV41ExpertTileCounts(reads: 21, hits: 14))
+    }
+
+    // MARK: - Adaptive per-layer SLRU sizing and Layer 1+2 defaults
+
+    /// Published 1017 census with exact clean-mappable packed FP8 bytes per block
+    /// (6,836,715,520 B across 40 blocks, including `attn.wo_a`'s 33,554,432 B
+    /// per block) vs zero credit (removable storage).
+    private static func published1017Census(cleanMappable: Bool) throws -> DeepSeekV4MemoryDial.Census {
+        var read = [UInt64](repeating: 170_240_984, count: 40)
+        var resident = [UInt64](repeating: 174_959_576, count: 40)
+        var clean = [UInt64](repeating: 162_004_992, count: 40)
+        for block in [24, 28, 32, 36] {
+            read[block] = 175_844_312
+            resident[block] = 180_693_976
+            clean[block] += 5_242_880
+        }
+        for block in [2, 8] {
+            read[block] = 186_462_424
+            resident[block] = 191_312_088
+            clean[block] += 5_242_880
+        }
+        read[20] = 181_219_544
+        resident[20] = 186_069_208
+        clean[20] += 5_242_880
+        read[1] = 327_789_528
+        resident[1] = 337_243_096
+        clean[1] += 157_286_400
+        read[14] = 344_010_968
+        resident[14] = 353_595_608
+        clean[14] += 5_242_880 + 157_286_400
+        return try DeepSeekV4MemoryDial.Census(
+            layerReadBytes: read,
+            layerResidentBytes: resident,
+            layerCleanMappableDenseBytes: cleanMappable ? clean : nil,
+            globals: DeepSeekV4MemoryDial.Globals(
+                headResidentBytes: 1_323_827_200,
+                headReadBytesPerToken: 1_323_827_200,
+                embeddingResidentBytes: 1_323_827_200,
+                embeddingReadBytesPerToken: 10_240),
+            expertBytesPerToken: 4_512_153_600)
+    }
+
+    private static func publishedPerLayerSlabBytes(_ width: Int) -> UInt64? {
+        guard width > 0 else { return nil }
+        let perProj = ExpertSlabPool.reservedBytes(
+            width: width, packedBytes: 5_898_240, scaleBytes: 368_640, hasBiases: false,
+            pageSize: 16_384)
+        return perProj * 3 * 40
+    }
+
+    private static func publishedPerLayerLargestArrayBytes(_ width: Int) -> UInt64? {
+        guard width > 0 else { return nil }
+        return UInt64(width) * 5_898_240
+    }
+
+    func testAdaptivePerLayerSLRUSizesFromCleanMappingCreditAndNeverDisplacesDense() throws {
+        let config = try Self.publishedConfig()
+        let credited = try Self.published1017Census(cleanMappable: true)
+        let uncredited = try Self.published1017Census(cleanMappable: false)
+        XCTAssertEqual(credited.cleanMappableDenseBytes, 6_836_715_520)
+        XCTAssertEqual(uncredited.cleanMappableDenseBytes, 0)
+
+        let mac = Budget.macOSProductPolicy
+        let cache = DeepSeekV41EffectiveKnobs.maximumDefaultMLXCacheBytes
+        let scaleScratch: UInt64 = 4_915_200
+
+        // 15 GB Balanced on internal storage (clean mmap credit active):
+        // pins all 40 dense blocks + head (1.893 GB dirty) + 4.816 GB floor = 6.709 GB,
+        // leaving 8.291 GB -> picks width = 11 (8.273 GB, activating SLRU protected segment
+        // of 8 slots + 3 probationary), NOT width = 12 (9.024 GB).
+        let balancedWidth = try Budget.budgetPerLayerExpertSlabWidth(
+            declaredBudgetBytes: 15_000_000_000, config: config, census: credited,
+            promptTokenCount: 11, maximumNewTokens: 40, mlxCacheBytes: cache,
+            retainedHostBytes: scaleScratch, minimumWidth: 6, maximumWidth: 384,
+            slabBytes: Self.publishedPerLayerSlabBytes,
+            largestArrayBytes: Self.publishedPerLayerLargestArrayBytes,
+            policy: mac, residencyCeilingBytes: 48_000_000_000,
+            maximumBufferBytes: 32_000_000_000)
+        XCTAssertEqual(balancedWidth, 11)
+        XCTAssertEqual(
+            ExpertSlabPool.protectedCapacity(width: 11, minimumWidth: 6, policy: .slru), 8,
+            "width 11 activates an 8-slot SLRU protected segment + 3 probationary")
+
+        // Verify the resulting pin plan at 15 GB pins ALL 40 blocks + output head
+        // and stays strictly within 15.000 GB.
+        let chosenPool = try XCTUnwrap(Self.publishedPerLayerSlabBytes(try XCTUnwrap(balancedWidth)))
+        let priced = try Budget.plan(
+            declaredBudgetBytes: .max, config: config, promptTokenCount: 11,
+            maximumNewTokens: 40, expertPoolBytes: chosenPool, mlxCacheBytes: cache,
+            retainedHostBytes: scaleScratch, policy: mac, gatherStacksOperands: false)
+        let floor = try XCTUnwrap(DeepSeekV41MemoryDialInputs.floor(pricing: priced, policy: mac))
+        let pinPlan = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: 15_000_000_000, census: credited, floor: floor, maximumNewTokens: 40)
+        XCTAssertEqual(pinPlan.pinnedLayers.count, 40)
+        XCTAssertEqual(pinPlan.pinnedGlobals?.unit, .outputHead)
+        XCTAssertLessThanOrEqual(pinPlan.projectedPeakBytes, 15_000_000_000)
+        XCTAssertNil(pinPlan.runtimeValidationError)
+
+        // 15 GB on removable storage (zero clean-mapping credit): returns nil so
+        // all 40 dense blocks + output head stay pinned via copying pool.
+        let removableWidth = try Budget.budgetPerLayerExpertSlabWidth(
+            declaredBudgetBytes: 15_000_000_000, config: config, census: uncredited,
+            promptTokenCount: 11, maximumNewTokens: 40, mlxCacheBytes: cache,
+            retainedHostBytes: scaleScratch, minimumWidth: 6, maximumWidth: 384,
+            slabBytes: Self.publishedPerLayerSlabBytes, policy: mac)
+        XCTAssertNil(removableWidth)
+
+        // 3.41 GB Mac Floor and 1.9 GB iOS Floor: returns nil.
+        XCTAssertNil(
+            try Budget.budgetPerLayerExpertSlabWidth(
+                declaredBudgetBytes: mac.minimumBudgetBytes, config: config, census: credited,
+                promptTokenCount: 11, maximumNewTokens: 40, mlxCacheBytes: 0,
+                retainedHostBytes: scaleScratch, minimumWidth: 6, maximumWidth: 384,
+                slabBytes: Self.publishedPerLayerSlabBytes, policy: mac))
+        XCTAssertNil(
+            try Budget.budgetPerLayerExpertSlabWidth(
+                declaredBudgetBytes: Budget.iOSProductPolicy.minimumBudgetBytes, config: config,
+                census: credited, promptTokenCount: 11, maximumNewTokens: 40, mlxCacheBytes: 0,
+                retainedHostBytes: scaleScratch, minimumWidth: 6, maximumWidth: 384,
+                slabBytes: Self.publishedPerLayerSlabBytes, policy: Budget.iOSProductPolicy))
+
+        // GPU residency ceiling counts gross dense bytes (including clean-mapped),
+        // capping width when GPU working set is tighter than footprint budget.
+        let gpuCapped = try Budget.budgetPerLayerExpertSlabWidth(
+            declaredBudgetBytes: 32_000_000_000, config: config, census: credited,
+            promptTokenCount: 11, maximumNewTokens: 40, mlxCacheBytes: cache,
+            retainedHostBytes: scaleScratch, minimumWidth: 6, maximumWidth: 384,
+            slabBytes: Self.publishedPerLayerSlabBytes, policy: mac,
+            residencyCeilingBytes: 20_000_000_000)
+        XCTAssertEqual(
+            gpuCapped, 8,
+            "20 GB GPU ceiling - 13.546 GB gross dense+head+floor = 6.454 GB -> width 8")
+
+        // maximumBufferBytes caps width so no single array exceeds the Metal limit.
+        let bufCapped = try Budget.budgetPerLayerExpertSlabWidth(
+            declaredBudgetBytes: 64_000_000_000, config: config, census: credited,
+            promptTokenCount: 11, maximumNewTokens: 40, mlxCacheBytes: cache,
+            retainedHostBytes: scaleScratch, minimumWidth: 6, maximumWidth: 384,
+            slabBytes: Self.publishedPerLayerSlabBytes,
+            largestArrayBytes: Self.publishedPerLayerLargestArrayBytes,
+            policy: mac, maximumBufferBytes: 10 * 5_898_240)
+        XCTAssertEqual(bufCapped, 10)
+    }
+
+    func testLayer12ConfigurationDefaultsAndOptOutsAndRemovableStorageGuard() throws {
+        let defaultKnobs = try DeepSeekV41EffectiveKnobs.resolve(
+            RunKnobs(),
+            scale: .stated(minimumBudgetBytes: 3_410_000_000, maximumNewTokens: 64),
+            declaredBudgetBytes: 15_000_000_000)
+
+        // Default on internal storage (App path: environment == nil), scaled for 64 GiB @ 15 GB.
+        let internalDefault = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: true,
+            allowsAdaptivePerLayerSlab: true,
+            knobs: defaultKnobs,
+            declaredBudgetBytes: 15_000_000_000,
+            physicalMemoryBytes: 64 << 30,
+            hasProcessMemoryLimit: false,
+            environment: nil)
+        XCTAssertTrue(internalDefault.mapsCleanDenseWeights)
+        XCTAssertTrue(internalDefault.allowsAdaptivePerLayerSlab)
+        XCTAssertNil(internalDefault.explicitPerLayerSlabWidth)
+        XCTAssertEqual(internalDefault.expertCachePolicy, .slru)
+        XCTAssertTrue(internalDefault.expertsBypassFileCache)
+        XCTAssertTrue(internalDefault.expertsUseUBCVictimCache)
+        XCTAssertEqual(internalDefault.ubcCompressedBytesTripThreshold, 3_750_000_000)
+        XCTAssertEqual(internalDefault.ubcCompressedBytesRecoverThreshold, 2_812_500_000)
+        XCTAssertEqual(
+            internalDefault.ubcVictimCacheConfiguration?.compressedBytesTripThreshold,
+            3_750_000_000)
+        XCTAssertFalse(internalDefault.locksResidentWeights)
+
+        // Tight/mobile budget keeps the strict 256 MiB / 192 MiB UBC watermark.
+        let mobileDefault = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: true,
+            allowsAdaptivePerLayerSlab: true,
+            knobs: defaultKnobs,
+            declaredBudgetBytes: 15_000_000_000,
+            physicalMemoryBytes: 24 << 30,
+            hasProcessMemoryLimit: true,
+            environment: nil)
+        XCTAssertEqual(mobileDefault.ubcCompressedBytesTripThreshold, 256 << 20)
+        XCTAssertEqual(mobileDefault.ubcCompressedBytesRecoverThreshold, 192 << 20)
+
+        // Removable storage strictly disables clean mmap even if env asks for it.
+        let removableForced = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: false,
+            allowsAdaptivePerLayerSlab: true,
+            knobs: defaultKnobs,
+            environment: ["MINIRUN_V41_CLEAN_MMAP": "1"])
+        XCTAssertFalse(removableForced.mapsCleanDenseWeights)
+
+        // Product scale disables adaptive per-layer slab by default.
+        let productDefault = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: true,
+            allowsAdaptivePerLayerSlab: false,
+            knobs: defaultKnobs,
+            environment: nil)
+        XCTAssertFalse(productDefault.allowsAdaptivePerLayerSlab)
+
+        // Env opt-outs (`0`) cleanly disable each feature for A/B ablation.
+        let optedOut = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: true,
+            allowsAdaptivePerLayerSlab: true,
+            knobs: defaultKnobs,
+            environment: [
+                "MINIRUN_V41_CLEAN_MMAP": "0",
+                "MINIRUN_V41_PER_LAYER_SLAB_WIDTH": "0",
+                "MINIRUN_V41_EXPERT_UBC_VICTIM_CACHE": "0",
+                "MINIRUN_V41_EXPERT_NOCACHE": "0",
+            ])
+        XCTAssertFalse(optedOut.mapsCleanDenseWeights)
+        XCTAssertFalse(optedOut.allowsAdaptivePerLayerSlab)
+        XCTAssertNil(optedOut.explicitPerLayerSlabWidth)
+        XCTAssertFalse(optedOut.expertsBypassFileCache)
+        XCTAssertFalse(optedOut.expertsUseUBCVictimCache)
+        XCTAssertNil(
+            optedOut.ubcVictimCacheConfiguration,
+            "disabling UBC must pass nil configuration so ExpertSlabPool does not re-enable it")
+
+        // Explicit positive UBC trip override in MiB (only via environment instruments).
+        let explicitUBC = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: true,
+            allowsAdaptivePerLayerSlab: true,
+            knobs: defaultKnobs,
+            declaredBudgetBytes: 15_000_000_000,
+            physicalMemoryBytes: 64 << 30,
+            hasProcessMemoryLimit: false,
+            environment: ["MINIRUN_V41_UBC_TRIP_MIB": "256"])
+        XCTAssertEqual(explicitUBC.ubcCompressedBytesTripThreshold, 256 << 20)
+        XCTAssertEqual(explicitUBC.ubcCompressedBytesRecoverThreshold, 192 << 20)
+
+        // Explicit positive width overrides adaptive sizing.
+        let explicit = try DeepSeekV41Layer12Configuration.resolve(
+            isInternalNonRemovableStorage: true,
+            allowsAdaptivePerLayerSlab: true,
+            knobs: defaultKnobs,
+            environment: ["MINIRUN_V41_PER_LAYER_SLAB_WIDTH": "6"])
+        XCTAssertFalse(explicit.allowsAdaptivePerLayerSlab)
+        XCTAssertEqual(explicit.explicitPerLayerSlabWidth, 6)
+
+        // Invalid values are refused by name.
+        XCTAssertThrowsError(
+            try DeepSeekV41Layer12Configuration.resolve(
+                isInternalNonRemovableStorage: true,
+                allowsAdaptivePerLayerSlab: true,
+                knobs: defaultKnobs,
+                environment: ["MINIRUN_V41_PER_LAYER_SLAB_WIDTH": "-1"]))
+        XCTAssertThrowsError(
+            try DeepSeekV41Layer12Configuration.resolve(
+                isInternalNonRemovableStorage: true,
+                allowsAdaptivePerLayerSlab: true,
+                knobs: defaultKnobs,
+                environment: ["MINIRUN_V41_CLEAN_MMAP": "maybe"]))
+        XCTAssertThrowsError(
+            try DeepSeekV41Layer12Configuration.resolve(
+                isInternalNonRemovableStorage: true,
+                allowsAdaptivePerLayerSlab: true,
+                knobs: defaultKnobs,
+                environment: ["MINIRUN_V41_UBC_TRIP_MIB": "0"]))
     }
 
     // MARK: - Driving the engine

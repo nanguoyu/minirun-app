@@ -32,7 +32,9 @@ import XCTest
 /// that the product encoding of `MINIRUN_V41_PRODUCT_PROMPT` is that prompt.
 /// It runs the prompt and the first `MINIRUN_V41_SESSION_FORCED_COUNT`
 /// generated ids but the last (default: all of them) as one replayed
-/// conversation with no state on disk, asking for one token. With
+/// conversation with no state on disk, asking for one token.
+/// `MINIRUN_V41_SESSION_FORCED_FIRST_BLOCK` makes the block only the prompt's
+/// first ids, and the rest of the prompt goes one id a pass. With
 /// `MINIRUN_V41_DUMP_LOGITS` the pass that consumed prompt id `p` writes
 /// `prompt-<p>.bin` and the last pass `logits-0.bin`, so reference position
 /// `n` is `prompt-<n + prompt count - 1>.bin`, and the last one `logits-0.bin`.
@@ -181,14 +183,29 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
                 promptIDs =
                     forced.promptTokenIDs + forced.generatedTokenIDs.prefix(forcedCount - 1)
                 newTokens = 1
+                // The reference's prompt is one block unless
+                // `MINIRUN_V41_SESSION_FORCED_FIRST_BLOCK` takes only its
+                // first ids as the block; the rest of the prompt then goes one
+                // id a pass like the forced ids, through the decode pass.
+                var firstBlock = forced.promptTokenIDs.count
+                if let raw = environment["MINIRUN_V41_SESSION_FORCED_FIRST_BLOCK"],
+                    !raw.isEmpty
+                {
+                    guard let value = Int(raw), (1...firstBlock).contains(value) else {
+                        throw V41ProductGateConfigurationError.invalid(
+                            "MINIRUN_V41_SESSION_FORCED_FIRST_BLOCK", raw)
+                    }
+                    firstBlock = value
+                }
                 try? fileManager.removeItem(at: ownStateFile)
                 options = DeepSeekV41SessionOptions(
                     restoreFrom: ownStateFile, writeTo: ownStateFile,
-                    firstTurnTokenCount: forced.promptTokenIDs.count,
+                    firstTurnTokenCount: firstBlock,
                     checkpoint: cadenceOverride ?? .atRelease, laterTurns: .oneIDPerPass)
                 print(
-                    "[v41-session-gate] forced: \(forced.promptTokenIDs.count)-id block, "
-                        + "then \(forcedCount - 1) of the reference's "
+                    "[v41-session-gate] forced: \(firstBlock)-id block, then "
+                        + "\(forced.promptTokenIDs.count - firstBlock) prompt ids and "
+                        + "\(forcedCount - 1) of the reference's "
                         + "\(forced.generatedTokenIDs.count) ids, one pass each")
                 if let rawReference = environment["MINIRUN_V41_SESSION_FORCED_REFERENCE"],
                     !rawReference.isEmpty
@@ -359,13 +376,25 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
             if let sessionRecord = record.session {
                 print("[v41-session-gate] \(arm) session \(sessionRecord)")
                 if let writes = sessionRecord.snapshotWriteSeconds, !writes.isEmpty {
+                    let bytesNote: String
+                    if let writeBytes = sessionRecord.snapshotWriteBytes, !writeBytes.isEmpty {
+                        let total = sessionRecord.snapshotTotalWrittenBytes
+                            ?? writeBytes.reduce(0, +)
+                        let deltas = sessionRecord.snapshotDeltaWrites ?? 0
+                        let deltaFrames = sessionRecord.snapshotDeltaFrames ?? 0
+                        bytesNote =
+                            ", \(total) B written (\(deltas) delta writes, \(deltaFrames) "
+                            + "chained, per-write \(writeBytes), \(sessionRecord.snapshotBytes ?? 0) B file)"
+                    } else {
+                        bytesNote = ", \(sessionRecord.snapshotBytes ?? 0) B last"
+                    }
                     print(
                         "[v41-session-gate] \(arm) \(writes.count) state writes, "
                             + String(
                                 format: "mean %.4f s, max %.4f s, min %.4f s",
                                 writes.reduce(0, +) / Double(writes.count),
                                 writes.max() ?? 0, writes.min() ?? 0)
-                            + ", \(sessionRecord.snapshotBytes ?? 0) B last")
+                            + bytesNote)
                 }
             }
             print(
@@ -550,12 +579,7 @@ final class DeepSeekV41SessionGateTests: XCTestCase {
 /// for a log line printed in the instant before a kill.
 enum DeepSeekV41SessionStateProbe {
     static func positions(_ url: URL) throws -> Int {
-        let data = try Data(contentsOf: url)
-        let length = data.withUnsafeBytes {
-            Int(UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt64.self)))
-        }
-        let header = try JSONSerialization.jsonObject(with: data.subdata(in: 16..<(16 + length)))
-        return (header as? [String: Any])?["positions"] as? Int ?? -1
+        try DeepSeekV41SessionState.inspectedPositions(at: url)
     }
 }
 

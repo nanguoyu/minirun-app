@@ -90,6 +90,62 @@ public struct Qwen4SparseAttentionCache {
         groupKeyRows = Qwen4BlockRows(blockRows: blockPositions / geometry.compressRatio)
     }
 
+    /// Reconstruct a cache from pre-chunked blocks and raw indexer keys.
+    /// Every invariant maintained by ``commit(keys:values:groupKeys:rawIndexKeys:)``
+    /// is checked before returning.
+    static func restored(
+        geometry: Qwen4SparseAttentionGeometry,
+        rollbackWindow: Int,
+        blockPositions: Int = defaultBlockPositions,
+        length: Int,
+        keyBlocks: [MLXArray],
+        valueBlocks: [MLXArray],
+        groupKeyBlocks: [MLXArray],
+        rawIndexKeyStart: Int,
+        rawIndexKeys: MLXArray?
+    ) throws -> Qwen4SparseAttentionCache {
+        var cache = try Qwen4SparseAttentionCache(
+            geometry: geometry, rollbackWindow: rollbackWindow, blockPositions: blockPositions)
+        guard length >= 0 else {
+            throw Qwen4SparseAttentionError.configuration("restored cache length \(length) is negative")
+        }
+        let c = geometry.compressRatio
+        let openGroupStart = length / c * c
+        guard rawIndexKeyStart >= 0, rawIndexKeyStart <= openGroupStart,
+            rawIndexKeyStart.isMultiple(of: c)
+        else {
+            throw Qwen4SparseAttentionError.configuration(
+                "rawIndexKeyStart \(rawIndexKeyStart) is invalid for length \(length) and "
+                    + "compress ratio \(c)")
+        }
+        let expectedRawRows = length - rawIndexKeyStart
+        if expectedRawRows > 0 {
+            guard let raw = rawIndexKeys,
+                raw.shape == [expectedRawRows, geometry.indexerHeadDimension]
+            else {
+                throw Qwen4SparseAttentionError.configuration(
+                    "restored rawIndexKeys do not match [\(expectedRawRows), "
+                        + "\(geometry.indexerHeadDimension)]")
+            }
+            cache.rawIndexKeys = raw
+        } else {
+            guard rawIndexKeys == nil else {
+                throw Qwen4SparseAttentionError.configuration(
+                    "restored rawIndexKeys present when rawIndexKeyStart == length (\(length))")
+            }
+            cache.rawIndexKeys = nil
+        }
+        cache.keyRows = try Qwen4BlockRows(
+            blockRows: blockPositions, chunks: keyBlocks, expectedCount: length)
+        cache.valueRows = try Qwen4BlockRows(
+            blockRows: blockPositions, chunks: valueBlocks, expectedCount: length)
+        cache.groupKeyRows = try Qwen4BlockRows(
+            blockRows: blockPositions / c, chunks: groupKeyBlocks, expectedCount: length / c)
+        cache.length = length
+        cache.rawIndexKeyStart = rawIndexKeyStart
+        return cache
+    }
+
     /// Complete groups held.
     public var completeGroups: Int { length / geometry.compressRatio }
 
@@ -286,6 +342,40 @@ struct Qwen4BlockRows {
     init(blockRows: Int) {
         precondition(blockRows > 0)
         self.blockRows = blockRows
+    }
+
+    init(blockRows: Int, chunks: [MLXArray], expectedCount: Int) throws {
+        precondition(blockRows > 0)
+        self.blockRows = blockRows
+        var fullBlocks = [MLXArray]()
+        var tailBlock: MLXArray?
+        var total = 0
+        for (index, chunk) in chunks.enumerated() {
+            let rows = chunk.dim(0)
+            guard rows > 0, rows <= blockRows else {
+                throw Qwen4SparseAttentionError.configuration(
+                    "restored block \(index) has \(rows) rows; blockRows is \(blockRows)")
+            }
+            if index + 1 < chunks.count {
+                guard rows == blockRows else {
+                    throw Qwen4SparseAttentionError.configuration(
+                        "non-final restored block \(index) has \(rows) rows, expected \(blockRows)")
+                }
+                fullBlocks.append(chunk)
+            } else if rows == blockRows {
+                fullBlocks.append(chunk)
+            } else {
+                tailBlock = chunk
+            }
+            total += rows
+        }
+        guard total == expectedCount else {
+            throw Qwen4SparseAttentionError.configuration(
+                "restored blocks hold \(total) rows, expected \(expectedCount)")
+        }
+        self.blocks = fullBlocks
+        self.tail = tailBlock
+        self.count = total
     }
 
     var arrays: [MLXArray] { tail.map { blocks + [$0] } ?? blocks }

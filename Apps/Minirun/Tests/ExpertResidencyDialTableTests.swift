@@ -25,9 +25,9 @@ final class ExpertResidencyDialTableTests: XCTestCase {
     private let entry = CatalogFixtures.deepseekV41Flash
     private let policy = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
 
-    /// Every block, the head and all 120 parts: 14,934,376,896 B and
+    /// Every block, the head and all 120 parts: 13,734,376,896 B and
     /// 120 x 2,406,481,920 B.
-    private let everyExpertBudget: UInt64 = 14_934_376_896 + 120 * 2_406_481_920
+    private let everyExpertBudget: UInt64 = 13_734_376_896 + 120 * 2_406_481_920
 
     private func plan(memory: UInt64, ceiling: UInt64?) -> BudgetPlan {
         let profile = CatalogFixtures.deepSeekV41Memory(policy: policy)
@@ -116,8 +116,8 @@ final class ExpertResidencyDialTableTests: XCTestCase {
         // Below the last deterministic rung nothing changed; above it the
         // device's GPU decides how many projections Generous holds.
         XCTAssertEqual(generousParts["16 GB"], 0)
-        XCTAssertEqual(generousParts["32 GB"], 4)
-        XCTAssertEqual(generousParts["32 GB, measured"], 4)
+        XCTAssertEqual(generousParts["32 GB"], 5)
+        XCTAssertEqual(generousParts["32 GB, measured"], 5)
         for label in ["512 GB", "1024 GB", "4096 GB"] {
             XCTAssertEqual(generousParts[label], 120, label)
         }
@@ -127,17 +127,17 @@ final class ExpertResidencyDialTableTests: XCTestCase {
         XCTAssertEqual(everything.bytesReadPerToken, 10_240)
         XCTAssertEqual(everything.residentExpertReadFraction, 1)
 
-        // Balanced is every block and the head, 14.93 GB, from the 32 GB Mac
+        // Balanced is every block and the head, 13.73 GB, from the 32 GB Mac
         // up to the last device whose share does not hold every expert, and
         // every expert from the first whose share does.
-        XCTAssertEqual(big.deterministicSnapPoints.last, 14_934_376_896)
+        XCTAssertEqual(big.deterministicSnapPoints.last, 13_734_376_896)
         XCTAssertEqual(big.fullExpertResidency, .reachable(budgetBytes: everyExpertBudget))
         for label in ["32 GB", "32 GB, measured", "64 GB", "128 GB", "256 GB"] {
-            XCTAssertEqual(balancedBudgets[label], 14_934_376_896, label)
+            XCTAssertEqual(balancedBudgets[label], 13_734_376_896, label)
             XCTAssertEqual(balancedParts[label], 0, label)
             XCTAssertEqual(reads[label], 4_512_153_600 + 10_240, label)
         }
-        XCTAssertLessThan(try XCTUnwrap(balancedBudgets["16 GB"]), 14_934_376_896)
+        XCTAssertLessThan(try XCTUnwrap(balancedBudgets["16 GB"]), 13_734_376_896)
         for label in ["512 GB", "1024 GB", "4096 GB"] {
             XCTAssertEqual(balancedBudgets[label], everyExpertBudget, label)
             XCTAssertEqual(balancedParts[label], 120, label)
@@ -165,7 +165,7 @@ final class ExpertResidencyDialTableTests: XCTestCase {
             .aboveResidencyCeiling(
                 requiredBytes: everyExpertBudget, ceilingBytes: everyExpertBudget - 1))
         XCTAssertEqual(base.balancedFullResidencyLimit, base.fullExpertResidency)
-        XCTAssertEqual(base.budget(for: .balanced), 14_934_376_896)
+        XCTAssertEqual(base.budget(for: .balanced), 13_734_376_896)
         let balanced = base.with(budgetBytes: base.budget(for: .balanced))
         XCTAssertEqual(balanced.residentExpertPartCount, 0)
         // Generous still holds what the ceiling admits.
@@ -207,7 +207,7 @@ final class ExpertResidencyDialTableTests: XCTestCase {
             residencyCeilingBytes: 768 * gib, readAheadDepth: 1)
         XCTAssertEqual(base.fullExpertResidency, .notEveryExpertOffered)
         XCTAssertEqual(base.balancedFullResidencyLimit, .notEveryExpertOffered)
-        XCTAssertEqual(base.budget(for: .balanced), 14_934_376_896)
+        XCTAssertEqual(base.budget(for: .balanced), 13_734_376_896)
     }
 
     /// The ceiling holds the experts back even where the budget would pay
@@ -217,7 +217,7 @@ final class ExpertResidencyDialTableTests: XCTestCase {
         let base = plan(memory: 64 * gib, ceiling: 20 * gib)
         let generous = base.with(budgetBytes: 64 * gib)
         XCTAssertTrue(generous.isRunnable)
-        XCTAssertEqual(generous.residentExpertPartCount, 2)
+        XCTAssertEqual(generous.residentExpertPartCount, 3)
         XCTAssertNil(generous.nextPinSentence, "more budget cannot move the GPU's ceiling")
         let above = base.with(budgetBytes: 64 * gib + 1)
         XCTAssertEqual(above.refusal, .aboveDeviceCeiling(ceiling: 64 * gib, stated: 64 * gib + 1))

@@ -1007,9 +1007,12 @@ public struct RunHeldExpertRule: Sendable, Codable, Equatable {
     public let marginWidth: Int?
     public let deviceWidth: Int
     public let statedWidth: Int?
+    /// The width chosen by the adaptive cost model (memory headroom, read rate,
+    /// compute cost, and hit curve); nil when no cost profile was supplied.
+    public let adaptiveWidth: Int?
     /// The width taken.
     public let width: Int
-    /// `budget`, `margin`, `device`, `stated`, `everyExpert` or `none`
+    /// `budget`, `margin`, `adaptive`, `device`, `stated`, `everyExpert` or `none`
     /// (the budget funds not even one token's experts).
     public let bound: String
 
@@ -1017,7 +1020,8 @@ public struct RunHeldExpertRule: Sendable, Codable, Equatable {
         physicalMemoryBytes: UInt64, processLimitBytes: UInt64?, entryFootprintBytes: UInt64,
         availableAtStartBytes: UInt64?, marginBytes: UInt64, ceilingBytes: UInt64,
         budgetWidth: Int, marginWidth: Int?, deviceWidth: Int, statedWidth: Int?, width: Int,
-        bound: String, deviceMemoryBytes: UInt64? = nil, marginDivisor: UInt64? = nil
+        bound: String, deviceMemoryBytes: UInt64? = nil, marginDivisor: UInt64? = nil,
+        adaptiveWidth: Int? = nil
     ) {
         self.deviceMemoryBytes = deviceMemoryBytes
         self.marginDivisor = marginDivisor
@@ -1031,6 +1035,7 @@ public struct RunHeldExpertRule: Sendable, Codable, Equatable {
         self.marginWidth = marginWidth
         self.deviceWidth = deviceWidth
         self.statedWidth = statedWidth
+        self.adaptiveWidth = adaptiveWidth
         self.width = width
         self.bound = bound
     }

@@ -439,23 +439,27 @@ public enum DeepSeekV41ProductMemoryBudget {
     /// bound the run now comes nowhere near: conservative, not wrong. Making it
     /// *right* needs an arm, and an arm needs the container.
     ///
-    /// `pinnedTransientExecutionBytes` is the dial's own term and is 5.2 GB
-    /// here for the reason `DeepSeekV41MemoryDialInputs` records: phase 3's
-    /// stated arm, which held all forty blocks and the head, had a transient of
-    /// 5,161,820,992 B — 1.78x the floor arm's, because the matmuls resident
-    /// weights feed have intermediates of their own. It moved from a constant
-    /// on the dial into the policy and its Mac value did not change by a byte.
+    /// `pinnedTransientExecutionBytes` is the dial's own term. Before
+    /// 2026-12-16 it was 5.2 GB from phase 3's pre-`boundsLiveOperands` stated
+    /// arm (5,161,820,992 B). With bounded live operands, the M1 Max 15 GB arms
+    /// with all forty blocks and the head pinned measured 3.51–3.73 GB net
+    /// transient with the copying pool (`2026-12-05-v41-decode-profile.md`,
+    /// runs `49839683858` and `49844049340` at 13.186–13.208 GB peak against
+    /// 9.474 GB of named terms) and 3.34–3.65 GB with clean `mmap` + per-layer
+    /// SLRU (`2026-12-16-wave4-v41-clean-mapping-credit.md`, runs `49839805810`,
+    /// `49843935401`, and `49847631441` with fused kernels off). Recalibrating
+    /// to 4.0 GB rounds cleanly above all bounded measurements (plus the
+    /// 256 MiB stated pin margin = 4.268 GB total cushion), keeps 400 MB
+    /// lendable above ``measuredPinnedTransientBytes`` (3.6 GB) for the 344 MB
+    /// dense read-ahead, and lets 15 GB Balanced on internal storage widen
+    /// per-layer SLRU from 7 to 9 slots (activating protected SLRU segments).
     ///
-    /// The Mac states the iOS policy's form, base plus a term per pinned
-    /// block, with no per-block term (2026-12-05): the same fit on the Mac's
-    /// own terms, 3.2 GB plus 80 MB a block, is 6.4 GB at forty blocks and
-    /// would raise the published "every block and the head" stop from
-    /// 14.93 GB to about 16.13 GB, so the flat 5.2 GB stays until the owner
-    /// decides (`docs/design/ios-device-limits.md` section 2).
+    /// The Mac keeps a flat pinned envelope (`pinnedTransientBytesPerBlock == 0`)
+    /// rather than iOS's per-block slope (`docs/design/ios-device-limits.md` §2).
     public static let macOSProductPolicy = Policy(
         name: "macOS",
         transientExecutionBytes: 3_200_000_000,
-        pinnedTransientExecutionBytes: 5_200_000_000,
+        pinnedTransientExecutionBytes: 4_000_000_000,
         minimumBudgetBytes: 3_410_000_000,
         floorPromptTokens: 768,
         floorNewTokens: 256,
@@ -790,7 +794,14 @@ public enum DeepSeekV41ProductMemoryBudget {
 
     /// ``contextBytesPerPosition(config:)`` at the published geometry, for the
     /// same caller. `DeepSeekV41ContextPlanTests` holds the two equal.
-    public static let publishedContextBytesPerPosition: UInt64 = 4_638
+    ///
+    /// With native packed KV caches (`528 B/row` window, `288 B/row` compressed
+    /// KV, `68 B/row` blocked index keys): 890 B retained (three ratio-2 KV
+    /// sources at 178 B each, the ratio-1 source at 356 B), 0 B replacement
+    /// growth (both caches grow in 256-row blocks), and 1,250 B of scoring
+    /// transient (1,182 B scoring intermediates + 68 B contiguous packed key
+    /// join), 2,140 B a position (down from 4,638 B before packed KV).
+    public static let publishedContextBytesPerPosition: UInt64 = 2_140
 
     /// The most any budget this device declares can be: its stated ceiling
     /// where the system enforces a per-process limit, its physical memory
@@ -817,15 +828,17 @@ public enum DeepSeekV41ProductMemoryBudget {
 
 
     /// Bytes the plan adds for each position of context, at the published
-    /// geometry's shape: the retained state, the one block whose index keys
-    /// an append replaces, and the pass's scoring transient. The sum of the
+    /// geometry's shape: the retained state, the one block whose state an
+    /// append replaces, and the pass's scoring transient. The sum of the
     /// three slopes below, for documentation and for a device table; the plan
     /// itself prices each term exactly at its position count.
     ///
-    /// At the published configuration: 3,200 B retained (three ratio-2 KV
-    /// sources at 640 B each, the ratio-1 source at 1,280 B), 256 B of
-    /// replaced index keys on the ratio-1 source, and 1,182 B of scoring
-    /// transient, 4,638 B a position.
+    /// At the published configuration with native packed KV caches: 890 B
+    /// retained (three ratio-2 KV sources at 178 B each, the ratio-1 source at
+    /// 356 B), 0 B replacement growth (both compressed KV and index keys grow
+    /// in 256-row blocks), and 1,250 B of scoring transient (1,182 B scoring
+    /// intermediates + 68 B contiguous packed key join), 2,140 B a position
+    /// (down from 4,638 B before packed KV).
     public static func contextBytesPerPosition(config: DeepSeekV41Config) throws -> UInt64 {
         let span = 4_096
         func at(_ positions: Int) throws -> UInt64 {
@@ -850,6 +863,7 @@ public enum DeepSeekV41ProductMemoryBudget {
     ///
     /// | intermediate | bytes a key |
     /// | --- | ---: |
+    /// | the packed index keys joined across blocks (`publishedKeys.prefix`) | `index_head_dim / 2 + index_head_dim / 32` (68) |
     /// | the keys widened to float32 | `index_head_dim x 4` (512) |
     /// | `[heads, keys]` float32: the einsum, the rectified, the weighted product, its float32 copy | `index_n_heads x 4 x 4` (512) |
     /// | `[heads, keys]` bfloat16: the einsum and the weighted product rounded | `index_n_heads x 2 x 2` (128) |
@@ -857,7 +871,7 @@ public enum DeepSeekV41ProductMemoryBudget {
     /// | host rows: the flat copy, the masked rows, the rows kept for diagnostics, the candidate scores | 16 |
     /// | the consumed token id the state keeps, one a position (`Int`) | 8 |
     ///
-    /// 1,182 B a key at the published geometry. Before 2026-12-05 the same
+    /// 1,250 B a key at the published geometry. Before 2026-12-05 the same
     /// pass also joined the window ring and the whole compressed cache on
     /// every block with a compression ratio, 1,024 B a key on each of 38
     /// blocks, and nothing priced it.
@@ -872,6 +886,13 @@ public enum DeepSeekV41ProductMemoryBudget {
         guard positions >= 0 else {
             throw DeepSeekV41Error.configuration("a context of \(positions) positions")
         }
+        guard config.indexHeadDimension > 0,
+            config.indexHeadDimension.isMultiple(of: DeepSeekV41PackedKV.indexKeyBlockSize)
+        else {
+            throw DeepSeekV41Error.configuration(
+                "V4.1 indexHeadDimension (\(config.indexHeadDimension)) must be a positive "
+                    + "multiple of \(DeepSeekV41PackedKV.indexKeyBlockSize) for packed index keys")
+        }
         var widestKeys: UInt64 = 0
         for block in 0..<config.numberOfLayers {
             let ratio = try config.compressionRatio(block: block)
@@ -879,8 +900,11 @@ public enum DeepSeekV41ProductMemoryBudget {
             widestKeys = max(widestKeys, UInt64(positions) / UInt64(ratio))
         }
         let heads = UInt64(config.indexHeadCount)
+        let packedKeyJoinBytes = UInt64(
+            DeepSeekV41PackedKV.indexKeyRowBytes(indexHeadDimension: config.indexHeadDimension))
         let perKey =
-            UInt64(config.indexHeadDimension) * 4
+            packedKeyJoinBytes
+            + UInt64(config.indexHeadDimension) * 4
             + heads * 4 * 4
             + heads * 2 * 2
             + 6
@@ -1063,6 +1087,47 @@ public enum DeepSeekV41ProductMemoryBudget {
             context: policy.envelopePassTokens, laterPosition: false
         ).totalBytes
         return held > covered ? held - covered : 0
+    }
+
+    /// What a run with the native decode pass (``DeepSeekV41NativePass``)
+    /// holds beside the pool for its whole life
+    /// (``DeepSeekV41NativePass/heldBytes(config:)``): the pass's own buffers,
+    /// 185,344 B at the published geometry, and the 4 MiB allowance for its
+    /// library, pipelines and queue, 4,379,648 B. The pass reads the pool's
+    /// entries and the slabs in place, so it adds no operand.
+    ///
+    /// Not a term of the plan: the envelope lends it
+    /// (``lendsNativePass(heldBytes:denseReadAheadBytes:policy:pinning:)``), so
+    /// a run with the pass is admitted against the plan the floor and the
+    /// App's reply ceiling price.
+    public static func nativePassHeldBytes(config: DeepSeekV41Config) -> UInt64 {
+        DeepSeekV41NativePass.heldBytes(config: config)
+    }
+
+    /// Whether the envelope lends a native pass its `heldBytes` beside the
+    /// dense read-ahead the run holds: the two together within the envelope's
+    /// unmeasured part (``Policy/transientExecutionBytes`` minus
+    /// ``Policy/measuredTransientBytes``, the pinned pair for a run that pins
+    /// a block), the part ``heldDenseReadAheadBytes(_:policy:pinning:)`` lends
+    /// from. A run the envelope cannot lend them to runs without the pass and
+    /// is never refused for it.
+    ///
+    /// The measured part does not move with the pass: on the M1 Max at the
+    /// 3.41 GB floor the runs with the pass peaked 0.998 and 0.999 GB above
+    /// entry (`49866852704`, `49871787522`) and the runs without it 1.012 and
+    /// 0.997 GB (`49863169491`, `49870728939`), against the Mac's measured
+    /// 1.1 GB; the pass's own growth when made was 0.49 to 1.33 MB.
+    public static func lendsNativePass(
+        heldBytes: UInt64, denseReadAheadBytes: UInt64, policy: Policy = currentPolicy,
+        pinning: Bool = false
+    ) -> Bool {
+        let envelope =
+            pinning ? policy.pinnedTransientExecutionBytes : policy.transientExecutionBytes
+        let measured =
+            pinning ? policy.measuredPinnedTransientBytes : policy.measuredTransientBytes
+        let lendable = envelope >= measured ? envelope - measured : 0
+        let wanted = heldBytes.addingReportingOverflow(denseReadAheadBytes)
+        return !wanted.overflow && wanted.partialValue <= lendable
     }
 
     /// The dense read-ahead a run of this policy holds: `requestedBytes`, one
@@ -1327,28 +1392,146 @@ public enum DeepSeekV41ProductMemoryBudget {
         return chosen
     }
 
+    /// The widest per-layer SLRU expert slab width (`minimumWidth...maximumWidth`)
+    /// that fits in `declaredBudgetBytes` **after** paying the pinning floor,
+    /// every deterministic block (charged resident bytes after clean-mapping
+    /// credit when active), and the output head, while also staying inside the
+    /// device's `residencyCeilingBytes` (gross GPU bytes including clean-mapped
+    /// dense weights) and `maximumBufferBytes`.
+    ///
+    /// Returns `nil` when even `minimumWidth` cannot fit alongside all
+    /// deterministic blocks + output head — e.g. at the 3.41 GB product floor,
+    /// on removable storage at 15 GB (zero clean-mapping credit), or under a
+    /// tight budget — so dense blocks and the output head are never displaced
+    /// by expert slab allocations.
+    public static func budgetPerLayerExpertSlabWidth(
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        census: DeepSeekV4MemoryDial.Census,
+        promptTokenCount: Int,
+        maximumNewTokens: Int,
+        mlxCacheBytes: UInt64,
+        retainedHostBytes: UInt64,
+        minimumWidth: Int,
+        maximumWidth: Int,
+        slabBytes: (Int) -> UInt64?,
+        largestArrayBytes: ((Int) -> UInt64?)? = nil,
+        policy: Policy = currentPolicy,
+        residencyCeilingBytes: UInt64? = nil,
+        maximumBufferBytes: UInt64? = nil,
+        firstBlockTokenCount: Int? = nil,
+        prefillPassTokens: Int? = nil,
+        laterBlockTokenCount: Int = 0
+    ) throws -> Int? {
+        guard minimumWidth >= 1, maximumWidth >= minimumWidth else { return nil }
+        guard let minPoolBytes = slabBytes(minimumWidth), minPoolBytes <= declaredBudgetBytes else {
+            return nil
+        }
+        var chargedDense = PlanningUInt64Sum()
+        for value in census.layerChargedResidentBytes { chargedDense.add(value) }
+        var grossDense = PlanningUInt64Sum()
+        for value in census.layerResidentBytes { grossDense.add(value) }
+        guard !chargedDense.didOverflow, !grossDense.didOverflow else { return nil }
+        let headBytes = census.globals.headResidentBytes
+        let blockCount = census.layerReadBytes.count
+
+        // Fix the prefill pass length to what the minimum slab width supports so
+        // wider slab candidates remain monotone and never shrink prefill passes
+        // just to buy extra expert slots.
+        let fixedPass = try plan(
+            declaredBudgetBytes: declaredBudgetBytes,
+            config: config,
+            promptTokenCount: promptTokenCount,
+            maximumNewTokens: maximumNewTokens,
+            expertPoolBytes: minPoolBytes,
+            mlxCacheBytes: mlxCacheBytes,
+            pinnedDeterministicBytes: 0,
+            retainedHostBytes: retainedHostBytes,
+            policy: policy,
+            gatherStacksOperands: false,
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillPassTokens,
+            laterBlockTokenCount: laterBlockTokenCount
+        ).prefillPassTokens
+
+        func fits(_ width: Int) throws -> Bool {
+            guard let poolBytes = slabBytes(width) else { return false }
+            if let maximumBufferBytes, let largestArrayBytes {
+                guard let largest = largestArrayBytes(width), largest <= maximumBufferBytes else {
+                    return false
+                }
+            }
+            let priced = try plan(
+                declaredBudgetBytes: .max,
+                config: config,
+                promptTokenCount: promptTokenCount,
+                maximumNewTokens: maximumNewTokens,
+                expertPoolBytes: poolBytes,
+                mlxCacheBytes: mlxCacheBytes,
+                pinnedDeterministicBytes: 0,
+                retainedHostBytes: retainedHostBytes,
+                policy: policy,
+                gatherStacksOperands: false,
+                firstBlockTokenCount: firstBlockTokenCount,
+                prefillPassTokens: fixedPass,
+                laterBlockTokenCount: laterBlockTokenCount)
+            guard let baseFloor = DeepSeekV41MemoryDialInputs.floor(pricing: priced, policy: policy),
+                let pricedFloor = baseFloor.pricedForPinnedLayers(blockCount)
+            else { return false }
+            var footprint = PlanningUInt64Sum()
+            footprint.add(pricedFloor.totalBytes)
+            footprint.add(chargedDense.value)
+            footprint.add(headBytes)
+            guard !footprint.didOverflow, footprint.value <= declaredBudgetBytes else {
+                return false
+            }
+            if let gpuCeiling = residencyCeilingBytes {
+                var gpu = PlanningUInt64Sum()
+                gpu.add(pricedFloor.totalBytes)
+                gpu.add(grossDense.value)
+                gpu.add(headBytes)
+                guard !gpu.didOverflow, gpu.value <= gpuCeiling else { return false }
+            }
+            return true
+        }
+
+        guard try fits(minimumWidth) else { return nil }
+        if try fits(maximumWidth) { return maximumWidth }
+        var low = minimumWidth
+        var high = maximumWidth
+        while high - low > 1 {
+            let mid = low + (high - low) / 2
+            if try fits(mid) { low = mid } else { high = mid }
+        }
+        return low
+    }
+
     /// Exactly what a bounded V4.1 run retains, from the configuration and the
     /// request — never from a measurement, so a compatible artifact with a
     /// wider window or a longer context raises the requirement before it runs.
     ///
     /// Four caches, and the reason each is the size it is:
     ///
-    /// - the **sliding-window ring**, `window_size x head_dim` bfloat16, on
+    /// - the **sliding-window ring**, `window_size x (head_dim + head_dim / 32)`
+    ///   packed FP8 E4M3FN + E8M0 bytes (`528 B/row` for `head_dim = 512`), on
     ///   every block. It is a ring, so it does not grow with the context;
-    /// - the **main KV** latents, on the `kv_source_layers` **only** — every
-    ///   other block reads the most recent owner's cache and holds none of its
-    ///   own. An encoder source at `compress_ratio` 2 holds one entry per two
-    ///   positions; the decoder source at 1 holds one per position;
-    /// - the **indexer keys** beside them, `index_head_dim` wide;
+    /// - the **main KV** latents, `head_dim / 2 + head_dim / 16` packed
+    ///   FP4 E2M1 + E4M3FN bytes per row (`288 B/row` for `head_dim = 512`), on
+    ///   the `kv_source_layers` **only** — every other block reads the most
+    ///   recent owner's cache and holds none of its own. An encoder source at
+    ///   `compress_ratio` 2 holds one entry per two positions; the decoder
+    ///   source at 1 holds one per position;
+    /// - the **indexer keys** beside them, `index_head_dim / 2 + index_head_dim / 32`
+    ///   packed FP4 E2M1 + E8M0 bytes per row (`68 B/row` for `index_head_dim = 128`),
+    ///   also held in blocks of ``DeepSeekV41CompressedRows/defaultBlockRows``;
     /// - the compressor's **partial group**, `ratio x head_dim` float32 twice
     ///   (the latent and its score), on the ratio-2 sources.
     ///
     /// `widestBlock` is what one pass replaces at once on the block that
-    /// replaces most: a pass rebuilds its ring and its partial group, grows
-    /// its index keys by a copy, and appends to its main KV in blocks of
-    /// ``DeepSeekV41CompressedRows/defaultBlockRows`` rows, so the KV copy is
-    /// one block whatever the context. Before 2026-12-05 the main KV grew by
-    /// a copy too and this term held the whole of it.
+    /// replaces most: a pass rebuilds its ring and its partial group, and
+    /// appends to both its main KV and its index keys in blocks of
+    /// ``DeepSeekV41CompressedRows/defaultBlockRows`` rows, so both copies are
+    /// bounded by one block whatever the context.
     public static func stateBytes(
         config: DeepSeekV41Config,
         promptTokenCount: Int,
@@ -1357,6 +1540,16 @@ public enum DeepSeekV41ProductMemoryBudget {
         guard promptTokenCount >= 1, maximumNewTokens >= 1 else {
             throw DeepSeekV41Error.configuration(
                 "a bounded V4.1 run needs at least one prompt token and one new token")
+        }
+        guard config.attentionHeadDimension > 0,
+            config.attentionHeadDimension.isMultiple(of: DeepSeekV41PackedKV.windowBlockSize),
+            config.indexHeadDimension > 0,
+            config.indexHeadDimension.isMultiple(of: DeepSeekV41PackedKV.indexKeyBlockSize)
+        else {
+            throw DeepSeekV41Error.configuration(
+                "V4.1 attention headDimension (\(config.attentionHeadDimension)) and "
+                    + "indexHeadDimension (\(config.indexHeadDimension)) must be positive "
+                    + "multiples of 32 for packed KV caches")
         }
         let reached = promptTokenCount.addingReportingOverflow(maximumNewTokens - 1)
         guard !reached.overflow,
@@ -1368,25 +1561,29 @@ public enum DeepSeekV41ProductMemoryBudget {
         }
         let positions = UInt64(reached.partialValue)
         let headDimension = UInt64(config.attentionHeadDimension)
-        let indexDimension = UInt64(config.indexHeadDimension)
+        let windowRowBytes = UInt64(
+            DeepSeekV41PackedKV.windowRowBytes(headDimension: config.attentionHeadDimension))
+        let compressedRowBytes = UInt64(
+            DeepSeekV41PackedKV.compressedRowBytes(headDimension: config.attentionHeadDimension))
+        let indexKeyRowBytes = UInt64(
+            DeepSeekV41PackedKV.indexKeyRowBytes(indexHeadDimension: config.indexHeadDimension))
         var total = PlanningUInt64Sum()
         var widest: UInt64 = 0
         for block in 0..<config.numberOfLayers {
             var perBlock = PlanningUInt64Sum()
             var replaced = PlanningUInt64Sum()
             // The ring, on every block: bounded by the window, not the context.
-            let ring = UInt64(config.slidingWindow) * headDimension * 2
+            let ring = UInt64(config.slidingWindow) * windowRowBytes
             perBlock.add(ring)
             replaced.add(ring)
             let ratio = try config.compressionRatio(block: block)
             if ratio > 0, config.keyValueSourceLayers.contains(block) {
                 let rows = (positions + UInt64(ratio) - 1) / UInt64(ratio)
-                perBlock.add(rows * headDimension * 2)
-                perBlock.add(rows * indexDimension * 2)
-                replaced.add(
-                    min(rows, UInt64(DeepSeekV41CompressedRows.defaultBlockRows))
-                        * headDimension * 2)
-                replaced.add(rows * indexDimension * 2)
+                perBlock.add(rows * compressedRowBytes)
+                perBlock.add(rows * indexKeyRowBytes)
+                let blockRows = min(rows, UInt64(DeepSeekV41CompressedRows.defaultBlockRows))
+                replaced.add(blockRows * compressedRowBytes)
+                replaced.add(blockRows * indexKeyRowBytes)
                 if ratio > 1 {
                     // The partial group: the latent and its gate score, both
                     // float32, both `ratio` entries wide.

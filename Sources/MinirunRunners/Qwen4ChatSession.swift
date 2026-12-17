@@ -61,6 +61,27 @@ public final class Qwen4ChatSession {
         state = try model.makeState()
     }
 
+    /// Resume a chat session from a previously persisted ``Qwen4RestoredSession``.
+    public init(
+        restored: Qwen4RestoredSession,
+        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs
+    ) throws {
+        guard !stopTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a conversation needs an end-of-turn id")
+        }
+        guard restored.state.position == restored.consumedTokenIDs.count else {
+            throw Qwen4Error.configuration(
+                "restored state position \(restored.state.position) disagrees with "
+                    + "\(restored.consumedTokenIDs.count) consumed token ids")
+        }
+        self.stopTokenIDs = stopTokenIDs
+        self.state = restored.state
+        self.consumedTokenIDs = restored.consumedTokenIDs
+        self.pendingTokenID = restored.pendingTokenID
+        self.turnCount = restored.turnCount
+        self.isUsable = true
+    }
+
     /// The ids a turn of `inputTokenIDs` feeds: the previous answer's last
     /// id, `<|im_end|>` when that id is not it, then the input.
     public func fedTokenIDs(for inputTokenIDs: [Int]) -> [Int] {
@@ -249,20 +270,22 @@ public final class Qwen4ChatSession {
         var done = 0
         do {
             for range in chunks {
-                try observer.checkpoint()
-                let pass = Array(fed[range])
-                isUsable = false
-                let next = try model.prefill(
-                    pass, state: &state, passTokens: nil, onLayerCompleted: observer.layer,
-                    preMixer: preMixer)
-                consumedTokenIDs += pass
-                done += 1
-                isUsable = done == total
-                passes.append(pass.count)
-                prefillSeconds += next.seconds
-                prefillTimings = prefillTimings.adding(next.timings)
-                step = next
-                observer.prefillPass(done, total)
+                try autoreleasepool {
+                    try observer.checkpoint()
+                    let pass = Array(fed[range])
+                    isUsable = false
+                    let next = try model.prefill(
+                        pass, state: &state, passTokens: nil, onLayerCompleted: observer.layer,
+                        preMixer: preMixer)
+                    consumedTokenIDs += pass
+                    done += 1
+                    isUsable = done == total
+                    passes.append(pass.count)
+                    prefillSeconds += next.seconds
+                    prefillTimings = prefillTimings.adding(next.timings)
+                    step = next
+                    observer.prefillPass(done, total)
+                }
             }
         } catch {
             throw Stopped(underlying: error, generatedTokenIDs: [], prefillCompleted: false)
@@ -306,39 +329,47 @@ public final class Qwen4ChatSession {
         var finishReason = "length"
         var seconds = prefillSeconds
         while true {
-            let token = current.greedyTokenID
-            generated.append(token)
-            observer.token(generated.count - 1, token, seconds)
-            // The reference's order: a stop id ends the turn as `eos` even when
-            // it is also the last id the limit allows.
-            if stopTokenIDs.contains(token) {
-                finishReason = "eos"
-                break
+            var shouldBreak = false
+            try autoreleasepool {
+                let token = current.greedyTokenID
+                generated.append(token)
+                observer.token(generated.count - 1, token, seconds)
+                // The reference's order: a stop id ends the turn as `eos` even when
+                // it is also the last id the limit allows.
+                if stopTokenIDs.contains(token) {
+                    finishReason = "eos"
+                    shouldBreak = true
+                    return
+                }
+                if generated.count >= maxNewTokens {
+                    shouldBreak = true
+                    return
+                }
+                do {
+                    try observer.checkpoint()
+                } catch {
+                    pendingTokenID = token
+                    turnCount += 1
+                    throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
+                }
+                observer.decodeStep(generated.count)
+                do {
+                    current = try model.decode(token, state: &state, onLayerCompleted: observer.layer)
+                } catch {
+                    // A step that failed part way leaves no state to continue.
+                    isUsable = false
+                    throw error
+                }
+                consumedTokenIDs.append(token)
+                decodeSeconds.append(current.seconds)
+                seconds = current.seconds
+                if let lazy = observer.passCompletedLazy {
+                    lazy(false, 1, current.seconds, current.timings, current.logitsProvider)
+                } else {
+                    observer.passCompleted(false, 1, current.seconds, current.timings, current.logits)
+                }
             }
-            if generated.count >= maxNewTokens { break }
-            do {
-                try observer.checkpoint()
-            } catch {
-                pendingTokenID = token
-                turnCount += 1
-                throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
-            }
-            observer.decodeStep(generated.count)
-            do {
-                current = try model.decode(token, state: &state, onLayerCompleted: observer.layer)
-            } catch {
-                // A step that failed part way leaves no state to continue.
-                isUsable = false
-                throw error
-            }
-            consumedTokenIDs.append(token)
-            decodeSeconds.append(current.seconds)
-            seconds = current.seconds
-            if let lazy = observer.passCompletedLazy {
-                lazy(false, 1, current.seconds, current.timings, current.logitsProvider)
-            } else {
-                observer.passCompleted(false, 1, current.seconds, current.timings, current.logits)
-            }
+            if shouldBreak { break }
         }
         pendingTokenID = generated.last
         let index = turnCount
@@ -368,68 +399,70 @@ public final class Qwen4ChatSession {
         var stopped = stopTokenIDs.contains(token)
         if stopped { finishReason = "eos" }
         while !stopped, generated.count < maxNewTokens {
-            do {
-                try observer.checkpoint()
-            } catch {
-                pendingTokenID = token
-                turnCount += 1
-                throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
-            }
-            observer.decodeStep(generated.count)
-            let k = Swift.min(depth, maxNewTokens - generated.count - 1)
-            let proposal: Qwen4MTPDecoding.Proposal
-            var kept = 0
-            let commit: Qwen4MTPDecoding.CommitResult
-            do {
-                // The verify pass is the cycle's one pass of the model's
-                // layers, so it tells the grid each of them; the draft
-                // head's one layer is not counted among them.
-                proposal = try Qwen4MTPDecoding.propose(
-                    model: model, state: &state, head: &mtpState, sam: samDrafter, pending: token,
-                    depth: k, onLayerCompleted: observer.layer)
-                for (index, candidate) in proposal.candidates.enumerated() {
-                    kept = index + 1
-                    if stopTokenIDs.contains(candidate) {
-                        stopped = true
-                        finishReason = "eos"
-                        break
-                    }
-                    if generated.count + kept >= maxNewTokens { break }
+            try autoreleasepool {
+                do {
+                    try observer.checkpoint()
+                } catch {
+                    pendingTokenID = token
+                    turnCount += 1
+                    throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
                 }
-                commit = try Qwen4MTPDecoding.commitWithTiming(
-                    model: model, state: &state, head: &mtpState, proposal: proposal,
-                    keeping: kept)
-            } catch {
-                // A cycle that failed part way leaves no state to continue.
-                isUsable = false
-                throw error
+                observer.decodeStep(generated.count)
+                let k = Swift.min(depth, maxNewTokens - generated.count - 1)
+                let proposal: Qwen4MTPDecoding.Proposal
+                var kept = 0
+                let commit: Qwen4MTPDecoding.CommitResult
+                do {
+                    // The verify pass is the cycle's one pass of the model's
+                    // layers, so it tells the grid each of them; the draft
+                    // head's one layer is not counted among them.
+                    proposal = try Qwen4MTPDecoding.propose(
+                        model: model, state: &state, head: &mtpState, sam: samDrafter, pending: token,
+                        depth: k, onLayerCompleted: observer.layer)
+                    for (index, candidate) in proposal.candidates.enumerated() {
+                        kept = index + 1
+                        if stopTokenIDs.contains(candidate) {
+                            stopped = true
+                            finishReason = "eos"
+                            break
+                        }
+                        if generated.count + kept >= maxNewTokens { break }
+                    }
+                    commit = try Qwen4MTPDecoding.commitWithTiming(
+                        model: model, state: &state, head: &mtpState, proposal: proposal,
+                        keeping: kept)
+                } catch {
+                    // A cycle that failed part way leaves no state to continue.
+                    isUsable = false
+                    throw error
+                }
+                let committed = proposal.fed.prefix(kept)
+                consumedTokenIDs += committed
+                samDrafter.extend(contentsOf: committed)
+                if mtpState != nil { mtpGiven = state.position }
+                let cycle = Qwen4MTPDecoding.cycle(
+                    proposal, emitted: kept, rollbackSeconds: commit.rollbackSeconds,
+                    catchUpSeconds: commit.catchUpSeconds)
+                cycles.append(cycle)
+                var timings = proposal.step.timings
+                timings.layers = proposal.step.timings.layers
+                timings.mtpDraftSeconds = cycle.draftSeconds
+                timings.mtpRollbackSeconds = cycle.rollbackSeconds
+                observer.cycle(cycle.drafted, cycle.accepted, kept)
+                if let lazy = observer.passCompletedLazy {
+                    lazy(false, 1, cycle.seconds, timings, proposal.logitsProvider(kept - 1))
+                } else {
+                    observer.passCompleted(false, 1, cycle.seconds, timings, proposal.logits(kept - 1))
+                }
+                for index in 0..<kept {
+                    let candidate = proposal.candidates[index]
+                    generated.append(candidate)
+                    let share = cycle.seconds / Double(kept)
+                    decodeSeconds.append(share)
+                    observer.token(generated.count - 1, candidate, index == 0 ? cycle.seconds : 0)
+                }
+                token = proposal.candidates[kept - 1]
             }
-            let committed = proposal.fed.prefix(kept)
-            consumedTokenIDs += committed
-            samDrafter.extend(contentsOf: committed)
-            if mtpState != nil { mtpGiven = state.position }
-            let cycle = Qwen4MTPDecoding.cycle(
-                proposal, emitted: kept, rollbackSeconds: commit.rollbackSeconds,
-                catchUpSeconds: commit.catchUpSeconds)
-            cycles.append(cycle)
-            var timings = proposal.step.timings
-            timings.layers = proposal.step.timings.layers
-            timings.mtpDraftSeconds = cycle.draftSeconds
-            timings.mtpRollbackSeconds = cycle.rollbackSeconds
-            observer.cycle(cycle.drafted, cycle.accepted, kept)
-            if let lazy = observer.passCompletedLazy {
-                lazy(false, 1, cycle.seconds, timings, proposal.logitsProvider(kept - 1))
-            } else {
-                observer.passCompleted(false, 1, cycle.seconds, timings, proposal.logits(kept - 1))
-            }
-            for index in 0..<kept {
-                let candidate = proposal.candidates[index]
-                generated.append(candidate)
-                let share = cycle.seconds / Double(kept)
-                decodeSeconds.append(share)
-                observer.token(generated.count - 1, candidate, index == 0 ? cycle.seconds : 0)
-            }
-            token = proposal.candidates[kept - 1]
         }
         pendingTokenID = generated.last
         let index = turnCount

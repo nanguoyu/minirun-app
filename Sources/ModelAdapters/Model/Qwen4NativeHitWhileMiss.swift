@@ -3,6 +3,9 @@ import Foundation
 /// What the native pass's held walk asks of the experts: the model's
 /// ``Qwen4ExpertStore`` over its held pool, or a test's own.
 protocol Qwen4NativeHeldExperts: AnyObject {
+    /// Whether expert reads bypass the OS file cache (`F_NOCACHE`), so
+    /// blocking storage reads separate GPU command buffers on `ov = 0` walks.
+    var expertsBypassFileCache: Bool { get }
     /// Read the guesses `experts` of `unit` that are not held, before the
     /// layer's routing is known (``Qwen4NativePass/prefetchesGuesses``);
     /// returns at once.
@@ -19,6 +22,10 @@ protocol Qwen4NativeHeldExperts: AnyObject {
         unit: String, experts: [Int], profile: Qwen4DecodeProfile?, clock: Qwen4PassClock?,
         prefetched: Bool
     ) throws -> Qwen4ExpertOperand
+}
+
+extension Qwen4NativeHeldExperts {
+    var expertsBypassFileCache: Bool { false }
 }
 
 extension Qwen4ExpertStore: Qwen4NativeHeldExperts {}

@@ -328,6 +328,7 @@ extension Qwen4Model {
     public func mtpTrim(_ state: inout Qwen4MTPState) throws {
         let arrays = try mtpTrimArrays(&state)
         if !arrays.isEmpty { eval(arrays) }
+        pruneNativeKVWrappers()
     }
 
     /// ``mtpTrim(_:)`` without evaluating the truncated cache arrays, so a
@@ -346,6 +347,17 @@ extension Qwen4Model {
     /// output head (its first `headRows` rows when given). Returns the
     /// layer's output streams `[n, S*D]`.
     func mtpPass(
+        streams: MLXArray, nextTokens: [Int], head w: Qwen4MTPHeadWeights,
+        cache: inout Qwen4SparseAttentionCache, drafts: Bool, headRows: Int? = nil
+    ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
+        try autoreleasepool {
+            try mtpPassImpl(
+                streams: streams, nextTokens: nextTokens, head: w, cache: &cache,
+                drafts: drafts, headRows: headRows)
+        }
+    }
+
+    private func mtpPassImpl(
         streams: MLXArray, nextTokens: [Int], head w: Qwen4MTPHeadWeights,
         cache: inout Qwen4SparseAttentionCache, drafts: Bool, headRows: Int? = nil
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {

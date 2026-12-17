@@ -37,15 +37,39 @@ public enum DeepSeekV41FP8Linear {
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         diagnostics: DeepSeekV4Diagnostics = .validating
     ) throws -> MLXArray {
-        try DeepSeekV4BlockFP8LinearReference.project(
-            input,
-            weights: weights,
-            activationBlockSize: activationBlockSize,
-            weightBlockRows: weightBlockSize,
-            weightBlockColumns: weightBlockSize,
-            stream: stream,
-            phaseAccounting: phaseAccounting,
-            diagnostics: diagnostics)
+        guard weights.scaleBlockRows == weightBlockSize,
+            weights.scaleBlockColumns == weightBlockSize
+        else {
+            throw DeepSeekV4Error.unsupportedArchitecture(
+                "block-FP8 linear weights must use a "
+                    + "\(weightBlockSize)x\(weightBlockSize) scale grid; got "
+                    + "\(weights.scaleBlockRows)x\(weights.scaleBlockColumns)")
+        }
+        let rounded = try quantizeDequantizeActivation(
+            input, stream: stream, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        return try projectPreRounded(rounded, weights: weights, stream: stream)
+    }
+
+    /// `linear()` over an activation already rounded by
+    /// ``quantizeDequantizeActivation(_:stream:phaseAccounting:diagnostics:)``.
+    ///
+    /// Shares one block-32 E4M3FN activation round-trip across projections that
+    /// consume the same tensor (`wq_a`/`wkv`, `wq_b`/`indexer.wq_b`, and
+    /// `shared.w1`/`shared.w3`/`routed.w1`/`routed.w3`), preserving every bit.
+    public static func projectPreRounded(
+        _ roundedInput: MLXArray,
+        weights: BlockFP8Weights,
+        stream: StreamOrDevice = .default
+    ) throws -> MLXArray {
+        guard weights.scaleBlockRows == weightBlockSize,
+            weights.scaleBlockColumns == weightBlockSize
+        else {
+            throw DeepSeekV4Error.unsupportedArchitecture(
+                "block-FP8 linear weights must use a "
+                    + "\(weightBlockSize)x\(weightBlockSize) scale grid; got "
+                    + "\(weights.scaleBlockRows)x\(weights.scaleBlockColumns)")
+        }
+        return try blockFP8MM(roundedInput, weights, stream: stream)
     }
 
     /// One FP8 matrix decoded to the bfloat16 the reference holds.
@@ -81,12 +105,43 @@ public enum DeepSeekV41FP8Linear {
     /// on its grouped view before `wo_a`.
     public static func quantizeDequantizeActivation(
         _ input: MLXArray,
+        stream: StreamOrDevice = .default,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         diagnostics: DeepSeekV4Diagnostics = .validating
     ) throws -> MLXArray {
-        try DeepSeekV4FP8ActivationReference.quantizeDequantize(
+        guard input.ndim > 0, let width = input.shape.last, width > 0,
+            width.isMultiple(of: activationBlockSize),
+            input.dtype.isFloatingPoint, !input.dtype.isComplex
+        else {
+            throw DeepSeekV4Error.attention(
+                "FP8 activation input must be real floating point with a positive last "
+                    + "dimension divisible by block size \(activationBlockSize); got "
+                    + "\(input.shape) \(input.dtype)")
+        }
+        if diagnostics.validateFiniteness {
+            guard measuringPhase(
+                phaseAccounting,
+                excludingGPUBoundaryFrom: phaseAccounting?
+                    .recordFinitenessSweep(nanoseconds:),
+                {
+                    waitingForGPU(phaseAccounting, .finitenessSweep) {
+                        isFinite(input.asType(.float32)).all().item(Bool.self)
+                    }
+                }) else {
+                throw DeepSeekV4Error.attention(
+                    "FP8 activation input contains a non-finite value")
+            }
+        }
+        if let fused = measuringPhase(
+            phaseAccounting,
+            excludingGPUBoundaryFrom: phaseAccounting?.recordActivationScaleSync(nanoseconds:),
+            { DeepSeekV41MetalKernels.fp8ActQuantDequant32(input, stream: stream) }
+        ) {
+            return fused
+        }
+        return try DeepSeekV4FP8ActivationReference.quantizeDequantize(
             input, blockSize: activationBlockSize,
-            phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+            phaseAccounting: phaseAccounting, diagnostics: .off)
     }
 }
 
@@ -115,17 +170,49 @@ public enum DeepSeekV41FP4Activation {
     /// The indexer's round trip: E8M0 scales over groups of 32, no rotation.
     public static func indexerQuantizeDequantize(
         _ input: MLXArray,
+        stream: StreamOrDevice = .default,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         diagnostics: DeepSeekV4Diagnostics = .validating
     ) throws -> MLXArray {
-        try DeepSeekV4FP4ActivationReference.quantizeDequantize(
-            input, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        guard input.ndim > 0, let width = input.shape.last, width > 0,
+            width.isMultiple(of: DeepSeekV4FP4ActivationReference.blockSize),
+            input.dtype.isFloatingPoint, !input.dtype.isComplex
+        else {
+            throw DeepSeekV4Error.attention(
+                "FP4 activation input must be real floating point with a positive last "
+                    + "dimension divisible by \(DeepSeekV4FP4ActivationReference.blockSize); got "
+                    + "\(input.shape) \(input.dtype)")
+        }
+        if diagnostics.validateFiniteness {
+            guard measuringPhase(
+                phaseAccounting,
+                excludingGPUBoundaryFrom: phaseAccounting?
+                    .recordFinitenessSweep(nanoseconds:),
+                {
+                    waitingForGPU(phaseAccounting, .finitenessSweep) {
+                        isFinite(input.asType(.float32)).all().item(Bool.self)
+                    }
+                }) else {
+                throw DeepSeekV4Error.attention(
+                    "FP4 activation input contains a non-finite value")
+            }
+        }
+        if let fused = measuringPhase(
+            phaseAccounting,
+            excludingGPUBoundaryFrom: phaseAccounting?.recordActivationScaleSync(nanoseconds:),
+            { DeepSeekV41MetalKernels.fp4E8M0QuantDequant32(input, stream: stream) }
+        ) {
+            return fused
+        }
+        return try DeepSeekV4FP4ActivationReference.quantizeDequantize(
+            input, phaseAccounting: phaseAccounting, diagnostics: .off)
     }
 
     /// The compressed KV latent's round trip: E4M3 scales over groups of 16.
     public static func compressedKeyValueQuantizeDequantize(
         _ input: MLXArray,
-        blockSize: Int = 16
+        blockSize: Int = 16,
+        stream: StreamOrDevice = .default
     ) throws -> MLXArray {
         guard input.ndim > 0, let width = input.shape.last, width > 0,
             blockSize > 0, width.isMultiple(of: blockSize),
@@ -134,6 +221,11 @@ public enum DeepSeekV41FP4Activation {
             throw DeepSeekV41Error.configuration(
                 "compressed-KV FP4 input must be real floating point with a last dimension "
                     + "divisible by \(blockSize); got \(input.shape) \(input.dtype)")
+        }
+        if blockSize == 16,
+            let fused = DeepSeekV41MetalKernels.fp4E4M3QuantDequant16(input, stream: stream)
+        {
+            return fused
         }
         let groups = width / blockSize
         var blockedShape = Array(input.shape.dropLast())

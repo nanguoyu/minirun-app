@@ -413,24 +413,43 @@ final class DeepSeekV41ReplayEngineTests: XCTestCase {
     // MARK: - Checkpoint cadence
 
     func testTheDefaultCadenceIsEveryPassOnAPhoneAndAtReleaseOnAMac() {
-        #if os(iOS)
-            XCTAssertEqual(DeepSeekV41SessionOptions().checkpoint, .everyPass)
-        #else
-            XCTAssertEqual(DeepSeekV41SessionOptions().checkpoint, .atRelease)
-        #endif
+        XCTAssertEqual(
+            DeepSeekV41SessionOptions().checkpoint,
+            DeepSeekV41SessionOptions.Checkpoint.capabilityDefault())
+        XCTAssertEqual(
+            DeepSeekV41SessionOptions.Checkpoint.capabilityDefault(
+                processLimitBytes: 6 << 30),
+            .everyPass)
+        XCTAssertEqual(
+            DeepSeekV41SessionOptions.Checkpoint.capabilityDefault(
+                processLimitBytes: nil),
+            .atRelease)
+        XCTAssertEqual(
+            DeepSeekV41SessionOptions.Checkpoint.capabilityDefault(
+                processLimitBytes: nil, underMemoryPressure: true),
+            .everyPass)
         XCTAssertEqual(
             DeepSeekV41SessionOptions(checkpoint: .everyPass).checkpoint, .everyPass)
     }
 
-    func testEveryPassWritesAfterEachPassAndNotAgainAtRelease() {
+    func testEveryPassWritesAfterEachPassAndNotAgainAtRelease() throws {
         let url = root.appendingPathComponent("a.v41session")
         let checkpointer = DeepSeekV41SessionCheckpointer(url: url, cadence: .everyPass)
         var written: [Int] = []
         func writer(_ positions: Int) -> DeepSeekV41SessionCheckpointer.Write {
             { _ in
                 written.append(positions)
+                let index = written.count - 1
+                let isDelta = index > 0
+                let deltaBytes: UInt64 = isDelta ? 2 : 10
                 return DeepSeekV41SessionSnapshotSummary(
-                    fileBytes: 10, tensorBytes: 8, positions: positions, tokenSHA256: "x")
+                    fileBytes: 10 + UInt64(index) * 2,
+                    writtenBytes: deltaBytes,
+                    tensorBytes: deltaBytes - 1,
+                    positions: positions,
+                    tokenSHA256: "x",
+                    isDelta: isDelta,
+                    deltaFrameCount: index)
             }
         }
         for positions in [11, 12, 13] {
@@ -446,7 +465,23 @@ final class DeepSeekV41ReplayEngineTests: XCTestCase {
         XCTAssertEqual(record.snapshotPositions, 13)
         XCTAssertNil(record.snapshotRefusal)
         XCTAssertEqual(record.snapshotWrites, 3)
+        XCTAssertEqual(record.snapshotBytes, 14)
+        XCTAssertEqual(record.snapshotWriteBytes, [10, 2, 2])
+        XCTAssertEqual(record.snapshotTotalWrittenBytes, 14)
+        XCTAssertEqual(record.snapshotDeltaWrites, 2)
+        XCTAssertEqual(record.snapshotDeltaFrames, 2)
         XCTAssertEqual(record.checkpoint, .everyPass)
+
+        // Legacy JSON without the new delta fields decodes cleanly.
+        let legacyJSON = Data(#"{"path":"continued","snapshotBytes":1024,"snapshotWrites":2}"#.utf8)
+        let legacy = try JSONDecoder().decode(DeepSeekV41SessionRecord.self, from: legacyJSON)
+        XCTAssertEqual(legacy.path, .continued)
+        XCTAssertEqual(legacy.snapshotBytes, 1024)
+        XCTAssertEqual(legacy.snapshotWrites, 2)
+        XCTAssertNil(legacy.snapshotWriteBytes)
+        XCTAssertNil(legacy.snapshotTotalWrittenBytes)
+        XCTAssertNil(legacy.snapshotDeltaWrites)
+        XCTAssertNil(legacy.snapshotDeltaFrames)
     }
 
     func testAtReleaseWritesOnceAndSaysWhenThereIsNothingToWrite() {

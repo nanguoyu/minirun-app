@@ -703,6 +703,81 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         }.max() ?? 0
     }
 
+    /// Total bytes across this block's FP8 dense matrices whose single-tile
+    /// containers are clean-mappable via ``CleanFileMapping`` (`PROT_READ`,
+    /// `MAP_SHARED`). All FP8 dense matrices (including `attn.wo_a`, retained as
+    /// `BlockFP8Weights`) are eligible when page-aligned.
+    public func cleanMappableDenseBytes(pageSize: Int = CleanFileMapping.pageSize) -> UInt64 {
+        var total = UInt64Accounting.SaturatingSum()
+        for record in matrices.values {
+            let segment = CleanFileMapping.Segment(
+                offset: record.layout.tileOffset(0), bytes: record.layout.tileStride)
+            if CleanFileMapping.stitchable([segment], pageSize: pageSize) {
+                total.add(UInt64(record.layout.tileStride))
+            }
+        }
+        return total.didOverflow ? 0 : total.value
+    }
+
+    /// Packed FP8 bytes across this block's retained dense matrices (including
+    /// `attn.wo_a`) that ``CleanFileMapping`` maps read-only (`PROT_READ`,
+    /// `MAP_SHARED`).
+    ///
+    /// Unlike ``cleanMappableDenseBytes(pageSize:)`` (which reports the full
+    /// `mmap` region length including compact scales and page padding), this
+    /// counts strictly the `packedBytes` portion charged inside
+    /// ``pinnedResidentBytes`` so the memory dial never over-credits bytes
+    /// that were never charged against `phys_footprint`.
+    public func cleanMappableResidentBytes(pageSize: Int = CleanFileMapping.pageSize) -> UInt64 {
+        var total = UInt64Accounting.SaturatingSum()
+        for record in matrices.values {
+            let segment = CleanFileMapping.Segment(
+                offset: record.layout.tileOffset(0), bytes: record.layout.tileStride)
+            if CleanFileMapping.stitchable([segment], pageSize: pageSize) {
+                total.add(UInt64(record.layout.geometry.packedBytes))
+            }
+        }
+        return total.didOverflow ? 0 : total.value
+    }
+
+    /// Builds a Layer 2 ``ExpertLayerLayout`` describing this block's three
+    /// MXFP4 routed-expert projections (`w1` -> `.gate`, `w3` -> `.up`,
+    /// `w2` -> `.down`) for use with ``ExpertSlabPool``.
+    public func expertLayerLayout(layer: Int) throws -> ExpertLayerLayout {
+        let mapping: [(DeepSeekV41ExpertProjection, ExpertProjectionRole)] = [
+            (.gate, .gate),
+            (.up, .up),
+            (.down, .down),
+        ]
+        var specs = [ExpertProjectionRole: ExpertProjectionSpec]()
+        var tileSources = [ExpertProjectionRole: ExpertLayerLayout.TileSource]()
+        for (projection, role) in mapping {
+            let record = try require(projection)
+            let layout = record.layout
+            let g = layout.geometry
+            let expertGeometry = TileGeometry(
+                rows: record.rowsPerMember,
+                cols: g.cols,
+                groupSize: g.groupSize,
+                bits: g.bits,
+                quantMode: g.quantMode,
+                scaleDType: g.scaleDType,
+                scaleBlockRows: g.scaleBlockRows)
+            specs[role] = ExpertProjectionSpec(role: role, geometry: expertGeometry)
+            tileSources[role] = ExpertLayerLayout.TileSource(
+                layout: layout,
+                reference: record.reference,
+                membersPerTile: record.membersPerTile,
+                expertSlotMap: expertSlots)
+        }
+        return ExpertLayerLayout(
+            layer: layer,
+            unitID: unitID,
+            expertCount: routedExpertCount,
+            projections: specs,
+            source: .splitTiles(tileSources))
+    }
+
     /// Bytes one whole tile of a routed-expert container occupies — the read
     /// granularity of an expert pair.
     public func expertTileStride(_ projection: DeepSeekV41ExpertProjection) throws -> Int {
@@ -743,27 +818,71 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         _ matrix: DeepSeekV41BlockMatrix,
         verifyDigest: Bool = true,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
+        mapsCleanFiles: Bool = false,
+        regions: RegionCollector? = nil,
+        mappedBytes: UnsafeMutablePointer<Int>? = nil,
         cancellationCheck: () throws -> Void = {}
     ) throws -> BlockFP8Weights {
         let record = try require(matrix)
         let layout = record.layout
         let trusted = !verifyDigest
             && fileAccess.identityAssurance == .rootedDescriptorIdentity
-        // A tile the read-ahead already brought in, through the same opener
-        // and the same length check (``stageDenseTensors(cancellationCheck:)``),
-        // or one read here.
-        let allocation =
-            try takeStagedTile(matrix)
-            ?? readTile(record, profiled: true, cancellationCheck: cancellationCheck)
-        var ownershipTransferred = false
-        defer { if !ownershipTransferred { allocation.deallocate() } }
-        let tile = UnsafeRawBufferPointer(start: allocation, count: layout.tileStride)
         guard layout.tileStride >= layout.scaleOffsetInTile + layout.geometry.scaleBytes
         else {
             throw DeepSeekV41Error.artifact(
                 "\(record.reference) tile 0 is not one whole "
                     + "\(layout.tileStride)-byte tile")
         }
+
+        // Clean read-only file-backed `mmap` (`PROT_READ`, `MAP_SHARED`) when
+        // requested and no staged read-ahead buffer is already waiting: pages
+        // stay clean outside `phys_footprint` and may be wired via `MemoryLock`.
+        let staged = takeStagedTile(matrix)
+        if staged == nil, mapsCleanFiles {
+            if let mapped = try mapCleanTile(record) {
+                let region = LockableRegion(
+                    pointer: mapped.pointer, byteCount: mapped.byteCount, kind: "denseBlock",
+                    release: { pointer, count in CleanFileMapping.unmap(pointer, byteCount: count) })
+                var ownershipTransferred = false
+                defer { if !ownershipTransferred { region.free() } }
+                let tile = UnsafeRawBufferPointer(start: mapped.pointer, count: layout.tileStride)
+                if verifyDigest {
+                    try TileDigestCheck.verify(tile, layout: layout, tile: 0)
+                }
+                let weights = try packedFiniteness.adopt(
+                    tensor: record.tensor, trusted: trusted, phaseAccounting: phaseAccounting
+                ) { finiteness in
+                    try BlockFP8Weights.adopting(
+                        packedPointer: mapped.pointer,
+                        packedByteCount: layout.geometry.packedBytes,
+                        compactScaleBytes: UnsafeRawBufferPointer(
+                            start: mapped.pointer + layout.scaleOffsetInTile,
+                            count: layout.geometry.scaleBytes),
+                        outFeatures: layout.geometry.rows,
+                        inFeatures: layout.geometry.cols,
+                        scaleBlockRows: layout.geometry.scaleBlockRows,
+                        scaleBlockColumns: layout.geometry.groupSize,
+                        packedFiniteness: finiteness,
+                        finalizer: { region.free() })
+                }
+                ownershipTransferred = true
+                if !region.isFreed {
+                    regions?.add(region)
+                    mappedBytes?.pointee += mapped.byteCount
+                }
+                return weights
+            }
+        }
+
+        // A tile the read-ahead already brought in, through the same opener
+        // and the same length check (``stageDenseTensors(cancellationCheck:)``),
+        // or one read here.
+        let allocation =
+            try staged
+            ?? readTile(record, profiled: true, cancellationCheck: cancellationCheck)
+        var ownershipTransferred = false
+        defer { if !ownershipTransferred { allocation.deallocate() } }
+        let tile = UnsafeRawBufferPointer(start: allocation, count: layout.tileStride)
         if verifyDigest {
             try TileDigestCheck.verify(tile, layout: layout, tile: 0)
         }
@@ -785,6 +904,25 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         }
         ownershipTransferred = true
         return weights
+    }
+
+    /// Maps one matrix's single tile read-only via ``CleanFileMapping``, after
+    /// verifying file length agreement. Returns `nil` if unaligned or refused.
+    private func mapCleanTile(
+        _ record: MatrixRecord
+    ) throws -> (pointer: UnsafeMutableRawPointer, byteCount: Int)? {
+        let layout = record.layout
+        let segment = CleanFileMapping.Segment(
+            offset: layout.tileOffset(0), bytes: layout.tileStride)
+        guard CleanFileMapping.stitchable([segment]) else { return nil }
+        return try fileAccess.withDescriptor(record.reference) { descriptor in
+            let actual = try Self.fileLength(descriptor, reference: record.reference)
+            guard actual == record.bytes, actual == layout.totalBytes else {
+                throw DeepSeekV41Error.artifact(
+                    "\(record.reference) changed length after manifest reconciliation")
+            }
+            return try CleanFileMapping.map(descriptor: descriptor, segments: [segment])
+        }
     }
 
     /// One matrix's single tile, read into a page-aligned allocation the

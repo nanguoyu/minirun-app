@@ -1379,17 +1379,17 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertEqual(
             Qwen4HeldWidthSetting.defaultsKey,
             "minirun.development.qwen4HeldExpertsPerLayer")
-        #if os(iOS)
-            let platformDefault = true
-        #else
-            let platformDefault = false
-        #endif
-        XCTAssertEqual(Qwen4ExpertPoolSetting.defaultValue, platformDefault)
-        XCTAssertEqual(Qwen4WeightLockSetting.defaultValue, platformDefault)
-        XCTAssertEqual(Qwen4HeldExpertLockSetting.defaultValue, platformDefault)
-        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), platformDefault)
-        XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), platformDefault)
-        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), platformDefault)
+        let expectedPoolDefault = Qwen4ExpertPoolSetting.defaultValue(
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            processLimitBytes: StatedDeviceCeiling.runningProcessLimitBytes,
+            residencyCeilingBytes: Qwen4MemoryPolicy.runningResidencyCeilingBytes)
+        let expectedLockDefault = StatedDeviceCeiling.runningProcessLimitBytes != nil
+        XCTAssertEqual(Qwen4ExpertPoolSetting.defaultValue, expectedPoolDefault)
+        XCTAssertEqual(Qwen4WeightLockSetting.defaultValue, expectedLockDefault)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.defaultValue, expectedLockDefault)
+        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), expectedPoolDefault)
+        XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), expectedLockDefault)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), expectedLockDefault)
         XCTAssertNil(Qwen4HeldWidthSetting.width(in: defaults))
         for value in [true, false] {
             defaults.set(value, forKey: Qwen4ExpertPoolSetting.defaultsKey)
@@ -2202,6 +2202,317 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertEqual(clampedResidency.plan, Qwen4MemoryRung.layerDenseAndHead.rawValue)
         XCTAssertEqual(clampedResidency.heldExpertsPerLayer, 0)
         XCTAssertEqual(clamped.tokens, roomy.tokens)
+    }
+
+    // MARK: Disk session persistence (.qwen4session) and opt-in thinking switch
+
+    /// Cold-restoring `.qwen4session` after `Qwen4HeldConversations.releaseAll()`
+    /// and after switching to another chat produces bit-identical token IDs and
+    /// logits SHA-256 vs in-memory continuation, feeding only continuation tokens.
+    func testDiskSessionPersistenceRestoresAcrossColdRestartAndChatSwitch() async throws {
+        let sessionDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-runner-session-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sessionDir) }
+
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let secondInput = [17, 401, 9, 33]
+        let decode: @Sendable ([Int]) -> String = { $0.map(String.init).joined(separator: " ") }
+        let start = Qwen4ChatHistory.start(template: "off")
+        let through1 = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
+        let txStart = Qwen4ChatHistory.transcriptStart()
+        let txThrough1 = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: txStart)
+
+        // 1. In-memory baseline: Turn 1 -> Turn 2 with no release between them.
+        Qwen4HeldConversations.releaseAll()
+        let fileA = sessionDir.appendingPathComponent("chat-a.qwen4session")
+        let ctxA1 = Qwen4ChatContext(
+            conversationID: "chat-a", historyKeyBeforeUser: start, historyKeyThroughUser: through1,
+            continuationTokenIDs: [], decodeAnswer: decode, reasoningEffort: .off,
+            sessionFile: fileA, transcriptHistoryKeyBeforeUser: txStart,
+            transcriptHistoryKeyThroughUser: txThrough1)
+        let mem1 = await collect(try runner(ctxA1).start(request(prompt, maxNewTokens: 3)))
+        XCTAssertNil(mem1.error)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileA.path))
+
+        let ans1 = decode(mem1.tokens)
+        let before2 = Qwen4ChatHistory.adding(role: "assistant", text: ans1, to: through1)
+        let through2 = Qwen4ChatHistory.adding(role: "user", text: "turn 2", to: before2)
+        let txBefore2 = Qwen4ChatHistory.adding(role: "assistant", text: ans1, to: txThrough1)
+        let txThrough2 = Qwen4ChatHistory.adding(role: "user", text: "turn 2", to: txBefore2)
+        let fullPrompt2 = prompt + mem1.tokens + [stops[0]] + secondInput
+
+        let ctxA2Mem = Qwen4ChatContext(
+            conversationID: "chat-a", historyKeyBeforeUser: before2,
+            historyKeyThroughUser: through2, continuationTokenIDs: secondInput,
+            decodeAnswer: decode, reasoningEffort: .off, sessionFile: nil,
+            transcriptHistoryKeyBeforeUser: txBefore2, transcriptHistoryKeyThroughUser: txThrough2)
+        let mem2 = await collect(try runner(ctxA2Mem).start(request(fullPrompt2, maxNewTokens: 3)))
+        XCTAssertNil(mem2.error)
+        let mem2Digest = try XCTUnwrap(mem2.summary?.logitsDigest?.hex)
+
+        // 2. Cold restart: release all held RAM state, restore Chat A from disk.
+        Qwen4HeldConversations.releaseAll()
+        XCTAssertNil(Qwen4HeldConversations.heldConversationID)
+        let ctxA2Cold = Qwen4ChatContext(
+            conversationID: "chat-a", historyKeyBeforeUser: before2,
+            historyKeyThroughUser: through2, continuationTokenIDs: secondInput,
+            decodeAnswer: decode, reasoningEffort: .off, sessionFile: fileA,
+            transcriptHistoryKeyBeforeUser: txBefore2, transcriptHistoryKeyThroughUser: txThrough2)
+        let cold2 = await collect(try runner(ctxA2Cold).start(request(fullPrompt2, maxNewTokens: 3)))
+        XCTAssertNil(cold2.error)
+        XCTAssertEqual(cold2.tokens, mem2.tokens, "cold restore must produce identical token IDs")
+        XCTAssertEqual(
+            cold2.summary?.logitsDigest?.hex, mem2Digest,
+            "cold restore must produce identical logits SHA-256")
+        XCTAssertTrue(
+            cold2.summary?.lines.contains(where: { $0.contains("continued from the saved session") })
+                == true,
+            "expected saved-session continuation line: \(cold2.summary?.lines ?? [])")
+
+        // 3. Chat switch: run Chat B (evicting Chat A from RAM), then continue Chat A turn 3 from disk.
+        let fileB = sessionDir.appendingPathComponent("chat-b.qwen4session")
+        let ctxB1 = Qwen4ChatContext(
+            conversationID: "chat-b", historyKeyBeforeUser: start, historyKeyThroughUser: through1,
+            continuationTokenIDs: [], decodeAnswer: decode, reasoningEffort: .off,
+            sessionFile: fileB)
+        let turnB = await collect(try runner(ctxB1).start(request(prompt, maxNewTokens: 2)))
+        XCTAssertNil(turnB.error)
+        XCTAssertEqual(Qwen4HeldConversations.heldConversationID, "chat-b")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
+
+        let ans2 = decode(cold2.tokens)
+        let before3 = Qwen4ChatHistory.adding(role: "assistant", text: ans2, to: through2)
+        let through3 = Qwen4ChatHistory.adding(role: "user", text: "turn 3", to: before3)
+        let thirdInput = [5, 11, 29]
+        let ctxA3 = Qwen4ChatContext(
+            conversationID: "chat-a", historyKeyBeforeUser: before3,
+            historyKeyThroughUser: through3, continuationTokenIDs: thirdInput,
+            decodeAnswer: decode, reasoningEffort: .off, sessionFile: fileA)
+        let switchedBack = await collect(
+            try runner(ctxA3).start(
+                request(fullPrompt2 + cold2.tokens + [stops[0]] + thirdInput, maxNewTokens: 2)))
+        XCTAssertNil(switchedBack.error)
+        XCTAssertTrue(
+            switchedBack.summary?.lines.contains(where: {
+                $0.contains("continued from the saved session")
+            }) == true)
+    }
+
+    /// A corrupted `.qwen4session` on disk is refused cleanly and falls back to
+    /// full prefill without failing the turn.
+    func testCorruptedSessionFileFallsBackCleanlyToFullPrefill() async throws {
+        let sessionDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-runner-corrupt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sessionDir) }
+
+        let file = sessionDir.appendingPathComponent("corrupt.qwen4session")
+        try Data("not-a-valid-session".utf8).write(to: file)
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let start = Qwen4ChatHistory.start(template: "off")
+        let through1 = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
+        let ctx = Qwen4ChatContext(
+            conversationID: "corrupt-chat", historyKeyBeforeUser: start,
+            historyKeyThroughUser: through1, continuationTokenIDs: [1, 2],
+            decodeAnswer: { $0.map(String.init).joined(separator: " ") },
+            reasoningEffort: .off, sessionFile: file)
+        let outcome = await collect(try runner(ctx).start(request(prompt, maxNewTokens: 2)))
+        XCTAssertNil(outcome.error)
+        XCTAssertEqual(outcome.tokens.count, 2)
+        XCTAssertTrue(
+            outcome.summary?.lines.contains(where: { $0.contains("session: refused") }) == true)
+        XCTAssertTrue(
+            outcome.summary?.lines.contains(where: { $0.contains("prefilled from the conversation") })
+                == true)
+    }
+
+    /// Cancelling between decode tokens writes a valid `.qwen4session` that a
+    /// cold restart restores cleanly.
+    func testCancelledTurnCheckpointsSessionToDisk() async throws {
+        let sessionDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-runner-cancel-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sessionDir) }
+
+        let file = sessionDir.appendingPathComponent("cancelled.qwen4session")
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let decode: @Sendable ([Int]) -> String = { $0.map(String.init).joined(separator: " ") }
+        let start = Qwen4ChatHistory.start(template: "off")
+        let through1 = Qwen4ChatHistory.adding(role: "user", text: "turn 1", to: start)
+        let ctx1 = Qwen4ChatContext(
+            conversationID: "cancel-chat", historyKeyBeforeUser: start,
+            historyKeyThroughUser: through1, continuationTokenIDs: [],
+            decodeAnswer: decode, reasoningEffort: .off, sessionFile: file)
+        let cancelled = await collect(
+            try runner(ctx1).start(request(prompt, maxNewTokens: 5)), cancelAfterTokens: 2)
+        XCTAssertTrue(cancelled.cancelled)
+        XCTAssertEqual(cancelled.tokens.count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+
+        // Cold restore of the cancelled turn's state.
+        Qwen4HeldConversations.releaseAll()
+        let before2 = Qwen4ChatHistory.adding(
+            role: "assistant", text: decode(cancelled.tokens), to: through1)
+        let through2 = Qwen4ChatHistory.adding(role: "user", text: "turn 2", to: before2)
+        let secondInput = [9, 12, 15]
+        let ctx2 = Qwen4ChatContext(
+            conversationID: "cancel-chat", historyKeyBeforeUser: before2,
+            historyKeyThroughUser: through2, continuationTokenIDs: secondInput,
+            decodeAnswer: decode, reasoningEffort: .off, sessionFile: file)
+        let resumed = await collect(
+            try runner(ctx2).start(
+                request(prompt + cancelled.tokens + [stops[0]] + secondInput, maxNewTokens: 2)))
+        XCTAssertNil(resumed.error)
+        XCTAssertTrue(
+            resumed.summary?.lines.contains(where: { $0.contains("continued from the saved session") })
+                == true)
+    }
+
+    /// Opt-in mid-chat thinking-level continuation is OFF by default (preserving
+    /// exact position-0 re-prefill), continues across effort changes when opted
+    /// in (injecting switch tokens only when effort changes), and never leaks a
+    /// switched state back into default-off mode.
+    func testThinkingSwitchContinuationDefaultOffAndOptIn() async throws {
+        // Setting defaults to false and respects env & UserDefaults overrides.
+        let suite = "qwen4-thinking-switch-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(Qwen4ThinkingSwitchSetting.defaultValue)
+        XCTAssertFalse(Qwen4ThinkingSwitchSetting.isEnabled(in: defaults, environment: [:]))
+        XCTAssertTrue(
+            Qwen4ThinkingSwitchSetting.isEnabled(
+                in: defaults,
+                environment: [Qwen4ThinkingSwitchSetting.environmentKey: "1"]))
+        defaults.set(true, forKey: Qwen4ThinkingSwitchSetting.defaultsKey)
+        XCTAssertTrue(Qwen4ThinkingSwitchSetting.isEnabled(in: defaults, environment: [:]))
+        XCTAssertFalse(
+            Qwen4ThinkingSwitchSetting.isEnabled(
+                in: defaults,
+                environment: [Qwen4ThinkingSwitchSetting.environmentKey: "0"]))
+
+        let sessionDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-runner-think-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sessionDir) }
+
+        let file = sessionDir.appendingPathComponent("think.qwen4session")
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let decode: @Sendable ([Int]) -> String = { $0.map(String.init).joined(separator: " ") }
+        let startOff = Qwen4ChatHistory.start(template: "off")
+        let through1Off = Qwen4ChatHistory.adding(role: "user", text: "q1", to: startOff)
+        let txStart = Qwen4ChatHistory.transcriptStart()
+        let txThrough1 = Qwen4ChatHistory.adding(role: "user", text: "q1", to: txStart)
+
+        // Turn 1 at `off`.
+        let turn1 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "think-chat", historyKeyBeforeUser: startOff,
+                    historyKeyThroughUser: through1Off, continuationTokenIDs: [],
+                    decodeAnswer: decode, reasoningEffort: .off, sessionFile: file,
+                    continuesAcrossThinkingSwitch: false,
+                    transcriptHistoryKeyBeforeUser: txStart,
+                    transcriptHistoryKeyThroughUser: txThrough1)
+            ).start(request(prompt, maxNewTokens: 2)))
+        XCTAssertNil(turn1.error)
+
+        let ans1 = decode(turn1.tokens)
+        let startHigh = Qwen4ChatHistory.start(template: "high")
+        let through1High = Qwen4ChatHistory.adding(role: "user", text: "q1", to: startHigh)
+        let before2High = Qwen4ChatHistory.adding(role: "assistant", text: ans1, to: through1High)
+        let through2High = Qwen4ChatHistory.adding(role: "user", text: "q2", to: before2High)
+        let txBefore2 = Qwen4ChatHistory.adding(role: "assistant", text: ans1, to: txThrough1)
+        let txThrough2 = Qwen4ChatHistory.adding(role: "user", text: "q2", to: txBefore2)
+        let plainCont = [10, 11]
+        let switchCont = [20, 21, 22, 10, 11]
+        let fullPrompt2 = prompt + turn1.tokens + [stops[0]] + plainCont
+
+        // Default-off: switching off -> high MUST re-prefill from scratch.
+        let defaultOffTurn2 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "think-chat", historyKeyBeforeUser: before2High,
+                    historyKeyThroughUser: through2High, continuationTokenIDs: plainCont,
+                    decodeAnswer: decode, reasoningEffort: .high, sessionFile: nil,
+                    continuesAcrossThinkingSwitch: false,
+                    transcriptHistoryKeyBeforeUser: txBefore2,
+                    transcriptHistoryKeyThroughUser: txThrough2,
+                    thinkingSwitchContinuationTokenIDs: switchCont)
+            ).start(request(fullPrompt2, maxNewTokens: 2)))
+        XCTAssertNil(defaultOffTurn2.error)
+        XCTAssertTrue(
+            defaultOffTurn2.summary?.lines.contains(where: {
+                $0.contains("prefilled from the conversation")
+            }) == true)
+
+        // Opt-in ON (cold-restoring the `off` session from disk!): switching off -> high
+        // continues the saved state and feeds `switchCont`.
+        Qwen4HeldConversations.releaseAll()
+        let optInTurn2 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "think-chat", historyKeyBeforeUser: before2High,
+                    historyKeyThroughUser: through2High, continuationTokenIDs: plainCont,
+                    decodeAnswer: decode, reasoningEffort: .high, sessionFile: file,
+                    continuesAcrossThinkingSwitch: true,
+                    transcriptHistoryKeyBeforeUser: txBefore2,
+                    transcriptHistoryKeyThroughUser: txThrough2,
+                    thinkingSwitchContinuationTokenIDs: switchCont)
+            ).start(request(fullPrompt2, maxNewTokens: 2)))
+        XCTAssertNil(optInTurn2.error)
+        XCTAssertTrue(
+            optInTurn2.summary?.lines.contains(where: {
+                $0.contains("continued from the saved session")
+            }) == true)
+        XCTAssertTrue(
+            optInTurn2.summary?.lines.contains(where: {
+                $0.contains("thinking-switch: continued across off -> high")
+            }) == true)
+
+        // Turn 3 staying at `high` with opt-in ON continues WITHOUT re-injecting a switch turn.
+        let ans2 = decode(optInTurn2.tokens)
+        let before3High = Qwen4ChatHistory.adding(role: "assistant", text: ans2, to: through2High)
+        let through3High = Qwen4ChatHistory.adding(role: "user", text: "q3", to: before3High)
+        let txBefore3 = Qwen4ChatHistory.adding(role: "assistant", text: ans2, to: txThrough2)
+        let txThrough3 = Qwen4ChatHistory.adding(role: "user", text: "q3", to: txBefore3)
+        let optInTurn3 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "think-chat", historyKeyBeforeUser: before3High,
+                    historyKeyThroughUser: through3High, continuationTokenIDs: plainCont,
+                    decodeAnswer: decode, reasoningEffort: .high, sessionFile: file,
+                    continuesAcrossThinkingSwitch: true,
+                    transcriptHistoryKeyBeforeUser: txBefore3,
+                    transcriptHistoryKeyThroughUser: txThrough3,
+                    thinkingSwitchContinuationTokenIDs: switchCont)
+            ).start(request(fullPrompt2 + optInTurn2.tokens + [stops[0]] + plainCont, maxNewTokens: 2)))
+        XCTAssertNil(optInTurn3.error)
+        XCTAssertTrue(
+            optInTurn3.summary?.lines.contains(where: {
+                $0.contains("continued from the held state")
+            }) == true)
+        XCTAssertFalse(
+            optInTurn3.summary?.lines.contains(where: { $0.contains("thinking-switch:") }) == true,
+            "same effort must not re-inject a system turn")
+
+        // Turning opt-in OFF on Turn 4 must NOT reuse a switched-lineage state.
+        let ans3 = decode(optInTurn3.tokens)
+        let before4High = Qwen4ChatHistory.adding(role: "assistant", text: ans3, to: through3High)
+        let through4High = Qwen4ChatHistory.adding(role: "user", text: "q4", to: before4High)
+        let optOutTurn4 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "think-chat", historyKeyBeforeUser: before4High,
+                    historyKeyThroughUser: through4High, continuationTokenIDs: plainCont,
+                    decodeAnswer: decode, reasoningEffort: .high, sessionFile: file,
+                    continuesAcrossThinkingSwitch: false)
+            ).start(request(fullPrompt2, maxNewTokens: 2)))
+        XCTAssertNil(optOutTurn4.error)
+        XCTAssertTrue(
+            optOutTurn4.summary?.lines.contains(where: {
+                $0.contains("prefilled from the conversation")
+            }) == true)
     }
 }
 

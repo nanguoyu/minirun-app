@@ -42,6 +42,28 @@ enum Qwen4NativeRowsMatmulMode: String, Sendable, Equatable {
     case auto
 }
 
+/// Selection of 4-bit routed expert unpack/accumulation path
+/// (`MINIRUN_QWEN4_NATIVE_EXPERT_FP16`).
+///
+/// - `off` (`0`, default): pure FP32 unpack (`q4n_qdot_4bit_u32`), bit-identical
+///   across all Apple GPU families (`DECISIONS.md` entry 4). Kept as the
+///   shipping default after `0.7.3 (2026121602)` device measurements on iPhone
+///   16 Pro (A18 Pro) and iPad mini (A20 Pro) showed `0-5%` `nativeLayerGPU`
+///   delta (within clock spread, DRAM/IO bandwidth bound at `K <= 4`).
+/// - `dual` (`dual`): heterogeneous FP32 + FP16 (`half2`) dual-issue unpack,
+///   splitting each thread's 16 nibbles across FP32 (word 0) and FP16 (word 1)
+///   with power-of-two activation normalization and float32 scale/bias widening.
+/// - `fp16` (`1` / `fp16`): pure FP16 (`half2`) unpack across all 16 nibbles
+///   with power-of-two activation normalization and float32 scale/bias widening.
+/// - `auto` (`auto`): capability-gated opt-in via Metal GPU family:
+///   `.apple10` -> `fp16`, `.apple9` -> `dual`, earlier GPUs -> `off`.
+enum Qwen4NativeExpertFP16Mode: String, Sendable, Equatable {
+    case off
+    case dual
+    case fp16
+    case auto
+}
+
 struct Qwen4NativeDriverConfig: Sendable, Equatable {
     var unretainedCommandBuffers: Bool
     var untrackedBuffers: Bool
@@ -54,6 +76,11 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
     var idleRefreshSeconds: Double
     /// Dense matmul kernel path for `M = 5...8` verify passes (`MINIRUN_QWEN4_NATIVE_ROWS_MATMUL`).
     var rowsMatmulMode: Qwen4NativeRowsMatmulMode
+    /// 4-bit routed expert unpack path (`MINIRUN_QWEN4_NATIVE_EXPERT_FP16`).
+    var expertFP16Mode: Qwen4NativeExpertFP16Mode
+    /// Physical non-weight GPU working-set headroom kept unpinned inside
+    /// `MTLDevice.recommendedMaxWorkingSetSize` by ``Qwen4NativeResidency``.
+    var residencyReservedHeadroomBytes: UInt64 = Qwen4GPUResidencyAccounting.nonWeightWorkingSetReserveBytes
 
     /// Proven-safe default: untracked buffers + explicit `MTLEvent` ordering,
     /// concurrent compute encoders + explicit `memoryBarrier(scope: .buffers)`,
@@ -79,7 +106,8 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
         staticResidencySet: true,
         requestResidency: false,
         idleRefreshSeconds: 1.5,
-        rowsMatmulMode: .qmv)
+        rowsMatmulMode: .qmv,
+        expertFP16Mode: .off)
 
     /// Pre-change driver behavior (retained CBs, tracked buffers, serial
     /// encoders, no residency set), used in differential parity tests.
@@ -90,7 +118,8 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
         staticResidencySet: false,
         requestResidency: false,
         idleRefreshSeconds: 1.5,
-        rowsMatmulMode: .qmv)
+        rowsMatmulMode: .qmv,
+        expertFP16Mode: .off)
 
     /// Resolves ``default`` with optional `MINIRUN_QWEN4_NATIVE_*` overrides
     /// for controlled ablation (`0`/`1`; `MINIRUN_QWEN4_NATIVE_RESIDENCY` also
@@ -131,242 +160,30 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
         {
             config.rowsMatmulMode = parsed
         }
+        if let raw = env["MINIRUN_QWEN4_NATIVE_EXPERT_FP16"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            !raw.isEmpty
+        {
+            switch raw {
+            case "0", "off", "false", "no", "fp32":
+                config.expertFP16Mode = .off
+            case "dual", "mixed", "apple9":
+                config.expertFP16Mode = .dual
+            case "1", "on", "true", "yes", "fp16", "apple10":
+                config.expertFP16Mode = .fp16
+            case "auto":
+                config.expertFP16Mode = .auto
+            default:
+                break
+            }
+        }
         return config
     }
 }
 
-/// Queue-level static `MTLResidencySet` manager for ``Qwen4NativeLayer/Kernels``.
-///
-/// Tracks permanent Metal buffers with reference counts so shared buffers
-/// (e.g. a shared `Workspace` or deduplicated weight wrappers) are added once
-/// and removed only when their last owner unregisters. Mutations are batched
-/// and committed only on structural lifecycle events (pass/head/MTP init,
-/// `makeRows()`, `releaseRows()`, slab-pointer replacement, or teardown), never
-/// per decode or verify step.
-final class Qwen4NativeResidency: @unchecked Sendable {
-    private struct Entry {
-        let buffer: MTLBuffer
-        let allocatedSize: UInt64
-        var count: Int
-        var resident: Bool
-    }
-
-    private let lock = NSLock()
-    /// Holds `MTLResidencySet` on macOS 15+ / iOS 18+ when the device supports
-    /// Metal 3 and reports a non-zero working set limit; nil otherwise.
-    private var storage: AnyObject?
-    private let requestResidencyEnabled: Bool
-    private let capacityBytes: UInt64
-    private let idleRefreshNanos: UInt64
-    private var entries: [ObjectIdentifier: Entry] = [:]
-    private var residentBytes: UInt64 = 0
-    private var lastActivityNanos: UInt64 = 0
-    private var dirty = false
-    private var tornDown = false
-
-    // Telemetry for tests and diagnostics.
-    private var _commitCount = 0
-    private var _refreshCount = 0
-    private var _requestResidencyCount = 0
-
-    var isActive: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage != nil && !tornDown
-    }
-
-    var commitCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _commitCount
-    }
-
-    var refreshCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _refreshCount
-    }
-
-    var requestResidencyCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return _requestResidencyCount
-    }
-
-    var allocationCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        if #available(macOS 15.0, iOS 18.0, *), let set = storage as? MTLResidencySet {
-            return set.allocationCount
-        }
-        return 0
-    }
-
-    var trackedResidentBytes: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return residentBytes
-    }
-
-    init?(
-        device: MTLDevice,
-        queue: MTLCommandQueue,
-        requestResidency: Bool,
-        idleRefreshSeconds: Double,
-        initialCapacity: Int = 256
-    ) {
-        guard #available(macOS 15.0, iOS 18.0, *) else { return nil }
-        guard device.supportsFamily(.metal3) else { return nil }
-        let ceiling = device.recommendedMaxWorkingSetSize
-        guard ceiling > 0 else { return nil }
-        let descriptor = MTLResidencySetDescriptor()
-        descriptor.initialCapacity = Swift.max(16, initialCapacity)
-        guard let set = try? device.makeResidencySet(descriptor: descriptor) else {
-            return nil
-        }
-        queue.addResidencySet(set)
-        self.storage = set
-        self.requestResidencyEnabled = requestResidency
-        self.capacityBytes = ceiling
-        self.idleRefreshNanos = UInt64(Swift.max(0.0, idleRefreshSeconds) * 1e9)
-        self.lastActivityNanos = MonotonicClock.now()
-    }
-
-    /// Adds `buffers` (deduplicated and reference-counted) and commits once
-    /// if `commit` is true and the set changed.
-    func add(_ buffers: [MTLBuffer], commit: Bool = true) {
-        replace(removing: [], adding: buffers, commit: commit)
-    }
-
-    /// Decrements reference counts for `buffers`, removing those reaching zero,
-    /// and commits once if `commit` is true and the set changed.
-    func remove(_ buffers: [MTLBuffer], commit: Bool = true) {
-        replace(removing: buffers, adding: [], commit: commit)
-    }
-
-    /// Atomically applies removals and additions in a single residency set
-    /// update, calling `commit()` at most once and calling `requestResidency()`
-    /// outside the lock.
-    func replace(removing: [MTLBuffer], adding: [MTLBuffer], commit: Bool = true) {
-        guard #available(macOS 15.0, iOS 18.0, *) else { return }
-        var setToRequest: MTLResidencySet?
-        var setToEnd: MTLResidencySet?
-        lock.lock()
-        guard !tornDown, let set = storage as? MTLResidencySet else {
-            lock.unlock()
-            return
-        }
-        for buffer in removing {
-            let key = ObjectIdentifier(buffer)
-            guard var entry = entries[key] else { continue }
-            entry.count -= 1
-            if entry.count <= 0 {
-                entries.removeValue(forKey: key)
-                if entry.resident {
-                    set.removeAllocation(entry.buffer)
-                    residentBytes = residentBytes >= entry.allocatedSize
-                        ? residentBytes - entry.allocatedSize : 0
-                    dirty = true
-                }
-            } else {
-                entries[key] = entry
-            }
-        }
-        for buffer in adding {
-            let key = ObjectIdentifier(buffer)
-            if var existing = entries[key] {
-                existing.count += 1
-                entries[key] = existing
-                continue
-            }
-            let size = UInt64(Swift.max(0, buffer.allocatedSize))
-            let fits: Bool
-            if size == 0 {
-                fits = true
-            } else {
-                let (next, overflow) = residentBytes.addingReportingOverflow(size)
-                fits = !overflow && next <= capacityBytes
-            }
-            if fits {
-                set.addAllocation(buffer)
-                residentBytes &+= size
-                dirty = true
-            }
-            entries[key] = Entry(buffer: buffer, allocatedSize: size, count: 1, resident: fits)
-        }
-        if commit && dirty {
-            set.commit()
-            dirty = false
-            _commitCount += 1
-            lastActivityNanos = MonotonicClock.now()
-            if requestResidencyEnabled {
-                if !entries.isEmpty {
-                    setToRequest = set
-                } else {
-                    setToEnd = set
-                }
-            }
-        }
-        lock.unlock()
-        // Call `requestResidency()` / `endResidency()` outside `lock` (MLX #5130).
-        if let setToRequest {
-            setToRequest.requestResidency()
-            lock.lock()
-            if !tornDown { _requestResidencyCount += 1 }
-            lock.unlock()
-        }
-        setToEnd?.endResidency()
-    }
-
-    /// Lazily renews residency at pass entry if GPU activity has been idle for
-    /// at least `idleRefreshSeconds` (MLX `#4609`), without background threads
-    /// or lock-held Metal calls (MLX `#5130`).
-    func refreshIfIdle(now: UInt64 = MonotonicClock.now()) {
-        guard #available(macOS 15.0, iOS 18.0, *) else { return }
-        guard requestResidencyEnabled else { return }
-        var setToRefresh: MTLResidencySet?
-        lock.lock()
-        if !tornDown, let set = storage as? MTLResidencySet, !entries.isEmpty {
-            if now >= lastActivityNanos, (now &- lastActivityNanos) >= idleRefreshNanos {
-                setToRefresh = set
-            }
-            lastActivityNanos = now
-        }
-        lock.unlock()
-        if let setToRefresh {
-            setToRefresh.requestResidency()
-            lock.lock()
-            if !tornDown {
-                _refreshCount += 1
-                _requestResidencyCount += 1
-            }
-            lock.unlock()
-        }
-    }
-
-    /// Detaches the residency set from `queue`, ends residency if it was
-    /// explicitly requested, and releases all allocation references. Idempotent.
-    func teardown(from queue: MTLCommandQueue) {
-        guard #available(macOS 15.0, iOS 18.0, *) else { return }
-        let set: MTLResidencySet?
-        lock.lock()
-        guard !tornDown else {
-            lock.unlock()
-            return
-        }
-        tornDown = true
-        set = storage as? MTLResidencySet
-        storage = nil
-        entries.removeAll(keepingCapacity: false)
-        residentBytes = 0
-        lock.unlock()
-        if let set {
-            queue.removeResidencySet(set)
-            if requestResidencyEnabled {
-                set.endResidency()
-            }
-            set.removeAllAllocations()
-            set.commit()
-        }
-    }
-}
+/// The driver primitives Qwen4's native layer was built with, now shared by
+/// every native pass (`Sources/ModelAdapters/NativeRuntime/NativeMetalRuntime.swift`).
+/// The names stay so Qwen4's code and records still read as they did.
+public typealias Qwen4GPUResidencyAccounting = NativeGPUResidencyAccounting
+typealias Qwen4NativeResidency = NativeResidencySet
+typealias Qwen4NativePipelineCache = NativePipelineCache

@@ -345,8 +345,11 @@ final class Qwen4ContextPlanTests: XCTestCase {
     }
 
     /// The largest array a pass allocates, at the released geometry: a
-    /// token's routed outputs weighted in float32 until the indexer's dot
-    /// products of every selecting query with every group overtake them.
+    /// token's routed outputs weighted in float32 (`k x D x 4` = 65,536 B a
+    /// token), while QSA's chunked indexer and union-gathered K/V tiles keep
+    /// every context-dependent array bounded to O(1) even at 1M positions
+    /// (8.39 MB for one 16,384-group float32 key chunk at `tokens = 1`, down
+    /// from 2.15 GB before chunked QSA prefill).
     func testThePassesLargestArray() throws {
         let config = try Qwen4MemoryPlanTests.realConfig("a")
         func largest(_ tokens: Int, _ context: Int) -> UInt64 {
@@ -358,11 +361,12 @@ final class Qwen4ContextPlanTests: XCTestCase {
         // 8 x 2,048 x 4 B a token.
         XCTAssertEqual(largest(2_048, 2_048), 2_048 * 65_536)
         XCTAssertEqual(largest(3_018, 3_033), 3_018 * 65_536)
-        // 2,048 selecting queries x 4 heads x 8,192 groups x 4 B.
-        XCTAssertEqual(largest(2_048, 32_768), 2_048 * 4 * 8_192 * 4)
-        // One query's scores against a million keys, 16 heads, exceed the
-        // 64 MiB block bound; the keys in float32 are 2 KiB a position.
-        XCTAssertEqual(largest(1, 1_048_576), 1_048_576 * 2_048)
+        // With chunked indexer scoring (16 MiB dot-product tile cap), routed
+        // outputs stay larger than QSA's arrays at 32,768 positions.
+        XCTAssertEqual(largest(2_048, 32_768), 2_048 * 65_536)
+        // At 1M positions with `tokens = 1`, the largest array is one chunk of
+        // float32 group keys (16,384 x 128 x 4 B = 8,388,608 B), not 1M keys.
+        XCTAssertEqual(largest(1, 1_048_576), 16_384 * 128 * 4)
     }
 
     /// The running device's Metal buffer limit bounds the pass where the

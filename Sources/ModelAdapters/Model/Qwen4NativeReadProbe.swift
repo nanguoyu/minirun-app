@@ -136,68 +136,70 @@ public enum Qwen4NativeReadProbe {
         bytesPerRepeat: Int = defaultBytesPerRepeat, repeats: Int = defaultRepeats, warmUpSeconds: Double = 0.02,
         fmaRounds: Int = 5, fmaGroups: Int = 4096, fmaSteps: Int = 16
     ) throws -> (probe: RunReadProbe, checksums: [UInt32]) {
-        let device = pass.kernels.device
-        let made = try kernels.flatMap { $0.device === device ? $0 : nil } ?? Kernels(device)
-        kernels = made
-        let plan = try Self.plan(layers: layers, device: device, bytesPerRepeat: bytesPerRepeat, repeats: repeats)
-        let kinds = made.fma.count
-        let slots = plan.repeats.count + 1 + kinds * fmaRounds
-        guard let sums = device.makeBuffer(length: 128 * slots, options: .storageModeShared) else {
-            throw Qwen4Error.operatorInput("native read probe: no buffer of \(128 * slots) B")
-        }
-        memset(sums.contents(), 0, sums.length)
-
-        func time(
-            _ pipeline: MTLComputePipelineState, slot: Int, _ encode: (MTLComputeCommandEncoder, Int) -> Void
-        ) throws -> Double {
-            try Self.time(pipeline, on: pass.kernels.queue, sums: sums, offset: 128 * slot, encode)
-        }
-        func runFMA(_ kind: Int, slot: Int, dispatches: Int = 1) throws -> Double {
-            try time(made.fma[kind], slot: slot) { encoder, width in
-                for _ in 0..<dispatches { dispatch(encoder, groups: fmaGroups, width: width, fmaSteps) }
+        try autoreleasepool {
+            let device = pass.kernels.device
+            let made = try kernels.flatMap { $0.device === device ? $0 : nil } ?? Kernels(device)
+            kernels = made
+            let plan = try Self.plan(layers: layers, device: device, bytesPerRepeat: bytesPerRepeat, repeats: repeats)
+            let kinds = made.fma.count
+            let slots = plan.repeats.count + 1 + kinds * fmaRounds
+            guard let sums = device.makeBuffer(length: 128 * slots, options: .storageModeShared) else {
+                throw Qwen4Error.operatorInput("native read probe: no buffer of \(128 * slots) B")
             }
-        }
+            memset(sums.contents(), 0, sums.length)
 
-        let read = try plan.repeats.enumerated().map { slot, ranges in
-            try time(made.read, slot: slot) { encoder, width in
-                for range in ranges {
-                    encoder.setBuffer(range.buffer, offset: range.offset, index: 0)
-                    let groups = min((range.words + 4 * width - 1) / (4 * width), 1024)
-                    dispatch(encoder, groups: groups, width: width, range.words)
+            func time(
+                _ pipeline: MTLComputePipelineState, slot: Int, _ encode: (MTLComputeCommandEncoder, Int) -> Void
+            ) throws -> Double {
+                try Self.time(pipeline, on: pass.kernels.queue, sums: sums, offset: 128 * slot, encode)
+            }
+            func runFMA(_ kind: Int, slot: Int, dispatches: Int = 1) throws -> Double {
+                try time(made.fma[kind], slot: slot) { encoder, width in
+                    for _ in 0..<dispatches { dispatch(encoder, groups: fmaGroups, width: width, fmaSteps) }
                 }
             }
-        }
-        // The warm-up: one FP32 dispatch, then in one command buffer as many
-        // as fill the rest of the time asked at its pace, so the GPU is busy
-        // without a gap until the rounds.
-        let warmUpSlot = plan.repeats.count
-        var warmUp = 0.0
-        var each = 0.0
-        for _ in 0..<8 where warmUp < warmUpSeconds {
-            let rest = each > 0 ? ((warmUpSeconds - warmUp) / each).rounded(.up) : 1
-            let dispatches = Int(min(max(rest, 1), 256))
-            let seconds = try runFMA(0, slot: warmUpSlot, dispatches: dispatches)
-            warmUp += seconds
-            each = seconds / Double(dispatches)
-        }
-        // Round r runs the kernels from kind r on, so each kernel leads,
-        // follows and closes rounds in turn.
-        var seconds = [[Double]](repeating: [Double](repeating: 0, count: fmaRounds), count: kinds)
-        for round in 0..<fmaRounds {
-            for turn in 0..<kinds {
-                let kind = (round + turn) % kinds
-                seconds[kind][round] = try runFMA(kind, slot: warmUpSlot + 1 + kinds * round + kind)
+
+            let read = try plan.repeats.enumerated().map { slot, ranges in
+                try time(made.read, slot: slot) { encoder, width in
+                    for range in ranges {
+                        encoder.setBuffer(range.buffer, offset: range.offset, index: 0)
+                        let groups = min((range.words + 4 * width - 1) / (4 * width), 1024)
+                        dispatch(encoder, groups: groups, width: width, range.words)
+                    }
+                }
             }
+            // The warm-up: one FP32 dispatch, then in one command buffer as many
+            // as fill the rest of the time asked at its pace, so the GPU is busy
+            // without a gap until the rounds.
+            let warmUpSlot = plan.repeats.count
+            var warmUp = 0.0
+            var each = 0.0
+            for _ in 0..<8 where warmUp < warmUpSeconds {
+                let rest = each > 0 ? ((warmUpSeconds - warmUp) / each).rounded(.up) : 1
+                let dispatches = Int(min(max(rest, 1), 256))
+                let seconds = try runFMA(0, slot: warmUpSlot, dispatches: dispatches)
+                warmUp += seconds
+                each = seconds / Double(dispatches)
+            }
+            // Round r runs the kernels from kind r on, so each kernel leads,
+            // follows and closes rounds in turn.
+            var seconds = [[Double]](repeating: [Double](repeating: 0, count: fmaRounds), count: kinds)
+            for round in 0..<fmaRounds {
+                for turn in 0..<kinds {
+                    let kind = (round + turn) % kinds
+                    seconds[kind][round] = try runFMA(kind, slot: warmUpSlot + 1 + kinds * round + kind)
+                }
+            }
+            let fma: [RunReadProbe.FMA] = RunReadProbe.FMA.Precision.allCases.enumerated().map { kind, precision in
+                let threads = fmaGroups * min(256, made.fma[kind].maxTotalThreadsPerThreadgroup)
+                let fmas = threads * 8 * made.chains * fmaSteps * (precision == .floatAndHalf ? 2 : 1)
+                return RunReadProbe.FMA(precision: precision, fmas: fmas, gpuSeconds: seconds[kind])
+            }
+            let words = sums.contents().bindMemory(to: UInt32.self, capacity: 32 * slots)
+            let checksums = (0..<slots).map { slot in (0..<32).reduce(UInt32(0)) { $0 ^ words[32 * slot + $1] } }
+            let probe = RunReadProbe(bytes: plan.bytesPerRepeat, gpuSeconds: read, fmaWarmUpSeconds: warmUp, fma: fma)
+            return (probe, checksums)
         }
-        let fma: [RunReadProbe.FMA] = RunReadProbe.FMA.Precision.allCases.enumerated().map { kind, precision in
-            let threads = fmaGroups * min(256, made.fma[kind].maxTotalThreadsPerThreadgroup)
-            let fmas = threads * 8 * made.chains * fmaSteps * (precision == .floatAndHalf ? 2 : 1)
-            return RunReadProbe.FMA(precision: precision, fmas: fmas, gpuSeconds: seconds[kind])
-        }
-        let words = sums.contents().bindMemory(to: UInt32.self, capacity: 32 * slots)
-        let checksums = (0..<slots).map { slot in (0..<32).reduce(UInt32(0)) { $0 ^ words[32 * slot + $1] } }
-        let probe = RunReadProbe(bytes: plan.bytesPerRepeat, gpuSeconds: read, fmaWarmUpSeconds: warmUp, fma: fma)
-        return (probe, checksums)
     }
 
     /// One command buffer on `queue` with `pipeline` and the 32 words at
@@ -207,19 +209,21 @@ public enum Qwen4NativeReadProbe {
         _ pipeline: MTLComputePipelineState, on queue: MTLCommandQueue, sums: MTLBuffer, offset: Int,
         _ encode: (MTLComputeCommandEncoder, Int) -> Void
     ) throws -> Double {
-        guard let commands = queue.makeCommandBuffer(),
-            let encoder = commands.makeComputeCommandEncoder(dispatchType: .concurrent)
-        else { throw Qwen4Error.operatorInput("native read probe: no command buffer or encoder") }
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(sums, offset: offset, index: 1)
-        encode(encoder, min(256, pipeline.maxTotalThreadsPerThreadgroup))
-        encoder.endEncoding()
-        commands.commit()
-        commands.waitUntilCompleted()
-        if let error = commands.error {
-            throw Qwen4Error.operatorInput("native read probe: the command buffer failed: \(error)")
+        try autoreleasepool {
+            guard let commands = queue.makeCommandBuffer(),
+                let encoder = commands.makeComputeCommandEncoder(dispatchType: .concurrent)
+            else { throw Qwen4Error.operatorInput("native read probe: no command buffer or encoder") }
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(sums, offset: offset, index: 1)
+            encode(encoder, min(256, pipeline.maxTotalThreadsPerThreadgroup))
+            encoder.endEncoding()
+            commands.commit()
+            commands.waitUntilCompleted()
+            if let error = commands.error {
+                throw Qwen4Error.operatorInput("native read probe: the command buffer failed: \(error)")
+            }
+            return commands.gpuEndTime - commands.gpuStartTime
         }
-        return commands.gpuEndTime - commands.gpuStartTime
     }
 
     static func dispatch(_ encoder: MTLComputeCommandEncoder, groups: Int, width: Int, _ value: Int) {

@@ -1,4 +1,5 @@
 import Foundation
+import MinirunKit
 import MinirunRunners
 
 /// One switch on Settings, Development: a plain label, the one sentence that
@@ -103,20 +104,31 @@ enum Qwen4NativeDecodeSetting {
 /// Whether the next Qwen4 reply's native decode pass runs a layer's held
 /// experts and its shared expert on the GPU while its missing experts are
 /// read (``Qwen4DecodeRunner/nativeHitWhileMiss``); nothing while the native
-/// switch is off. On by default on iPhone and iPad, where build 2026121401
-/// gained on both iPhone 16 Pro and iPad mini across 1-row and multi-row
-/// passes with unchanged token ids and logits; off by default on the Mac,
-/// where GPU work during the reads drops the M1 Max GPU to 389 MHz. Set by
-/// the switch **Overlap expert reads (Qwen4)** on the Development page on
-/// every platform (``DevelopmentSwitches/nativeQwen4HitWhileMiss``) and read
-/// when the next reply starts.
+/// switch is off.
+///
+/// Capability-driven default (`DECISIONS.md` entry 3): enabled only when
+/// routed-expert reads bypass the OS file cache (`F_NOCACHE`, i.e. flash-bound)
+/// AND the GPU supports Apple9+ (where split command buffers overlap flash
+/// reads without triggering the Apple7/8 389 MHz clock drop). Set by the switch
+/// **Overlap expert reads (Qwen4)** on the Development page on every platform
+/// (``DevelopmentSwitches/nativeQwen4HitWhileMiss``) and read when the next
+/// reply starts.
 enum Qwen4NativeHitWhileMissSetting {
     static let defaultsKey = "minirun.development.qwen4NativeHitWhileMiss"
-    #if os(macOS)
-        static let defaultValue = false
-    #else
-        static let defaultValue = true
-    #endif
+
+    static func defaultValue(
+        expertsBypassFileCache: Bool,
+        supportsApple9: Bool
+    ) -> Bool {
+        expertsBypassFileCache && supportsApple9
+    }
+
+    static var defaultValue: Bool {
+        let bypass = Qwen4MemoryPolicy.current.resolvedExpertsBypassFileCache(
+            routedExpertBytes: Qwen4ExpertPoolSetting.defaultRoutedExpertBytes)
+        let supportsApple9 = MetalCapabilities.current()?.supportsApple9 ?? false
+        return defaultValue(expertsBypassFileCache: bypass, supportsApple9: supportsApple9)
+    }
 
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: defaultsKey) == nil ? defaultValue : defaults.bool(forKey: defaultsKey)
@@ -159,12 +171,14 @@ struct Qwen4MemorySettings: Equatable, Sendable {
     /// A held width set by hand; nil for the rule's.
     var heldExpertsByHand: Int?
 
-    /// The package's defaults for the running platform.
-    static let platformDefaults = Qwen4MemorySettings(
-        holdsRoutedExperts: Qwen4ExpertPoolSetting.defaultValue,
-        locksResidentWeights: Qwen4WeightLockSetting.defaultValue,
-        locksHeldExperts: Qwen4HeldExpertLockSetting.defaultValue,
-        heldExpertsByHand: nil)
+    /// The package's capability-derived defaults for the running device.
+    static var platformDefaults: Qwen4MemorySettings {
+        Qwen4MemorySettings(
+            holdsRoutedExperts: Qwen4ExpertPoolSetting.defaultValue,
+            locksResidentWeights: Qwen4WeightLockSetting.defaultValue,
+            locksHeldExperts: Qwen4HeldExpertLockSetting.defaultValue,
+            heldExpertsByHand: nil)
+    }
 
     /// The settings a turn takes now. On a Mac, `switchOverrides` and
     /// `heldWidthOverride` are a preview or test instance's own values, read

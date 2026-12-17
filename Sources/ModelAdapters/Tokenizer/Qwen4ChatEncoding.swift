@@ -143,8 +143,24 @@ public struct Qwen4ChatEncoding: Equatable, Sendable {
         user text: String, reasoningEffort: Qwen4ReasoningEffort = .publisherDefault,
         using tokenizer: Qwen4Tokenizer
     ) throws -> [Int] {
+        try continuation(
+            user: text, reasoningEffort: reasoningEffort, injectEffortSystemTurn: false,
+            using: tokenizer)
+    }
+
+    /// The ids that follow the `<|im_end|>` closing the previous answer,
+    /// optionally injecting a mid-chat system turn announcing a changed
+    /// `reasoningEffort` before the user turn and generation prompt.
+    public static func continuation(
+        user text: String, reasoningEffort: Qwen4ReasoningEffort = .publisherDefault,
+        injectEffortSystemTurn: Bool,
+        using tokenizer: Qwen4Tokenizer
+    ) throws -> [Int] {
         var segments: [Qwen4ChatSegment] = []
         scaffold("\n", into: &segments)
+        if injectEffortSystemTurn {
+            renderSystem(reasoningEffort.instruction, into: &segments)
+        }
         renderUser(text, into: &segments)
         renderGenerationPrompt(reasoningEffort, into: &segments)
         return try encode(segments, using: tokenizer)

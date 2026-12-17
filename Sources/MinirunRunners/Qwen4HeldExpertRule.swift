@@ -89,16 +89,22 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
     /// margin then counts them (``marginCeilingBytes(mappedBytes:)``).
     /// True unless the caller states its code path keeps neither.
     public var mappedBytesStayResident: Bool
+    /// Optional device-measured read rate, compute time, and hit curve for
+    /// adaptive held width estimation (``adaptiveWidth(after:census:)``).
+    /// Nil falls back to the pure memory-margin bound.
+    public var costProfile: Qwen4HeldCostProfile?
 
     public init(
         physicalMemoryBytes: UInt64, processLimitBytes: UInt64?, entryFootprintBytes: UInt64,
-        availableAtStartBytes: UInt64? = nil, mappedBytesStayResident: Bool = true
+        availableAtStartBytes: UInt64? = nil, mappedBytesStayResident: Bool = true,
+        costProfile: Qwen4HeldCostProfile? = nil
     ) {
         self.physicalMemoryBytes = physicalMemoryBytes
         self.processLimitBytes = processLimitBytes
         self.entryFootprintBytes = entryFootprintBytes
         self.availableAtStartBytes = availableAtStartBytes
         self.mappedBytesStayResident = mappedBytesStayResident
+        self.costProfile = costProfile
     }
 
     /// What the rule keeps available: a quarter of the device's memory.
@@ -127,6 +133,71 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
         return ceilingBytes > mappedBytes ? ceilingBytes - mappedBytes : 0
     }
 
+    /// Physical memory headroom remaining after `entryFootprintBytes` and the
+    /// base `plan`'s physical footprint (`plan.requiredBytes`, plus
+    /// `plan.mappedResidentBytes` when ``mappedBytesStayResident`` is true);
+    /// 0 when none remains.
+    public func availableHeadroomBytes(after plan: Qwen4MemoryPlan) -> UInt64 {
+        let basePhysical = plan.requiredBytes.addingReportingOverflow(
+            mappedBytesStayResident ? plan.mappedResidentBytes : 0)
+        guard !basePhysical.overflow else { return 0 }
+        let taken = entryFootprintBytes.addingReportingOverflow(basePhysical.partialValue)
+        guard !taken.overflow, deviceBytes > taken.partialValue else { return 0 }
+        return deviceBytes - taken.partialValue
+    }
+
+    /// Predicted decode pass duration in seconds at held `width`, combining
+    /// base compute time, memory headroom pressure, storage read rate, and the
+    /// model's hit curve. Returns `nil` when ``costProfile`` is nil or invalid.
+    public func predictedPassSeconds(
+        width: Int, after plan: Qwen4MemoryPlan, census: Qwen4ByteCensus
+    ) -> Double? {
+        guard let cost = costProfile, cost.isValid else { return nil }
+        let clampedWidth =
+            width > 0
+            ? Swift.min(census.routedExperts, Swift.max(census.expertsPerToken, width)) : 0
+        let miss = cost.hitCurve.missRate(width: clampedWidth, routedExperts: census.routedExperts)
+        let ioSeconds =
+            Double(census.expertReadBytesPerToken) * miss / cost.readRateBytesPerSecond
+        if clampedWidth == 0 {
+            return cost.computeSecondsPerPass + ioSeconds
+        }
+        let headroom = availableHeadroomBytes(after: plan)
+        guard headroom > 0 else { return .infinity }
+        let heldBytes = census.heldExpertBytes(width: clampedWidth)
+        let headroomShare = Double(heldBytes) / Double(headroom)
+        let computeWithPressure =
+            cost.computeSecondsPerPass * (1.0 + cost.headroomPressureWeight * headroomShare)
+        return computeWithPressure + ioSeconds
+    }
+
+    /// Optimal held width minimizing ``predictedPassSeconds(width:after:census:)``
+    /// across `0` and `census.expertsPerToken...census.routedExperts`.
+    /// Returns `nil` when ``costProfile`` is nil or invalid.
+    public func adaptiveWidth(
+        after plan: Qwen4MemoryPlan, census: Qwen4ByteCensus
+    ) -> Int? {
+        guard let cost = costProfile, cost.isValid else { return nil }
+        let minWidth = census.expertsPerToken
+        let maxWidth = census.routedExperts
+        guard minWidth > 0, minWidth <= maxWidth else { return 0 }
+        guard availableHeadroomBytes(after: plan) > 0 else { return 0 }
+        guard var bestTime = predictedPassSeconds(width: 0, after: plan, census: census) else {
+            return nil
+        }
+        var bestWidth = 0
+        for width in minWidth...maxWidth {
+            guard let time = predictedPassSeconds(width: width, after: plan, census: census) else {
+                continue
+            }
+            if time < bestTime {
+                bestTime = time
+                bestWidth = width
+            }
+        }
+        return bestWidth
+    }
+
     /// The device's own terms: its physical memory and the per-process limit
     /// the system enforces.
     public struct Device: Codable, Equatable, Sendable {
@@ -149,13 +220,14 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
     /// `device`'s terms at `entryFootprintBytes`.
     public init(
         device: Device, entryFootprintBytes: UInt64, availableAtStartBytes: UInt64? = nil,
-        mappedBytesStayResident: Bool = true
+        mappedBytesStayResident: Bool = true, costProfile: Qwen4HeldCostProfile? = nil
     ) {
         self.init(
             physicalMemoryBytes: device.physicalMemoryBytes,
             processLimitBytes: device.processLimitBytes, entryFootprintBytes: entryFootprintBytes,
             availableAtStartBytes: availableAtStartBytes,
-            mappedBytesStayResident: mappedBytesStayResident)
+            mappedBytesStayResident: mappedBytesStayResident,
+            costProfile: costProfile)
     }
 
     /// The running device's terms, at `entryFootprintBytes`: by default the
@@ -167,7 +239,8 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
     /// without `optIn`).
     public static func running(
         entryFootprintBytes: UInt64? = nil,
-        mappedBytesStayResident: Bool = Qwen4WeightLockSetting.isEnabled()
+        mappedBytesStayResident: Bool = Qwen4WeightLockSetting.isEnabled(),
+        costProfile: Qwen4HeldCostProfile? = nil
     ) -> Qwen4HeldExpertRule {
         let footprint = ProcessFootprint.current()
         let entry =
@@ -176,7 +249,127 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
         return Qwen4HeldExpertRule(
             device: .running, entryFootprintBytes: entry,
             availableAtStartBytes: footprint?.availableBytes,
-            mappedBytesStayResident: mappedBytesStayResident)
+            mappedBytesStayResident: mappedBytesStayResident,
+            costProfile: costProfile)
+    }
+}
+
+/// Model-specific per-layer expert cache hit curve: fraction of routed experts
+/// held per layer (`width / routedExperts`) mapped to steady-state hit rate.
+///
+/// The curve is a property of the model's routing distribution rather than any
+/// device (`docs/design/speedup-100x.md` idea 7). Piecewise-linear interpolation
+/// over normalized width fractions lets the same representation apply cleanly to
+/// both real 256-expert models and smaller test fixtures.
+public struct Qwen4ExpertHitCurve: Codable, Equatable, Sendable {
+    public struct Point: Codable, Equatable, Sendable {
+        public var fraction: Double
+        public var hitRate: Double
+
+        public init(fraction: Double, hitRate: Double) {
+            self.fraction = fraction
+            self.hitRate = hitRate
+        }
+    }
+
+    public var points: [Point]
+
+    public init(points: [Point]) {
+        self.points = points.sorted { $0.fraction < $1.fraction }
+    }
+
+    /// Measured per-layer LRU/SLRU replay curve for Qwen4-35B-A3B (256 routed
+    /// experts, top-8, 199 decode tokens; `docs/experiments/2026-12-05-qwen4-expert-pool.md`).
+    public static let qwen4Default = Qwen4ExpertHitCurve(points: [
+        Point(fraction: 0.0 / 256.0, hitRate: 0.000),
+        Point(fraction: 8.0 / 256.0, hitRate: 0.440),
+        Point(fraction: 12.0 / 256.0, hitRate: 0.516),
+        Point(fraction: 16.0 / 256.0, hitRate: 0.589),
+        Point(fraction: 24.0 / 256.0, hitRate: 0.676),
+        Point(fraction: 32.0 / 256.0, hitRate: 0.731),
+        Point(fraction: 48.0 / 256.0, hitRate: 0.802),
+        Point(fraction: 64.0 / 256.0, hitRate: 0.847),
+        Point(fraction: 96.0 / 256.0, hitRate: 0.900),
+        Point(fraction: 128.0 / 256.0, hitRate: 0.931),
+        Point(fraction: 160.0 / 256.0, hitRate: 0.956),
+        Point(fraction: 192.0 / 256.0, hitRate: 0.971),
+        Point(fraction: 224.0 / 256.0, hitRate: 0.978),
+        Point(fraction: 256.0 / 256.0, hitRate: 0.980),
+    ])
+
+    /// Interpolated hit rate in `[0, 1]` for holding `width` of `routedExperts`.
+    public func hitRate(width: Int, routedExperts: Int) -> Double {
+        guard width > 0, routedExperts > 0, !points.isEmpty else { return 0 }
+        let fraction = Swift.min(1.0, Swift.max(0.0, Double(width) / Double(routedExperts)))
+        if fraction <= points[0].fraction {
+            return Swift.min(1.0, Swift.max(0.0, points[0].hitRate))
+        }
+        for index in 1..<points.count {
+            let right = points[index]
+            if fraction <= right.fraction {
+                let left = points[index - 1]
+                let span = right.fraction - left.fraction
+                let t = span > 0 ? (fraction - left.fraction) / span : 1.0
+                let value = left.hitRate + t * (right.hitRate - left.hitRate)
+                return Swift.min(1.0, Swift.max(0.0, value))
+            }
+        }
+        return Swift.min(1.0, Swift.max(0.0, points.last?.hitRate ?? 0))
+    }
+
+    /// Interpolated miss rate (`1 - hitRate`) in `[0, 1]`.
+    public func missRate(width: Int, routedExperts: Int) -> Double {
+        Swift.max(0.0, 1.0 - hitRate(width: width, routedExperts: routedExperts))
+    }
+}
+
+/// Device-measured performance terms used to choose the adaptive held-expert
+/// width (`docs/design/speedup-100x.md` idea 7).
+///
+/// Minimizes predicted pass time
+/// `T(w) = computeSecondsPerPass * (1 + headroomPressureWeight * heldBytes(w) / headroomBytes) + expertReadBytesPerToken * missRate(w) / readRateBytesPerSecond`.
+/// Because `heldBytes(w)` is non-decreasing in `w`, the argmin is guaranteed
+/// monotonically non-decreasing in memory headroom and I/O-to-compute ratio
+/// (and monotonically non-increasing in `readRateBytesPerSecond` and
+/// `computeSecondsPerPass`).
+public struct Qwen4HeldCostProfile: Codable, Equatable, Sendable {
+    public static let defaultHeadroomPressureWeight: Double = 0.15
+
+    /// Measured storage or cache read bandwidth in bytes/second.
+    public var readRateBytesPerSecond: Double
+    /// Measured or estimated base compute duration per decode pass in seconds
+    /// (excluding missed-expert I/O wait).
+    public var computeSecondsPerPass: Double
+    /// Dimensionless compute/residency pressure slope as held pool consumes
+    /// available device memory headroom.
+    public var headroomPressureWeight: Double
+    /// Model routing hit curve.
+    public var hitCurve: Qwen4ExpertHitCurve
+
+    public init(
+        readRateBytesPerSecond: Double,
+        computeSecondsPerPass: Double,
+        headroomPressureWeight: Double = defaultHeadroomPressureWeight,
+        hitCurve: Qwen4ExpertHitCurve = .qwen4Default
+    ) {
+        self.readRateBytesPerSecond = readRateBytesPerSecond
+        self.computeSecondsPerPass = computeSecondsPerPass
+        self.headroomPressureWeight = headroomPressureWeight
+        self.hitCurve = hitCurve
+    }
+
+    /// Whether every numeric input is finite and in its valid domain.
+    public var isValid: Bool {
+        readRateBytesPerSecond.isFinite && readRateBytesPerSecond > 0
+            && computeSecondsPerPass.isFinite && computeSecondsPerPass > 0
+            && headroomPressureWeight.isFinite && headroomPressureWeight >= 0
+    }
+
+    /// Ratio of full-miss I/O time to base compute time: larger means more
+    /// storage-bandwidth-bound.
+    public func ioToComputeRatio(expertReadBytesPerToken: UInt64) -> Double {
+        guard isValid else { return 0 }
+        return (Double(expertReadBytesPerToken) / readRateBytesPerSecond) / computeSecondsPerPass
     }
 }
 
@@ -189,6 +382,9 @@ public struct Qwen4HeldWidthChoice: Codable, Equatable, Sendable {
         /// The rule's margin allows no more (none, when it allows not even
         /// one token's experts).
         case margin
+        /// The adaptive cost model (memory headroom, read rate, compute cost,
+        /// and hit curve) chose a narrower optimal width.
+        case adaptive
         /// The GPU's residency ceiling or its largest buffer allows no more.
         case device
         /// A width set by hand, within what the budget and the device allow.
@@ -207,6 +403,8 @@ public struct Qwen4HeldWidthChoice: Codable, Equatable, Sendable {
     public let deviceWidth: Int
     /// A width set by hand; nil for the automatic width.
     public let statedWidth: Int?
+    /// The width selected by the adaptive cost model; nil without a cost profile.
+    public let adaptiveWidth: Int?
     public let width: Int
     public let bound: Bound
     /// The rule the margin came from; nil without one.
@@ -214,12 +412,13 @@ public struct Qwen4HeldWidthChoice: Codable, Equatable, Sendable {
 
     public init(
         budgetWidth: Int, marginWidth: Int?, deviceWidth: Int, statedWidth: Int?, width: Int,
-        bound: Bound, rule: Qwen4HeldExpertRule?
+        bound: Bound, rule: Qwen4HeldExpertRule?, adaptiveWidth: Int? = nil
     ) {
         self.budgetWidth = budgetWidth
         self.marginWidth = marginWidth
         self.deviceWidth = deviceWidth
         self.statedWidth = statedWidth
+        self.adaptiveWidth = adaptiveWidth
         self.width = width
         self.bound = bound
         self.rule = rule
@@ -236,14 +435,16 @@ public struct Qwen4HeldWidthChoice: Codable, Equatable, Sendable {
             budgetWidth: budgetWidth, marginWidth: marginWidth, deviceWidth: deviceWidth,
             statedWidth: statedWidth, width: width, bound: bound.rawValue,
             deviceMemoryBytes: rule?.deviceBytes,
-            marginDivisor: rule.map { _ in Qwen4HeldExpertRule.marginDivisor })
+            marginDivisor: rule.map { _ in Qwen4HeldExpertRule.marginDivisor },
+            adaptiveWidth: adaptiveWidth)
     }
 }
 
 extension Qwen4MemoryPlan {
     /// The held width a plan at ``Qwen4MemoryRung/layerDenseAndHead`` holding
     /// none (`plan`) takes: the least of the widest the budget funds, the
-    /// widest `rule` allows and the widest the device's GPU ceilings allow;
+    /// widest `rule` allows, the adaptive cost model's optimal width (when
+    /// supplied), and the widest the device's GPU ceilings allow;
     /// or `statedWidth` (one token's experts at least) where the budget and
     /// the device allow it, else the widest they do. Each width is
     /// ``largestHeldWidth(after:census:config:policy:budgetBytes:previousHeldExpertsPerLayer:)``
@@ -265,6 +466,7 @@ extension Qwen4MemoryPlan {
         let margin = rule.map {
             widest($0.marginCeilingBytes(mappedBytes: plan.mappedResidentBytes))
         }
+        let adaptive = rule?.adaptiveWidth(after: plan, census: census)
         if let statedWidth, statedWidth > 0 {
             let stated = heldWidth(statedWidth, census: census)
             let width = Swift.min(stated, budget)
@@ -272,14 +474,25 @@ extension Qwen4MemoryPlan {
                 width == 0 ? .none : width == stated ? .stated : budget < device ? .budget : .device
             return Qwen4HeldWidthChoice(
                 budgetWidth: budget, marginWidth: margin, deviceWidth: device,
-                statedWidth: stated, width: width, bound: bound, rule: rule)
+                statedWidth: stated, width: width, bound: bound, rule: rule,
+                adaptiveWidth: adaptive)
         }
-        let width = Swift.min(budget, margin ?? .max)
+        let marginLimit = margin ?? .max
+        let adaptiveLimit = adaptive ?? .max
+        let width = Swift.min(budget, Swift.min(marginLimit, adaptiveLimit))
         let bound: Qwen4HeldWidthChoice.Bound
-        if let margin, margin < budget {
+        if width == 0 {
+            if let adaptive, adaptive == 0, budget > 0, marginLimit > 0 {
+                bound = .adaptive
+            } else if let margin, margin == 0, budget > 0 {
+                bound = .margin
+            } else {
+                bound = .none
+            }
+        } else if let adaptive, adaptive < budget, adaptive <= marginLimit {
+            bound = .adaptive
+        } else if let margin, margin < budget {
             bound = .margin
-        } else if width == 0 {
-            bound = .none
         } else if width == census.routedExperts {
             bound = .everyExpert
         } else if budget < device {
@@ -289,6 +502,6 @@ extension Qwen4MemoryPlan {
         }
         return Qwen4HeldWidthChoice(
             budgetWidth: budget, marginWidth: margin, deviceWidth: device, statedWidth: nil,
-            width: width, bound: bound, rule: rule)
+            width: width, bound: bound, rule: rule, adaptiveWidth: adaptive)
     }
 }

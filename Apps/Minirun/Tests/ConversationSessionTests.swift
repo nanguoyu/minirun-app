@@ -49,6 +49,14 @@ final class ConversationSessionTests: XCTestCase {
             sessions.fileURL(for: id),
             root.appendingPathComponent("Sessions", isDirectory: true)
                 .appendingPathComponent("\(id.uuidString).v41session"))
+        XCTAssertEqual(
+            sessions.fileURL(for: id, model: .qwen4_35BA3B),
+            root.appendingPathComponent("Sessions", isDirectory: true)
+                .appendingPathComponent("\(id.uuidString).qwen4session"))
+        XCTAssertEqual(
+            sessions.fileURL(for: id, model: .deepseekV41Flash),
+            root.appendingPathComponent("Sessions", isDirectory: true)
+                .appendingPathComponent("\(id.uuidString).v41session"))
         XCTAssertFalse(
             FileManager.default.fileExists(
                 atPath: root.appendingPathComponent("Sessions").path),
@@ -56,16 +64,29 @@ final class ConversationSessionTests: XCTestCase {
         let ephemeral = ConversationSessionStore(besideConversationsIn: .ephemeral())
         XCTAssertFalse(ephemeral.isPersistent)
         XCTAssertNil(ephemeral.fileURL(for: id))
+        XCTAssertNil(ephemeral.fileURL(for: id, model: .qwen4_35BA3B))
     }
 
     func testOrphansGoAndAConversationsOwnFileStays() throws {
         let kept = UUID()
         let gone = UUID()
+        let keptQwen4 = UUID()
+        let goneQwen4 = UUID()
         try writeSessionFile(for: kept)
         try writeSessionFile(for: gone)
-        sessions.removeOrphans(keeping: [kept])
+        for id in [keptQwen4, goneQwen4] {
+            let url = try XCTUnwrap(sessions.fileURL(for: id, model: .qwen4_35BA3B))
+            XCTAssertTrue(ConversationSessionStore.ensureDirectory(for: url))
+            try Data("qwen4state".utf8).write(to: url)
+        }
+        sessions.removeOrphans(keeping: [kept, keptQwen4])
         XCTAssertTrue(sessions.exists(for: kept))
         XCTAssertFalse(sessions.exists(for: gone))
+        XCTAssertTrue(sessions.exists(for: keptQwen4, model: .qwen4_35BA3B))
+        XCTAssertTrue(sessions.exists(for: keptQwen4))
+        XCTAssertFalse(sessions.exists(for: goneQwen4, model: .qwen4_35BA3B))
+        sessions.delete(keptQwen4)
+        XCTAssertFalse(sessions.exists(for: keptQwen4))
     }
 
     // MARK: - The rule
@@ -253,11 +274,9 @@ final class ConversationSessionTests: XCTestCase {
         XCTAssertTrue(
             FileManager.default.fileExists(atPath: file.deletingLastPathComponent().path),
             "the runner's atomic replace needs the directory")
-        #if os(iOS)
-            XCTAssertEqual(options.checkpoint, .everyPass)
-        #else
-            XCTAssertEqual(options.checkpoint, .atRelease)
-        #endif
+        XCTAssertEqual(
+            options.checkpoint,
+            DeepSeekV41SessionOptions.Checkpoint.capabilityDefault())
 
         // No file: the first-turn length still travels, so the turn replays.
         let unsaved = try XCTUnwrap(

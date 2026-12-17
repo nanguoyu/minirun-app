@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import MLX
 import MLXBridge
+import Metal
 import StorageCore
 
 /// The part of a run an expert pool counts its reads and hits against.
@@ -167,6 +168,12 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
         let pointer: UnsafeMutableRawPointer
         let count: Int
         var state = State.reading
+        /// This buffer's bytes as a Metal buffer, made the first time the
+        /// native pass reads an entry here and kept for the buffer's life, so
+        /// a recycled buffer is not wrapped again. Touched only by a caller
+        /// holding a ``Lease`` on the entry.
+        var nativeWrapper: AnyObject?
+        var nativeWrapperOffset = 0
 
         init(count: Int) {
             self.count = count
@@ -174,7 +181,10 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
                 byteCount: Swift.max(1, count), alignment: 16)
         }
 
-        deinit { pointer.deallocate() }
+        deinit {
+            nativeWrapper = nil
+            pointer.deallocate()
+        }
 
         var bytes: UnsafeRawBufferPointer { UnsafeRawBufferPointer(start: pointer, count: count) }
     }
@@ -546,6 +556,119 @@ public final class DeepSeekV41ExpertTilePool: @unchecked Sendable {
             }
         }
         return try body(buffer.bytes)
+    }
+
+    /// One entry held for a reader that outlives a call: the native pass,
+    /// whose GPU reads the entry after the call that asked for it returns.
+    ///
+    /// The same pin ``withTile(_:_:)`` holds for its body, held until
+    /// ``release()``: the entry cannot be evicted, so its buffer cannot be
+    /// recycled into another read, while the lease is live. A lease on an entry
+    /// the pool could not publish owns its buffer and hands it back on release.
+    /// The lease keeps the buffer itself alive, so a ``shutdown()`` while it is
+    /// held frees the bytes only after it is released.
+    final class Lease: @unchecked Sendable {
+        let buffer: TileBuffer
+        private let key: Key
+        private let published: Bool
+        private let pool: DeepSeekV41ExpertTilePool
+        private let lock = NSLock()
+        private var released = false
+
+        fileprivate init(
+            buffer: TileBuffer, key: Key, published: Bool, pool: DeepSeekV41ExpertTilePool
+        ) {
+            self.buffer = buffer
+            self.key = key
+            self.published = published
+            self.pool = pool
+        }
+
+        var bytes: UnsafeRawBufferPointer { buffer.bytes }
+
+        /// Idempotent, and callable from any thread.
+        func release() {
+            lock.lock()
+            let first = !released
+            released = true
+            lock.unlock()
+            guard first else { return }
+            if published {
+                pool.release(key)
+            } else {
+                pool.condition.lock()
+                pool.recycle(buffer)
+                pool.condition.unlock()
+            }
+        }
+
+        deinit { release() }
+    }
+
+    /// Resident entries a reader holds now: zero between gathers.
+    var pinnedEntryCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return resident.values.filter { $0.readers > 0 }.count
+    }
+
+    /// The entry's lease if it is resident now, counted as the hit
+    /// ``acquire(_:)`` would count; nil, with nothing read, waited for or
+    /// counted, if it is not.
+    func leaseIfResident(_ request: Request) -> Lease? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard let entry = resident[request.key] else { return nil }
+        entry.readers += 1
+        clock &+= 1
+        entry.stamp = clock
+        tileHits += 1
+        phaseCounts[phase.rawValue].hits += 1
+        return Lease(buffer: entry.buffer, key: request.key, published: true, pool: self)
+    }
+
+    /// ``withTile(_:_:)`` without the body: the entry's bytes, read or waited
+    /// for as needed, pinned until the lease is released. Counts the same hit
+    /// or read and charges the same wait.
+    func acquire(_ request: Request) throws -> Lease {
+        let started = MonotonicClock.now()
+        condition.lock()
+        while inFlight.contains(request.key), resident[request.key] == nil {
+            condition.wait()
+        }
+        if let entry = resident[request.key] {
+            entry.readers += 1
+            clock &+= 1
+            entry.stamp = clock
+            tileHits += 1
+            phaseCounts[phase.rawValue].hits += 1
+            condition.unlock()
+            phaseAccounting?.recordExpertIOWait(
+                nanoseconds: MonotonicClock.nanoseconds(MonotonicClock.seconds(since: started)))
+            return Lease(buffer: entry.buffer, key: request.key, published: true, pool: self)
+        }
+        inFlight.insert(request.key)
+        condition.unlock()
+
+        let buffer: TileBuffer
+        do {
+            buffer = try readTile(request, demand: true)
+        } catch {
+            condition.lock()
+            inFlight.remove(request.key)
+            condition.broadcast()
+            condition.unlock()
+            throw error
+        }
+        condition.lock()
+        inFlight.remove(request.key)
+        let published = publish(request.key, buffer: buffer)
+        if published { resident[request.key]?.readers += 1 }
+        condition.broadcast()
+        condition.unlock()
+        phaseAccounting?.recordExpertIOWait(
+            nanoseconds: MonotonicClock.nanoseconds(MonotonicClock.seconds(since: started)))
+        return Lease(buffer: buffer, key: request.key, published: published, pool: self)
     }
 
     /// Drop every resident tile and every retained host buffer. A pool that
@@ -1514,5 +1637,96 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
             // on a Metal completion thread that must not wait on this one.
             if let spare { pool.returnOperandBuffer(spare) }
         }
+    }
+}
+
+// MARK: - Read in place by the native pass
+
+extension DeepSeekV41PooledExpertSource: DeepSeekV41NativeExpertSource {
+    /// One slot stays free for the read the next pin waits on.
+    var nativePinCapacity: Int { pool.slots - 1 }
+
+    func nativeLayout(
+        _ expert: Int, projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41NativeExpertLayout {
+        let placed = try placement(expert, projection)
+        return DeepSeekV41NativeExpertLayout(
+            rows: placed.rows, columns: placed.columns, packedBytes: placed.packedBytes,
+            scaleBytes: placed.scaleBytes)
+    }
+
+    func nativeTake(
+        _ entries: [DeepSeekV41NativeEntry], waiting: Bool, wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?] {
+        var taken = [DeepSeekV41NativeExpertBytes?]()
+        taken.reserveCapacity(entries.count)
+        do {
+            for entry in entries {
+                let placed = try placement(entry.expert, entry.projection)
+                let request = try request(entry.expert, projection: entry.projection)
+                let lease: DeepSeekV41ExpertTilePool.Lease?
+                if waiting {
+                    lease = try pool.acquire(request)
+                } else {
+                    lease = pool.leaseIfResident(request)
+                }
+                guard let lease else {
+                    taken.append(nil)
+                    continue
+                }
+                taken.append(try bytes(lease, placed: placed, wrap: wrap))
+            }
+        } catch {
+            for bytes in taken { bytes?.release() }
+            throw error
+        }
+        return taken
+    }
+
+    /// An entry is the whole pair tile, or this expert's packed run followed
+    /// by its scale run: the same offsets the copying stack uses.
+    private func bytes(
+        _ lease: DeepSeekV41ExpertTilePool.Lease, placed: DeepSeekV41ExpertPlacement,
+        wrap: DeepSeekV41NativeWrap
+    ) throws -> DeepSeekV41NativeExpertBytes {
+        let whole = pool.holdsWholeTiles
+        let packedOffset = whole ? placed.packedOffsetInTile : 0
+        let scaleOffset = whole ? placed.scaleOffsetInTile : placed.packedBytes
+        let entry = lease.buffer
+        guard packedOffset >= 0, scaleOffset >= 0,
+            packedOffset + placed.packedBytes <= entry.count,
+            scaleOffset + placed.scaleBytes <= entry.count
+        else {
+            lease.release()
+            throw DeepSeekV41Error.experts(
+                "expert source: expert \(placed.expert) does not lie inside its "
+                    + "\(entry.count)-byte pool entry")
+        }
+        // Wrapped once for the buffer's life: a recycled buffer keeps its
+        // wrapper, and every read writes the same bytes the wrapper maps.
+        if entry.nativeWrapper == nil,
+            let wrapped = wrap(UnsafeRawPointer(entry.pointer), entry.count)
+        {
+            entry.nativeWrapper = wrapped.buffer
+            entry.nativeWrapperOffset = wrapped.offset
+        }
+        guard let buffer = entry.nativeWrapper as? MTLBuffer else {
+            lease.release()
+            throw NativeMetalRuntimeError.wrap(
+                "a \(entry.count)-byte expert pool entry could not be mapped for Metal")
+        }
+        let base = entry.nativeWrapperOffset
+        return DeepSeekV41NativeExpertBytes(
+            packed: buffer, packedOffset: base + packedOffset, scales: buffer,
+            scaleOffset: base + scaleOffset, release: { lease.release() })
+    }
+
+    func willServeNatively(_ experts: [Int], recordsRoutedSet: Bool) throws {
+        try operandGuard?()
+        // The record the `.gate` stack of a routed set makes on the MLX path.
+        guard recordsRoutedSet, let accounting = pool.phaseAccounting else { return }
+        var members = [Int: Int]()
+        for expert in experts { members[try placement(expert, .gate).tile, default: 0] += 1 }
+        accounting.recordExpertRoutedSet(collisions: members.values.filter { $0 > 1 }.count)
     }
 }

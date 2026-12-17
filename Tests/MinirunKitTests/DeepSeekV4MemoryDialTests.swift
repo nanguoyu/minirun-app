@@ -562,4 +562,156 @@ final class DeepSeekV4MemoryDialTests: XCTestCase {
         XCTAssertFalse(
             String(decoding: encoded, as: UTF8.self).contains("transientBytesPerPinnedLayer"))
     }
+
+    // MARK: Clean-mapping credit
+
+    func testCleanMappingCreditValidationRefusesOverCreditAndRaggedTables() throws {
+        XCTAssertThrowsError(
+            try DeepSeekV4MemoryDial.Census(
+                layerReadBytes: [100, 100],
+                layerResidentBytes: [120, 120],
+                layerCleanMappableDenseBytes: [100],
+                globals: .readOnly(bytesPerToken: 0),
+                expertBytesPerToken: 0)
+        ) {
+            XCTAssertEqual(
+                $0 as? MemoryDialError,
+                .layerTableRagged(storedCount: 2, residentCount: 1))
+        }
+
+        XCTAssertThrowsError(
+            try DeepSeekV4MemoryDial.Census(
+                layerReadBytes: [100, 100],
+                layerResidentBytes: [120, 120],
+                layerCleanMappableDenseBytes: [80, 121],
+                globals: .readOnly(bytesPerToken: 0),
+                expertBytesPerToken: 0)
+        ) {
+            XCTAssertEqual(
+                $0 as? MemoryDialError,
+                .cleanMappableExceedsResident(layer: 1, cleanMappable: 121, resident: 120))
+        }
+    }
+
+    func testCleanMappingCreditChargesOnlyNonCleanBytesAndBalancesAllIdentities() throws {
+        // Model 40 V4.1-like layers: each reads 170 MB, holds 175 MB total
+        // (128 MB clean-mappable FP8 packed + 47 MB dirty scales/wo_a/plain),
+        // plus a 1.324 GB dirty output head.
+        let layers = 40
+        let read = [UInt64](repeating: 170_000_000, count: layers)
+        let resident = [UInt64](repeating: 175_000_000, count: layers)
+        let clean = [UInt64](repeating: 128_000_000, count: layers)
+        let chargedPerLayer: UInt64 = 47_000_000
+        let headBytes: UInt64 = 1_323_827_200
+        let globals = DeepSeekV4MemoryDial.Globals(
+            headResidentBytes: headBytes, headReadBytesPerToken: headBytes,
+            embeddingResidentBytes: headBytes, embeddingReadBytesPerToken: 10_240)
+
+        let credited = try DeepSeekV4MemoryDial.Census(
+            layerReadBytes: read, layerResidentBytes: resident,
+            layerCleanMappableDenseBytes: clean, globals: globals,
+            expertBytesPerToken: 4_512_153_600)
+        let uncredited = credited.withoutCleanMappingCredit()
+
+        XCTAssertEqual(credited.cleanMappableDenseBytes, UInt64(layers) * 128_000_000)
+        XCTAssertEqual(
+            credited.chargedDeterministicLayerResidentBytes, UInt64(layers) * chargedPerLayer)
+        XCTAssertEqual(uncredited.cleanMappableDenseBytes, 0)
+        XCTAssertEqual(uncredited.chargedDeterministicLayerResidentBytes, UInt64(layers) * 175_000_000)
+
+        // Floor with a 5.265 GB per-layer SLRU slab pool + 6.016 GB non-pool terms.
+        let floor = WorkingSetFloor(
+            widestResidentLayerBytes: 5_200_000_000,
+            expertPoolBytes: 5_265_162_240,
+            workingReserveBytes: 816_000_000)
+        let budget: UInt64 = 15_000_000_000
+
+        let creditedPlan = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: budget, census: credited, floor: floor, maximumNewTokens: 40)
+        XCTAssertEqual(creditedPlan.pinnedLayers.count, layers)
+        XCTAssertEqual(creditedPlan.pinnedGlobals?.unit, .outputHead)
+        XCTAssertEqual(
+            creditedPlan.pinnedBytes, UInt64(layers) * chargedPerLayer + headBytes)
+        XCTAssertEqual(
+            creditedPlan.projectedBytesPerTokenSaved,
+            UInt64(layers) * 170_000_000 + headBytes)
+        XCTAssertTrue(creditedPlan.isResidencyBalanced)
+        XCTAssertTrue(creditedPlan.isAccountingBalanced)
+        XCTAssertNil(creditedPlan.runtimeValidationError)
+
+        // Without clean-mapping credit (removable storage / opt-out), the same
+        // budget pins far fewer layers and cannot pin the output head.
+        let uncreditedPlan = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: budget, census: uncredited, floor: floor, maximumNewTokens: 40)
+        XCTAssertLessThan(uncreditedPlan.pinnedLayers.count, layers)
+        XCTAssertNil(uncreditedPlan.pinnedGlobals)
+        XCTAssertTrue(uncreditedPlan.isResidencyBalanced)
+        XCTAssertTrue(uncreditedPlan.isAccountingBalanced)
+        XCTAssertNil(uncreditedPlan.runtimeValidationError)
+    }
+
+    func testCleanMappedBytesStillCountAgainstGPUResidencyCeiling() throws {
+        let census = try DeepSeekV4MemoryDial.Census(
+            layerReadBytes: [1_000, 1_000],
+            layerResidentBytes: [1_000, 1_000],
+            layerCleanMappableDenseBytes: [800, 800],
+            globals: .readOnly(bytesPerToken: 0),
+            expertBytesPerToken: 100,
+            routedExpertParts: [
+                .init(layer: 0, projection: 0, residentBytes: 1_000, readBytesPerToken: 50),
+                .init(layer: 1, projection: 0, residentBytes: 1_000, readBytesPerToken: 50),
+            ])
+        let floor = WorkingSetFloor(
+            widestResidentLayerBytes: 500, expertPoolBytes: 0, workingReserveBytes: 0)
+        // Footprint of floor + 2 dirty layers (400) + 2 expert parts (2000) = 2900.
+        // GPU total = floor (500) + 2 gross layers (2000) + 2 expert parts (2000) = 4500.
+        // At GPU ceiling 3500, only ONE expert part fits on GPU (500 + 2000 + 1000 = 3500).
+        let plan = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: 10_000, census: census, floor: floor, maximumNewTokens: 4,
+            residencyCeilingBytes: 3_500)
+        XCTAssertEqual(plan.pinnedLayers.count, 2)
+        XCTAssertEqual(plan.pinnedBytes, 400)
+        XCTAssertEqual(plan.residentExperts?.count, 1)
+        XCTAssertEqual(plan.expertHotSetBytes, 1_000)
+        XCTAssertNil(plan.runtimeValidationError)
+
+        // fullExpertResidency reports GPU total 4500 above ceiling 3500, and
+        // reachable at footprint budget 2900 when ceiling >= 4500.
+        XCTAssertEqual(
+            DeepSeekV4MemoryDial.fullExpertResidency(
+                census: census, floor: floor, residencyCeilingBytes: 3_500),
+            .aboveResidencyCeiling(requiredBytes: 4_500, ceilingBytes: 3_500))
+        XCTAssertEqual(
+            DeepSeekV4MemoryDial.fullExpertResidency(
+                census: census, floor: floor, residencyCeilingBytes: 4_500),
+            .reachable(budgetBytes: 2_900))
+    }
+
+    func testFullyCleanMappedLayerAndPerLayerTransientValidateAndEncodeToJSON() throws {
+        let census = try DeepSeekV4MemoryDial.Census(
+            layerReadBytes: [1_000, 1_000],
+            layerResidentBytes: [1_000, 1_200],
+            layerCleanMappableDenseBytes: [1_000, 600],
+            globals: .readOnly(bytesPerToken: 0),
+            expertBytesPerToken: 0)
+        let floor = WorkingSetFloor(
+            widestResidentLayerBytes: 500, expertPoolBytes: 0, workingReserveBytes: 0,
+            transientBytesPerPinnedLayer: 80)
+        // Layer 0 charges 0 resident + 80 transient; layer 1 charges 600 resident + 80 transient.
+        let plan = try DeepSeekV4MemoryDial.plan(
+            budgetBytes: 500 + 80 + 680, census: census, floor: floor, maximumNewTokens: 4)
+        XCTAssertEqual(plan.pinnedLayers.count, 2)
+        XCTAssertEqual(plan.pinnedLayers[0].residentBytes, 0)
+        XCTAssertEqual(plan.pinnedLayers[1].residentBytes, 600)
+        XCTAssertEqual(plan.pinnedBytes, 600)
+        XCTAssertEqual(plan.workingFloorBytes, 500 + 160)
+        XCTAssertEqual(plan.unusedBudgetBytes, 0)
+        XCTAssertTrue(plan.isResidencyBalanced)
+        XCTAssertTrue(plan.isAccountingBalanced)
+        XCTAssertNil(plan.runtimeValidationError)
+        // Must serialize cleanly (no NaN / Inf in savedPerResidentByte).
+        let encoded = try JSONEncoder().encode(plan)
+        let decoded = try JSONDecoder().decode(PinPlan.self, from: encoded)
+        XCTAssertEqual(decoded, plan)
+    }
 }

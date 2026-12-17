@@ -98,12 +98,18 @@ public struct DeepSeekV41AttentionGeometry: Sendable, Equatable {
 /// disagrees with the tensors it was handed rather than quietly taking another
 /// path.
 ///
-/// `outputDown` is `attn.wo_a` **already dequantized to bfloat16**. Our
-/// container carries the published FP8 [32, 32] bytes; DeepSeek's `convert.py`
-/// dequantizes that matrix, so the reference holds bfloat16 and reads it through
-/// an `einsum` whose activation has been rounded through FP8 first (see
-/// ``DeepSeekV41GroupedOutput``). See
-/// ``DeepSeekV41FP8Linear/dequantizedToBFloat16(_:stream:)``.
+/// `outputDownSource` is `attn.wo_a` in its published Block-FP8 [32, 32] form,
+/// retained by ``DeepSeekV41ModelArtifact`` on both pinned and streamed blocks
+/// (clean-`mmap`ped when clean mapping is active). The native decode chain
+/// reads `outputDownSource` directly through `v41p_grouped_matvec_block_fp8`
+/// without materializing a bfloat16 copy.
+///
+/// `outputDown` is an optional pre-materialized bfloat16 `attn.wo_a` tensor
+/// supplied by synthetic fixtures or callers that already hold bfloat16. When
+/// `outputDown` is `nil`, ``resolvedOutputDown()`` lazily dequantizes
+/// `outputDownSource` to bfloat16 per call (for MLX prefill and
+/// `MINIRUN_V41_NATIVE_CHAIN=0` fallback) without caching the copy on the
+/// block. See ``DeepSeekV41FP8Linear/dequantizedToBFloat16(_:stream:)``.
 public struct DeepSeekV41AttentionWeights {
     public let sink: MLXArray
     public let queryDown: BlockFP8Weights
@@ -111,7 +117,8 @@ public struct DeepSeekV41AttentionWeights {
     public let queryUp: BlockFP8Weights
     public let keyValue: BlockFP8Weights
     public let keyValueNorm: MLXArray
-    public let outputDown: MLXArray
+    public let outputDown: MLXArray?
+    public let outputDownSource: BlockFP8Weights?
     public let outputUp: BlockFP8Weights
     public let compressorKeyValue: MLXArray?
     public let compressorGate: MLXArray?
@@ -124,11 +131,11 @@ public struct DeepSeekV41AttentionWeights {
     public init(
         sink: MLXArray, queryDown: BlockFP8Weights, queryNorm: MLXArray,
         queryUp: BlockFP8Weights, keyValue: BlockFP8Weights, keyValueNorm: MLXArray,
-        outputDown: MLXArray, outputUp: BlockFP8Weights,
+        outputDown: MLXArray? = nil, outputUp: BlockFP8Weights,
         compressorKeyValue: MLXArray? = nil, compressorGate: MLXArray? = nil,
         compressorNorm: MLXArray? = nil, indexerKey: MLXArray? = nil,
         indexerKeyNorm: MLXArray? = nil, indexerQueryUp: BlockFP8Weights? = nil,
-        indexerWeights: MLXArray? = nil
+        indexerWeights: MLXArray? = nil, outputDownSource: BlockFP8Weights? = nil
     ) {
         self.sink = sink
         self.queryDown = queryDown
@@ -137,6 +144,7 @@ public struct DeepSeekV41AttentionWeights {
         self.keyValue = keyValue
         self.keyValueNorm = keyValueNorm
         self.outputDown = outputDown
+        self.outputDownSource = outputDownSource
         self.outputUp = outputUp
         self.compressorKeyValue = compressorKeyValue
         self.compressorGate = compressorGate
@@ -145,6 +153,18 @@ public struct DeepSeekV41AttentionWeights {
         self.indexerKeyNorm = indexerKeyNorm
         self.indexerQueryUp = indexerQueryUp
         self.indexerWeights = indexerWeights
+    }
+
+    /// Returns the bfloat16 `attn.wo_a` matrix for the MLX forward path,
+    /// returning `outputDown` when present or lazily dequantizing
+    /// `outputDownSource` for this call without retaining the bfloat16 copy.
+    public func resolvedOutputDown() throws -> MLXArray {
+        if let outputDown { return outputDown }
+        if let outputDownSource {
+            return try DeepSeekV41FP8Linear.dequantizedToBFloat16(outputDownSource)
+        }
+        throw DeepSeekV41Error.configuration(
+            "attention weights carry neither outputDown nor outputDownSource")
     }
 }
 
@@ -157,16 +177,64 @@ public struct DeepSeekV41AttentionWeights {
 /// contract: a value type would give every block its own copy and a Reuse block
 /// would silently attend to nothing.
 public final class DeepSeekV41SharedAttentionRuntime {
-    /// Published by a KV source: its compressed cache, in blocks.
+    /// Published by a KV source: its compressed cache, in fixed-size blocks of
+    /// packed `FP4 E2M1 + E4M3FN` rows (`288 B/row` for `head_dim = 512`).
     public var publishedCompressed: DeepSeekV41CompressedRows?
-    /// `[rows, headDimension]`: the published cache joined. A copy of the
-    /// whole cache, for a test and a session snapshot; no pass reads it.
+    /// `[rows, headDimension]` bfloat16: the published compressed cache joined
+    /// and unpacked. For tests and inspection; no pass reads it.
     public var compressedKeyValues: MLXArray? {
-        get { publishedCompressed?.joined }
-        set { publishedCompressed = newValue.map { DeepSeekV41CompressedRows($0) } }
+        get {
+            guard let rows = publishedCompressed else { return nil }
+            let joined = rows.joined
+            if joined.dtype == .uint8,
+                let hd = DeepSeekV41PackedKV.compressedHeadDimension(rowBytes: rows.width)
+            {
+                return try! DeepSeekV41PackedKV.unpackCompressed(joined, headDimension: hd)
+            }
+            return joined
+        }
+        set {
+            guard let newValue else {
+                publishedCompressed = nil
+                return
+            }
+            if newValue.dtype == .uint8 {
+                publishedCompressed = DeepSeekV41CompressedRows(newValue)
+            } else {
+                publishedCompressed = DeepSeekV41CompressedRows(
+                    try! DeepSeekV41PackedKV.packCompressed(newValue))
+            }
+        }
     }
-    /// `[rows, indexHeadDimension]`, published by a KV source.
-    public var indexKeys: MLXArray?
+    /// Published by a KV source: its index keys, in fixed-size blocks of packed
+    /// `FP4 E2M1 + E8M0` rows (`68 B/row` for `index_head_dim = 128`).
+    public var publishedIndexKeys: DeepSeekV41CompressedRows?
+    /// `[rows, indexHeadDimension]` bfloat16: the published index keys joined
+    /// and unpacked. For tests and inspection; no pass reads it.
+    public var indexKeys: MLXArray? {
+        get {
+            guard let rows = publishedIndexKeys else { return nil }
+            let joined = rows.joined
+            if joined.dtype == .uint8,
+                let id = DeepSeekV41PackedKV.indexKeyHeadDimension(rowBytes: rows.width)
+            {
+                return try! DeepSeekV41PackedKV.unpackIndexKeys(joined, indexHeadDimension: id)
+            }
+            return joined
+        }
+        set {
+            guard let newValue else {
+                publishedIndexKeys = nil
+                return
+            }
+            if newValue.dtype == .uint8 {
+                publishedIndexKeys = DeepSeekV41CompressedRows(newValue)
+            } else {
+                publishedIndexKeys = DeepSeekV41CompressedRows(
+                    try! DeepSeekV41PackedKV.packIndexKeys(newValue, diagnostics: .off))
+            }
+        }
+    }
     /// Published by an index source; read by every Reuse block after it.
     public var topKIndices: [[Int]]?
     /// Published by the candidate source; read by every Reindex block after it.
@@ -241,26 +309,97 @@ public protocol DeepSeekV41IndexObserver: AnyObject {
 
 /// One block's own caches: the sliding-window ring, and — for a KV source —
 /// the compressed KV, the index keys and the compressor's partial group.
+///
+/// All three KV caches store native packed `UInt8` rows (`528 B/row` FP8+E8M0
+/// for the window, `288 B/row` FP4+E4M3 for compressed KV, `68 B/row` FP4+E8M0
+/// for index keys). The computed bfloat16 properties unpack on demand for tests
+/// and diagnostics without changing the stored representation.
 public struct DeepSeekV41AttentionCaches {
-    /// `[windowSize, headDimension]`, a ring. Slot `p % windowSize` holds
-    /// token `p`, and a slot that has never been written is zero.
-    public var window: MLXArray
-    /// The compressed KV, append-only in position order, in fixed-size
-    /// blocks (``DeepSeekV41CompressedRows``).
-    public var compressedRows: DeepSeekV41CompressedRows?
-    /// `[rows, headDimension]`: ``compressedRows`` joined. A copy of the
-    /// whole cache, for a test and a session snapshot; no pass reads it.
-    public var compressed: MLXArray? {
-        get { compressedRows?.joined }
-        set { compressedRows = newValue.map { DeepSeekV41CompressedRows($0) } }
+    public let headDimension: Int
+    public let indexHeadDimension: Int
+    /// `[windowSize, windowRowBytes]` `uint8`, a ring. Slot `p % windowSize`
+    /// holds token `p` in packed FP8 E4M3FN + E8M0 form, and an unwritten slot
+    /// is all zero bytes (which unpacks to exact `+0.0` bfloat16).
+    public var packedWindow: MLXArray
+    /// `[windowSize, headDimension]` bfloat16 view of ``packedWindow``.
+    public var window: MLXArray {
+        get {
+            try! DeepSeekV41PackedKV.unpackWindow(packedWindow, headDimension: headDimension)
+        }
+        set {
+            packedWindow = try! DeepSeekV41PackedKV.packWindow(newValue, diagnostics: .off)
+        }
     }
-    /// `[rows, indexHeadDimension]`, append-only in position order.
-    public var indexKeys: MLXArray?
+    /// The compressed KV, append-only in position order, in fixed-size blocks
+    /// of packed `FP4 E2M1 + E4M3FN` rows (``DeepSeekV41CompressedRows``).
+    public var compressedRows: DeepSeekV41CompressedRows?
+    /// `[rows, headDimension]` bfloat16: ``compressedRows`` joined and
+    /// unpacked, for tests; no pass reads it.
+    public var compressed: MLXArray? {
+        get {
+            guard let rows = compressedRows else { return nil }
+            let joined = rows.joined
+            if joined.dtype == .uint8 {
+                return try! DeepSeekV41PackedKV.unpackCompressed(
+                    joined, headDimension: headDimension)
+            }
+            return joined
+        }
+        set {
+            guard let newValue else {
+                compressedRows = nil
+                return
+            }
+            if newValue.dtype == .uint8 {
+                compressedRows = DeepSeekV41CompressedRows(newValue)
+            } else {
+                compressedRows = DeepSeekV41CompressedRows(
+                    try! DeepSeekV41PackedKV.packCompressed(newValue))
+            }
+        }
+    }
+    /// The index keys, append-only in position order, in fixed-size blocks of
+    /// packed `FP4 E2M1 + E8M0` rows (``DeepSeekV41CompressedRows``).
+    public var indexKeyRows: DeepSeekV41CompressedRows?
+    /// `[rows, indexHeadDimension]` bfloat16: ``indexKeyRows`` joined and
+    /// unpacked, for tests; no pass reads it.
+    public var indexKeys: MLXArray? {
+        get {
+            guard let rows = indexKeyRows else { return nil }
+            let joined = rows.joined
+            if joined.dtype == .uint8 {
+                return try! DeepSeekV41PackedKV.unpackIndexKeys(
+                    joined, indexHeadDimension: indexHeadDimension)
+            }
+            return joined
+        }
+        set {
+            guard let newValue else {
+                indexKeyRows = nil
+                return
+            }
+            if newValue.dtype == .uint8 {
+                indexKeyRows = DeepSeekV41CompressedRows(newValue)
+            } else {
+                indexKeyRows = DeepSeekV41CompressedRows(
+                    try! DeepSeekV41PackedKV.packIndexKeys(newValue, diagnostics: .off))
+            }
+        }
+    }
     public var compressorState: DeepSeekV41Compressor.State?
 
     public init(geometry: DeepSeekV41AttentionGeometry) throws {
-        self.window = MLXArray.zeros(
-            [geometry.windowSize, geometry.headDimension], dtype: .bfloat16)
+        guard geometry.headDimension > 0,
+            geometry.headDimension.isMultiple(of: DeepSeekV41PackedKV.windowBlockSize)
+        else {
+            throw DeepSeekV41Error.configuration(
+                "V4.1 attention headDimension must be a positive multiple of "
+                    + "\(DeepSeekV41PackedKV.windowBlockSize); got \(geometry.headDimension)")
+        }
+        self.headDimension = geometry.headDimension
+        self.indexHeadDimension = geometry.indexHeadDimension
+        let rowBytes = DeepSeekV41PackedKV.windowRowBytes(headDimension: geometry.headDimension)
+        self.packedWindow = MLXArray.zeros([geometry.windowSize, rowBytes], dtype: .uint8)
         if geometry.mode == .full, geometry.compressionRatio > 1 {
             self.compressorState = try DeepSeekV41Compressor.State(
                 ratio: geometry.compressionRatio, headDimension: geometry.headDimension)
@@ -326,38 +465,42 @@ public enum DeepSeekV41AttentionForward {
         var caches = caches
         let positions = Array(startPosition..<(startPosition + tokens))
 
+        // Round `hidden` once for both `wq_a` and `wkv` (block-32 E4M3FN).
+        let roundedHidden = try DeepSeekV41FP8Linear.quantizeDequantizeActivation(
+            hidden, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+
         // Q: wq_a -> q_norm -> wq_b -> heads -> rotary tail.
         let queryLatent = try DeepSeekV41RMSNorm.apply(
-            try DeepSeekV41FP8Linear.project(
-                hidden, weights: weights.queryDown,
-                phaseAccounting: phaseAccounting, diagnostics: diagnostics),
+            try DeepSeekV41FP8Linear.projectPreRounded(
+                roundedHidden, weights: weights.queryDown),
             weight: weights.queryNorm, epsilon: geometry.normEpsilon)
+        let roundedQueryLatent = try DeepSeekV41FP8Linear.quantizeDequantizeActivation(
+            queryLatent, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
         let queries = try DeepSeekV41Rotary.applyToTail(
-            try DeepSeekV41FP8Linear.project(
-                queryLatent, weights: weights.queryUp,
-                phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+            try DeepSeekV41FP8Linear.projectPreRounded(
+                roundedQueryLatent, weights: weights.queryUp)
                 .reshaped([tokens, geometry.heads, geometry.headDimension]),
             positions: positions, table: table)
 
-        // The sliding window: this block's own K, quantized over the whole
-        // post-RoPE vector, rotary tail included.
-        let windowEntries = try DeepSeekV41FP8Linear.quantizeDequantizeActivation(
-            try DeepSeekV41Rotary.applyToTail(
-                try DeepSeekV41RMSNorm.apply(
-                    try DeepSeekV41FP8Linear.project(
-                        hidden, weights: weights.keyValue,
-                        phaseAccounting: phaseAccounting, diagnostics: diagnostics),
-                    weight: weights.keyValueNorm, epsilon: geometry.normEpsilon),
-                positions: positions, table: table),
-            phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        // The sliding window: this block's own K, packed directly into native
+        // FP8 E4M3FN + E8M0 block-32 rows over the whole post-RoPE vector.
+        let rotatedWindow = try DeepSeekV41Rotary.applyToTail(
+            try DeepSeekV41RMSNorm.apply(
+                try DeepSeekV41FP8Linear.projectPreRounded(
+                    roundedHidden, weights: weights.keyValue),
+                weight: weights.keyValueNorm, epsilon: geometry.normEpsilon),
+            positions: positions, table: table)
+        let packedWindowEntries = try DeepSeekV41PackedKV.packWindow(
+            rotatedWindow, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
         var keysAndValues: MLXArray
         var indices: [[Int]]
         if startPosition == 0 {
-            caches.window = try seedWindowRing(
-                caches.window, with: windowEntries, windowSize: geometry.windowSize)
+            caches.packedWindow = try seedWindowRing(
+                caches.packedWindow, with: packedWindowEntries, windowSize: geometry.windowSize)
             // Prefill attends over the chunk itself, not over the ring: the ring
             // is only being seeded for the decode steps that follow.
-            keysAndValues = windowEntries
+            keysAndValues = try DeepSeekV41PackedKV.unpackWindow(
+                packedWindowEntries, headDimension: geometry.headDimension)
             indices = try DeepSeekV41WindowIndices.rows(
                 windowSize: geometry.windowSize, sequenceLength: tokens,
                 startPosition: startPosition)
@@ -366,19 +509,23 @@ public enum DeepSeekV41AttentionForward {
             // reads a position before the pass from its ring slot and one
             // inside the pass from the pass's row, in the order a decode step
             // reads the ring.
-            keysAndValues = concatenated(
-                [caches.window, windowEntries.asType(caches.window.dtype)], axis: 0)
+            let currentWindow = try DeepSeekV41PackedKV.unpackWindow(
+                caches.packedWindow, headDimension: geometry.headDimension)
+            let passEntries = try DeepSeekV41PackedKV.unpackWindow(
+                packedWindowEntries, headDimension: geometry.headDimension)
+            keysAndValues = concatenated([currentWindow, passEntries], axis: 0)
             indices = try DeepSeekV41WindowIndices.extendingRows(
                 windowSize: geometry.windowSize, sequenceLength: tokens,
                 startPosition: startPosition)
-            caches.window = try advancedWindowRing(
-                caches.window, with: windowEntries, windowSize: geometry.windowSize,
+            caches.packedWindow = try advancedWindowRing(
+                caches.packedWindow, with: packedWindowEntries, windowSize: geometry.windowSize,
                 startPosition: startPosition)
         } else {
-            caches.window = replacingRow(
-                caches.window, at: startPosition % geometry.windowSize,
-                with: windowEntries[0])
-            keysAndValues = caches.window
+            caches.packedWindow = replacingRow(
+                caches.packedWindow, at: startPosition % geometry.windowSize,
+                with: packedWindowEntries[0])
+            keysAndValues = try DeepSeekV41PackedKV.unpackWindow(
+                caches.packedWindow, headDimension: geometry.headDimension)
             indices = try DeepSeekV41WindowIndices.rows(
                 windowSize: geometry.windowSize, sequenceLength: tokens,
                 startPosition: startPosition)
@@ -399,7 +546,8 @@ public enum DeepSeekV41AttentionForward {
             let compressedIndices: [[Int]]
             if geometry.mode == .full || geometry.mode == .reindex {
                 compressedIndices = try index(
-                    hidden: hidden, queryLatent: queryLatent, latent: latent,
+                    hidden: hidden, queryLatent: queryLatent,
+                    roundedQueryLatent: roundedQueryLatent, latent: latent,
                     geometry: geometry, weights: weights, caches: &caches,
                     shared: shared, table: table, startPosition: startPosition,
                     tokens: tokens, offset: offset, compressedLength: compressedLength,
@@ -421,14 +569,13 @@ public enum DeepSeekV41AttentionForward {
                     tokens: tokens)
                 let rotated = try DeepSeekV41Rotary.applyToTail(
                     latent, positions: latentPositions, table: table)
-                // Compressed KV uses groups of 16 with E4M3 scales; the indexer
-                // uses 32 with E8M0. Two different rules, one function upstream.
-                let quantized =
-                    try DeepSeekV41FP4Activation.compressedKeyValueQuantizeDequantize(rotated)
+                // Compressed KV uses groups of 16 with E4M3 scales; pack
+                // directly into native `288 B/row` uint8 storage.
+                let packed = try DeepSeekV41PackedKV.packCompressed(rotated)
                 if caches.compressedRows == nil {
-                    caches.compressedRows = DeepSeekV41CompressedRows(quantized)
+                    caches.compressedRows = DeepSeekV41CompressedRows(packed)
                 } else {
-                    caches.compressedRows!.append(quantized)
+                    caches.compressedRows!.append(packed)
                 }
             }
             // `shared_attn.compress_kv = self.compress_kv_cache` is set by every
@@ -450,11 +597,13 @@ public enum DeepSeekV41AttentionForward {
             // A first pass shorter than the ratio has compressed nothing yet,
             // and needs nothing: a one-id pass at position 0 is the first of
             // a block prefilled one id a pass.
+            let packedCompressedRowBytes = DeepSeekV41PackedKV.compressedRowBytes(
+                headDimension: geometry.headDimension)
             let publishedCompressed =
                 shared.publishedCompressed
                 ?? (compressedLength == 0
                     ? DeepSeekV41CompressedRows(
-                        MLXArray.zeros([0, geometry.headDimension], dtype: .bfloat16))
+                        MLXArray.zeros([0, packedCompressedRowBytes], dtype: .uint8))
                     : nil)
             guard let publishedCompressed, publishedCompressed.count >= compressedLength
             else {
@@ -471,17 +620,24 @@ public enum DeepSeekV41AttentionForward {
             if compressedLength > 0 {
                 if startPosition == 0 {
                     // A prefill's queries select from every row the block
-                    // produced: the joined table, a copy bounded by the block.
-                    keysAndValues = concatenated(
-                        [keysAndValues, publishedCompressed.prefix(compressedLength)], axis: 0)
+                    // produced: unpack the prefix into the joined table.
+                    let unpackedCompressed = try DeepSeekV41PackedKV.unpackCompressed(
+                        publishedCompressed.prefix(compressedLength),
+                        headDimension: geometry.headDimension)
+                    keysAndValues = concatenated([keysAndValues, unpackedCompressed], axis: 0)
                 } else {
-                    // A decode pass, and a block at a later position, reads
-                    // the ring (and its own rows) and the compressed rows its
-                    // Top-K chose, never the whole cache (``decodeKeysAndValues``).
+                    // A decode pass, and a block at a later position, gathers
+                    // and unpacks only the compressed rows its Top-K chose,
+                    // never the whole cache (``decodeKeysAndValues``).
+                    let headDimension = geometry.headDimension
                     (keysAndValues, indices) = try decodeKeysAndValues(
                         window: keysAndValues, compressed: publishedCompressed,
                         compressedLength: compressedLength, indices: indices,
-                        offset: offset)
+                        offset: offset,
+                        unpackCompressed: {
+                            try DeepSeekV41PackedKV.unpackCompressed(
+                                $0, headDimension: headDimension)
+                        })
                 }
             }
         }
@@ -495,7 +651,7 @@ public enum DeepSeekV41AttentionForward {
         let unrotated = try DeepSeekV41Rotary.applyToTail(
             attended.asType(.bfloat16), positions: positions, table: table, inverse: true)
         let output = try DeepSeekV41GroupedOutput.project(
-            unrotated, groupWeight: weights.outputDown,
+            unrotated, groupWeight: try weights.resolvedOutputDown(),
             outputWeight: weights.outputUp, groups: geometry.outputGroups,
             phaseAccounting: phaseAccounting, diagnostics: diagnostics)
         return Result(output: output, caches: caches)
@@ -532,6 +688,7 @@ public enum DeepSeekV41AttentionForward {
     private static func index(
         hidden: MLXArray,
         queryLatent: MLXArray,
+        roundedQueryLatent: MLXArray,
         latent: MLXArray?,
         geometry: DeepSeekV41AttentionGeometry,
         weights: DeepSeekV41AttentionWeights,
@@ -569,11 +726,15 @@ public enum DeepSeekV41AttentionForward {
             let latentPositions = try compressedPositions(
                 count: latent.shape[0], ratio: ratio, startPosition: startPosition,
                 tokens: tokens)
-            let keys = try DeepSeekV41Indexer.keys(
+            let packedKeys = try DeepSeekV41Indexer.packedKeys(
                 latent: latent, weight: keyWeight, normWeight: keyNorm,
                 normEpsilon: geometry.normEpsilon, positions: latentPositions,
                 table: table, diagnostics: diagnostics)
-            caches.indexKeys = append(caches.indexKeys, keys)
+            if caches.indexKeyRows == nil {
+                caches.indexKeyRows = DeepSeekV41CompressedRows(packedKeys)
+            } else {
+                caches.indexKeyRows!.append(packedKeys)
+            }
         }
         // Published on every step, not only alongside a latent. Before upstream
         // `8b3cec70` the assignment sat inside `if self.owns_k and latent is not
@@ -581,11 +742,11 @@ public enum DeepSeekV41AttentionForward {
         // scored against whichever owner had published last: in the published
         // model that is block 20, the ratio-1 decoder source, from the previous
         // pass. Now it is `if self.owns_k: shared_attn.index_k = self.k_cache`.
-        if geometry.mode == .full, let ownKeys = caches.indexKeys {
-            shared.indexKeys = ownKeys
+        if geometry.mode == .full, let ownKeys = caches.indexKeyRows {
+            shared.publishedIndexKeys = ownKeys
         }
-        guard let publishedKeys = shared.indexKeys,
-            publishedKeys.shape[0] >= compressedLength
+        guard let publishedKeys = shared.publishedIndexKeys,
+            publishedKeys.count >= compressedLength
         else {
             throw DeepSeekV41Error.configuration(
                 "block \(geometry.block) needs \(compressedLength) index keys and nobody "
@@ -594,12 +755,20 @@ public enum DeepSeekV41AttentionForward {
 
         let positions = Array(startPosition..<(startPosition + tokens))
         let queries = try DeepSeekV41Indexer.queries(
-            queryLatent: queryLatent, weight: queryUp, heads: geometry.indexHeads,
+            queryLatent: queryLatent, preRoundedQueryLatent: roundedQueryLatent,
+            weight: queryUp, heads: geometry.indexHeads,
             headDimension: geometry.indexHeadDimension, positions: positions,
             table: table, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        // Unpack directly to BF16-rounded float32 so `scores` avoids holding a
+        // separate BF16 copy alongside the float32 operand.
+        let unpackedKeysF32 = try DeepSeekV41PackedKV.unpackIndexKeys(
+            publishedKeys.prefix(compressedLength),
+            indexHeadDimension: geometry.indexHeadDimension,
+            dtype: .float32,
+            roundToBFloat16: true)
         let scores = try DeepSeekV41Indexer.scores(
             hidden: hidden, queries: queries,
-            indexKeys: publishedKeys[0..<compressedLength, 0...],
+            indexKeys: unpackedKeysF32,
             weightsProjection: weightsProjection,
             headDimension: geometry.indexHeadDimension)
         let reachable = try DeepSeekV41Indexer.reachableCounts(
@@ -621,9 +790,10 @@ public enum DeepSeekV41AttentionForward {
             }
             mask = published
         }
-        shared.lastIndexScoreRows = DeepSeekV41Indexer.masked(rows, by: mask)
+        let maskedRows = try DeepSeekV41Indexer.validatedMasked(rows, by: mask)
+        shared.lastIndexScoreRows = maskedRows
         let computed = try DeepSeekV41Indexer.select(
-            scoreRows: rows, reachableCounts: reachable, candidateMask: mask,
+            scoreRows: maskedRows, reachableCounts: reachable, candidateMask: nil,
             topK: Swift.min(geometry.indexTopK, compressedLength), offset: offset)
         guard let observer = shared.indexObserver else { return computed }
         try observer.observe(
@@ -631,7 +801,7 @@ public enum DeepSeekV41AttentionForward {
                 block: geometry.block, startPosition: startPosition, tokens: tokens,
                 compressionRatio: ratio, offset: offset, hidden: hidden,
                 queryLatent: queryLatent, queries: queries,
-                keys: publishedKeys[0..<compressedLength, 0...],
+                keys: unpackedKeysF32.asType(.bfloat16),
                 weightsProjection: weightsProjection,
                 headDimension: geometry.indexHeadDimension, scoreRows: rows,
                 candidateMask: mask, selection: computed))
@@ -724,16 +894,18 @@ public enum DeepSeekV41AttentionForward {
     private static func replacingRow(
         _ table: MLXArray, at row: Int, with values: MLXArray
     ) -> MLXArray {
-        var rows = [MLXArray]()
-        rows.reserveCapacity(table.shape[0])
-        for index in 0..<table.shape[0] {
-            rows.append(index == row ? values.asType(table.dtype) : table[index])
+        let count = table.shape[0]
+        let replacement = expandedDimensions(values.asType(table.dtype), axis: 0)
+        if count == 1 {
+            return replacement
         }
-        return stacked(rows, axis: 0)
-    }
-
-    private static func append(_ table: MLXArray?, _ rows: MLXArray) -> MLXArray {
-        guard let table else { return rows }
-        return concatenated([table, rows], axis: 0)
+        if row == 0 {
+            return concatenated([replacement, table[1..., 0...]], axis: 0)
+        }
+        if row == count - 1 {
+            return concatenated([table[0..<row, 0...], replacement], axis: 0)
+        }
+        return concatenated(
+            [table[0..<row, 0...], replacement, table[(row + 1)..., 0...]], axis: 0)
     }
 }

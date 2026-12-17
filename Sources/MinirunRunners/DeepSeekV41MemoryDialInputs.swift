@@ -164,7 +164,7 @@ public enum DeepSeekV41MemoryDialInputs {
     public static func budgetThatPinsEverything(
         census: DeepSeekV4MemoryDial.Census, floor: WorkingSetFloor
     ) -> UInt64 {
-        let blocks = UInt64Accounting.saturatingSum(census.layerResidentBytes)
+        let blocks = UInt64Accounting.saturatingSum(census.layerChargedResidentBytes)
         // Each block's transient where the floor states one (V4.1 on iOS).
         guard let pricedFloor = floor.pricedForPinnedLayers(census.layerResidentBytes.count)
         else { return .max }
@@ -219,10 +219,24 @@ public enum DeepSeekV41MemoryDialInputs {
         _ artifact: ArtifactReference,
         policy: DeepSeekV41ProductMemoryBudget.Policy
     ) throws -> ArtifactProfile {
+        try inspect(
+            artifact, policy: policy,
+            mapsCleanDenseWeights: CleanFileMapping.isInternalNonRemovableStorage(artifact.root))
+    }
+
+    /// The same read with an explicit clean-mapping flag (always false on
+    /// removable storage in ``inspect(_:policy:)``).
+    public static func inspect(
+        _ artifact: ArtifactReference,
+        policy: DeepSeekV41ProductMemoryBudget.Policy,
+        mapsCleanDenseWeights: Bool
+    ) throws -> ArtifactProfile {
         guard let authority = artifact.runtimeAuthority else {
             throw RunError.artifactNotReady(
                 "the V4.1 memory dial requires complete rooted verification authority")
         }
+        let creditsCleanMappings =
+            mapsCleanDenseWeights && CleanFileMapping.isInternalNonRemovableStorage(artifact.root)
         let indexData = try authority.openFile("index.json").readAll(maximumBytes: 8 << 20)
         let index = try DeepSeekV41ArtifactIndex(json: indexData)
         let config = try DeepSeekV41Config(
@@ -233,6 +247,7 @@ public enum DeepSeekV41MemoryDialInputs {
 
         var readBytes = [UInt64]()
         var residentBytes = [UInt64]()
+        var cleanMappableBytes = [UInt64]()
         var widestExpertStride: UInt64 = 0
         var widestScaleGrid: UInt64 = 0
         var expertParts = [DeepSeekV4MemoryDial.RoutedExpertPart]()
@@ -240,12 +255,14 @@ public enum DeepSeekV41MemoryDialInputs {
         let maximumBufferBytes = GPUResidencyLimits.current().maximumBufferBytes
         readBytes.reserveCapacity(index.blockUnits.count)
         residentBytes.reserveCapacity(index.blockUnits.count)
+        cleanMappableBytes.reserveCapacity(index.blockUnits.count)
         for (ordinal, unit) in index.blockUnits.enumerated() {
             let manifest = try authority.openFile("\(unit.id)/manifest.json").readAll(
                 maximumBytes: 8 << 20)
             let block = try blockCensus(manifestData: manifest, unitReference: unit.id)
             readBytes.append(block.readBytesPerPass)
             residentBytes.append(block.pinnedResidentBytes)
+            cleanMappableBytes.append(creditsCleanMappings ? block.cleanMappableDenseBytes : 0)
             widestExpertStride = max(widestExpertStride, block.widestExpertSlotBytes)
             widestScaleGrid = max(widestScaleGrid, block.widestExpandedScaleGridBytes)
             guard let parts = routedExpertParts(
@@ -269,6 +286,7 @@ public enum DeepSeekV41MemoryDialInputs {
         let census = try DeepSeekV4MemoryDial.Census(
             layerReadBytes: readBytes,
             layerResidentBytes: residentBytes,
+            layerCleanMappableDenseBytes: cleanMappableBytes,
             globals: globals,
             // What a decode pass reads of the routed experts, and the rungs
             // that hold them whole, after every block and the head. The run
@@ -403,6 +421,12 @@ public enum DeepSeekV41MemoryDialInputs {
         /// 32×32 block and the resident `BlockFP8Weights` form carries one per
         /// row per 32 columns.
         let pinnedResidentBytes: UInt64
+        /// Packed FP8 bytes of retained dense matrices (including `attn.wo_a`,
+        /// which is retained as `BlockFP8Weights`) whose single-tile containers
+        /// are page-aligned and clean-mappable via ``CleanFileMapping``. Always
+        /// `<= pinnedResidentBytes`; never credits expanded scale grids or
+        /// non-mapped tensors.
+        var cleanMappableDenseBytes: UInt64 = 0
         /// One pool slot: one expert's half of the widest published pair tile,
         /// which is what the product pool reserves (ADR 0021 §5). Not part of
         /// either column — the pool is its own floor term, and this is only the
@@ -458,12 +482,14 @@ public enum DeepSeekV41MemoryDialInputs {
     }
 
     static func blockCensus(
-        manifestData: Data, unitReference: String
+        manifestData: Data, unitReference: String,
+        pageSize: Int = CleanFileMapping.pageSize
     ) throws -> BlockCensus {
         let document = try decode(manifestData, unitReference: unitReference)
         let headerBytes = UInt64(QuantizedTileContainer.headerBytes)
         var read = UInt64Accounting.SaturatingSum()
         var resident = UInt64Accounting.SaturatingSum()
+        var cleanMappable = UInt64Accounting.SaturatingSum()
         var widestSlot: UInt64 = 0
         var widestGrid: UInt64 = 0
         var experts = [BlockCensus.ExpertProjection]()
@@ -514,9 +540,21 @@ public enum DeepSeekV41MemoryDialInputs {
                         "\(file.name) names a source tensor without a declared geometry")
                 }
                 read.add(file.bytes)
-                resident.add(UInt64(rows) * UInt64(columns) * UInt64(bits) / 8)
+                let packedBytes = UInt64(rows) * UInt64(columns) * UInt64(bits) / 8
+                resident.add(packedBytes)
                 // The expanded grid: one exponent per row per `group` columns.
                 resident.add(UInt64(rows) * UInt64(columns / group))
+                // Retained FP8 matrices (including `attn.wo_a`) in page-aligned
+                // single-tile containers earn clean-mapping credit, strictly
+                // for their `packedBytes`.
+                if tiles == 1,
+                    let strideInt = Int(exactly: stride),
+                    CleanFileMapping.stitchable(
+                        [CleanFileMapping.Segment(offset: headerBytes, bytes: strideInt)],
+                        pageSize: pageSize)
+                {
+                    cleanMappable.add(packedBytes)
+                }
                 // What the scale scratch holds while this matrix loads, at the
                 // width MLX's operator reads it in.
                 widestGrid = max(
@@ -541,13 +579,15 @@ public enum DeepSeekV41MemoryDialInputs {
                     "\(file.name) uses unsupported payload kind '\(file.kind)'")
             }
         }
-        guard !read.didOverflow, !resident.didOverflow, read.value > 0 else {
+        guard !read.didOverflow, !resident.didOverflow, !cleanMappable.didOverflow, read.value > 0
+        else {
             throw DeepSeekV41Error.artifact(
                 "\(unitReference) declares no deterministic bytes for a pass to read")
         }
         return BlockCensus(
             readBytesPerPass: read.value,
             pinnedResidentBytes: resident.value,
+            cleanMappableDenseBytes: cleanMappable.value,
             widestExpertSlotBytes: widestSlot,
             widestExpandedScaleGridBytes: widestGrid,
             expertProjections: experts.sorted { $0.projection < $1.projection })

@@ -70,6 +70,39 @@ public enum DeepSeekV41Indexer {
         table: DeepSeekV41RotaryTable,
         diagnostics: DeepSeekV4Diagnostics = .validating
     ) throws -> MLXArray {
+        let rotated = try rotatedKeys(
+            latent: latent, weight: weight, normWeight: normWeight,
+            normEpsilon: normEpsilon, positions: positions, table: table)
+        return try DeepSeekV41FP4Activation.indexerQuantizeDequantize(
+            rotated, diagnostics: diagnostics)
+    }
+
+    /// The index keys one Full block derives from its compressor latent, packed
+    /// directly into native `FP4 E2M1 + E8M0` block-32 rows (`68 B/row` for
+    /// `index_head_dim = 128`).
+    public static func packedKeys(
+        latent: MLXArray,
+        weight: MLXArray,
+        normWeight: MLXArray,
+        normEpsilon: Float,
+        positions: [Int],
+        table: DeepSeekV41RotaryTable,
+        diagnostics: DeepSeekV4Diagnostics = .validating
+    ) throws -> MLXArray {
+        let rotated = try rotatedKeys(
+            latent: latent, weight: weight, normWeight: normWeight,
+            normEpsilon: normEpsilon, positions: positions, table: table)
+        return try DeepSeekV41PackedKV.packIndexKeys(rotated, diagnostics: diagnostics)
+    }
+
+    private static func rotatedKeys(
+        latent: MLXArray,
+        weight: MLXArray,
+        normWeight: MLXArray,
+        normEpsilon: Float,
+        positions: [Int],
+        table: DeepSeekV41RotaryTable
+    ) throws -> MLXArray {
         guard latent.ndim == 2, latent.shape[0] == positions.count else {
             throw DeepSeekV41Error.configuration(
                 "index keys need [latents, headDimension] and one position per latent; got "
@@ -79,15 +112,30 @@ public enum DeepSeekV41Indexer {
             latent.asType(.float32), weight.asType(.float32)).asType(latent.dtype)
         let normalized = try DeepSeekV41RMSNorm.apply(
             projected, weight: normWeight, epsilon: normEpsilon)
-        let rotated = try DeepSeekV41Rotary.applyToTail(
+        return try DeepSeekV41Rotary.applyToTail(
             normalized, positions: positions, table: table)
-        return try DeepSeekV41FP4Activation.indexerQuantizeDequantize(
-            rotated, diagnostics: diagnostics)
     }
 
     /// The query heads: `wq_b(qr)`, split into heads, rotary tail, FP4.
     public static func queries(
         queryLatent: MLXArray,
+        weight: BlockFP8Weights,
+        heads: Int,
+        headDimension: Int,
+        positions: [Int],
+        table: DeepSeekV41RotaryTable,
+        phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
+        diagnostics: DeepSeekV4Diagnostics = .validating
+    ) throws -> MLXArray {
+        try queries(
+            queryLatent: queryLatent, preRoundedQueryLatent: nil, weight: weight,
+            heads: heads, headDimension: headDimension, positions: positions,
+            table: table, phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+    }
+
+    static func queries(
+        queryLatent: MLXArray,
+        preRoundedQueryLatent: MLXArray?,
         weight: BlockFP8Weights,
         heads: Int,
         headDimension: Int,
@@ -103,9 +151,15 @@ public enum DeepSeekV41Indexer {
                 "index queries need [tokens, q_lora_rank] and one position per token; got "
                     + "\(queryLatent.shape) and \(positions.count) positions")
         }
-        let projected = try DeepSeekV41FP8Linear.project(
-            queryLatent, weights: weight,
-            phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        let projected: MLXArray
+        if let preRoundedQueryLatent {
+            projected = try DeepSeekV41FP8Linear.projectPreRounded(
+                preRoundedQueryLatent, weights: weight)
+        } else {
+            projected = try DeepSeekV41FP8Linear.project(
+                queryLatent, weights: weight,
+                phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        }
         let split = projected.reshaped([positions.count, heads, headDimension])
         let rotated = try DeepSeekV41Rotary.applyToTail(
             split, positions: positions, table: table)
@@ -266,7 +320,8 @@ public enum DeepSeekV41Indexer {
             let newest = (reachable - 1) / blockSize
             if newest >= 0, newest < blocks { blockScores[newest] = .infinity }
 
-            let keep = topBlocks(blockScores, count: Swift.min(topKBlocks, blocks))
+            let keepCount = Swift.min(topKBlocks, blocks)
+            let keep = keepCount >= blocks ? Array(0..<blocks) : topBlocks(blockScores, count: keepCount)
             var mask = [Bool](repeating: false, count: width)
             for block in keep where blockScores[block] > -.infinity {
                 for position in (block * blockSize)..<Swift.min((block + 1) * blockSize, width) {
@@ -316,7 +371,8 @@ public enum DeepSeekV41Indexer {
                     row[position] = -.infinity
                 }
             }
-            let selected = topBlocks(row, count: Swift.min(topK, row.count)).sorted()
+            let count = Swift.min(topK, row.count)
+            let selected = count >= row.count ? Array(0..<row.count) : topBlocks(row, count: count).sorted()
             let reachable = reachableCounts[token]
             return try selected.map { position in
                 guard position < reachable else { return -1 }
@@ -325,6 +381,28 @@ public enum DeepSeekV41Indexer {
                     throw DeepSeekV41Error.configuration("compressed cache index overflows Int")
                 }
                 return index.partialValue
+            }
+        }
+    }
+
+    /// Validated candidate-mask application shared between ``select`` and
+    /// ``DeepSeekV41SharedAttentionRuntime/lastIndexScoreRows``.
+    static func validatedMasked(_ rows: [[Float]], by mask: [[Bool]]?) throws -> [[Float]] {
+        guard let mask else { return rows }
+        guard mask.count == rows.count else {
+            throw DeepSeekV41Error.configuration(
+                "the candidate mask has \(mask.count) rows against \(rows.count) queries")
+        }
+        return try rows.indices.map { token in
+            let row = rows[token]
+            let maskRow = mask[token]
+            guard maskRow.count == row.count else {
+                throw DeepSeekV41Error.configuration(
+                    "candidate mask row \(token) is \(maskRow.count) wide against "
+                        + "\(row.count) positions")
+            }
+            return row.indices.map { position in
+                maskRow[position] ? row[position] : -.infinity
             }
         }
     }

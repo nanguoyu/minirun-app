@@ -95,8 +95,9 @@
         /// DeepSeek V4.1's ceilings come out through the same control: the
         /// reply each platform's floor holds after a one-id prompt, from the
         /// published configuration and the plan the run admits against
-        /// (1,110 at the Mac's 3.41 GB, 1,598 at the iPhone's 1.9 GB), and the
-        /// checkpoint's whole context from about 8.4 GB. Attached as
+        /// (3,699 at the Mac's 3.41 GB, up from 1,110; 4,756 at the iPhone's
+        /// 1.9 GB, up from 1,598), and the checkpoint's whole context from
+        /// about 5.0 GB. Attached as
         /// `response-limit-v41-<ceiling>-<light|dark>`.
         func testTheV41ResponseLimitDrawsAtItsFloorsAndItsTop() throws {
             let directory = URL(fileURLWithPath: #filePath)
@@ -122,8 +123,8 @@
             let mac = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
             let phone = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
             let cases: [(Int, String)] = [
-                (try ceiling(mac, mac.minimumBudgetBytes), "Maximum (1,110)"),
-                (try ceiling(phone, phone.minimumBudgetBytes), "Maximum (1,598)"),
+                (try ceiling(mac, mac.minimumBudgetBytes), "Maximum (3,699)"),
+                (try ceiling(phone, phone.minimumBudgetBytes), "Maximum (4,756)"),
                 (try ceiling(mac, 34_400_000_000), "Maximum (1,048,576)"),
             ]
             for (value, text) in cases {

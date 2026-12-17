@@ -898,6 +898,18 @@ final class Qwen4StatedRunTests: XCTestCase {
 
     /// The first real-container arm. Skips unless the environment names one.
     func testARealContainerRun() throws {
+        // `MINIRUN_QWEN4_SESSION_ARM=1`: real-container `.qwen4session`
+        // persistence verification across MLX and native GDN state.
+        if let sessionArm = try Qwen4SessionPersistenceArm.loadPersistence() {
+            try Qwen4SessionPersistenceArm.runPersistence(sessionArm)
+            return
+        }
+        // `MINIRUN_QWEN4_THINKING_SWITCH_ARM=1`: 4-level thinking-switch
+        // comparison (baseline full re-prefill vs opt-in continuation).
+        if let thinkingArm = try Qwen4SessionPersistenceArm.loadThinkingSwitch() {
+            try Qwen4SessionPersistenceArm.runThinkingSwitch(thinkingArm)
+            return
+        }
         // `MINIRUN_QWEN4_PRODUCT_CHAT=1`: a two-turn chat through the App's
         // entry over the same container instead (`Qwen4ProductChatArm`).
         if let chat = try Qwen4ProductChatArm.load() {

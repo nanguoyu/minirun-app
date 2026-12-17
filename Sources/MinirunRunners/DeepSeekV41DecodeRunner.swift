@@ -57,13 +57,19 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
     public var claimsEnvironmentInstruments: Bool { instruments.claimsEnvironment }
 
     public init(scale: Scale) {
-        self.init(scale: scale, factory: DeepSeekV41ArtifactWorkloadFactory())
+        self.init(
+            scale: scale,
+            factory: DeepSeekV41ArtifactWorkloadFactory(
+                allowsAdaptivePerLayerSlab: scale != .product))
     }
 
     /// A run that restores and/or writes a conversation's generation state.
     /// See ``DeepSeekV41SessionOptions``.
     public init(scale: Scale, session: DeepSeekV41SessionOptions) {
-        self.init(scale: scale, factory: DeepSeekV41ArtifactWorkloadFactory(session: session))
+        self.init(
+            scale: scale,
+            factory: DeepSeekV41ArtifactWorkloadFactory(
+                session: session, allowsAdaptivePerLayerSlab: scale != .product))
     }
 
     init(
@@ -92,7 +98,9 @@ public struct DeepSeekV41DecodeRunner: RunnerFacade {
         self.init(
             scale: scale,
             factory: DeepSeekV41ArtifactWorkloadFactory(
-                session: session, instruments: instruments),
+                session: session, instruments: instruments,
+                allowsAdaptivePerLayerSlab: scale != .product,
+                prefillsFirstBlockInOnePass: prefillsFirstBlockInOnePass),
             prefillsFirstBlockInOnePass: prefillsFirstBlockInOnePass,
             logitsDump: logitsDump, instruments: instruments)
     }
@@ -636,10 +644,30 @@ protocol DeepSeekV41RunWorkload: AnyObject {
     func expertTileCounts(_ phase: DeepSeekV41ExpertCountingPhase) -> DeepSeekV41ExpertTileCounts
     /// The slab width the artifact was opened with, or nil without a slab.
     var expertSlabSlotsPerProjection: Int? { get }
+    /// Whether the artifact uses the Layer 2 per-layer SLRU slab pool.
+    var usesPerLayerExpertSlab: Bool { get }
+    /// Per-layer SLRU slab width (experts/layer), or nil when inactive.
+    var perLayerExpertSlabWidth: Int? { get }
+    /// Whether pinned dense FP8 weights use clean read-only `mmap`.
+    var mapsCleanDenseWeights: Bool { get }
+    /// Bytes of pinned dense FP8 weights backed by clean read-only `mmap`.
+    var mappedDenseBytes: Int { get }
+    /// Whether expert reads bypass OS file cache (`F_NOCACHE`) on primary FDs.
+    var expertsBypassFileCache: Bool { get }
+    /// Whether expert misses use the Dual-FD Selective UBC Victim Cache.
+    var expertsUseUBCVictimCache: Bool { get }
     /// Nil unless the run was given session options.
     var sessionRecord: DeepSeekV41SessionRecord? { get }
     /// Nil unless the run profiled its passes (`MINIRUN_V41_PROFILE`).
     var profileRecord: DeepSeekV41DecodeProfile.Record? { get }
+    /// Nil unless the run's native decode pass is on (``DeepSeekV41NativePass``).
+    var nativePassRecord: String? { get }
+    /// Nil unless the run's native layer chain is on (``DeepSeekV41NativeChain``).
+    var nativeChainRecord: String? { get }
+    /// Keeps the native pass when the envelope lends it its bytes beside the
+    /// dense read-ahead the run holds, turns it off otherwise, and says
+    /// which; nil for a run without the pass.
+    func lendNativePass(denseReadAheadBytes: UInt64, pinning: Bool) -> String?
     /// Read the next streamed block's dense tensors while the current one
     /// computes, when `allowed` and the policy's envelope can lend the term
     /// (``DeepSeekV41ProductMemoryBudget/heldDenseReadAheadBytes(_:policy:pinning:)``).
@@ -705,8 +733,17 @@ extension DeepSeekV41RunWorkload {
         _ phase: DeepSeekV41ExpertCountingPhase
     ) -> DeepSeekV41ExpertTileCounts { DeepSeekV41ExpertTileCounts() }
     var expertSlabSlotsPerProjection: Int? { nil }
+    var usesPerLayerExpertSlab: Bool { false }
+    var perLayerExpertSlabWidth: Int? { nil }
+    var mapsCleanDenseWeights: Bool { false }
+    var mappedDenseBytes: Int { 0 }
+    var expertsBypassFileCache: Bool { false }
+    var expertsUseUBCVictimCache: Bool { false }
     var sessionRecord: DeepSeekV41SessionRecord? { nil }
     var profileRecord: DeepSeekV41DecodeProfile.Record? { nil }
+    var nativePassRecord: String? { nil }
+    var nativeChainRecord: String? { nil }
+    func lendNativePass(denseReadAheadBytes: UInt64, pinning: Bool) -> String? { nil }
     func setDenseReadAhead(allowed: Bool, pinning: Bool) -> (depth: Int, bytes: UInt64) {
         (0, 0)
     }

@@ -94,11 +94,10 @@ final class DeepSeekV41SlabPoolPlanTests: XCTestCase {
 
     // MARK: - The floors, by arithmetic
 
-    /// **The Mac floor holds the slab.** The envelope already contains the
-    /// stacks it was measured with and the policy does not price them, so the
-    /// slab only adds its 25,067,520 B over the copying pool: 3,359,603,200 B
-    /// at 768 + 256 and 1,209,186 B of context transient, inside 3.41 GB with
-    /// 49,187,614 B to spare.
+    /// **The Mac floor holds the slab.** With native packed KV caches, the
+    /// sum below drops from 3,359,603,200 B to 3,354,210,972 B at 768 + 256
+    /// and 1,209,186 B of context transient, inside 3.41 GB with 54,579,842 B
+    /// to spare (up from 49,187,614 B).
     func testTheMacFloorHoldsTheSlabAtItsCeilings() throws {
         let policy = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
         let plan = try Self.slabPlan(policy, slotsPerProjection: 8)
@@ -107,17 +106,18 @@ final class DeepSeekV41SlabPoolPlanTests: XCTestCase {
         XCTAssertEqual(
             policy.transientExecutionBytes + plan.retainedStateBytes
                 + plan.replacementBlockStateBytes + plan.expertPoolBytes,
-            3_359_603_200)
-        XCTAssertEqual(plan.contextTransientBytes, 1_209_186)
+            3_354_210_972)
+        XCTAssertEqual(plan.contextTransientBytes, 1_278_750)
         XCTAssertEqual(plan.requiredBudgetBytes, 3_410_000_000)
-        XCTAssertEqual(plan.productFloorPaddingBytes, 49_187_614)
+        XCTAssertEqual(plan.productFloorPaddingBytes, 54_510_278)
         XCTAssertTrue(plan.isAdmitted)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
     }
 
-    /// **The iPhone floor holds the slab, with more to spare than before.** The
-    /// policy prices one run's stacks, 112,803,840 B, and a slab has none:
-    /// 1,758,054,912 B of the terms below and 679,650 B of context transient.
+    /// **The iPhone floor holds the slab, with more to spare than before.**
+    /// With native packed KV caches: 1,753,812,252 B (down from 1,758,054,912 B)
+    /// and 718,750 B of context transient (including the 68 B/key packed key
+    /// join), leaving 145,468,998 B of padding.
     func testTheIPhoneFloorHoldsTheSlabAtItsCeilings() throws {
         let policy = DeepSeekV41ProductMemoryBudget.iOSProductPolicy
         let plan = try Self.slabPlan(policy, slotsPerProjection: 8)
@@ -126,10 +126,10 @@ final class DeepSeekV41SlabPoolPlanTests: XCTestCase {
         XCTAssertEqual(
             policy.transientExecutionBytes + plan.retainedStateBytes
                 + plan.replacementBlockStateBytes + plan.expertPoolBytes,
-            1_758_054_912)
-        XCTAssertEqual(plan.contextTransientBytes, 679_650)
+            1_753_812_252)
+        XCTAssertEqual(plan.contextTransientBytes, 718_750)
         XCTAssertEqual(plan.requiredBudgetBytes, 1_900_000_000)
-        XCTAssertEqual(plan.productFloorPaddingBytes, 141_265_438)
+        XCTAssertEqual(plan.productFloorPaddingBytes, 145_468_998)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
 
         // The copying plan at the same ceilings, for the comparison.
@@ -146,14 +146,13 @@ final class DeepSeekV41SlabPoolPlanTests: XCTestCase {
     }
 
     /// Twelve slots a projection — enough for an expert-major run to read the
-    /// whole next run ahead — is 225,607,680 B and does **not** fit the Mac
-    /// floor. The floor width is eight for that reason; a budget with the
-    /// headroom gets more (`DeepSeekV41SlabWidthTests`).
+    /// whole next run ahead — is 225,607,680 B and still does **not** fit the
+    /// Mac floor (3,430,692,282 B with packed KV, down from 3,436,014,946 B).
     func testTwelveSlabSlotsDoNotFitTheMacFloor() throws {
         let policy = DeepSeekV41ProductMemoryBudget.macOSProductPolicy
         let plan = try Self.slabPlan(policy, slotsPerProjection: 12)
         XCTAssertEqual(plan.expertPoolBytes, 225_607_680)
-        XCTAssertEqual(plan.requiredBudgetBytes, 3_436_014_946)
+        XCTAssertEqual(plan.requiredBudgetBytes, 3_430_692_282)
         XCTAssertFalse(plan.isAdmitted)
     }
 

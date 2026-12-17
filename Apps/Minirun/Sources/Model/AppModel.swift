@@ -2979,7 +2979,8 @@ final class AppModel {
         let admitted = admittedConversation(conversation)
         let preparedRuntime = try runtime.prepare(
             artifact: artifact, for: admitted,
-            sessionFile: conversationSessions.fileURL(for: conversation.id))
+            sessionFile: conversationSessions.fileURL(
+                for: conversation.id, model: conversation.settings.model))
         capture(preparedRuntime, for: entry.id)
         let request = try makeResolvedRequest(
             for: admitted, entry: entry, artifact: artifact,

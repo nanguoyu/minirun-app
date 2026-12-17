@@ -26,19 +26,23 @@ final class DevelopmentSettingsTests: XCTestCase {
 
     // MARK: The page
 
-    /// The keys of the switches on by default: Qwen4's overlap of held
-    /// experts with missing-expert reads on an iPhone and an iPad (plus the
-    /// off-page Qwen4 memory defaults); none on a Mac.
+    /// The keys of the switches on by default, derived from the running
+    /// device's capability rules (`DECISIONS.md` entry 3).
     static var switchesOnByDefault: Set<String> {
-        #if os(iOS)
-            return [
-                Qwen4NativeHitWhileMissSetting.defaultsKey,
-                Qwen4ExpertPoolSetting.defaultsKey, Qwen4WeightLockSetting.defaultsKey,
-                Qwen4HeldExpertLockSetting.defaultsKey,
-            ]
-        #else
-            return []
-        #endif
+        var keys = Set<String>()
+        if Qwen4NativeHitWhileMissSetting.defaultValue {
+            keys.insert(Qwen4NativeHitWhileMissSetting.defaultsKey)
+        }
+        if Qwen4ExpertPoolSetting.defaultValue {
+            keys.insert(Qwen4ExpertPoolSetting.defaultsKey)
+        }
+        if Qwen4WeightLockSetting.defaultValue {
+            keys.insert(Qwen4WeightLockSetting.defaultsKey)
+        }
+        if Qwen4HeldExpertLockSetting.defaultValue {
+            keys.insert(Qwen4HeldExpertLockSetting.defaultsKey)
+        }
+        return keys
     }
 
     /// The page lists every switch, by the key its reader reads, in this
@@ -216,11 +220,9 @@ final class DevelopmentSettingsTests: XCTestCase {
             store: .ephemeral(), userDefaults: defaults, persistsDefaults: true,
             downloadServices: .preview(entries: CatalogFixtures.all), startDiscovery: false)
         XCTAssertFalse(RunTraceRecorder.TokenIDsSetting.isEnabled(in: defaults))
-        #if os(iOS)
-            XCTAssertTrue(Qwen4HeldExpertLockSetting.isEnabled(in: defaults))
-        #else
-            XCTAssertFalse(Qwen4HeldExpertLockSetting.isEnabled(in: defaults))
-        #endif
+        XCTAssertEqual(
+            Qwen4HeldExpertLockSetting.isEnabled(in: defaults),
+            Qwen4HeldExpertLockSetting.defaultValue)
 
         model.setDevelopmentSwitch(DevelopmentSwitches.recordTokenIDs, isOn: true)
         XCTAssertTrue(RunTraceRecorder.TokenIDsSetting.isEnabled(in: defaults))
@@ -323,22 +325,32 @@ final class DevelopmentSettingsTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(again.qwen4Plan).nativeDecodeBytes)
     }
 
-    /// The overlap switch is on by default on iPhone and iPad and off on the
-    /// Mac; an explicit user override reaches the next Qwen4 reply's runner,
-    /// which takes it beside the native switch and not in its place. It moves
-    /// no plan: the memory dial's is the same either way. A preview instance
-    /// keeps the value to itself.
+    /// The overlap switch defaults from capability (`expertsBypassFileCache && supportsApple9`):
+    /// Apple7/8 Macs stay false even when flash-bound, warm-UBC Macs stay false,
+    /// and Apple9/10 flash-bound devices default true. An explicit user override
+    /// reaches the next Qwen4 reply's runner, which takes it beside the native
+    /// switch and not in its place. It moves no plan: the memory dial's is the
+    /// same either way. A preview instance keeps the value to itself.
     func testTheOverlapSwitchReachesTheNextQwen4RepliesRunner() throws {
+        // Capability truth table: Apple7/8 Mac = false, warm UBC = false, Apple9+ flash-bound = true.
+        XCTAssertFalse(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: false, supportsApple9: false))
+        XCTAssertFalse(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: true, supportsApple9: false))
+        XCTAssertFalse(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: false, supportsApple9: true))
+        XCTAssertTrue(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: true, supportsApple9: true))
+
         let item = DevelopmentSwitches.nativeQwen4HitWhileMiss
         XCTAssertTrue(DevelopmentSwitches.all.contains(item))
         XCTAssertEqual(item.id, "minirun.development.qwen4NativeHitWhileMiss")
-        #if os(macOS)
-            let expectedDefault = false
-        #else
-            let expectedDefault = true
-        #endif
+        let expectedDefault = Qwen4NativeHitWhileMissSetting.defaultValue
         XCTAssertEqual(item.defaultValue, expectedDefault)
-        XCTAssertEqual(Qwen4NativeHitWhileMissSetting.defaultValue, expectedDefault)
         let suite = "minirun.development.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }

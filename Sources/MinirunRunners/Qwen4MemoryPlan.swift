@@ -359,15 +359,21 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// ``Qwen4MemoryPlan/defaultBypassesFileCache``.
     public var streamsBypassFileCache: Bool?
     /// Open routed-expert tile descriptors with the file cache off (`F_NOCACHE`)
-    /// so expert misses do not flood UBC and drive VM compression; nil defaults
-    /// to `false` (``resolvedExpertsBypassFileCache``). ``forIOS(processLimitBytes:name:)``
-    /// sets `true`; ``forMac(memoryBytes:)`` leaves it off so large-RAM Macs
-    /// keep warm OS file cache across turns.
+    /// so expert misses do not flood UBC and drive VM compression; nil derives
+    /// from device and model capabilities (``resolvedExpertsBypassFileCache(routedExpertBytes:)``):
+    /// enabled whenever a per-process memory limit is enforced or the model's
+    /// routed experts exceed physical memory.
     public var expertsBypassFileCache: Bool?
     /// Enable the Dual-FD Selective UBC Victim Cache when `F_NOCACHE` is active
-    /// on v2 `EXPB` expert bundles; nil defaults to ``resolvedExpertsBypassFileCache``
-    /// (on for iOS/iPadOS, off on Mac where `F_NOCACHE` is already off).
+    /// on v2 `EXPB` expert bundles; nil defaults to
+    /// ``resolvedExpertsBypassFileCache(routedExpertBytes:)``.
     public var expertsUseUBCVictimCache: Bool? = nil
+    /// The device's physical memory bytes, when known; nil falls back to
+    /// `deviceCeilingBytes` or the running machine's physical memory.
+    public var physicalMemoryBytes: UInt64? = nil
+    /// The OS-enforced per-process memory limit (`os_proc_available_memory() + phys_footprint`),
+    /// nil when the OS enforces no per-process ceiling.
+    public var processLimitBytes: UInt64? = nil
     /// Price the native decode pass (``Qwen4ModelOptions/nativeDecode``):
     /// ``Qwen4MemoryPlan/nativeDecodeBytes``. Nil or false prices none.
     public var nativeDecode: Bool? = nil
@@ -400,15 +406,57 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
         self.expertsBypassFileCache = expertsBypassFileCache
     }
 
-    /// Whether routed-expert reads open tile files with `F_NOCACHE`.
+    /// Capability rule for `F_NOCACHE` on routed-expert descriptors: enabled
+    /// whenever the OS enforces a per-process memory limit OR the model's
+    /// routed experts exceed physical memory (so streaming misses would flood
+    /// UBC and drive VM compression).
+    public static func defaultExpertsBypassFileCache(
+        physicalMemoryBytes: UInt64,
+        processLimitBytes: UInt64?,
+        routedExpertBytes: UInt64? = nil
+    ) -> Bool {
+        if processLimitBytes != nil { return true }
+        if let routedExpertBytes, routedExpertBytes > physicalMemoryBytes {
+            return true
+        }
+        return false
+    }
+
+    /// Physical memory bytes for capability rules: explicit `physicalMemoryBytes`,
+    /// else `processLimitBytes`, else `deviceCeilingBytes`, else the running
+    /// machine's physical memory.
+    public var resolvedPhysicalMemoryBytes: UInt64 {
+        physicalMemoryBytes ?? processLimitBytes ?? deviceCeilingBytes
+            ?? ProcessInfo.processInfo.physicalMemory
+    }
+
+    /// Whether routed-expert reads open tile files with `F_NOCACHE`, resolved
+    /// against `routedExpertBytes` when the policy states no explicit override.
+    public func resolvedExpertsBypassFileCache(routedExpertBytes: UInt64?) -> Bool {
+        if let explicit = expertsBypassFileCache { return explicit }
+        return Self.defaultExpertsBypassFileCache(
+            physicalMemoryBytes: resolvedPhysicalMemoryBytes,
+            processLimitBytes: processLimitBytes,
+            routedExpertBytes: routedExpertBytes)
+    }
+
+    /// Whether routed-expert reads open tile files with `F_NOCACHE` (without a
+    /// model census; true when explicitly set or under a per-process limit).
     public var resolvedExpertsBypassFileCache: Bool {
-        expertsBypassFileCache ?? false
+        resolvedExpertsBypassFileCache(routedExpertBytes: nil)
+    }
+
+    /// Whether v2 routed-expert bundle misses use the Dual-FD Selective UBC
+    /// Victim Cache, resolved against `routedExpertBytes` when unset.
+    public func resolvedExpertsUseUBCVictimCache(routedExpertBytes: UInt64?) -> Bool {
+        expertsUseUBCVictimCache
+            ?? resolvedExpertsBypassFileCache(routedExpertBytes: routedExpertBytes)
     }
 
     /// Whether v2 routed-expert bundle misses use the Dual-FD Selective UBC
     /// Victim Cache (only takes effect when ``resolvedExpertsBypassFileCache`` is true).
     public var resolvedExpertsUseUBCVictimCache: Bool {
-        expertsUseUBCVictimCache ?? resolvedExpertsBypassFileCache
+        resolvedExpertsUseUBCVictimCache(routedExpertBytes: nil)
     }
 
     /// The same policy priced for a context of `positions`.
@@ -466,48 +514,85 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// MTP depth 3.
     public static let nativeDecodeUnattributedBytes: UInt64 = 128_000_000
 
-    /// An iPhone or iPad whose process limit is `processLimitBytes`
-    /// (`os_proc_available_memory() + phys_footprint`): the ceiling is the
-    /// iOS rule applied to it (``StatedDeviceCeiling/statedCeiling(forProcessLimit:)``),
-    /// an MLX cache of 256 MB, the context and the pass computed.
+    /// Capability-driven memory policy for a device reporting
+    /// `physicalMemoryBytes` and an optional OS-enforced `processLimitBytes`
+    /// (`DECISIONS.md` entry 3).
+    ///
+    /// - Ceiling: `StatedDeviceCeiling.statedCeiling(forProcessLimit:)` when
+    ///   `processLimitBytes` is present, else `physicalMemoryBytes`.
+    /// - MLX cache: 256 MB under a per-process limit, 512 MB otherwise.
+    /// - `expertsBypassFileCache`: derived via
+    ///   ``defaultExpertsBypassFileCache(physicalMemoryBytes:processLimitBytes:routedExpertBytes:)``
+    ///   when `routedExpertBytes` is provided, or left `nil` for deferred
+    ///   resolution once a model census is opened.
+    public static func forDevice(
+        physicalMemoryBytes: UInt64? = nil,
+        processLimitBytes: UInt64?,
+        routedExpertBytes: UInt64? = nil,
+        name: String? = nil
+    ) -> Qwen4MemoryPolicy {
+        let resolvedName = name ?? (processLimitBytes != nil ? "iOS" : "Mac")
+        let ceiling: UInt64?
+        let mlxCache: UInt64
+        if let limit = processLimitBytes {
+            ceiling = StatedDeviceCeiling.statedCeiling(forProcessLimit: limit)
+            mlxCache = 256_000_000
+        } else {
+            ceiling = physicalMemoryBytes
+            mlxCache = 512_000_000
+        }
+        let bypass: Bool? = routedExpertBytes.map {
+            defaultExpertsBypassFileCache(
+                physicalMemoryBytes: physicalMemoryBytes ?? processLimitBytes
+                    ?? ProcessInfo.processInfo.physicalMemory,
+                processLimitBytes: processLimitBytes,
+                routedExpertBytes: $0)
+        }
+        var policy = Qwen4MemoryPolicy(
+            name: resolvedName, transientExecutionBytes: unattributedBytes,
+            mlxCacheBytes: mlxCache, maximumPositions: nil, rollbackWindow: 0,
+            deviceCeilingBytes: ceiling, expertsBypassFileCache: bypass)
+        if processLimitBytes != nil {
+            policy.physicalMemoryBytes = physicalMemoryBytes
+        }
+        policy.processLimitBytes = processLimitBytes
+        return policy
+    }
+
+    /// Convenience factory for a device enforcing `processLimitBytes`
+    /// (`os_proc_available_memory() + phys_footprint`), delegating to
+    /// ``forDevice(physicalMemoryBytes:processLimitBytes:routedExpertBytes:name:)``.
     public static func forIOS(
         processLimitBytes: UInt64, name: String = "iOS"
     ) -> Qwen4MemoryPolicy {
-        Qwen4MemoryPolicy(
-            name: name, transientExecutionBytes: unattributedBytes, mlxCacheBytes: 256_000_000,
-            maximumPositions: nil, rollbackWindow: 0,
-            deviceCeilingBytes: StatedDeviceCeiling.statedCeiling(
-                forProcessLimit: processLimitBytes),
-            expertsBypassFileCache: true)
+        forDevice(
+            physicalMemoryBytes: nil, processLimitBytes: processLimitBytes, name: name)
     }
 
-    /// A Mac with `memoryBytes` of memory, or the running Mac's when nil: an
-    /// MLX cache of 512 MB, the context and the pass computed. Nothing in it
-    /// depends on the memory size but the ceiling.
+    /// Convenience factory for a device with no per-process memory limit and
+    /// `memoryBytes` of physical memory (or the running machine's when nil),
+    /// delegating to ``forDevice(physicalMemoryBytes:processLimitBytes:routedExpertBytes:name:)``.
     public static func forMac(memoryBytes: UInt64? = nil) -> Qwen4MemoryPolicy {
-        Qwen4MemoryPolicy(
-            name: "Mac", transientExecutionBytes: unattributedBytes, mlxCacheBytes: 512_000_000,
-            maximumPositions: nil, rollbackWindow: 0, deviceCeilingBytes: memoryBytes,
-            expertsBypassFileCache: false)
+        forDevice(
+            physicalMemoryBytes: memoryBytes, processLimitBytes: nil, name: "Mac")
     }
 
-    /// The policy of the device `profile` describes: where the system
-    /// enforces a per-process limit (`DeviceProfile.processLimitBytes`, every
-    /// iPhone and iPad), that limit under the iOS rule; where it enforces
-    /// none (a Mac, or an iPhone or iPad app running on one), its memory.
-    /// Pass the profile the system reports (`DeviceProfile.current()`).
+    /// The policy of the device `profile` describes: derives ceiling, MLX
+    /// cache, and file-cache bypass rules from `profile.processLimitBytes` and
+    /// `profile.processMemoryBudgetBytes`.
     public static func forDevice(_ profile: DeviceProfile) -> Qwen4MemoryPolicy {
-        guard let limit = profile.processLimitBytes else {
-            return .forMac(memoryBytes: profile.processMemoryBudgetBytes)
-        }
-        return .forIOS(processLimitBytes: limit)
+        forDevice(
+            physicalMemoryBytes: profile.processLimitBytes == nil
+                ? profile.processMemoryBudgetBytes : nil,
+            processLimitBytes: profile.processLimitBytes)
     }
 
-    /// The running device's policy: ``forDevice(_:)`` with the process limit
-    /// read at launch (``StatedDeviceCeiling/runningProcessLimitBytes``).
+    /// The running device's policy: ``forDevice(physicalMemoryBytes:processLimitBytes:routedExpertBytes:name:)``
+    /// with physical memory and the process limit read at launch.
     public static var current: Qwen4MemoryPolicy {
-        guard let limit = StatedDeviceCeiling.runningProcessLimitBytes else { return mac }
-        return forIOS(processLimitBytes: limit)
+        forDevice(
+            physicalMemoryBytes: nil,
+            processLimitBytes: StatedDeviceCeiling.runningProcessLimitBytes)
     }
 
     /// The iPhone the iOS rule was evidenced on (6,442,450,944 B limit, a
@@ -1249,7 +1334,8 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
         rung: Qwen4MemoryRung, census: Qwen4ByteCensus, config: Qwen4Config,
         policy: Qwen4MemoryPolicy, budgetBytes: UInt64? = nil, expertPoolSlots: Int? = nil,
         mtp: Bool = false, blockTokens: Int? = nil, heldExpertsPerLayer: Int? = nil,
-        sizesHeldExpertsByBudget: Bool = false, previousHeldExpertsPerLayer: Int = 0
+        sizesHeldExpertsByBudget: Bool = false, previousHeldExpertsPerLayer: Int = 0,
+        heldExpertRule: Qwen4HeldExpertRule? = nil, heldExpertsByHand: Int? = nil
     ) throws -> Qwen4MemoryPlan {
         let budget = budgetBytes ?? policy.resolvedCeilingBytes
         let result = plan(
@@ -1257,7 +1343,8 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             expertPoolSlots: expertPoolSlots, mtp: mtp, blockTokens: blockTokens,
             heldExpertsPerLayer: heldExpertsPerLayer,
             sizesHeldExpertsByBudget: sizesHeldExpertsByBudget && budgetBytes != nil,
-            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
+            previousHeldExpertsPerLayer: previousHeldExpertsPerLayer,
+            heldExpertRule: heldExpertRule, heldExpertsByHand: heldExpertsByHand)
         let fitsBudget = result.requiredBytes <= budget
         let fitsBuffer = result.passTransient.largestArrayBytes <= result.maximumBufferBytes
         if fitsBudget && fitsBuffer { return result }

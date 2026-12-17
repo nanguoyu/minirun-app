@@ -117,6 +117,15 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
             var finished: RunSummary?
             var terminalEvents = 0
             var telemetry: [RunTelemetry] = []
+            // The GPU's clock a pass, when the arm asks for it: no verdict on
+            // a native pass without it (`docs/experiments/2026-12-16-wave4-v41-native-metal-engine.md`).
+            let clock = try DeepSeekV41PassClock.load(outputDirectory: configuration.outputDirectory)
+            clock?.begin()
+            defer {
+                if let clock {
+                    for line in clock.finish() { print("[v41-perf-states] \(line)") }
+                }
+            }
             for try await event in session.events {
                 switch event {
                 case .accepted:
@@ -124,6 +133,7 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
                     accepted = true
                 case .token(let token):
                     tokens.append(token.tokenID)
+                    clock?.passEnded(tokens.count - 1)
                 case .finished(let summary):
                     terminalEvents += 1
                     finished = summary
@@ -348,6 +358,7 @@ enum V41ProductGateConfigurationError: Error, CustomStringConvertible {
 /// | `MINIRUN_V41_EXPERT_SLAB_SLOTS` | slab slots per projection; only with the slab |
 /// | `MINIRUN_V41_LOGIT_CHUNK_ROWS` | output-head window |
 /// | `MINIRUN_V41_MLX_CACHE_BYTES` | MLX cache limit; unset is the scale's default |
+/// | `MINIRUN_V41_PERF_STATES` | `1`: the GPU's clock a pass, into `perf/` (``DeepSeekV41PassClock``) |
 ///
 /// The expected ids are **optional**, which V4's are not, and that is the whole
 /// difference between a gate and the arm that produces one: the first V4.1 run
@@ -680,3 +691,76 @@ struct DeepSeekV41ProductGateConfiguration {
             && value.allSatisfy { $0.isHexDigit && ($0.isNumber || $0.isLowercase) }
     }
 }
+
+#if os(macOS) && arch(arm64)
+    /// ``Qwen4PerfStateSampler`` over a V4.1 arm: one interval a pass, pass 0
+    /// the prefill, closed when the pass's token arrives. Armed by
+    /// `MINIRUN_V41_PERF_STATES=1`; writes `perf/perf-states.json` under the
+    /// arm's output and ends with the steady passes' (`p>=4`) medians, the
+    /// figures the arm's record quotes.
+    final class DeepSeekV41PassClock {
+        private let sampler: Qwen4PerfStateSampler
+        /// The last pass that gave a token: the interval opened after it is
+        /// the run's teardown, not a pass.
+        private var lastPass = -1
+
+        private init(sampler: Qwen4PerfStateSampler) { self.sampler = sampler }
+
+        static func load(
+            outputDirectory: URL,
+            environment: [String: String] = ProcessInfo.processInfo.environment
+        ) throws -> DeepSeekV41PassClock? {
+            switch environment["MINIRUN_V41_PERF_STATES"] ?? "0" {
+            case "0": return nil
+            case "1":
+                return DeepSeekV41PassClock(
+                    sampler: Qwen4PerfStateSampler(
+                        output: outputDirectory.appendingPathComponent("perf")))
+            case let other:
+                throw V41ProductGateConfigurationError.invalid("MINIRUN_V41_PERF_STATES", other)
+            }
+        }
+
+        func begin() { sampler.begin("pass 0") }
+
+        /// Pass `index` gave its token: its interval closes, the next opens.
+        func passEnded(_ index: Int) {
+            lastPass = index
+            sampler.mark("pass \(index + 1)")
+        }
+
+        func finish() -> [String] {
+            var lines = sampler.finish()
+            lines.append(Self.steadySummary(sampler.closed, lastPass: lastPass))
+            return lines
+        }
+
+        /// The medians over passes 4 to `lastPass`, the steady passes of the
+        /// arm's decode median (`2026-12-16-wave4-v41-flash-operators.md`).
+        static func steadySummary(
+            _ intervals: [Qwen4PerfStateSampler.Interval], lastPass: Int
+        ) -> String {
+            let steady = intervals.filter {
+                guard $0.pass.hasPrefix("pass "), let index = Int($0.pass.dropFirst(5)) else {
+                    return false
+                }
+                return index >= 4 && index <= lastPass
+            }
+            func median(_ values: [Double]) -> Double? {
+                let sorted = values.filter { $0.isFinite }.sorted()
+                guard !sorted.isEmpty else { return nil }
+                let middle = sorted.count / 2
+                return sorted.count.isMultiple(of: 2)
+                    ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+            }
+            let share = median(steady.compactMap(\.gpuActiveShare)).map {
+                String(format: "%.1f%%", 100 * $0)
+            } ?? "not read"
+            let mhz = median(steady.compactMap(\.gpuActiveMHz)).map {
+                String(format: "%.0f MHz", $0)
+            } ?? "not read"
+            return "steady p>=4 over \(steady.count) passes: GPU active \(share) at \(mhz) (medians)"
+        }
+    }
+#endif
+

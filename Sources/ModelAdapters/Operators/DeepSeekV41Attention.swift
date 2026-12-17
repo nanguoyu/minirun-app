@@ -239,10 +239,38 @@ public enum DeepSeekV41Rotary {
         table: DeepSeekV41RotaryTable,
         inverse: Bool = false
     ) throws -> MLXArray {
+        guard input.ndim >= 2, input.shape[0] == positions.count else {
+            throw DeepSeekV41Error.configuration(
+                "rotary input must be [tokens, ..., \(table.dimension)] with one position per "
+                    + "token; got \(input.shape) and \(positions.count) positions")
+        }
+        guard input.dtype.isFloatingPoint, !input.dtype.isComplex else {
+            throw DeepSeekV41Error.configuration(
+                "rotary input must have a real floating-point dtype, got \(input.dtype)")
+        }
         let width = input.shape[input.ndim - 1]
         guard width >= table.dimension else {
             throw DeepSeekV41Error.configuration(
                 "cannot rotate the trailing \(table.dimension) channels of a \(width)-wide vector")
+        }
+        if DeepSeekV41MetalKernels.isFusedGroupEnabled(.attn), DeepSeekV41MetalKernels.usesMetal() {
+            let half = table.dimension / 2
+            var cosine = [Float]()
+            var sine = [Float]()
+            cosine.reserveCapacity(positions.count * half)
+            sine.reserveCapacity(positions.count * half)
+            for position in positions {
+                let row = try table.row(position: position)
+                cosine.append(contentsOf: row.cosines)
+                sine.append(contentsOf: inverse ? row.sines.map(-) : row.sines)
+            }
+            let cosines = MLXArray(cosine, [positions.count, half])
+            let sines = MLXArray(sine, [positions.count, half])
+            if let fused = DeepSeekV41MetalKernels.ropeTail(
+                input, cosines: cosines, sines: sines, rotaryDimension: table.dimension)
+            {
+                return fused
+            }
         }
         if width == table.dimension {
             return try apply(input, positions: positions, table: table, inverse: inverse)
@@ -444,6 +472,16 @@ public enum DeepSeekV41SparseAttention {
                         MLXArray.zeros([heads, dimension], dtype: .float32))
                     continue
                 }
+                if let fused = DeepSeekV41MetalKernels.sparseAttentionToken(
+                    query: queries[token, 0..., 0...],
+                    keysAndValues: keysAndValues,
+                    sinks: sinks,
+                    tiles: tiles,
+                    scale: scale)
+                {
+                    tokenOutputs.append(fused)
+                    continue
+                }
                 let query = queries[token, 0..., 0...].asType(.float32)
                 // A tile with no valid slot leaves the maximum, the sum and the
                 // accumulator exactly as they were (it rescales by exp(0) and
@@ -474,7 +512,9 @@ public enum DeepSeekV41SparseAttention {
                 let denominator = sumOfExponentials + exp(sink - runningMaximum)
                 tokenOutputs.append(accumulator / denominator)
             }
-            return stacked(tokenOutputs, axis: 0)
+            return tokenOutputs.count == 1
+                ? expandedDimensions(tokenOutputs[0], axis: 0)
+                : stacked(tokenOutputs, axis: 0)
         }
     }
 }
@@ -532,18 +572,26 @@ public enum DeepSeekV41GroupedOutput {
         // The heads are flattened and re-split into groups exactly as
         // `o.view(bsz, seqlen, n_local_groups, -1)` does: group g takes the
         // consecutive heads [g * heads/groups, (g+1) * heads/groups).
-        let grouped = try DeepSeekV41FP8Linear.quantizeDequantizeActivation(
+        let groupedBF16 = try DeepSeekV41FP8Linear.quantizeDequantizeActivation(
             attention.asType(.bfloat16)
                 .reshaped([attention.shape[0], groups, groupInput.partialValue]),
             phaseAccounting: phaseAccounting, diagnostics: diagnostics)
-            .asType(.float32)
-        let first = groupWeight.asType(.float32)
-            .reshaped([groups, rank, groupInput.partialValue])
-        let latent = einsum("tgd,grd->tgr", grouped, first)
-            // The reference's einsum is bfloat16 in and bfloat16 out; the
-            // float32 accumulation above is the same reduction, rounded once.
-            .asType(.bfloat16)
-            .reshaped([attention.shape[0], flattenedRank.partialValue])
+        let latent: MLXArray
+        if let fused = DeepSeekV41MetalKernels.groupedBF16Matvec(
+            groupedBF16, weight: groupWeight, groups: groups, rank: rank,
+            outputDType: .bfloat16)
+        {
+            latent = fused
+        } else {
+            let grouped = groupedBF16.asType(.float32)
+            let first = groupWeight.asType(.float32)
+                .reshaped([groups, rank, groupInput.partialValue])
+            latent = einsum("tgd,grd->tgr", grouped, first)
+                // The reference's einsum is bfloat16 in and bfloat16 out; the
+                // float32 accumulation above is the same reduction, rounded once.
+                .asType(.bfloat16)
+                .reshaped([attention.shape[0], flattenedRank.partialValue])
+        }
         return try DeepSeekV41FP8Linear.project(
             latent, weights: outputWeight,
             phaseAccounting: phaseAccounting, diagnostics: diagnostics)

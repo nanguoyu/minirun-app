@@ -407,6 +407,7 @@ final class Qwen4NativePass {
             var outputs = [Int: (conv: MTLBuffer, recurrent: MTLBuffer)]()
             defer {
                 for layer in layers { layer.clearBoundState() }
+                kernels.pruneDeadKVWrappers()
                 // What a failed step took goes back.
                 for (_, out) in outputs {
                     pool.give(out.conv)
@@ -912,8 +913,9 @@ final class Qwen4NativePass {
     /// then waits for the front. Two host waits a layer; the output is the
     /// same bit for bit, since the guess writes only its own buffer.
     ///
-    /// Otherwise, outside a profiled or overlapping step (`!splits`), the
-    /// walk's buffers are chained by ``walkEvent``: each signals the next
+    /// Otherwise, outside a profiled, overlapping (`!splits`), or flash-bypass
+    /// (`!experts.expertsBypassFileCache`) step, the walk's buffers are chained
+    /// by ``walkEvent``: each signals the next
     /// value at its end and the host waits for the value, not for the buffer's
     /// completion, whose GPU times and status are read once the walk's last
     /// buffer has ended. While a layer's front runs, the host encodes the next
@@ -936,8 +938,10 @@ final class Qwen4NativePass {
         let timeline = profiling == nil ? WalkTimeline() : nil
         // Buffers chained by the walk's event, each encoded ahead where it can
         // be. Disabled when overlapping missed reads so speculative whole-back
-        // buffers are not encoded and discarded uncommitted.
-        let chains = profiling == nil && !guesses && !splits
+        // buffers are not encoded and discarded uncommitted, and disabled on
+        // non-resident flash-bypass (`F_NOCACHE`) runs where blocking storage
+        // reads between chained event waits depress GPU DVFS residency.
+        let chains = profiling == nil && !guesses && !splits && !experts.expertsBypassFileCache
         var walk = HeldWalk()
         // The back still to encode, and the leases of the slots it reads:
         // the whole back, or, once its hits ran, the routed experts at

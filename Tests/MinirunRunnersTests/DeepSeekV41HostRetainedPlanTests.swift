@@ -87,10 +87,10 @@ final class DeepSeekV41HostRetainedPlanTests: XCTestCase {
 
     // MARK: - The floors
 
-    /// **The Mac floor is 3.41 GB, and holds five spares.** Five need
-    /// 3,409,595,746 B at the floor's conversation (3,409,171,968 B before the
-    /// compressed cache grew in blocks and the context transient was priced,
-    /// 2026-12-05); 3,410,000,000 B holds them with 404,254 B of padding.
+    /// **The Mac floor is 3.41 GB, and holds five spares.** With native packed
+    /// KV caches, five spares need 3,404,203,518 B at the floor's conversation
+    /// (down 5,392,228 B from 3,409,595,746 B before packed KV);
+    /// 3,410,000,000 B holds them with 5,796,482 B of padding.
     func testTheMacFloorHoldsFiveSpares() throws {
         let policy = Budget.macOSProductPolicy
         XCTAssertEqual(policy.minimumBudgetBytes, 3_410_000_000)
@@ -102,7 +102,7 @@ final class DeepSeekV41HostRetainedPlanTests: XCTestCase {
         let plan = try Self.plan(policy, declared: policy.minimumBudgetBytes, spares: 5)
         XCTAssertEqual(plan.retainedHostBytes, 73_850_880)
         XCTAssertEqual(plan.requiredBudgetBytes, 3_410_000_000)
-        XCTAssertEqual(plan.productFloorPaddingBytes, 404_254)
+        XCTAssertEqual(plan.productFloorPaddingBytes, 5_726_918)
         XCTAssertTrue(plan.isAdmitted)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
 
@@ -112,12 +112,14 @@ final class DeepSeekV41HostRetainedPlanTests: XCTestCase {
         XCTAssertFalse(old.isAdmitted)
         let exact = try Self.plan(policy, declared: .max, spares: 5)
         XCTAssertEqual(
-            exact.requiredBudgetBytes - exact.productFloorPaddingBytes, 3_410_000_000 - 404_254)
-        XCTAssertEqual(3_410_000_000 - 404_254, 3_409_595_746)
+            exact.requiredBudgetBytes - exact.productFloorPaddingBytes, 3_410_000_000 - 5_726_918)
+        XCTAssertEqual(3_410_000_000 - 5_726_918, 3_404_273_082)
     }
 
-    /// **The iPhone floor holds one spare, and stays 1.9 GB.** Two would need
-    /// 1,901,521,122 B.
+    /// **The iPhone floor holds one spare, and stays 1.9 GB.** With native
+    /// packed KV caches (including the 68 B/key packed-key join transient),
+    /// padding rises from 4,745,758 B to 8,949,318 B; three spares would need
+    /// 1,903,584,442 B and remain refused.
     func testTheIPhoneFloorHoldsOneSpare() throws {
         let policy = Budget.iOSProductPolicy
         XCTAssertEqual(policy.minimumBudgetBytes, 1_900_000_000)
@@ -125,17 +127,18 @@ final class DeepSeekV41HostRetainedPlanTests: XCTestCase {
         let plan = try Self.plan(policy, declared: policy.minimumBudgetBytes, spares: 1)
         XCTAssertEqual(plan.retainedHostBytes, 48_783_360)
         XCTAssertEqual(plan.liveGatherOperandBytes, 112_803_840)
-        XCTAssertEqual(plan.productFloorPaddingBytes, 4_745_758)
+        XCTAssertEqual(plan.productFloorPaddingBytes, 8_949_318)
         XCTAssertTrue(plan.accountsForDeclaredBudget)
 
-        let two = try Self.plan(policy, declared: policy.minimumBudgetBytes, spares: 2)
-        XCTAssertEqual(two.requiredBudgetBytes, 1_901_521_122)
-        XCTAssertFalse(two.isAdmitted)
+        let three = try Self.plan(policy, declared: policy.minimumBudgetBytes, spares: 3)
+        XCTAssertEqual(three.requiredBudgetBytes, 1_903_584_442)
+        XCTAssertFalse(three.isAdmitted)
     }
 
     /// The dial's floor carries the rung's retained term in its reserve, so
-    /// every rung moves up by 73,850,880 B: 6,214,902,114 B at the Mac
-    /// floor's conversation against 6,141,051,234 B without it.
+    /// every rung moves up by 73,850,880 B: 5,009,579,450 B at the Mac floor's
+    /// conversation against 4,935,728,570 B without it (down 5,322,664 B from
+    /// 5,014,902,114 B before packed KV).
     func testTheLadderFloorCarriesTheRetainedTerm() throws {
         let config = try DeepSeekV41SlabWidthTests.publishedConfig()
         let policy = Budget.macOSProductPolicy
@@ -157,8 +160,8 @@ final class DeepSeekV41HostRetainedPlanTests: XCTestCase {
             expertTileStrideBytes: Self.halfTile, retainedHostBytes: retained.totalBytes,
             policy: policy)
         let floor = try XCTUnwrap(DeepSeekV41MemoryDialInputs.floor(pricing: priced, policy: policy))
-        XCTAssertEqual(floor.totalBytes, 6_214_902_114)
-        XCTAssertEqual(floor.totalBytes - 6_141_051_234, retained.totalBytes)
+        XCTAssertEqual(floor.totalBytes, 5_009_579_450)
+        XCTAssertEqual(floor.totalBytes - 4_935_728_570, retained.totalBytes)
     }
 
     /// A slab run keeps only its scale scratch, which fits inside both floors'

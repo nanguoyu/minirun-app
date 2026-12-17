@@ -1,4 +1,5 @@
 import Foundation
+import MinirunKit
 import XCTest
 
 @testable import MinirunRunners
@@ -181,9 +182,11 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
         XCTAssertGreaterThan(required(phone, width: 24), phoneRule.ceilingBytes)
         XCTAssertGreaterThan(required(phone, width: 20), phoneRule.ceilingBytes)
         XCTAssertLessThanOrEqual(required(phone, width: 19), phoneRule.ceilingBytes)
-        // 20 a layer is the plan's 4.75 GB, and 10.5 MB over the ceiling.
-        XCTAssertEqual(required(phone, width: 20), 4_746_021_248)
-        XCTAssertEqual(required(phone, width: 20) - phoneRule.ceilingBytes, 10_473_912)
+        // 20 a layer is the plan's 4.75 GB, and 18.8 MB over the ceiling
+        // (+8.3 MB from honest sparse-gather `2*e + 4` K/V operand pricing at
+        // 4,125 positions; 19 remains admitted and 20 remains refused).
+        XCTAssertEqual(required(phone, width: 20), 4_754_313_648)
+        XCTAssertEqual(required(phone, width: 20) - phoneRule.ceilingBytes, 18_766_312)
         print(
             "Qwen4 A rule on the phone: ceiling \(phoneRule.ceilingBytes) B; 16 a layer "
                 + "\(required(phone, width: 16)) B, 33 a layer \(required(phone, width: 33)) B")
@@ -266,6 +269,8 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
                         XCTAssertEqual(choice.width, census.routedExperts, name)
                     case .none:
                         XCTAssertEqual(choice.width, 0, name)
+                    case .adaptive:
+                        XCTFail("\(name): no cost profile was set")
                     case .stated:
                         XCTFail("\(name): no width was set by hand")
                     }
@@ -405,10 +410,12 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
         }
         let phone = try XCTUnwrap(funded["iPhone 8 GB"])
         XCTAssertEqual(phone.width, 19)
-        XCTAssertEqual(phone.bytes, 4_674_452_352)
+        // +8.42 MB at 4,096 positions from honest sparse-gather `2*e + 4`
+        // K/V operand pricing (widths 19 and 82 unchanged).
+        XCTAssertEqual(phone.bytes, 4_682_873_728)
         let iPad = try XCTUnwrap(funded["iPad mini 12 GB"])
         XCTAssertEqual(iPad.width, 82)
-        XCTAssertEqual(iPad.bytes, 9_133_521_792)
+        XCTAssertEqual(iPad.bytes, 9_141_943_168)
     }
 
     // MARK: - By hand
@@ -440,5 +447,184 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
             XCTAssertEqual(choice.record.bound, bound.rawValue)
             XCTAssertEqual(choice.record.statedWidth, stated)
         }
+    }
+
+    // MARK: - Device-adaptive held width (Next #0)
+
+    /// The model hit curve is bounded in `[0, 1]`, strictly non-decreasing in
+    /// width, matches the measured Qwen4 replay anchors, and scales cleanly to
+    /// arbitrary routed-expert counts.
+    func testAdaptiveHitCurveMonotonicityAndAnchors() {
+        let curve = Qwen4ExpertHitCurve.qwen4Default
+        XCTAssertEqual(curve.hitRate(width: 0, routedExperts: 256), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(curve.hitRate(width: 8, routedExperts: 256), 0.440, accuracy: 1e-9)
+        XCTAssertEqual(curve.hitRate(width: 16, routedExperts: 256), 0.589, accuracy: 1e-9)
+        XCTAssertEqual(curve.hitRate(width: 32, routedExperts: 256), 0.731, accuracy: 1e-9)
+        XCTAssertEqual(curve.hitRate(width: 64, routedExperts: 256), 0.847, accuracy: 1e-9)
+        XCTAssertEqual(curve.hitRate(width: 128, routedExperts: 256), 0.931, accuracy: 1e-9)
+        XCTAssertEqual(curve.hitRate(width: 256, routedExperts: 256), 0.980, accuracy: 1e-9)
+
+        var previous = 0.0
+        for width in 0...256 {
+            let hit = curve.hitRate(width: width, routedExperts: 256)
+            XCTAssertGreaterThanOrEqual(hit, previous, "width \(width)")
+            XCTAssertLessThanOrEqual(hit, 1.0, "width \(width)")
+            XCTAssertEqual(curve.missRate(width: width, routedExperts: 256), 1.0 - hit, accuracy: 1e-12)
+            previous = hit
+        }
+        // Arbitrary routed-expert count scales by width / routedExperts.
+        XCTAssertEqual(curve.hitRate(width: 8, routedExperts: 16), 0.931, accuracy: 1e-9)
+    }
+
+    /// Across simulated 8 GB, 12 GB, 16 GB, 32 GB, and 64 GB devices, adaptive
+    /// held width is:
+    /// 1. Monotonically non-decreasing with memory headroom (holding read rate
+    ///    and compute fixed);
+    /// 2. Monotonically non-increasing as storage read rate increases (faster
+    ///    storage or warm cache needs fewer held experts);
+    /// 3. Monotonically non-increasing as base compute time increases (more
+    ///    compute-bound passes benefit less from holding extra experts);
+    /// 4. Always within the budget, margin, and GPU ceilings, with
+    ///    `RunHeldExpertRule` preserving `adaptiveWidth` across JSON round-trip.
+    func testAdaptiveHeldWidthMonotonicAcrossDeviceMatrixAndCostRatios() throws {
+        let census = Qwen4HeldExpertPlanTests.realCensus("a")
+        let config = try Qwen4MemoryPlanTests.realConfig("a")
+        let positions = 30 + 4_096 - 1
+
+        struct DeviceSpec {
+            let name: String
+            let physicalBytes: UInt64
+            let processLimitBytes: UInt64?
+            let residencyCeilingBytes: UInt64
+        }
+        let matrix: [DeviceSpec] = [
+            DeviceSpec(
+                name: "8 GB bounded", physicalBytes: 8_016_297_984,
+                processLimitBytes: 6 * Self.gib, residencyCeilingBytes: 5_800_000_000),
+            DeviceSpec(
+                name: "12 GB bounded", physicalBytes: 12_380_000_000,
+                processLimitBytes: 12 * Self.gib, residencyCeilingBytes: 11_600_000_000),
+            DeviceSpec(
+                name: "16 GB unbounded", physicalBytes: 16 * Self.gib,
+                processLimitBytes: nil, residencyCeilingBytes: 12 * Self.gib),
+            DeviceSpec(
+                name: "32 GB unbounded", physicalBytes: 32 * Self.gib,
+                processLimitBytes: nil, residencyCeilingBytes: 24 * Self.gib),
+            DeviceSpec(
+                name: "64 GB unbounded", physicalBytes: 64 * Self.gib,
+                processLimitBytes: nil, residencyCeilingBytes: 48 * Self.gib),
+        ]
+
+        // 1. Monotonicity in memory headroom at fixed read-rate/compute profile.
+        let fixedCost = Qwen4HeldCostProfile(
+            readRateBytesPerSecond: 12.0e9, computeSecondsPerPass: 0.12)
+        var previousAdaptive = 0
+        for spec in matrix {
+            var policy = Qwen4MemoryPolicy.forDevice(
+                physicalMemoryBytes: spec.physicalBytes,
+                processLimitBytes: spec.processLimitBytes, name: spec.name)
+            policy.maximumBufferBytes = .max
+            policy.residencyCeilingBytes = spec.residencyCeilingBytes
+            let rule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: spec.physicalBytes,
+                processLimitBytes: spec.processLimitBytes,
+                entryFootprintBytes: Self.entry,
+                mappedBytesStayResident: spec.processLimitBytes != nil,
+                costProfile: fixedCost)
+            let base = Qwen4MemoryPlan.plan(
+                rung: .layerDenseAndHead, census: census, config: config,
+                policy: policy.withContext(positions), budgetBytes: policy.resolvedCeilingBytes)
+            let adaptive = try XCTUnwrap(rule.adaptiveWidth(after: base, census: census), spec.name)
+            XCTAssertGreaterThanOrEqual(
+                adaptive, previousAdaptive,
+                "\(spec.name): adaptive width must be non-decreasing with memory headroom")
+            previousAdaptive = adaptive
+
+            // Never exceeds budget, margin, or GPU residency ceilings.
+            let plan = Qwen4MemoryPlan.plan(
+                rung: .layerDenseAndHead, census: census, config: config,
+                policy: policy.withContext(positions), budgetBytes: policy.resolvedCeilingBytes,
+                sizesHeldExpertsByBudget: true, heldExpertRule: rule)
+            let choice = try XCTUnwrap(plan.heldWidthChoice, spec.name)
+            XCTAssertEqual(choice.adaptiveWidth, adaptive, spec.name)
+            XCTAssertLessThanOrEqual(plan.requiredBytes, policy.resolvedCeilingBytes, spec.name)
+            XCTAssertLessThanOrEqual(choice.width, choice.budgetWidth, spec.name)
+            XCTAssertLessThanOrEqual(choice.width, choice.marginWidth ?? .max, spec.name)
+            XCTAssertLessThanOrEqual(choice.width, adaptive, spec.name)
+            XCTAssertLessThanOrEqual(choice.width, choice.deviceWidth, spec.name)
+        }
+        // 64 GB has strictly more headroom than 8 GB, so adaptive width strictly grows.
+        XCTAssertGreaterThan(previousAdaptive, 0)
+
+        // 2. Monotonicity in read rate and compute cost on a 16 GB Mac.
+        var mac16Policy = Qwen4MemoryPolicy.forDevice(
+            physicalMemoryBytes: 16 * Self.gib, processLimitBytes: nil, name: "Mac 16 GB")
+        mac16Policy.maximumBufferBytes = .max
+        mac16Policy.residencyCeilingBytes = 12 * Self.gib
+        let mac16Base = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: census, config: config,
+            policy: mac16Policy.withContext(positions), budgetBytes: mac16Policy.resolvedCeilingBytes)
+
+        let readRatesGBs: [Double] = [0.5, 2.0, 5.0, 15.0, 40.0, 120.0]
+        var widthsByReadRate = [Int]()
+        for rate in readRatesGBs {
+            let rule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: 16 * Self.gib, processLimitBytes: nil,
+                entryFootprintBytes: Self.entry, mappedBytesStayResident: false,
+                costProfile: Qwen4HeldCostProfile(
+                    readRateBytesPerSecond: rate * 1e9, computeSecondsPerPass: 0.12))
+            let width = try XCTUnwrap(rule.adaptiveWidth(after: mac16Base, census: census))
+            if let last = widthsByReadRate.last {
+                XCTAssertLessThanOrEqual(
+                    width, last, "faster read rate \(rate) GB/s must not increase held width")
+            }
+            widthsByReadRate.append(width)
+        }
+        XCTAssertGreaterThan(widthsByReadRate.first!, widthsByReadRate.last!)
+
+        let computeSeconds: [Double] = [0.02, 0.05, 0.12, 0.25, 0.60]
+        var widthsByCompute = [Int]()
+        for compute in computeSeconds {
+            let rule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: 16 * Self.gib, processLimitBytes: nil,
+                entryFootprintBytes: Self.entry, mappedBytesStayResident: false,
+                costProfile: Qwen4HeldCostProfile(
+                    readRateBytesPerSecond: 10.0e9, computeSecondsPerPass: compute))
+            let width = try XCTUnwrap(rule.adaptiveWidth(after: mac16Base, census: census))
+            if let last = widthsByCompute.last {
+                XCTAssertLessThanOrEqual(
+                    width, last, "slower compute \(compute) s must not increase held width")
+            }
+            widthsByCompute.append(width)
+        }
+        XCTAssertGreaterThan(widthsByCompute.first!, widthsByCompute.last!)
+
+        // 3. Adaptive bound integrates with Qwen4DialLadder.marginFundedBudget
+        //    and RunHeldExpertRule JSON encoding.
+        let fastCacheRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: 16 * Self.gib, processLimitBytes: nil,
+            entryFootprintBytes: Self.entry, mappedBytesStayResident: false,
+            costProfile: Qwen4HeldCostProfile(
+                readRateBytesPerSecond: 40.0e9, computeSecondsPerPass: 0.15))
+        let ladder = Qwen4DialLadder(
+            census: census, config: config, policy: mac16Policy,
+            residencyCeilingBytes: mac16Policy.residencyCeilingBytes,
+            heldExpertRule: fastCacheRule)
+        let top = try XCTUnwrap(
+            ladder.choice(budgetBytes: mac16Policy.resolvedCeilingBytes, positions: positions))
+        let topChoice = try XCTUnwrap(top.heldWidthChoice)
+        XCTAssertEqual(topChoice.bound, .adaptive)
+        XCTAssertEqual(topChoice.width, topChoice.adaptiveWidth)
+        XCTAssertLessThan(topChoice.width, topChoice.marginWidth ?? .max)
+        let funded = try XCTUnwrap(
+            ladder.marginFundedBudget(
+                positions: positions, ceilingBytes: mac16Policy.resolvedCeilingBytes))
+        XCTAssertEqual(funded.width, topChoice.width)
+        XCTAssertLessThanOrEqual(funded.bytes, mac16Policy.resolvedCeilingBytes)
+
+        let encoded = try JSONEncoder().encode(topChoice.record)
+        let decoded = try JSONDecoder().decode(RunHeldExpertRule.self, from: encoded)
+        XCTAssertEqual(decoded.adaptiveWidth, topChoice.adaptiveWidth)
+        XCTAssertEqual(decoded.bound, "adaptive")
     }
 }

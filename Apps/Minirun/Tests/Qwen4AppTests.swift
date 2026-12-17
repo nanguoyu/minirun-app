@@ -41,20 +41,20 @@ final class Qwen4AppTests: XCTestCase {
         XCTAssertEqual(
             Qwen4ExpertPoolSetting.defaultsKey,
             "minirun.development.holdQwen4Experts")
-        #if os(iOS)
-            let platformDefault = true
-        #else
-            let platformDefault = false
-        #endif
-        XCTAssertEqual(Qwen4ExpertPoolSetting.defaultValue, platformDefault)
-        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), platformDefault)
-        XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), platformDefault)
-        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), platformDefault)
+        let expectedPoolDefault = Qwen4ExpertPoolSetting.defaultValue(
+            physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+            processLimitBytes: StatedDeviceCeiling.runningProcessLimitBytes,
+            residencyCeilingBytes: Qwen4MemoryPolicy.runningResidencyCeilingBytes)
+        let expectedLockDefault = StatedDeviceCeiling.runningProcessLimitBytes != nil
+        XCTAssertEqual(Qwen4ExpertPoolSetting.defaultValue, expectedPoolDefault)
+        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), expectedPoolDefault)
+        XCTAssertEqual(Qwen4WeightLockSetting.isEnabled(in: defaults), expectedLockDefault)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), expectedLockDefault)
         XCTAssertNil(Qwen4HeldWidthSetting.width(in: defaults))
-        defaults.set(!platformDefault, forKey: Qwen4ExpertPoolSetting.defaultsKey)
-        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), !platformDefault)
-        defaults.set(!platformDefault, forKey: Qwen4HeldExpertLockSetting.defaultsKey)
-        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), !platformDefault)
+        defaults.set(!expectedPoolDefault, forKey: Qwen4ExpertPoolSetting.defaultsKey)
+        XCTAssertEqual(Qwen4ExpertPoolSetting.isEnabled(in: defaults), !expectedPoolDefault)
+        defaults.set(!expectedLockDefault, forKey: Qwen4HeldExpertLockSetting.defaultsKey)
+        XCTAssertEqual(Qwen4HeldExpertLockSetting.isEnabled(in: defaults), !expectedLockDefault)
         Qwen4HeldWidthSetting.set(16, in: defaults)
         XCTAssertEqual(Qwen4HeldWidthSetting.width(in: defaults), 16)
         Qwen4HeldWidthSetting.set(nil, in: defaults)
@@ -161,7 +161,7 @@ final class Qwen4AppTests: XCTestCase {
             let clean = try phoneModel(stored: [:])
             let cleanStart = try Self.newChatOnThe8GBPhone(clean.model)
             XCTAssertEqual(cleanStart.preset, .balanced)
-            XCTAssertEqual(MRFormat.bytesDecimal(cleanStart.plan.budgetBytes), "4.67 GB")
+            XCTAssertEqual(MRFormat.bytesDecimal(cleanStart.plan.budgetBytes), "4.68 GB")
             XCTAssertEqual(cleanStart.plan.qwen4HeldExpertsPerLayer, 19)
         #endif
         for stored in Self.storedByBuild2026121002 {
@@ -200,10 +200,12 @@ final class Qwen4AppTests: XCTestCase {
             #else
                 XCTAssertEqual(
                     runner.holdsRoutedExperts,
-                    stored["minirun.development.holdQwen4Experts"] as? Bool ?? false)
+                    stored["minirun.development.holdQwen4Experts"] as? Bool
+                        ?? Qwen4ExpertPoolSetting.defaultValue)
                 XCTAssertEqual(
                     runner.locksResidentWeights,
-                    stored["minirun.development.lockQwen4Weights"] as? Bool ?? false)
+                    stored["minirun.development.lockQwen4Weights"] as? Bool
+                        ?? Qwen4WeightLockSetting.defaultValue)
                 XCTAssertFalse(runner.locksHeldExperts)
                 XCTAssertEqual(
                     runner.heldExpertsByHand,
@@ -444,10 +446,11 @@ final class Qwen4AppTests: XCTestCase {
             XCTAssertFalse(balanced.balancedFundsTheRulesPool)
 
             // With nothing mapped the share funds no pool, and Balanced is
-            // the budget that funds the margin's: unchanged.
+            // the budget that funds the margin's (4.68 GB with honest sparse
+            // gather `2*e + 4` K/V pricing at 4,096 positions; 19 a layer unchanged).
             let before = unmapped.with(budgetBytes: unmapped.budget(for: .balanced))
             XCTAssertEqual(
-                MRFormat.bytesDecimal(before.budgetBytes), "4.67 GB", "native \(native)")
+                MRFormat.bytesDecimal(before.budgetBytes), "4.68 GB", "native \(native)")
             XCTAssertTrue(before.balancedFundsTheRulesPool)
             if !native { XCTAssertEqual(before.qwen4HeldExpertsPerLayer, plan.heldExpertsPerLayer) }
             XCTAssertEqual(
@@ -767,9 +770,27 @@ final class Qwen4AppTests: XCTestCase {
 
         var thinking = conversation
         thinking.settings.reasoningEffort = "high"
-        XCTAssertNotEqual(
-            try Qwen4ProductRuntimeProvider.chatContext(for: thinking, tokenizer: tokenizer)?
-                .historyKeyBeforeUser, held)
+        let thinkingDefault = try XCTUnwrap(
+            Qwen4ProductRuntimeProvider.chatContext(
+                for: thinking, tokenizer: tokenizer, continuesAcrossThinkingSwitch: false))
+        XCTAssertNotEqual(thinkingDefault.historyKeyBeforeUser, held)
+        XCTAssertFalse(thinkingDefault.continuesAcrossThinkingSwitch)
+        XCTAssertNil(thinkingDefault.thinkingSwitchContinuationTokenIDs)
+        XCTAssertEqual(thinkingDefault.transcriptHistoryKeyBeforeUser, second.transcriptHistoryKeyBeforeUser)
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-app-session-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sessionURL = dir.appendingPathComponent("\(thinking.id.uuidString).qwen4session")
+        let thinkingOptIn = try XCTUnwrap(
+            Qwen4ProductRuntimeProvider.chatContext(
+                for: thinking, tokenizer: tokenizer, sessionFile: sessionURL,
+                continuesAcrossThinkingSwitch: true))
+        XCTAssertEqual(thinkingOptIn.sessionFile, sessionURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+        XCTAssertTrue(thinkingOptIn.continuesAcrossThinkingSwitch)
+        XCTAssertEqual(
+            thinkingOptIn.transcriptHistoryKeyBeforeUser, second.transcriptHistoryKeyBeforeUser)
         // A conversation that does not end with a user message answers nothing.
         conversation.append(Message(role: .assistant, text: "Rome."))
         XCTAssertNil(

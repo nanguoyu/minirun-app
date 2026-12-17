@@ -103,9 +103,10 @@ final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable
 
     /// The ids a continued turn feeds after the previous answer's closing:
     /// the newline, `text` as the user turn and the generation prompt.
-    func continuation(user text: String) throws -> [Int] {
+    func continuation(user text: String, injectEffortSystemTurn: Bool = false) throws -> [Int] {
         try Qwen4ChatEncoding.continuation(
-            user: text, reasoningEffort: reasoningEffort, using: tokenizer)
+            user: text, reasoningEffort: reasoningEffort,
+            injectEffortSystemTurn: injectEffortSystemTurn, using: tokenizer)
     }
 
     /// The reply's text, up to the end of the turn. A reply that thought
@@ -156,7 +157,9 @@ enum Qwen4ProductRuntimeProvider {
             makeConversationRunner: { conversation, context in
                 runner(
                     for: conversation,
-                    chat: try chatContext(for: conversation, tokenizer: context.tokenizer))
+                    chat: try chatContext(
+                        for: conversation, tokenizer: context.tokenizer,
+                        sessionFile: context.sessionFile))
             })
     }
 
@@ -190,18 +193,32 @@ enum Qwen4ProductRuntimeProvider {
 
     /// What a turn tells the runner about its conversation (``Qwen4ChatContext``):
     /// the history before and with the message it answers, the ids a continued
-    /// turn feeds, and the text the chat will record for an answer. Nil when
-    /// the conversation does not end with a user message, which no turn
-    /// answers.
+    /// turn feeds, the `.qwen4session` file path (if persistent), and the text
+    /// the chat will record for an answer. Nil when the conversation does not
+    /// end with a user message, which no turn answers.
     static func chatContext(
-        for conversation: Conversation, tokenizer: any PromptTokenizing
+        for conversation: Conversation, tokenizer: any PromptTokenizing,
+        sessionFile: URL? = nil,
+        continuesAcrossThinkingSwitch: Bool = Qwen4ThinkingSwitchSetting.isEnabled()
     ) throws -> Qwen4ChatContext? {
         guard let last = conversation.messages.last, last.role == .user else { return nil }
         let effort = conversation.settings.qwen4ReasoningEffort
-        let before = historyKey(
-            conversation.messages.dropLast().map { PromptTurn(role: $0.role, text: $0.text) },
-            reasoningEffort: effort)
-        let continuation = try (tokenizer as? Qwen4ProductTokenizer)?.continuation(user: last.text)
+        let priorTurns = conversation.messages.dropLast().map {
+            PromptTurn(role: $0.role, text: $0.text)
+        }
+        let before = historyKey(priorTurns, reasoningEffort: effort)
+        let transcriptBefore = transcriptHistoryKey(priorTurns)
+        let transcriptThrough = Qwen4ChatHistory.adding(
+            role: Message.Role.user.rawValue, text: last.text, to: transcriptBefore)
+        let qwenTokenizer = tokenizer as? Qwen4ProductTokenizer
+        let continuation = try qwenTokenizer?.continuation(user: last.text)
+        let switchContinuation =
+            continuesAcrossThinkingSwitch
+            ? try qwenTokenizer?.continuation(user: last.text, injectEffortSystemTurn: true)
+            : nil
+        let file = sessionFile.flatMap {
+            ConversationSessionStore.ensureDirectory(for: $0) ? $0 : nil
+        }
         return Qwen4ChatContext(
             conversationID: conversation.id.uuidString,
             historyKeyBeforeUser: before,
@@ -209,7 +226,12 @@ enum Qwen4ProductRuntimeProvider {
                 role: Message.Role.user.rawValue, text: last.text, to: before),
             continuationTokenIDs: continuation ?? [],
             decodeAnswer: { [tokenizer] in tokenizer.decode(tokenIDs: $0) },
-            reasoningEffort: effort)
+            reasoningEffort: effort,
+            sessionFile: file,
+            continuesAcrossThinkingSwitch: continuesAcrossThinkingSwitch,
+            transcriptHistoryKeyBeforeUser: transcriptBefore,
+            transcriptHistoryKeyThroughUser: transcriptThrough,
+            thinkingSwitchContinuationTokenIDs: switchContinuation)
     }
 
     /// ``Qwen4ChatHistory`` over `turns` under one reasoning effort.
@@ -217,6 +239,14 @@ enum Qwen4ProductRuntimeProvider {
         _ turns: [PromptTurn], reasoningEffort: Qwen4ReasoningEffort
     ) -> String {
         turns.reduce(Qwen4ChatHistory.start(template: reasoningEffort.rawValue)) {
+            Qwen4ChatHistory.adding(role: $1.role.rawValue, text: $1.text, to: $0)
+        }
+    }
+
+    /// Template-independent ``Qwen4ChatHistory`` over `turns`, used by opt-in
+    /// mid-chat thinking-level continuation.
+    static func transcriptHistoryKey(_ turns: [PromptTurn]) -> String {
+        turns.reduce(Qwen4ChatHistory.transcriptStart()) {
             Qwen4ChatHistory.adding(role: $1.role.rawValue, text: $1.text, to: $0)
         }
     }

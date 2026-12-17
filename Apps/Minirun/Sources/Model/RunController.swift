@@ -193,18 +193,44 @@ final class RunController {
     /// Applies, in order, everything the runner has delivered since the last
     /// drain. Nothing of a run that was replaced or torn down is applied.
     private func drain(_ delivered: RunEventInbox) {
+        var sawToken = false
+        func flushPendingText() {
+            guard sawToken else { return }
+            sawToken = false
+            if snapshot.state.isRunning, let decodeTokens {
+                snapshot.generatedText = decodeTokens(snapshot.tokens.map(\.tokenID))
+            }
+        }
         for item in delivered.take() {
             guard inbox === delivered else { return }
             switch item {
             case .event(let event):
-                apply(event)
+                switch event {
+                case .token:
+                    sawToken = true
+                case .finished, .cancelled:
+                    // Terminal events populate `snapshot.generatedText` from the
+                    // final summary before releasing `decodeTokens`.
+                    sawToken = false
+                default:
+                    break
+                }
+                apply(event, deferTextDecode: true)
             case .failure(let error as StorageCoreError):
+                flushPendingText()
                 halt(with: error)
             case .failure(let error as RunError):
+                flushPendingText()
                 halt(with: error)
             case .failure(let error):
+                flushPendingText()
                 halt(with: .underlying("\(error)"))
             }
+        }
+        // Coalesce full-history BPE decoding to once per drain batch so multi-token
+        // MTP bursts do not redundantly re-decode the entire reply per token.
+        if inbox === delivered {
+            flushPendingText()
         }
     }
 
@@ -277,7 +303,7 @@ final class RunController {
 
     // MARK: Event application
 
-    private func apply(_ event: RunEvent) {
+    private func apply(_ event: RunEvent, deferTextDecode: Bool = false) {
         switch event {
         case .accepted(let acceptance):
             snapshot.acceptance = acceptance
@@ -308,7 +334,7 @@ final class RunController {
                         seconds: token.secondsSincePreviousToken,
                         prefill: token.isPrefillToken, reader: token.streamReader))
             }
-            if let decodeTokens {
+            if !deferTextDecode, let decodeTokens {
                 snapshot.generatedText = decodeTokens(snapshot.tokens.map(\.tokenID))
             }
 

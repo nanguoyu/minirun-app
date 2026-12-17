@@ -116,6 +116,45 @@ public enum DeepSeekV41HyperConnections {
                     + "got \(function.shape)")
         }
 
+        guard multiplicity > 0, iterations > 0, epsilon.isFinite, epsilon > 0 else {
+            throw DeepSeekV4Error.hyperConnection(
+                "multiplicity, iterations, and epsilon must be positive")
+        }
+        guard scale.ndim == 1, scale.shape[0] == 3 else {
+            throw DeepSeekV4Error.hyperConnection("scale must be [3], got \(scale.shape)")
+        }
+        guard base.ndim == 1, base.shape[0] == mixedWidth.partialValue else {
+            throw DeepSeekV4Error.hyperConnection(
+                "base must be [\(mixedWidth.partialValue)], got \(base.shape)")
+        }
+
+        if DeepSeekV41MetalKernels.isFusedGroupEnabled(.mhc), DeepSeekV41MetalKernels.usesMetal() {
+            if diagnostics.validateFiniteness {
+                phaseAccounting?.recordEval(.hyperConnectionSplit)
+                try measuringPhase(
+                    phaseAccounting,
+                    excludingGPUBoundaryFrom: phaseAccounting?
+                        .recordFinitenessSweep(nanoseconds:)
+                ) {
+                    try waitingForGPU(phaseAccounting, .finitenessSweep) {
+                        let scaleValues = scale.asType(.float32).asArray(Float.self)
+                        guard scaleValues.count == 3, scaleValues.allSatisfy(\.isFinite) else {
+                            throw DeepSeekV4Error.hyperConnection(
+                                "scale contains a non-finite value")
+                        }
+                    }
+                }
+            }
+            if let fused = DeepSeekV41MetalKernels.mhcMixesSinkhorn(
+                stream: stream, function: function, scale: scale, base: base,
+                multiplicity: multiplicity, iterations: iterations,
+                epsilon: epsilon, normEpsilon: normEpsilon)
+            {
+                return Coefficients(
+                    pre: fused.pre, post: fused.post, combination: fused.combination)
+            }
+        }
+
         // `x.flatten(2).float()`, then `F.linear(x, hc_fn) * rsqrt(mean(x^2) + eps)`.
         // The statistic is over the whole flattened `multiplicity * hidden`
         // stream, one per token, and the scale is applied *after* the
@@ -155,6 +194,38 @@ public enum DeepSeekV41HyperConnections {
             expandedDimensions(preMix.asType(.float32), axis: -1) * stream.asType(.float32),
             axis: 1)
         return contracted.asType(stream.dtype)
+    }
+
+    /// Fused `RMSNorm(hc_pre(stream, preMix), weight, epsilon)`, preserving
+    /// `hc_pre`'s intermediate `stream.dtype` rounding.
+    static func contractAndRMSNorm(
+        stream: MLXArray,
+        preMix: MLXArray,
+        weight: MLXArray,
+        epsilon: Float
+    ) throws -> MLXArray {
+        guard stream.ndim == 3, preMix.ndim == 2,
+            preMix.shape[0] == stream.shape[0], preMix.shape[1] == stream.shape[1]
+        else {
+            throw DeepSeekV41Error.configuration(
+                "mHC contraction needs [tokens, multiplicity, hidden] and "
+                    + "[tokens, multiplicity]; got \(stream.shape) and \(preMix.shape)")
+        }
+        guard weight.ndim == 1, weight.shape[0] == stream.shape[2] else {
+            throw DeepSeekV41Error.configuration(
+                "RMS norm weight \(weight.shape) does not match input [\(stream.shape[0]), \(stream.shape[2])]")
+        }
+        guard epsilon.isFinite, epsilon > 0 else {
+            throw DeepSeekV41Error.configuration(
+                "RMS norm epsilon must be finite and positive, got \(epsilon)")
+        }
+        if let fused = DeepSeekV41MetalKernels.mhcContractRMSNorm(
+            stream: stream, preMix: preMix, weight: weight, epsilon: epsilon)
+        {
+            return fused
+        }
+        let contracted = try contract(stream: stream, preMix: preMix)
+        return try DeepSeekV41RMSNorm.apply(contracted, weight: weight, epsilon: epsilon)
     }
 
     /// The head's contraction, which in V4.1 is the same operation.
@@ -215,6 +286,12 @@ public enum DeepSeekV41HyperConnections {
                 "mHC expansion shapes do not agree: branch \(branch.shape), residual "
                     + "\(residual.shape), post \(coefficients.post.shape), comb "
                     + "\(coefficients.combination.shape)")
+        }
+        if let fused = DeepSeekV41MetalKernels.mhcExpand(
+            branch: branch, residual: residual, post: coefficients.post,
+            combination: coefficients.combination)
+        {
+            return fused
         }
         let expanded = expandedDimensions(coefficients.post, axis: -1)
             * expandedDimensions(branch.asType(.float32), axis: 1)

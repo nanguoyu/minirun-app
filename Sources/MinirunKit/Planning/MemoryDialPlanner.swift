@@ -967,6 +967,8 @@ public enum MemoryDialError: Error, CustomStringConvertible, LocalizedError, Equ
     case layerTableRagged(storedCount: Int, residentCount: Int)
     case expertHotSetWithoutMeasuredTrace(expertsPerLayer: Int)
     case residentSmallerThanStored(layer: Int, stored: UInt64, resident: UInt64)
+    /// A layer cannot credit more clean-mappable bytes than its resident bytes.
+    case cleanMappableExceedsResident(layer: Int, cleanMappable: UInt64, resident: UInt64)
     /// The same refusal for a unit that is not a layer — V4's output head.
     case globalUnitResidentSmallerThanRead(unit: String, read: UInt64, resident: UInt64)
     case invalidExpertGeometry(
@@ -1016,6 +1018,12 @@ public enum MemoryDialError: Error, CustomStringConvertible, LocalizedError, Equ
                 layer \(layer) is \(MemoryDialFormat.grouped(stored)) B stored but only \
                 \(MemoryDialFormat.grouped(resident)) B resident — widening never shrinks a \
                 tensor, so the census is wrong
+                """
+        case .cleanMappableExceedsResident(let layer, let cleanMappable, let resident):
+            return """
+                layer \(layer) claims \(MemoryDialFormat.grouped(cleanMappable)) B clean-mappable \
+                against only \(MemoryDialFormat.grouped(resident)) B resident — clean mapping \
+                cannot credit more bytes than the layer holds
                 """
         case .globalUnitResidentSmallerThanRead(let unit, let read, let resident):
             return """

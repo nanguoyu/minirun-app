@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Metal
 import MLX
 import MLXBridge
 import StorageCore
@@ -549,6 +550,33 @@ public final class DeepSeekV41ExpertSlabPool: @unchecked Sendable {
             pool.addFence(array, in: slab, slots: slots)
         }
 
+        /// Where slab row `row` (as ``DeepSeekV41ExpertSlabPool/acquire(_:)``
+        /// returns it) lies, for a reader that binds the slab's memory itself
+        /// (the native pass); nil for a row outside the slab.
+        func run(row: Int32) -> ExpertSlabPool.ExpertSlabRun? {
+            let row = Int(row)
+            guard row >= 0, row < slab.rowCount else { return nil }
+            return ExpertSlabPool.ExpertSlabRun(
+                packedArray: UnsafeRawPointer(slab.packedBase),
+                packedArrayBytes: slab.rowCount * slab.packedBytes,
+                packedOffset: row * slab.packedBytes, packedBytes: slab.packedBytes,
+                scaleArray: UnsafeRawPointer(slab.scaleBase),
+                scaleArrayBytes: slab.rowCount * slab.scaleBytes,
+                scaleOffset: row * slab.scaleBytes, scaleBytes: slab.scaleBytes,
+                hasBiases: false)
+        }
+
+        /// A value made once and kept with the slab for its life, as
+        /// ``ExpertSlabPool/Lease/attachment(_:make:)``.
+        func attachment(_ key: String, make: () -> AnyObject?) -> AnyObject? {
+            slab.attachmentLock.lock()
+            defer { slab.attachmentLock.unlock() }
+            if let made = slab.attachments[key] { return made }
+            let made = make()
+            if let made { slab.attachments[key] = made }
+            return made
+        }
+
         deinit { pool.release(slots, in: slab) }
     }
 
@@ -779,6 +807,9 @@ public final class DeepSeekV41ExpertSlabPool: @unchecked Sendable {
         private let scaleView: Data
         var slots: [Slot]
         var slotOfKey: [Key: Int] = [:]
+        /// ``Lease/attachment(_:make:)``'s values, released with the slab.
+        var attachments: [String: AnyObject] = [:]
+        let attachmentLock = NSLock()
 
         init(
             projection: DeepSeekV41ExpertProjection, placement: DeepSeekV41ExpertPlacement,
@@ -1116,3 +1147,78 @@ public final class DeepSeekV41SlabExpertSource: DeepSeekV41RoutedExpertSource {
             slab: acquired.weights, leadingIndex: acquired.rows, lease: acquired.lease)
     }
 }
+
+// MARK: - Read in place by the native pass
+
+extension DeepSeekV41SlabExpertSource: DeepSeekV41NativeExpertSource {
+    /// One acquire leases one projection's slots, so the bound is a slab's
+    /// slots for each of the three, less the one a read claims.
+    var nativePinCapacity: Int { 3 * Swift.max(0, pool.slotsPerProjection - 1) }
+
+    func nativeLayout(
+        _ expert: Int, projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41NativeExpertLayout {
+        let placed = try placement(expert, projection)
+        return DeepSeekV41NativeExpertLayout(
+            rows: placed.rows, columns: placed.columns, packedBytes: placed.packedBytes,
+            scaleBytes: placed.scaleBytes)
+    }
+
+    func willServeNatively(_ experts: [Int], recordsRoutedSet: Bool) throws {
+        try operandGuard?()
+        // The record the `.gate` operand of a routed set makes on the MLX path.
+        guard recordsRoutedSet, let accounting = pool.phaseAccounting else { return }
+        var members = [Int: Int]()
+        for expert in experts { members[try placement(expert, .gate).tile, default: 0] += 1 }
+        accounting.recordExpertRoutedSet(collisions: members.values.filter { $0 > 1 }.count)
+    }
+
+    /// One acquire a projection, as the MLX path's operands. The pool has no
+    /// acquire that does not read, so an entry not asked to wait is not taken.
+    func nativeTake(
+        _ entries: [DeepSeekV41NativeEntry], waiting: Bool, wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?] {
+        var taken = [DeepSeekV41NativeExpertBytes?](repeating: nil, count: entries.count)
+        guard waiting else { return taken }
+        do {
+            for projection in DeepSeekV41ExpertProjection.allCases {
+                let indices = entries.indices.filter { entries[$0].projection == projection }
+                guard !indices.isEmpty else { continue }
+                let requests = try indices.map {
+                    try request(entries[$0].expert, projection: projection)
+                }
+                let acquired = try pool.acquire(requests)
+                let lease = acquired.lease
+                let share = DeepSeekV41NativeSharedRelease(count: indices.count) {
+                    // The lease gives its slots back when it goes.
+                    _ = lease
+                }
+                var made = 0
+                do {
+                    for (position, index) in indices.enumerated() {
+                        let entry = entries[index]
+                        let layout = try nativeLayout(entry.expert, projection: projection)
+                        made += 1
+                        guard let run = lease.run(row: acquired.rows[position]) else {
+                            share.releaseOne()
+                            throw DeepSeekV41Error.experts(
+                                "\(unitID): expert \(entry.expert) lies outside its slab")
+                        }
+                        taken[index] = try DeepSeekV41NativeSlabView.bytes(
+                            run, layout: layout, projection: projection,
+                            attachment: lease.attachment(_:make:), wrap: wrap,
+                            release: { share.releaseOne() })
+                    }
+                } catch {
+                    for _ in made..<indices.count { share.releaseOne() }
+                    throw error
+                }
+            }
+        } catch {
+            for bytes in taken { bytes?.release() }
+            throw error
+        }
+        return taken
+    }
+}
+

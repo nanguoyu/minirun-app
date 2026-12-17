@@ -43,19 +43,22 @@ final class DeepSeekV41ContextPlanTests: XCTestCase {
             policy: policy)
     }
 
-    /// **4,638 B a position at the published geometry**: 3,200 B of retained
-    /// state, 256 B of index keys the ratio-1 source copies when it appends,
-    /// and 1,182 B of scoring transient over its keys. The constant a
-    /// settings field reads is this number.
+    /// **2,140 B a position at the published geometry** with native packed KV
+    /// caches (down from 4,638 B before packed KV): 890 B of retained packed
+    /// state (3 ratio-2 sources at 178 B + 1 ratio-1 source at 356 B), 0 B of
+    /// replacement growth (both compressed KV and index keys grow in 256-row
+    /// blocks), and 1,250 B of scoring transient over its keys (1,182 B
+    /// scoring intermediates + 68 B contiguous packed key join). The constant
+    /// a settings field reads is this number.
     func testThePerPositionTermIsTheConfigsAndTheConstantAgrees() throws {
         let config = try Self.publishedConfig()
-        XCTAssertEqual(try Budget.contextBytesPerPosition(config: config), 4_638)
-        XCTAssertEqual(Budget.publishedContextBytesPerPosition, 4_638)
+        XCTAssertEqual(try Budget.contextBytesPerPosition(config: config), 2_140)
+        XCTAssertEqual(Budget.publishedContextBytesPerPosition, 2_140)
         XCTAssertEqual(Budget.publishedPositionCount, config.maximumPositionCount)
         XCTAssertEqual(
             try Budget.contextTransientBytes(
                 config: config, positions: 4_096, transientExecutionBytes: .max),
-            4_096 * 1_182)
+            4_096 * 1_250)
     }
 
     /// The per-pass concatenation the decode path no longer makes, from the
@@ -87,12 +90,13 @@ final class DeepSeekV41ContextPlanTests: XCTestCase {
             655_360)
     }
 
-    /// **Each floor holds a little more than the conversation it is priced
-    /// at**, because its padding buys positions: 1,110 on the Mac (the floor
-    /// is priced at 1,023) and 1,598 on the iPhone (575).
+    /// **Each floor holds more than the conversation it is priced at**, because
+    /// its padding buys positions: with native packed KV caches, 3,699 on the
+    /// Mac (up from 1,110 before packed KV; floor priced at 1,023) and 4,756 on
+    /// the iPhone (up from 1,598 before packed KV; floor priced at 575).
     func testEachFloorHoldsItsOwnConversationAndItsPaddingsWorth() throws {
         for (policy, expected) in [
-            (Budget.macOSProductPolicy, 1_110), (Budget.iOSProductPolicy, 1_598),
+            (Budget.macOSProductPolicy, 3_699), (Budget.iOSProductPolicy, 4_756),
         ] {
             let positions = try Self.context(policy, budget: policy.minimumBudgetBytes)
             XCTAssertEqual(positions, expected, policy.name)
@@ -115,12 +119,12 @@ final class DeepSeekV41ContextPlanTests: XCTestCase {
 
     /// **The device table.** Nothing in the function knows a device: an 8 GB
     /// iPhone (about 5.0 GB for one app), the iPad mini's 11.60 GB, and 32, 64
-    /// and 512 GB Macs differ only in the budget and the policy. Every budget
-    /// from about 8.5 GB holds the checkpoint's whole 1,048,576 positions with
-    /// nothing pinned; the iPhone's 5.0 GB holds 599,916.
+    /// and 512 GB Macs differ only in the budget and the policy. With native
+    /// packed KV caches, even the iPhone's 5.0 GB holds the checkpoint's whole
+    /// 1,048,576 positions (up from 599,916 before packed KV).
     func testTheContextScalesWithTheBudgetUpToTheCheckpoint() throws {
         let rows: [(Budget.Policy, UInt64, Int)] = [
-            (Budget.iOSProductPolicy, 5_000_000_000, 599_916),
+            (Budget.iOSProductPolicy, 5_000_000_000, 1_048_576),
             (Budget.iOSProductPolicy, 11_600_000_000, 1_048_576),
             (Budget.macOSProductPolicy, 34_359_738_368, 1_048_576),
             (Budget.macOSProductPolicy, 68_719_476_736, 1_048_576),
@@ -169,7 +173,7 @@ final class DeepSeekV41ContextPlanTests: XCTestCase {
         let mac = Budget.macOSProductPolicy
         XCTAssertEqual(Budget.replyCeiling(declaredBudgetBytes: mac.minimumBudgetBytes, policy: mac), 1_023)
         XCTAssertEqual(
-            Budget.replyCeiling(declaredBudgetBytes: mac.minimumBudgetBytes + 4_638_000, policy: mac),
+            Budget.replyCeiling(declaredBudgetBytes: mac.minimumBudgetBytes + 2_140_000, policy: mac),
             2_023)
         XCTAssertEqual(
             Budget.replyCeiling(declaredBudgetBytes: 549_755_813_888, policy: mac), 1_048_576)
@@ -193,7 +197,28 @@ final class DeepSeekV41ContextPlanTests: XCTestCase {
             promptTokenCount: 30_000, maximumNewTokens: 2_769, expertPoolBytes: Self.pool,
             mlxCacheBytes: 0, policy: policy, firstBlockTokenCount: 19)
         XCTAssertTrue(long.isAdmitted)
-        XCTAssertEqual(long.contextTransientBytes, 32_768 * 1_182)
+        XCTAssertEqual(long.contextTransientBytes, 32_768 * 1_250)
+    }
+
+    /// Exact packed `stateBytes` at 32K, 128K, 256K, and 1M positions, proving
+    /// ~3.5x smaller retained KV state and O(1) bounded replacement across all
+    /// long contexts.
+    func testPackedStateBytesShrinksByThreePointFiveXAtLongContexts() throws {
+        let config = try Self.publishedConfig()
+        let expected: [(positions: Int, total: UInt64, widestBlock: UInt64, oldTotal: UInt64)] = [
+            (32_768, 31_891_456, 166_912, 110_125_056),
+            (131_072, 119_382_016, 166_912, 424_697_856),
+            (262_144, 236_036_096, 166_912, 844_128_256),
+            (1_048_576, 935_960_576, 166_912, 3_360_710_656),
+        ]
+        for row in expected {
+            let state = try Budget.stateBytes(
+                config: config, promptTokenCount: 1, maximumNewTokens: row.positions)
+            XCTAssertEqual(state.total, row.total, "total at \(row.positions)")
+            XCTAssertEqual(state.widestBlock, row.widestBlock, "replacement at \(row.positions)")
+            let ratio = Double(row.oldTotal) / Double(state.total)
+            XCTAssertGreaterThan(ratio, 3.45, "ratio at \(row.positions) was \(ratio)")
+        }
     }
 
     /// Every run record says how far this build has been compared with the

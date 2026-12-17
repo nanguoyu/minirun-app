@@ -171,4 +171,70 @@ final class Qwen4ChatSessionTests: XCTestCase {
         XCTAssertEqual(session.consumedTokenIDs, [])
         XCTAssertEqual(session.state.position, 0)
     }
+
+    /// Restoring a `.qwen4session` into a fresh `Qwen4ChatSession` on a brand
+    /// new `Qwen4Model` continues turn 2 with 0 bit diffs in ids, positions,
+    /// and every step's logits vs in-memory continuation.
+    func testRestoredChatSessionContinuesWithZeroBitDiffs() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwen4-chat-session-restore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for layout in ["a", "b"] {
+            let reference = try Qwen4ModelFixture.reference(layout)
+            let second = [17, 401, 9, 33, 250]
+
+            // In-memory baseline: Turn 1 -> Turn 2.
+            let memModel = try model(layout)
+            let memSession = try Qwen4ChatSession(model: memModel, stopTokenIDs: stops)
+            let memTurn1 = try memSession.respond(
+                model: memModel, to: reference.prompt, maxNewTokens: 3, passTokens: 3)
+            let file = dir.appendingPathComponent("chat-\(layout).qwen4session")
+            let binding = Qwen4SessionBinding.forContainer(memModel.container)
+            try Qwen4SessionState.snapshot(
+                state: memSession.state,
+                consumedTokenIDs: memSession.consumedTokenIDs,
+                pendingTokenID: memSession.pendingTokenID,
+                turnCount: memSession.turnCount,
+                model: memModel,
+                binding: binding,
+                to: file)
+
+            var memLogits2 = [[Float]]()
+            let memTurn2 = try memSession.respond(
+                model: memModel, to: second, maxNewTokens: 3, passTokens: 3,
+                observer: Qwen4ChatSession.Observer(passCompleted: { _, _, _, _, logits in
+                    memLogits2.append(logits)
+                }))
+
+            // Cold restore into a brand new model + chat session.
+            let coldModel = try model(layout)
+            let restored = try Qwen4SessionState.restore(
+                from: file, model: coldModel, binding: binding)
+            let coldSession = try Qwen4ChatSession(restored: restored, stopTokenIDs: stops)
+            XCTAssertEqual(coldSession.turnCount, 1, layout)
+            XCTAssertEqual(coldSession.pendingTokenID, memTurn1.generatedTokenIDs.last, layout)
+
+            var coldLogits2 = [[Float]]()
+            let coldTurn2 = try coldSession.respond(
+                model: coldModel, to: second, maxNewTokens: 3, passTokens: 3,
+                observer: Qwen4ChatSession.Observer(passCompleted: { _, _, _, _, logits in
+                    coldLogits2.append(logits)
+                }))
+
+            XCTAssertEqual(coldTurn2.fedTokenIDs, memTurn2.fedTokenIDs, layout)
+            XCTAssertEqual(coldTurn2.passes, memTurn2.passes, layout)
+            XCTAssertEqual(coldTurn2.generatedTokenIDs, memTurn2.generatedTokenIDs, layout)
+            XCTAssertEqual(coldTurn2.endPosition, memTurn2.endPosition, layout)
+            XCTAssertEqual(coldSession.consumedTokenIDs, memSession.consumedTokenIDs, layout)
+            XCTAssertEqual(coldSession.pendingTokenID, memSession.pendingTokenID, layout)
+            XCTAssertEqual(coldLogits2.count, memLogits2.count, layout)
+            for (stepIdx, (a, b)) in zip(coldLogits2, memLogits2).enumerated() {
+                XCTAssertEqual(
+                    a.map(\.bitPattern), b.map(\.bitPattern),
+                    "\(layout) turn 2 step \(stepIdx) logits differ")
+            }
+        }
+    }
 }

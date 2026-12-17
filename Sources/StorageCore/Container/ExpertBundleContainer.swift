@@ -49,25 +49,40 @@ public enum ExpertBundleContainerError: Error, CustomStringConvertible, Localize
 ///
 /// ```text
 /// [ fixed header (256 B) | optional per-expert SHA-256 table (expertCount * 32 B) | zero pad to 16 KiB ]
-/// [ expert 0: gate(packed|scales|biases) | up(packed|scales|biases) | down(packed|scales|biases) | zero pad to 16 KiB ]
-/// [ expert 1: gate(packed|scales|biases) | up(packed|scales|biases) | down(packed|scales|biases) | zero pad to 16 KiB ]
+/// [ expert 0: gate(packed|scales|biases?) | up(packed|scales|biases?) | down(packed|scales|biases?) | zero pad to 16 KiB ]
+/// [ expert 1: gate(packed|scales|biases?) | up(packed|scales|biases?) | down(packed|scales|biases?) | zero pad to 16 KiB ]
 /// ...
 /// ```
 ///
 /// Putting `gate`, `up` and `down` side by side inside one 16 KiB-aligned
 /// record lets the runtime fetch one missed expert with a single contiguous
-/// `preadv` (9 iovecs directly into the slab or stack buffers, 1 file
-/// descriptor, 1 GCD task) instead of three separate random reads across three
-/// tile files.
+/// `preadv` (9 iovecs for biased affine or 6 iovecs for biasless MXFP4 /
+/// 2-D Block-FP8, 1 file descriptor, 1 GCD task) instead of three separate
+/// random reads across three tile files.
+///
+/// ## Versions
+///
+/// - **v1** — 1-D per-row-group scales (`scaleBlockRows == 1` for all three
+///   projections); bytes `240..<256` of the 256-byte fixed header are zero.
+/// - **v2** — generalizes `EXPB` to carry per-projection `scaleBlockRows`
+///   (`UInt32 × 3` at bytes `240..<252`, `reserved4 == 0` at `252..<256`) and
+///   ``FeatureFlags/blockScales2D``, supporting affine, biasless `MXFP4`, and
+///   2-D Block-FP8 (`scaleBlockRows > 1`). Emitted automatically when any
+///   projection uses 2-D block scales or has no biases, or when explicitly
+///   requested via `formatVersion: 2`.
 ///
 /// Per-expert SHA-256 digests cover the contiguous unpadded payload
-/// (`bundlePayloadBytes` bytes in `[gate, up, down]` `(packed, scales, biases)`
+/// (`bundlePayloadBytes` bytes in `[gate, up, down]` `(packed, scales, biases?)`
 /// order), so verification requires no extra read of the trailing alignment
 /// padding.
 public enum ExpertBundleContainer {
     public static let magic = "EXPB"
+    /// Format version emitted by default for 1-D biased affine bundles.
     public static let version: UInt32 = 1
-    public static let readableVersions: [UInt32] = [1]
+    /// Newest format version this build writes.
+    public static let currentVersion: UInt32 = 2
+    /// Every format version this build reads.
+    public static let readableVersions: [UInt32] = [1, 2]
     public static let projectionCount = 3
     public static let regionAlignment = QuantizedTileContainer.regionAlignment  // 16384
     public static let fixedHeaderBytes = 256
@@ -84,8 +99,11 @@ public enum ExpertBundleContainer {
 
         /// The header carries one 32-byte SHA-256 per expert at offset 256.
         public static let expertDigests = FeatureFlags(rawValue: 1 << 0)
+        /// At least one projection uses a 2-D block scale grid (`scaleBlockRows > 1`).
+        /// Version 2 only.
+        public static let blockScales2D = FeatureFlags(rawValue: 1 << 1)
 
-        public static let known: FeatureFlags = [.expertDigests]
+        public static let known: FeatureFlags = [.expertDigests, .blockScales2D]
     }
 
     /// Fixed slot index for each routed-expert projection inside a bundle.
@@ -204,9 +222,24 @@ public enum ExpertBundleContainer {
             throw ExpertBundleContainerError.geometryUnsupported(
                 "\(slot.name): \(geometry.quantMode.name) requires \(mandatory)-bit elements, got \(geometry.bits)")
         }
-        guard geometry.scaleBlockRows == 1, !geometry.quantMode.usesBlockScales else {
+        guard geometry.scaleBlockRows > 0 else {
             throw ExpertBundleContainerError.geometryUnsupported(
-                "\(slot.name): 2-D block scales are not supported in EXPB v1")
+                "\(slot.name): scaleBlockRows must be positive")
+        }
+        if geometry.quantMode.usesBlockScales {
+            guard geometry.scaleBlockRows > 1 else {
+                throw ExpertBundleContainerError.geometryUnsupported(
+                    "\(slot.name): \(geometry.quantMode.name) requires scaleBlockRows > 1")
+            }
+        } else {
+            guard geometry.scaleBlockRows == 1 else {
+                throw ExpertBundleContainerError.geometryUnsupported(
+                    "\(slot.name): \(geometry.quantMode.name) requires scaleBlockRows == 1, got \(geometry.scaleBlockRows)")
+            }
+        }
+        guard geometry.rows % geometry.scaleBlockRows == 0 else {
+            throw ExpertBundleContainerError.geometryUnsupported(
+                "\(slot.name): rows \(geometry.rows) must be a multiple of scaleBlockRows \(geometry.scaleBlockRows)")
         }
         if geometry.quantMode == .affine, geometry.scaleDType == .uint8E8M0 {
             throw ExpertBundleContainerError.geometryUnsupported(
@@ -230,7 +263,7 @@ public enum ExpertBundleContainer {
             throw ExpertBundleContainerError.geometryUnsupported("\(slot.name): packed bits overflow")
         }
         let groups = geometry.cols / geometry.groupSize
-        let (rg, rgOverflow) = geometry.rows.multipliedReportingOverflow(by: groups)
+        let (rg, rgOverflow) = geometry.scaleGridRows.multipliedReportingOverflow(by: groups)
         guard !rgOverflow else {
             throw ExpertBundleContainerError.geometryUnsupported("\(slot.name): scale count overflows")
         }
@@ -248,7 +281,8 @@ public enum ExpertBundleContainer {
         down: TileGeometry,
         expertCount: Int,
         contentKind: TileContentKind = .checkpointDerived,
-        expertDigests: [Data]? = nil
+        expertDigests: [Data]? = nil,
+        formatVersion requestedVersion: UInt32? = nil
     ) throws -> Layout {
         guard expertCount > 0 else {
             throw ExpertBundleContainerError.geometryUnsupported("expertCount must be positive")
@@ -261,8 +295,16 @@ public enum ExpertBundleContainer {
         var projections: [ProjectionLayout] = []
         projections.reserveCapacity(projectionCount)
         var offset = 0
+        var hasBlockScales2D = false
+        var hasBiasless = false
         for (slot, geometry) in ordered {
             try validateProjectionGeometry(geometry, slot: slot)
+            if geometry.scaleBlockRows > 1 || geometry.quantMode.usesBlockScales {
+                hasBlockScales2D = true
+            }
+            if !geometry.quantMode.hasBiases {
+                hasBiasless = true
+            }
             let packed = geometry.packedBytes
             let scales = geometry.scaleBytes
             let biases = geometry.biasBytes
@@ -284,6 +326,22 @@ public enum ExpertBundleContainer {
             offset = nextOffset
         }
 
+        let resolvedVersion: UInt32
+        if let requestedVersion {
+            guard readableVersions.contains(requestedVersion) else {
+                throw ExpertBundleContainerError.unsupportedVersion(requestedVersion)
+            }
+            if hasBlockScales2D && requestedVersion < 2 {
+                throw ExpertBundleContainerError.geometryUnsupported(
+                    "2-D block scales require EXPB v2")
+            }
+            resolvedVersion = requestedVersion
+        } else if hasBlockScales2D || hasBiasless {
+            resolvedVersion = currentVersion
+        } else {
+            resolvedVersion = version
+        }
+
         let bundlePayloadBytes = offset
         let (stridePreAlign, padOverflow) = bundlePayloadBytes.addingReportingOverflow(regionAlignment - 1)
         guard !padOverflow else {
@@ -292,6 +350,9 @@ public enum ExpertBundleContainer {
         let bundleStride = (stridePreAlign / regionAlignment) * regionAlignment
 
         var flags: FeatureFlags = []
+        if hasBlockScales2D {
+            flags.insert(.blockScales2D)
+        }
         var headerEnd = fixedHeaderBytes
         if let expertDigests {
             guard expertDigests.count == expertCount else {
@@ -322,7 +383,7 @@ public enum ExpertBundleContainer {
         }
 
         return Layout(
-            formatVersion: version,
+            formatVersion: resolvedVersion,
             headerBytes: headerBytes,
             featureFlags: flags,
             contentKind: contentKind,
@@ -376,8 +437,15 @@ public enum ExpertBundleContainer {
             put(UInt64(projection.scaleBytes))
             put(UInt64(projection.biasBytes))
         }
-        put(UInt64(0))  // reserved2
-        put(UInt64(0))  // reserved3
+        if layout.formatVersion >= 2 {
+            for projection in layout.projections {
+                put(UInt32(projection.geometry.scaleBlockRows))
+            }
+            put(UInt32(0))  // reserved4
+        } else {
+            put(UInt64(0))  // reserved2
+            put(UInt64(0))  // reserved3
+        }
         precondition(cursor == fixedHeaderBytes)
 
         if let digests = layout.expertDigests {
@@ -459,7 +527,12 @@ public enum ExpertBundleContainer {
         }
 
         struct RawProjection {
-            let geometry: TileGeometry
+            let rows: Int
+            let cols: Int
+            let groupSize: Int
+            let bits: Int
+            let quantMode: TileQuantMode
+            let scaleDType: TileScaleDType
             let offsetInBundle: UInt64
             let packedBytes: UInt64
             let scaleBytes: UInt64
@@ -488,26 +561,53 @@ public enum ExpertBundleContainer {
             let biasBytes = take(UInt64.self)
             rawProjections.append(
                 RawProjection(
-                    geometry: TileGeometry(
-                        rows: rows,
-                        cols: cols,
-                        groupSize: groupSize,
-                        bits: bits,
-                        quantMode: quantMode,
-                        scaleDType: scaleDType,
-                        scaleBlockRows: 1),
+                    rows: rows,
+                    cols: cols,
+                    groupSize: groupSize,
+                    bits: bits,
+                    quantMode: quantMode,
+                    scaleDType: scaleDType,
                     offsetInBundle: offsetInBundle,
                     packedBytes: packedBytes,
                     scaleBytes: scaleBytes,
                     biasBytes: biasBytes))
         }
-        let reserved2 = take(UInt64.self)
-        let reserved3 = take(UInt64.self)
-        guard reserved2 == 0, reserved3 == 0 else {
-            throw ExpertBundleContainerError.malformedHeader(
-                "reserved header words are not zero")
+        let scaleBlockRows: [Int]
+        if fileVersion >= 2 {
+            let sbr0 = Int(take(UInt32.self))
+            let sbr1 = Int(take(UInt32.self))
+            let sbr2 = Int(take(UInt32.self))
+            let reserved4 = take(UInt32.self)
+            guard reserved4 == 0 else {
+                throw ExpertBundleContainerError.malformedHeader(
+                    "reserved4 header word is \(reserved4), not zero")
+            }
+            scaleBlockRows = [sbr0, sbr1, sbr2]
+        } else {
+            guard !flags.contains(.blockScales2D) else {
+                throw ExpertBundleContainerError.malformedHeader(
+                    "blockScales2D feature flag is not permitted in EXPB v1")
+            }
+            let reserved2 = take(UInt64.self)
+            let reserved3 = take(UInt64.self)
+            guard reserved2 == 0, reserved3 == 0 else {
+                throw ExpertBundleContainerError.malformedHeader(
+                    "reserved header words are not zero")
+            }
+            scaleBlockRows = [1, 1, 1]
         }
         precondition(cursor == fixedHeaderBytes)
+
+        let geometries = rawProjections.enumerated().map { index, raw in
+            TileGeometry(
+                rows: raw.rows,
+                cols: raw.cols,
+                groupSize: raw.groupSize,
+                bits: raw.bits,
+                quantMode: raw.quantMode,
+                scaleDType: raw.scaleDType,
+                scaleBlockRows: scaleBlockRows[index])
+        }
 
         var digests: [Data]?
         if flags.contains(.expertDigests) {
@@ -531,12 +631,13 @@ public enum ExpertBundleContainer {
         }
 
         let expected = try layout(
-            gate: rawProjections[0].geometry,
-            up: rawProjections[1].geometry,
-            down: rawProjections[2].geometry,
+            gate: geometries[0],
+            up: geometries[1],
+            down: geometries[2],
             expertCount: expertCount,
             contentKind: contentKind,
-            expertDigests: digests)
+            expertDigests: digests,
+            formatVersion: fileVersion)
 
         guard expected.headerBytes == declaredHeaderBytes,
             UInt64(expected.bundlePayloadBytes) == declaredPayloadBytes,
@@ -668,6 +769,7 @@ public enum ExpertBundleContainer {
         contentKind: TileContentKind = .checkpointDerived,
         includeDigests: Bool = true,
         uncached: Bool = false,
+        formatVersion: UInt32? = nil,
         provider: (Int) throws -> (gate: ProjectionPayload, up: ProjectionPayload, down: ProjectionPayload)
     ) throws -> Layout {
         let placeholderDigests: [Data]? =
@@ -678,7 +780,8 @@ public enum ExpertBundleContainer {
             down: down,
             expertCount: expertCount,
             contentKind: contentKind,
-            expertDigests: placeholderDigests)
+            expertDigests: placeholderDigests,
+            formatVersion: formatVersion)
 
         let descriptor = Darwin.open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
         guard descriptor >= 0 else {
@@ -744,7 +847,8 @@ public enum ExpertBundleContainer {
             down: down,
             expertCount: expertCount,
             contentKind: contentKind,
-            expertDigests: includeDigests ? computedDigests : nil)
+            expertDigests: includeDigests ? computedDigests : nil,
+            formatVersion: formatVersion)
         let header = encodedHeader(finalLayout)
         try writeAll(descriptor, header, at: 0, path: path)
         return finalLayout

@@ -71,43 +71,116 @@ public enum Qwen4SparseAttention {
     }
 
     /// The default bound on one block's attention scores in a prefill,
-    /// `heads * block * length * 4` bytes: a stated transient term.
+    /// `heads * block * keys * 4` bytes: a stated transient term.
     public static let defaultAttentionScoreBytes = 64 << 20
+
+    /// Maximum compressed group keys joined and widened into float32 at once
+    /// during prefill indexer scoring (32 blocks of 512 groups at the released
+    /// geometry: 12.6 MB of BF16 + float32 group keys).
+    public static let defaultIndexerGroupChunk = 16_384
+
+    /// Bound on one indexer score tile's dot-product matrix
+    /// `[qBlock, indexer_heads, groupChunk]` in float32 bytes.
+    public static let defaultIndexerScoreBytes = 16 << 20
+
+    /// Maximum selecting queries whose top-K selection state is held on the
+    /// host in one outer indexer pass.
+    public static let defaultIndexerQuerySuperBlock = 2_048
+
+    /// Maximum unique key/value positions gathered into one sparse attention
+    /// tile for a pass of `tokens` ending at `length`: one row's budget when
+    /// `tokens <= 1`, twice that for multi-row union packing (4,102 positions
+    /// at the released geometry), never more than `length`.
+    public static func sparseKVTilePositions(
+        geometry g: Qwen4SparseAttentionGeometry, length: Int, tokens: Int
+    ) -> Int {
+        let maxAttended = g.firstSelectingPosition
+        let limit = tokens <= 1 ? maxAttended : 2 * maxAttended
+        return Swift.min(length, limit)
+    }
+
+    struct PrefillPricing {
+        let selecting: Int
+        let superCount: Int
+        let groupChunk: Int
+        let scorePairs: Int
+        let kvTile: Int
+    }
+
+    static func prefillPricing(
+        geometry g: Qwen4SparseAttentionGeometry, length: Int, tokens: Int,
+        attentionScoreBytes: Int = defaultAttentionScoreBytes
+    ) -> PrefillPricing {
+        let clampedTokens = Swift.max(0, Swift.min(tokens, length))
+        let selecting = Swift.max(
+            0, length - Swift.max(length - clampedTokens, g.firstSelectingPosition))
+        let groups = length / g.compressRatio
+        let superCount = Swift.min(selecting, defaultIndexerQuerySuperBlock)
+        let groupChunk = selecting == 0 ? 0 : Swift.min(groups, defaultIndexerGroupChunk)
+        let f32 = 4
+        let indexerBudget = Swift.min(Swift.max(1, attentionScoreBytes), defaultIndexerScoreBytes)
+        let maxPairs = Swift.max(groupChunk, indexerBudget / Swift.max(1, g.indexerHeads * f32))
+        let scorePairs: Int
+        if selecting == 0 || groupChunk == 0 {
+            scorePairs = 0
+        } else if superCount >= maxPairs / groupChunk + 1 {
+            scorePairs = maxPairs
+        } else {
+            scorePairs = Swift.min(superCount * groupChunk, maxPairs)
+        }
+        let kvTile =
+            selecting == 0
+            ? length
+            : sparseKVTilePositions(geometry: g, length: length, tokens: clampedTokens)
+        return PrefillPricing(
+            selecting: selecting, superCount: superCount, groupChunk: groupChunk,
+            scorePairs: scorePairs, kvTile: kvTile)
+    }
 
     /// The float32 operands a prefill of `tokens` positions that ends at
     /// `length` holds at once beside the cache, at worst, in bytes, for a
-    /// cache of `elementBytes` per element; the score blocks and the pass's
-    /// own projections are not in it (design section 4.1).
+    /// cache of `elementBytes` per element; the attention score blocks and the
+    /// pass's own projections are not in it (design section 4.1).
     ///
-    /// The pass holds two sets in turn, and this is the larger, counting
-    /// every array each makes as alive at once:
+    /// The pass holds two bounded sets in turn, and this is the larger,
+    /// counting every array each makes as alive at once:
     ///
-    /// - the indexer's, when any position selects: the `S` selecting
-    ///   positions' float32 queries `S x h_i x d_i x 4`, every group key
-    ///   joined and in float32 `G x d_i x (e + 4)`, and the dot products
-    ///   `S x h_i x G x 4` with their sum over the heads `S x G x 4`;
-    /// - the attention's: every key and value joined and in float32,
-    ///   `2 x length x kv x d x (e + 4)`.
+    /// - the indexer's, when any position selects: one super-tile of float32
+    ///   index queries `S_tile x h_i x d_i x 4`, one chunk of group keys
+    ///   joined and widened `G_chunk x d_i x (e + 4)`, and one score tile's
+    ///   dot products, rectified copy, head sum and scaled scores
+    ///   `pairs x 4 x (2 h_i + 2)` where `pairs` is bounded by
+    ///   ``defaultIndexerScoreBytes``;
+    /// - the attention's: when no position selects, the dense prefix
+    ///   `2 x length x kv x d x (e + 4)`; past ``Qwen4SparseAttentionGeometry/firstSelectingPosition``,
+    ///   one union-gathered sparse K/V tile of at most ``sparseKVTilePositions(geometry:length:tokens:)``
+    ///   positions `2 x tile x (kv x d x (2e + 4) + 4)` (gathered pieces,
+    ///   joined copy, float32 cast and gather indices).
     ///
-    /// With `G = length / c`, the indexer's set grows as `S x length`; at the
-    /// released geometry and 2,048 selecting positions it is 10,240 B a
-    /// position, against the attention's 6,144 B.
+    /// Both terms are `O(1)` in `length` once the context passes the tile
+    /// bounds (58.7 MB at the released geometry in BF16 for any context up to
+    /// 1M positions), and monotonically non-decreasing in `length` and `tokens`.
     public static func prefillOperandBytes(
         geometry g: Qwen4SparseAttentionGeometry, length: Int, tokens: Int,
-        elementBytes e: Int = 2
+        elementBytes e: Int = 2,
+        attentionScoreBytes: Int = defaultAttentionScoreBytes
     ) -> Int {
-        let tokens = Swift.min(tokens, length)
-        let selecting = Swift.max(
-            0, length - Swift.max(length - tokens, g.firstSelectingPosition))
-        let groups = length / g.compressRatio
+        let p = prefillPricing(
+            geometry: g, length: length, tokens: tokens,
+            attentionScoreBytes: attentionScoreBytes)
         let f32 = 4
         let indexer =
-            selecting == 0
+            p.selecting == 0
             ? 0
-            : selecting * g.indexerHeads * g.indexerHeadDimension * f32
-                + groups * g.indexerHeadDimension * (e + f32)
-                + selecting * groups * f32 * (g.indexerHeads + 1)
-        let attention = 2 * length * g.keyValueHeads * g.headDimension * (e + f32)
+            : p.superCount * g.indexerHeads * g.indexerHeadDimension * f32
+                + p.groupChunk * g.indexerHeadDimension * (e + f32)
+                + p.scorePairs * f32 * (2 * g.indexerHeads + 2)
+        let attention: Int
+        if p.selecting == 0 {
+            attention = 2 * length * g.keyValueHeads * g.headDimension * (e + f32)
+        } else {
+            attention = 2 * p.kvTile * (g.keyValueHeads * g.headDimension * (2 * e + f32) + f32)
+        }
         return Swift.max(indexer, attention)
     }
 
@@ -151,71 +224,263 @@ public enum Qwen4SparseAttention {
             keys: projected.keys, values: projected.values, groupKeys: completed,
             rawIndexKeys: projected.rawKeys)
 
-        // The indexer, for the positions past the budget only.
-        let selecting = positions.indices.filter { g.selects(at: positions[$0]) }
+        // Positions are strictly increasing, so dense rows (`position < firstSelectingPosition`)
+        // form a contiguous prefix `0 ..< denseCount` and selecting rows form `denseCount ..< n`.
+        let denseCount = Swift.max(0, Swift.min(n, g.firstSelectingPosition - start))
         var rows = positions.map { Row(position: $0, selectedGroups: nil, boundaryGapULPs: nil) }
-        if !selecting.isEmpty, endGroups > 0 {
-            let selectingPositions = selecting.map { positions[$0] }
-            let query = indexQuery(
-                projected.indexQueries.take(MLXArray(selecting.map(Int32.init)), axis: 0),
-                positions: selectingPositions, g, weights, rotary)
-            let scores = scoreMatrix(
-                query, groupKeys: cache.float32GroupKeys(0..<endGroups), g)
-            eval(scores)
-            let flat = scores.asArray(Float.self)
-            for (row, index) in selecting.enumerated() {
-                let candidates = g.completeGroups(through: positions[index])
-                let base = row * endGroups
-                rows[index] = selection(
-                    Array(flat[base..<(base + candidates)]), position: positions[index], g)
+
+        // Chunked indexer scoring for selecting positions only, bounding
+        // group-key chunks, score tiles and host selection state to O(1).
+        if denseCount < n, endGroups > 0 {
+            let indexerScoreBudget = Swift.min(attentionScoreBytes, Self.defaultIndexerScoreBytes)
+            for superStart in stride(
+                from: denseCount, to: n, by: Self.defaultIndexerQuerySuperBlock)
+            {
+                let superEnd = Swift.min(n, superStart + Self.defaultIndexerQuerySuperBlock)
+                let superCount = superEnd - superStart
+                let superPositions = Array(positions[superStart..<superEnd])
+                let candidateCounts = superPositions.map { g.completeGroups(through: $0) }
+                let maxCandidates = candidateCounts[superCount - 1]
+                var accumulators = (0..<superCount).map { _ in
+                    Qwen4SparseAttentionSelection.TopKAccumulator(
+                        budget: g.groupBudget, rule: g.tieRule)
+                }
+                autoreleasepool {
+                    let superQuery = indexQuery(
+                        projected.indexQueries[superStart..<superEnd],
+                        positions: superPositions, g, weights, rotary)
+                    eval(superQuery)
+                    for groupStart in stride(
+                        from: 0, to: maxCandidates, by: Self.defaultIndexerGroupChunk)
+                    {
+                        autoreleasepool {
+                            let groupEnd = Swift.min(
+                                maxCandidates, groupStart + Self.defaultIndexerGroupChunk)
+                            let chunkLen = groupEnd - groupStart
+                            let chunkGroupKeys = cache.float32GroupKeys(groupStart..<groupEnd)
+                            eval(chunkGroupKeys)
+                            let qBlock = Swift.max(
+                                1,
+                                Swift.min(
+                                    superCount,
+                                    indexerScoreBudget
+                                        / Swift.max(1, chunkLen * g.indexerHeads * 4)))
+                            for qStart in stride(from: 0, to: superCount, by: qBlock) {
+                                let qEnd = Swift.min(superCount, qStart + qBlock)
+                                if candidateCounts[qEnd - 1] <= groupStart { continue }
+                                autoreleasepool {
+                                    let qSlice =
+                                        (qStart == 0 && qEnd == superCount)
+                                        ? superQuery : superQuery[qStart..<qEnd]
+                                    let scores = scoreMatrix(
+                                        qSlice, groupKeys: chunkGroupKeys, g)
+                                    eval(scores)
+                                    let flat = scores.asArray(Float.self)
+                                    flat.withUnsafeBufferPointer { buffer in
+                                        for local in 0..<(qEnd - qStart) {
+                                            let row = qStart + local
+                                            let visible =
+                                                Swift.min(groupEnd, candidateCounts[row])
+                                                - groupStart
+                                            if visible > 0 {
+                                                accumulators[row].offer(
+                                                    scores: buffer, offset: local * chunkLen,
+                                                    groupOffset: groupStart, count: visible)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for r in 0..<superCount {
+                    rows[superStart + r] = accumulators[r].finish(position: superPositions[r])
+                }
             }
         }
 
-        // Attention in blocks of queries, each over the whole key range with
-        // its rows' masks.
+        // Attention: dense prefix over 0 ..< (maxDense + 1), then selecting
+        // rows packed into union-gathered sparse K/V tiles bounded by
+        // `sparseKVTilePositions`.
         let length = start + n
         let perKV = g.heads / g.keyValueHeads
-        let keysT = cache.float32Keys(0..<length).transposed(1, 2, 0)  // [kv, d, L]
-        let valuesT = cache.float32Values(0..<length).transposed(1, 0, 2)  // [kv, L, d]
         let queries = projected.queries.asType(.float32)
-        let block = Swift.max(
-            1, Swift.min(n, attentionScoreBytes / Swift.max(1, g.heads * length * 4)))
         var outputs = [MLXArray]()
-        for first in stride(from: 0, to: n, by: block) {
-            let last = Swift.min(n, first + block)
-            let count = last - first
-            var mask = [Bool](repeating: false, count: count * length)
-            for r in 0..<count {
-                let row = rows[first + r]
-                let attended =
-                    row.selectedGroups.map {
-                        Qwen4SparseAttentionSelection.attendedPositions(
-                            position: row.position, selectedGroups: $0, compressRatio: c)
-                    } ?? Array(0...row.position)
-                for position in attended { mask[r * length + position] = true }
+
+        if denseCount > 0 {
+            autoreleasepool {
+                let denseLength = start + denseCount
+                let keysT = cache.float32Keys(0..<denseLength).transposed(1, 2, 0)  // [kv, d, L_d]
+                let valuesT = cache.float32Values(0..<denseLength).transposed(1, 0, 2)  // [kv, L_d, d]
+                let block = Swift.max(
+                    1,
+                    Swift.min(
+                        denseCount,
+                        attentionScoreBytes / Swift.max(1, g.heads * denseLength * 4)))
+                for first in stride(from: 0, to: denseCount, by: block) {
+                    let last = Swift.min(denseCount, first + block)
+                    let count = last - first
+                    var mask = [Bool](repeating: false, count: count * denseLength)
+                    for r in 0..<count {
+                        let row = rows[first + r]
+                        for position in 0...row.position {
+                            mask[r * denseLength + position] = true
+                        }
+                    }
+                    let q = queries[first..<last]
+                        .reshaped([count, g.keyValueHeads, perKV, g.headDimension])
+                        .transposed(1, 0, 2, 3)
+                        .reshaped([g.keyValueHeads, count * perKV, g.headDimension])
+                    let scores = (matmul(q, keysT) * g.softmaxScale)
+                        .reshaped([g.keyValueHeads, count, perKV, denseLength])
+                    let visible = MLXArray(mask, [1, count, 1, denseLength])
+                    let probabilities = softmax(
+                        which(visible, scores, MLXArray(-Float.infinity)), axis: -1, precise: true)
+                    let o = matmul(
+                        probabilities.reshaped([g.keyValueHeads, count * perKV, denseLength]),
+                        valuesT
+                    )
+                    .reshaped([g.keyValueHeads, count, perKV, g.headDimension])
+                    .transposed(1, 0, 2, 3)
+                    .reshaped([count, g.heads * g.headDimension])
+                    // One block's scores at a time: left lazy, MLX would schedule
+                    // several blocks side by side and hold their scores together.
+                    eval(o)
+                    outputs.append(o)
+                }
             }
-            let q = queries[first..<last]
-                .reshaped([count, g.keyValueHeads, perKV, g.headDimension])
-                .transposed(1, 0, 2, 3)
-                .reshaped([g.keyValueHeads, count * perKV, g.headDimension])
-            let scores = (matmul(q, keysT) * g.softmaxScale)
-                .reshaped([g.keyValueHeads, count, perKV, length])
-            let visible = MLXArray(mask, [1, count, 1, length])
-            let probabilities = softmax(
-                which(visible, scores, MLXArray(-Float.infinity)), axis: -1, precise: true)
-            let o = matmul(
-                probabilities.reshaped([g.keyValueHeads, count * perKV, length]), valuesT)
-                .reshaped([g.keyValueHeads, count, perKV, g.headDimension])
-                .transposed(1, 0, 2, 3)
-                .reshaped([count, g.heads * g.headDimension])
-            // One block's scores at a time: left lazy, MLX would schedule
-            // several blocks side by side and hold their scores together.
-            eval(o)
-            outputs.append(o)
         }
-        let attention = concatenated(outputs, axis: 0).asType(hidden.dtype)
+
+        if denseCount < n {
+            let kvTileLimit = Self.sparseKVTilePositions(geometry: g, length: length, tokens: n)
+            var unionPositions = [Int]()
+            var mergedScratch = [Int]()
+            unionPositions.reserveCapacity(kvTileLimit)
+            mergedScratch.reserveCapacity(kvTileLimit)
+            var pendingAttended: [Int]?
+            var tileStart = denseCount
+            while tileStart < n {
+                let firstAttended: [Int]
+                if let cached = pendingAttended {
+                    firstAttended = cached
+                    pendingAttended = nil
+                } else {
+                    let row = rows[tileStart]
+                    firstAttended = Qwen4SparseAttentionSelection.attendedPositions(
+                        position: row.position, selectedGroups: row.selectedGroups!,
+                        compressRatio: c)
+                }
+                unionPositions.removeAll(keepingCapacity: true)
+                unionPositions.append(contentsOf: firstAttended)
+                var tileAttended = [firstAttended]
+                var tileEnd = tileStart + 1
+                while tileEnd < n {
+                    let row = rows[tileEnd]
+                    let nextAttended = Qwen4SparseAttentionSelection.attendedPositions(
+                        position: row.position, selectedGroups: row.selectedGroups!,
+                        compressRatio: c)
+                    let added = Self.countAdded(to: unionPositions, from: nextAttended)
+                    let nextUnionCount = unionPositions.count + added
+                    let nextTileCount = tileEnd - tileStart + 1
+                    let maxRowsForUnion = Swift.max(
+                        1, attentionScoreBytes / Swift.max(1, g.heads * nextUnionCount * 4))
+                    guard nextUnionCount <= kvTileLimit, nextTileCount <= maxRowsForUnion else {
+                        pendingAttended = nextAttended
+                        break
+                    }
+                    if added > 0 {
+                        Self.mergeSorted(unionPositions, nextAttended, into: &mergedScratch)
+                        swap(&unionPositions, &mergedScratch)
+                    }
+                    tileAttended.append(nextAttended)
+                    tileEnd += 1
+                }
+                autoreleasepool {
+                    let count = tileEnd - tileStart
+                    let unionCount = unionPositions.count
+                    var mask = [Bool](repeating: false, count: count * unionCount)
+                    for r in 0..<count {
+                        var uIdx = 0
+                        let base = r * unionCount
+                        for pos in tileAttended[r] {
+                            while unionPositions[uIdx] < pos { uIdx += 1 }
+                            mask[base + uIdx] = true
+                        }
+                    }
+                    let keysT = cache.float32Keys(at: unionPositions).transposed(1, 2, 0)
+                    let valuesT = cache.float32Values(at: unionPositions).transposed(1, 0, 2)
+                    let q = queries[tileStart..<tileEnd]
+                        .reshaped([count, g.keyValueHeads, perKV, g.headDimension])
+                        .transposed(1, 0, 2, 3)
+                        .reshaped([g.keyValueHeads, count * perKV, g.headDimension])
+                    let scores = (matmul(q, keysT) * g.softmaxScale)
+                        .reshaped([g.keyValueHeads, count, perKV, unionCount])
+                    let visible = MLXArray(mask, [1, count, 1, unionCount])
+                    let probabilities = softmax(
+                        which(visible, scores, MLXArray(-Float.infinity)), axis: -1, precise: true)
+                    let o = matmul(
+                        probabilities.reshaped([g.keyValueHeads, count * perKV, unionCount]),
+                        valuesT
+                    )
+                    .reshaped([g.keyValueHeads, count, perKV, g.headDimension])
+                    .transposed(1, 0, 2, 3)
+                    .reshaped([count, g.heads * g.headDimension])
+                    eval(o)
+                    outputs.append(o)
+                }
+                tileStart = tileEnd
+            }
+        }
+
+        let attention =
+            (outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0)).asType(hidden.dtype)
         let output = affineMM(attention * sigmoid(projected.gate), weights.output)
         return Result(output: output, rows: rows)
+    }
+
+    private static func countAdded(to lhs: [Int], from rhs: [Int]) -> Int {
+        var i = 0
+        var j = 0
+        var added = 0
+        while i < lhs.count && j < rhs.count {
+            let a = lhs[i]
+            let b = rhs[j]
+            if a < b {
+                i += 1
+            } else if a == b {
+                i += 1
+                j += 1
+            } else {
+                added += 1
+                j += 1
+            }
+        }
+        added += rhs.count - j
+        return added
+    }
+
+    private static func mergeSorted(_ lhs: [Int], _ rhs: [Int], into out: inout [Int]) {
+        out.removeAll(keepingCapacity: true)
+        var i = 0
+        var j = 0
+        while i < lhs.count && j < rhs.count {
+            let a = lhs[i]
+            let b = rhs[j]
+            if a < b {
+                out.append(a)
+                i += 1
+            } else if a == b {
+                out.append(a)
+                i += 1
+                j += 1
+            } else {
+                out.append(b)
+                j += 1
+            }
+        }
+        if i < lhs.count { out.append(contentsOf: lhs[i...]) }
+        if j < rhs.count { out.append(contentsOf: rhs[j...]) }
     }
 
     /// One position, `hidden` `[1, hidden]`.
@@ -312,21 +577,86 @@ public enum Qwen4SparseAttention {
             groupKeys: newGroupKeys.isEmpty ? nil : concatenated(newGroupKeys, axis: 0),
             rawIndexKeys: rawKeys)
 
-        var pendingScores = [(index: Int, scores: MLXArray)]()
-        for j in 0..<n where g.selects(at: start + j) {
-            let position = start + j
-            let query = indexQuery(
-                indexQueries[j..<(j + 1)], positions: [position], g, weights, rotary)
-            let groups = cache.float32GroupKeys(0..<g.completeGroups(through: position))
-            pendingScores.append((j, scoreMatrix(query, groupKeys: groups, g)))
-        }
+        let selecting = (0..<n).filter { g.selects(at: start + $0) }
         var rows = (0..<n).map {
             Row(position: start + $0, selectedGroups: nil, boundaryGapULPs: nil)
         }
-        if !pendingScores.isEmpty {
-            eval(pendingScores.map(\.scores))
-            for (j, scores) in pendingScores {
-                rows[j] = selection(scores.asArray(Float.self), position: start + j, g)
+        if !selecting.isEmpty {
+            for superStart in stride(
+                from: 0, to: selecting.count, by: Self.defaultIndexerQuerySuperBlock)
+            {
+                let superEnd = Swift.min(
+                    selecting.count, superStart + Self.defaultIndexerQuerySuperBlock)
+                let superIndices = Array(selecting[superStart..<superEnd])
+                let superCount = superIndices.count
+                let superPositions = superIndices.map { start + $0 }
+                let candidateCounts = superPositions.map { g.completeGroups(through: $0) }
+                let maxCandidates = candidateCounts[superCount - 1]
+                var accumulators = (0..<superCount).map { _ in
+                    Qwen4SparseAttentionSelection.TopKAccumulator(
+                        budget: g.groupBudget, rule: g.tieRule)
+                }
+                autoreleasepool {
+                    // One-row `indexQuery` per selecting position so every row
+                    // runs the exact same shapes and kernels as one-token decode.
+                    let rowQueries = (0..<superCount).map { r in
+                        let j = superIndices[r]
+                        return indexQuery(
+                            indexQueries[j..<(j + 1)], positions: [superPositions[r]],
+                            g, weights, rotary)
+                    }
+                    eval(rowQueries)
+                    for groupStart in stride(
+                        from: 0, to: maxCandidates, by: Self.defaultIndexerGroupChunk)
+                    {
+                        autoreleasepool {
+                            let groupEnd = Swift.min(
+                                maxCandidates, groupStart + Self.defaultIndexerGroupChunk)
+                            let chunkLen = groupEnd - groupStart
+                            let chunkGroupKeys = cache.float32GroupKeys(groupStart..<groupEnd)
+                            eval(chunkGroupKeys)
+                            let qBlock = Swift.max(
+                                1,
+                                Swift.min(
+                                    superCount,
+                                    Self.defaultIndexerScoreBytes
+                                        / Swift.max(1, chunkLen * g.indexerHeads * 4)))
+                            for qStart in stride(from: 0, to: superCount, by: qBlock) {
+                                let qEnd = Swift.min(superCount, qStart + qBlock)
+                                if candidateCounts[qEnd - 1] <= groupStart { continue }
+                                autoreleasepool {
+                                    var pending = [(row: Int, visible: Int, scores: MLXArray)]()
+                                    pending.reserveCapacity(qEnd - qStart)
+                                    for r in qStart..<qEnd {
+                                        let visible =
+                                            Swift.min(groupEnd, candidateCounts[r]) - groupStart
+                                        guard visible > 0 else { continue }
+                                        let rowKeys =
+                                            visible == chunkLen
+                                            ? chunkGroupKeys : chunkGroupKeys[0..<visible]
+                                        pending.append((
+                                            r, visible,
+                                            scoreMatrix(rowQueries[r], groupKeys: rowKeys, g)
+                                        ))
+                                    }
+                                    guard !pending.isEmpty else { return }
+                                    eval(pending.map(\.scores))
+                                    for (r, visible, scores) in pending {
+                                        let flat = scores.asArray(Float.self)
+                                        flat.withUnsafeBufferPointer { buffer in
+                                            accumulators[r].offer(
+                                                scores: buffer, offset: 0, groupOffset: groupStart,
+                                                count: visible)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for r in 0..<superCount {
+                    rows[superIndices[r]] = accumulators[r].finish(position: superPositions[r])
+                }
             }
         }
 

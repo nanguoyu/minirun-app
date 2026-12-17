@@ -415,7 +415,124 @@ public enum Qwen4SparseAttentionSelection {
         let lowestSelected = selected.map { scores[$0] }.min()!
         let highestOther = scores.indices.lazy.filter { !chosen.contains($0) }
             .map { scores[$0] }.max()!
-        return abs(ordered(lowestSelected) - ordered(highestOther))
+        return ulpDistance(lowestSelected, highestOther)
+    }
+
+    /// Distance in float32 ULPs between two float values.
+    static func ulpDistance(_ a: Float, _ b: Float) -> Int {
+        abs(ordered(a) - ordered(b))
+    }
+
+    /// One candidate group's float32 score and group index (8 bytes).
+    struct ScoredGroup {
+        var score: Float
+        var group: Int32
+    }
+
+    /// Maintains the `budget + 1` highest-scoring candidate groups for one query
+    /// across streamed score chunks, using the exact total order of
+    /// ``select(scores:budget:rule:)``.
+    struct TopKAccumulator {
+        let budget: Int
+        let rule: Qwen4SparseAttentionTieRule
+        /// Capacity `budget + 1`. Once full, arranged as a min-heap under
+        /// `isBetter` so `heap[0]` is the worst retained candidate.
+        private var heap: [ScoredGroup]
+
+        init(budget: Int, rule: Qwen4SparseAttentionTieRule) {
+            self.budget = budget
+            self.rule = rule
+            self.heap = []
+            self.heap.reserveCapacity(budget + 1)
+        }
+
+        @inline(__always)
+        static func isBetter(
+            _ leftScore: Float, _ leftGroup: Int32,
+            _ rightScore: Float, _ rightGroup: Int32,
+            rule: Qwen4SparseAttentionTieRule
+        ) -> Bool {
+            if leftScore == rightScore || (leftScore.isNaN && rightScore.isNaN) {
+                return rule == .lowerGroupIndex ? leftGroup < rightGroup : leftGroup > rightGroup
+            }
+            if leftScore.isNaN { return false }
+            if rightScore.isNaN { return true }
+            return leftScore > rightScore
+        }
+
+        @inline(__always)
+        private func isWorse(_ a: ScoredGroup, _ b: ScoredGroup) -> Bool {
+            Self.isBetter(b.score, b.group, a.score, a.group, rule: rule)
+        }
+
+        mutating func offer(
+            scores: UnsafeBufferPointer<Float>, offset: Int, groupOffset: Int, count: Int
+        ) {
+            guard count > 0 else { return }
+            precondition(groupOffset + count - 1 <= Int(Int32.max))
+            let limit = budget + 1
+            var i = 0
+            if heap.count < limit {
+                let take = Swift.min(count, limit - heap.count)
+                while i < take {
+                    heap.append(
+                        ScoredGroup(score: scores[offset + i], group: Int32(groupOffset + i)))
+                    i += 1
+                }
+                if heap.count == limit {
+                    var start = limit / 2 - 1
+                    while start >= 0 {
+                        siftDown(start)
+                        start -= 1
+                    }
+                }
+            }
+            guard heap.count == limit else { return }
+            while i < count {
+                let score = scores[offset + i]
+                let group = Int32(groupOffset + i)
+                let root = heap[0]
+                if Self.isBetter(score, group, root.score, root.group, rule: rule) {
+                    heap[0] = ScoredGroup(score: score, group: group)
+                    siftDown(0)
+                }
+                i += 1
+            }
+        }
+
+        private mutating func siftDown(_ index: Int) {
+            let count = heap.count
+            var parent = index
+            while true {
+                let left = 2 * parent + 1
+                if left >= count { break }
+                var smallest = left
+                let right = left + 1
+                if right < count && isWorse(heap[right], heap[left]) {
+                    smallest = right
+                }
+                if !isWorse(heap[smallest], heap[parent]) { break }
+                heap.swapAt(parent, smallest)
+                parent = smallest
+            }
+        }
+
+        func finish(position: Int) -> Qwen4SparseAttention.Row {
+            let ordered = heap.sorted {
+                Self.isBetter($0.score, $0.group, $1.score, $1.group, rule: rule)
+            }
+            let selectedCount = Swift.min(budget, ordered.count)
+            let selected = ordered[0..<selectedCount].map { Int($0.group) }.sorted()
+            let gap: Int?
+            if ordered.count > budget && budget > 0 {
+                gap = Qwen4SparseAttentionSelection.ulpDistance(
+                    ordered[budget - 1].score, ordered[budget].score)
+            } else {
+                gap = nil
+            }
+            return Qwen4SparseAttention.Row(
+                position: position, selectedGroups: selected, boundaryGapULPs: gap)
+        }
     }
 
     /// The key positions a query attends: the selected groups' positions and

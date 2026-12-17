@@ -250,8 +250,10 @@ public enum Qwen4MTPDecoding {
         let rollbackSeconds: Double
         if !arrays.isEmpty {
             eval(arrays)
+            model.pruneNativeKVWrappers()
             rollbackSeconds = MonotonicClock.seconds(since: started)
         } else {
+            model.pruneNativeKVWrappers()
             rollbackSeconds = 0
         }
         MetalCommandTimeline.mark("rollback end")

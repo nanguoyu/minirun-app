@@ -32,21 +32,156 @@ final class Qwen4WiredMemoryAndPolicyTests: XCTestCase {
     }
 
     func testMemoryPolicyExpertsBypassFileCacheDefaults() {
+        let gib: UInt64 = 1 << 30
+        let qwen4Experts = Qwen4ExpertPoolSetting.defaultRoutedExpertBytes  // ~18.12 GB
+
+        // Bounded devices (8 GB iPhone, 12 GB iPad): processLimitBytes != nil -> F_NOCACHE + Dual-FD UBC on.
         let ios = Qwen4MemoryPolicy.forIOS(processLimitBytes: 6_442_450_944)
-        XCTAssertEqual(ios.expertsBypassFileCache, true)
         XCTAssertTrue(ios.resolvedExpertsBypassFileCache)
+        XCTAssertTrue(ios.resolvedExpertsBypassFileCache(routedExpertBytes: qwen4Experts))
         XCTAssertTrue(ios.resolvedExpertsUseUBCVictimCache)
+        XCTAssertTrue(ios.resolvedExpertsUseUBCVictimCache(routedExpertBytes: qwen4Experts))
         XCTAssertTrue(Qwen4MemoryPolicy.iPhone8GB.resolvedExpertsBypassFileCache)
         XCTAssertTrue(Qwen4MemoryPolicy.iPhone8GB.resolvedExpertsUseUBCVictimCache)
         XCTAssertTrue(Qwen4MemoryPolicy.iPadMini.resolvedExpertsBypassFileCache)
         XCTAssertTrue(Qwen4MemoryPolicy.iPadMini.resolvedExpertsUseUBCVictimCache)
 
-        let mac = Qwen4MemoryPolicy.forMac(memoryBytes: 64 << 30)
-        XCTAssertEqual(mac.expertsBypassFileCache, false)
-        XCTAssertFalse(mac.resolvedExpertsBypassFileCache)
-        XCTAssertFalse(mac.resolvedExpertsUseUBCVictimCache)
-        XCTAssertFalse(Qwen4MemoryPolicy.mac.resolvedExpertsBypassFileCache)
-        XCTAssertFalse(Qwen4MemoryPolicy.mac.resolvedExpertsUseUBCVictimCache)
+        // 16 GB Mac: 18.12 GB routed experts > 16 GiB (17.18 GB) -> F_NOCACHE + Dual-FD UBC on.
+        let mac16 = Qwen4MemoryPolicy.forDevice(
+            physicalMemoryBytes: 16 * gib, processLimitBytes: nil, name: "Mac 16 GB")
+        XCTAssertTrue(mac16.resolvedExpertsBypassFileCache(routedExpertBytes: qwen4Experts))
+        XCTAssertTrue(mac16.resolvedExpertsUseUBCVictimCache(routedExpertBytes: qwen4Experts))
+        // Smaller model (8 GB routed experts <= 16 GiB) keeps warm UBC.
+        XCTAssertFalse(mac16.resolvedExpertsBypassFileCache(routedExpertBytes: 8 * gib))
+
+        // 32 GB Mac: 18.12 GB <= 32 GiB -> warm UBC for Qwen4, F_NOCACHE + Dual-FD UBC for >32 GiB models.
+        let mac32 = Qwen4MemoryPolicy.forDevice(
+            physicalMemoryBytes: 32 * gib, processLimitBytes: nil, name: "Mac 32 GB")
+        XCTAssertFalse(mac32.resolvedExpertsBypassFileCache(routedExpertBytes: qwen4Experts))
+        XCTAssertFalse(mac32.resolvedExpertsUseUBCVictimCache(routedExpertBytes: qwen4Experts))
+        XCTAssertTrue(mac32.resolvedExpertsBypassFileCache(routedExpertBytes: 40 * gib))
+        XCTAssertTrue(mac32.resolvedExpertsUseUBCVictimCache(routedExpertBytes: 40 * gib))
+
+        // 64 GB Mac: 18.12 GB <= 64 GiB -> warm UBC preserved.
+        let mac64 = Qwen4MemoryPolicy.forMac(memoryBytes: 64 * gib)
+        XCTAssertFalse(mac64.resolvedExpertsBypassFileCache)
+        XCTAssertFalse(mac64.resolvedExpertsBypassFileCache(routedExpertBytes: qwen4Experts))
+        XCTAssertFalse(mac64.resolvedExpertsUseUBCVictimCache)
+        XCTAssertFalse(mac64.resolvedExpertsUseUBCVictimCache(routedExpertBytes: qwen4Experts))
+    }
+
+    /// Deterministic device matrix (8 GB, 12 GB, 16 GB, 32 GB, 64 GB) verifying
+    /// capability-driven defaults across all runner policy sites with zero OS
+    /// conditionals.
+    func testCapabilityPolicyDefaultsAcross8To64GBDeviceMatrix() throws {
+        let gib: UInt64 = 1 << 30
+        let qwen4Experts = Qwen4ExpertPoolSetting.defaultRoutedExpertBytes
+        let everythingThreshold = Qwen4ExpertPoolSetting.defaultEverythingThresholdBytes
+
+        struct Row {
+            let name: String
+            let physicalBytes: UInt64
+            let processLimitBytes: UInt64?
+            let residencyCeilingBytes: UInt64
+            let expectBypass: Bool
+            let expectHeldPool: Bool
+            let expectLock: Bool
+            let expectCheckpoint: DeepSeekV41SessionOptions.Checkpoint
+        }
+
+        let matrix: [Row] = [
+            Row(
+                name: "8 GB bounded", physicalBytes: 8_016_297_984,
+                processLimitBytes: 6 * gib, residencyCeilingBytes: 5_800_000_000,
+                expectBypass: true, expectHeldPool: true, expectLock: true,
+                expectCheckpoint: .everyPass),
+            Row(
+                name: "12 GB bounded", physicalBytes: 12_380_000_000,
+                processLimitBytes: 12 * gib, residencyCeilingBytes: 11_600_000_000,
+                expectBypass: true, expectHeldPool: true, expectLock: true,
+                expectCheckpoint: .everyPass),
+            Row(
+                name: "16 GB unbounded", physicalBytes: 16 * gib,
+                processLimitBytes: nil, residencyCeilingBytes: 12 * gib,
+                expectBypass: true, expectHeldPool: true, expectLock: false,
+                expectCheckpoint: .atRelease),
+            Row(
+                name: "32 GB unbounded", physicalBytes: 32 * gib,
+                processLimitBytes: nil, residencyCeilingBytes: 24 * gib,
+                expectBypass: false, expectHeldPool: true, expectLock: false,
+                expectCheckpoint: .atRelease),
+            Row(
+                name: "64 GB unbounded", physicalBytes: 64 * gib,
+                processLimitBytes: nil, residencyCeilingBytes: 48 * gib,
+                expectBypass: false, expectHeldPool: false, expectLock: false,
+                expectCheckpoint: .atRelease),
+        ]
+
+        for row in matrix {
+            let policy = Qwen4MemoryPolicy.forDevice(
+                physicalMemoryBytes: row.physicalBytes,
+                processLimitBytes: row.processLimitBytes, name: row.name)
+            XCTAssertEqual(
+                policy.resolvedExpertsBypassFileCache(routedExpertBytes: qwen4Experts),
+                row.expectBypass, "\(row.name) F_NOCACHE")
+            XCTAssertEqual(
+                policy.resolvedExpertsUseUBCVictimCache(routedExpertBytes: qwen4Experts),
+                row.expectBypass, "\(row.name) Dual-FD UBC")
+            XCTAssertEqual(
+                Qwen4ExpertPoolSetting.defaultValue(
+                    physicalMemoryBytes: row.physicalBytes,
+                    processLimitBytes: row.processLimitBytes,
+                    residencyCeilingBytes: row.residencyCeilingBytes,
+                    everythingRequiredBytes: everythingThreshold),
+                row.expectHeldPool, "\(row.name) held pool")
+            XCTAssertEqual(
+                Qwen4WeightLockSetting.defaultValue(processLimitBytes: row.processLimitBytes),
+                row.expectLock, "\(row.name) weight lock")
+            XCTAssertEqual(
+                Qwen4HeldExpertLockSetting.defaultValue(processLimitBytes: row.processLimitBytes),
+                row.expectLock, "\(row.name) held lock")
+            XCTAssertEqual(
+                DeepSeekV41SessionOptions.Checkpoint.capabilityDefault(
+                    processLimitBytes: row.processLimitBytes),
+                row.expectCheckpoint, "\(row.name) V4.1 checkpoint")
+        }
+
+        // Memory pressure elevates lock and V4.1 checkpoint cadence even on unbounded devices.
+        XCTAssertTrue(
+            Qwen4WeightLockSetting.defaultValue(processLimitBytes: nil, underMemoryPressure: true))
+        XCTAssertTrue(
+            Qwen4HeldExpertLockSetting.defaultValue(processLimitBytes: nil, underMemoryPressure: true))
+        XCTAssertEqual(
+            DeepSeekV41SessionOptions.Checkpoint.capabilityDefault(
+                processLimitBytes: nil, underMemoryPressure: true),
+            .everyPass)
+
+        // Stated-run simulated Mac policies (`mac16`, `mac32`, `mac64`) and adaptive held rule env vars.
+        let base: [String: String] = [
+            "MINIRUN_QWEN4_ARTIFACT": "/tmp/qwen4",
+            "MINIRUN_QWEN4_PROMPT_IDS": "1,2,3",
+            "MINIRUN_QWEN4_RUNG": "layer-dense-and-head",
+            "MINIRUN_QWEN4_BUDGET_BYTES": "10300000000",
+        ]
+        var mac16Env = base
+        mac16Env["MINIRUN_QWEN4_POLICY"] = "mac16"
+        mac16Env["MINIRUN_QWEN4_HELD_RULE"] = "1"
+        mac16Env["MINIRUN_QWEN4_READ_RATE_GBS"] = "3.5"
+        mac16Env["MINIRUN_QWEN4_COMPUTE_MS"] = "50"
+        let mac16Cfg = try XCTUnwrap(Qwen4StatedRun.Configuration.load(environment: mac16Env))
+        XCTAssertEqual(mac16Cfg.policy.resolvedPhysicalMemoryBytes, 16 * gib)
+        XCTAssertNotNil(mac16Cfg.heldExpertRule?.costProfile)
+        let realCensusA = Qwen4HeldExpertPlanTests.realCensus("a")
+        let mac16Resolved = mac16Cfg.resolvedModelOptions(for: realCensusA)
+        XCTAssertTrue(mac16Resolved.expertsBypassFileCache)
+        XCTAssertTrue(mac16Resolved.expertsUseUBCVictimCache)
+
+        var mac64Env = base
+        mac64Env["MINIRUN_QWEN4_POLICY"] = "mac64"
+        let mac64Cfg = try XCTUnwrap(Qwen4StatedRun.Configuration.load(environment: mac64Env))
+        let mac64Resolved = mac64Cfg.resolvedModelOptions(for: realCensusA)
+        XCTAssertFalse(mac64Resolved.expertsBypassFileCache)
+        XCTAssertFalse(mac64Resolved.expertsUseUBCVictimCache)
     }
 
     func testWiredMemoryLimitSizingAndClamping() {

@@ -89,6 +89,14 @@ public protocol DeepSeekV41WeightSource: AnyObject {
     func withBlock<R>(
         _ index: Int, _ body: (DeepSeekV41BlockWeights) throws -> R
     ) throws -> R
+    /// ``withBlock(_:_:)``; when `outputDownSource` is true, requests `wo_a`'s
+    /// Block-FP8 weight (``DeepSeekV41AttentionWeights/outputDownSource``),
+    /// which the native chain reads directly. ``DeepSeekV41ModelArtifact``
+    /// always supplies `outputDownSource` on both pinned and streamed blocks;
+    /// custom sources may use this flag to hand it over on demand.
+    func withBlock<R>(
+        _ index: Int, outputDownSource: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
+    ) throws -> R
     /// Issue the Engram page reads for a token's rows before block 0 runs.
     ///
     /// `rows` is `[engramBlockOrdinal][token][column]` — the hasher's own
@@ -99,6 +107,12 @@ public protocol DeepSeekV41WeightSource: AnyObject {
 }
 
 extension DeepSeekV41WeightSource {
+    public func withBlock<R>(
+        _ index: Int, outputDownSource: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
+    ) throws -> R {
+        try withBlock(index, body)
+    }
+
     public func prefetchEngramRows(_ rows: [[[Int]]]) throws {}
 }
 
@@ -388,11 +402,11 @@ public final class DeepSeekV41Model {
     public let config: DeepSeekV41Config
     /// Which of the four CSA2 jobs each block has, derived once.
     public let modes: [DeepSeekV41AttentionMode]
-    private let source: any DeepSeekV41WeightSource
+    let source: any DeepSeekV41WeightSource
     let geometries: [DeepSeekV41AttentionGeometry]
-    private let tables: [DeepSeekV41RotaryTable]
-    private let hyperGeometry: DeepSeekV41DenseBlock.HyperGeometry
-    private let expertActivation: DeepSeekV41ExpertActivation
+    let tables: [DeepSeekV41RotaryTable]
+    let hyperGeometry: DeepSeekV41DenseBlock.HyperGeometry
+    let expertActivation: DeepSeekV41ExpertActivation
     /// Whether the routed gather's operands are evaluated as they are built.
     /// See ``DeepSeekV41RoutedExperts/perExpertOutputs(_:expertIDs:routingWeights:swiGLULimit:source:activation:boundsLiveOperands:schedule:diagnostics:phaseAccounting:stream:)``.
     private let boundsLiveOperands: Bool
@@ -409,6 +423,15 @@ public final class DeepSeekV41Model {
     /// Nil unless a run profiles its passes (``DeepSeekV41DecodeProfile``).
     /// Nil takes no timestamps and adds no evaluation.
     public var profile: DeepSeekV41DecodeProfile?
+    /// Nil unless a run turns the native decode pass on
+    /// (``DeepSeekV41NativePass``); a one-token block's routed experts then
+    /// run on its queue.
+    public var nativePass: DeepSeekV41NativePass?
+
+    /// The native layer chain (``DeepSeekV41NativeChain``): one-token decode
+    /// passes on one Metal queue, waiting once a block. Nil, every pass runs
+    /// on MLX.
+    public var nativeChain: DeepSeekV41NativeChain?
     /// Backbone blocks only. The three DSpark blocks are published and named,
     /// and the text path does not run them (ADR 0017 found V4's drafter did
     /// not pay at this arm length; V4.1's is deferred for the same reason).
@@ -616,9 +639,27 @@ public final class DeepSeekV41Model {
                 "decode position \(state.nextPosition) reaches this run's limit "
                     + "\(state.positionLimit)")
         }
-        return try forward(
-            tokens: [tokenID], state: &state,
-            cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+        if let nativeChain,
+            let step = try autoreleasepool(invoking: {
+                try nativeChain.decode(
+                    model: self, tokenID: tokenID, state: &state,
+                    cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+            })
+        {
+            return step
+        }
+        guard let nativePass else {
+            return try forward(
+                tokens: [tokenID], state: &state,
+                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+        }
+        nativePass.recordDecodePass()
+        // The native pass's Metal objects go with the pass that made them.
+        return try autoreleasepool {
+            try forward(
+                tokens: [tokenID], state: &state,
+                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+        }
     }
 
     /// Run a later turn's ids through a prefilled state as one block at their
@@ -754,6 +795,9 @@ public final class DeepSeekV41Model {
                         caches: caches, shared: shared, startPosition: startPosition,
                         engramRows: engramOrdinal.map { engramRows[$0] },
                         cancellationCheck: cancellationCheck)
+                    if profile?.mode != .forced {
+                        MLX.asyncEval([result.stream, result.preMix])
+                    }
                     profile?.charge(.feedForwardExpand, forcing: [result.stream, result.preMix])
                     return result
                 }
@@ -836,6 +880,7 @@ public final class DeepSeekV41Model {
         let engram: ((MLXArray) throws -> MLXArray)?
         let trace = self.trace
         let profile = self.profile
+        let nativePass = self.nativePass
         if let engramRows, let engramWeights {
             engram = { [config, diagnostics, phaseAccounting] hidden in
                 let output = try DeepSeekV41Engram.apply(
@@ -900,7 +945,7 @@ public final class DeepSeekV41Model {
             moe: {
                 [
                     config, expertActivation, boundsLiveOperands, expertSchedule, diagnostics,
-                    phaseAccounting, profile
+                    phaseAccounting, profile, nativePass
                 ] hidden in
                 try cancellationCheck()
                 // The whole routed sublayer is one phase bracket, and it has to
@@ -955,7 +1000,8 @@ public final class DeepSeekV41Model {
                 }
                 profile?.charge(.expertQueue)
                 let expertStart = profile.map { _ in phaseAccounting?.snapshot }
-                let combined = try DeepSeekV41MoE.evaluate(
+                let combined: MLXArray
+                if let native = try nativePass?.evaluateMoE(
                     hidden,
                     selection: selection,
                     swiGLULimit: config.swiGLULimit,
@@ -964,11 +1010,26 @@ public final class DeepSeekV41Model {
                     sharedDown: weights.sharedDown,
                     sharedUp: weights.sharedUp,
                     activation: expertActivation,
-                    boundsLiveOperands: boundsLiveOperands,
-                    schedule: expertSchedule,
                     diagnostics: diagnostics,
-                    phaseAccounting: phaseAccounting
-                ).combined
+                    phaseAccounting: phaseAccounting)
+                {
+                    combined = native
+                } else {
+                    combined = try DeepSeekV41MoE.evaluate(
+                        hidden,
+                        selection: selection,
+                        swiGLULimit: config.swiGLULimit,
+                        source: weights.experts,
+                        sharedGate: weights.sharedGate,
+                        sharedDown: weights.sharedDown,
+                        sharedUp: weights.sharedUp,
+                        activation: expertActivation,
+                        boundsLiveOperands: boundsLiveOperands,
+                        schedule: expertSchedule,
+                        diagnostics: diagnostics,
+                        phaseAccounting: phaseAccounting
+                    ).combined
+                }
                 if let profile {
                     if let earlier = expertStart ?? nil, let later = phaseAccounting?.snapshot {
                         profile.carve(

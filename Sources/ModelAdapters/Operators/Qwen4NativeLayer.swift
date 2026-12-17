@@ -179,8 +179,13 @@ public final class Qwen4NativeLayer {
         private var embedPLELibrary: MTLLibrary?
         private(set) var embedPLEPipelineCache: Qwen4NativePipelineCache?
         private let compileSignature: String
-        /// Whether this Metal device supports `.apple10` (hardware NAX).
+        /// Whether this Metal device supports `.apple9` (dual-issue FP32+FP16).
+        let supportsApple9: Bool
+        /// Whether this Metal device supports `.apple10` (hardware NAX and 1.85x FP16).
         let supportsApple10: Bool
+        /// Resolved 4-bit routed expert unpack mode (`.off`, `.dual`, or `.fp16`).
+        let resolvedExpertFP16Mode: Qwen4NativeExpertFP16Mode
+        private let expertFP16Macro: Int
         /// The rows kernels (``Qwen4NativeLayerRowsKernels``), compiled at the
         /// first ``specializedRows(_:_:_:rows:)``: a library of their own, so
         /// the one-row kernels' library is the source it was.
@@ -200,8 +205,23 @@ public final class Qwen4NativeLayer {
         private(set) var kvWrapperHits = 0
         private(set) var kvWrapperMisses = 0
 
+        /// Current cached KV wrapper count (diagnostics & regression tests).
+        var kvWrapperCount: Int {
+            kvWrapperLock.lock()
+            defer { kvWrapperLock.unlock() }
+            return kvWrappers.count
+        }
+
+        /// Current dead (`owner == nil`) KV wrapper count (diagnostics & regression tests).
+        var deadKVWrapperCount: Int {
+            kvWrapperLock.lock()
+            defer { kvWrapperLock.unlock() }
+            return kvWrappers.reduce(0) { $0 + ($1.owner == nil ? 1 : 0) }
+        }
+
         /// Drops cached KV wrappers whose backing `MLXArray` is no longer live
-        /// (e.g. on cache reset or truncation) so freed regions are not pinned.
+        /// (e.g. on pass completion, rollback, commit, cache reset, or truncation)
+        /// so freed regions are not pinned in Metal/IOGPU.
         func pruneDeadKVWrappers() {
             kvWrapperLock.lock()
             kvWrappers.removeAll { $0.owner == nil }
@@ -261,7 +281,7 @@ public final class Qwen4NativeLayer {
                 kvWrapperLock.unlock()
                 return Ref(entry.buffer, offset: offset)
             }
-            kvWrappers.removeAll(where: overlaps)
+            kvWrappers.removeAll { $0.owner == nil || overlaps($0) }
             kvWrapperLock.unlock()
 
             guard let pointer = UnsafeMutableRawPointer(bitPattern: base),
@@ -441,6 +461,9 @@ public final class Qwen4NativeLayer {
                 if activationBytes == 4 {
                     macros["Q4N_F32"] = NSNumber(value: 1)
                 }
+                if expertFP16Macro != 0 {
+                    macros["Q4N_EXPERT_FP16"] = NSNumber(value: expertFP16Macro)
+                }
                 naxOptions.preprocessorMacros = macros
                 naxOptions.languageVersion = .version4_0
                 naxOptions.mathMode = .safe
@@ -492,6 +515,23 @@ public final class Qwen4NativeLayer {
             }
         }
 
+        /// Resolves ``Qwen4NativeExpertFP16Mode`` against hardware GPU family
+        /// capabilities: `.apple10` -> `.fp16`, `.apple9` -> `.dual`, earlier
+        /// GPUs -> `.off` (bit-identical FP32).
+        static func resolveExpertFP16Mode(
+            _ mode: Qwen4NativeExpertFP16Mode, supportsApple9: Bool, supportsApple10: Bool
+        ) -> Qwen4NativeExpertFP16Mode {
+            switch mode {
+            case .off: return .off
+            case .dual: return .dual
+            case .fp16: return .fp16
+            case .auto:
+                if supportsApple10 { return .fp16 }
+                if supportsApple9 { return .dual }
+                return .off
+            }
+        }
+
         /// Bytes of one activation, and its dtype: BF16, or float32 for the
         /// test-only build that rounds no activation (`Q4N_F32`).
         let activationBytes: Int
@@ -517,15 +557,33 @@ public final class Qwen4NativeLayer {
             else { throw Qwen4Error.unsupportedArchitecture("native layer: no Metal device") }
             activationBytes = float32Activations ? 4 : 2
             activationDType = float32Activations ? .float32 : .bfloat16
+            let supportsApple9 = device.supportsFamily(.apple9)
+            let supportsApple10: Bool
+            if #available(macOS 26.0, iOS 26.0, *) {
+                supportsApple10 = device.supportsFamily(.apple10)
+            } else {
+                supportsApple10 = false
+            }
+            let resolvedExpertFP16 = Self.resolveExpertFP16Mode(
+                driverConfig.expertFP16Mode, supportsApple9: supportsApple9, supportsApple10: supportsApple10)
+            let expertFP16Macro: Int
+            switch resolvedExpertFP16 {
+            case .off, .auto: expertFP16Macro = 0
+            case .dual: expertFP16Macro = 1
+            case .fp16: expertFP16Macro = 2
+            }
             let options = MTLCompileOptions()
-            if float32Activations { options.preprocessorMacros = ["Q4N_F32": NSNumber(value: 1)] }
+            var macros = [String: NSObject]()
+            if float32Activations { macros["Q4N_F32"] = NSNumber(value: 1) }
+            if expertFP16Macro != 0 { macros["Q4N_EXPERT_FP16"] = NSNumber(value: expertFP16Macro) }
+            if !macros.isEmpty { options.preprocessorMacros = macros }
             options.languageVersion = .version3_1
             if #available(macOS 15.0, iOS 18.0, *) {
                 options.mathMode = .safe
             } else {
                 options.fastMathEnabled = false
             }
-            let signature = "f32=\(float32Activations ? 1 : 0)|v=3.1|math=safe"
+            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe"
             let library: MTLLibrary
             do {
                 library = try device.makeLibrary(source: Qwen4NativeLayerKernels.source, options: options)
@@ -538,11 +596,10 @@ public final class Qwen4NativeLayer {
             self.options = options
             self.pipelineCacheDirectory = pipelineCacheDirectory
             self.compileSignature = signature
-            if #available(macOS 26.0, iOS 26.0, *) {
-                self.supportsApple10 = device.supportsFamily(.apple10)
-            } else {
-                self.supportsApple10 = false
-            }
+            self.supportsApple9 = supportsApple9
+            self.supportsApple10 = supportsApple10
+            self.resolvedExpertFP16Mode = resolvedExpertFP16
+            self.expertFP16Macro = expertFP16Macro
             self.basePipelineCache = Qwen4NativePipelineCache(
                 device: device, label: "qwen4-layer", source: Qwen4NativeLayerKernels.source,
                 compileSignature: signature, cacheDirectory: pipelineCacheDirectory)
@@ -551,7 +608,8 @@ public final class Qwen4NativeLayer {
                 driverConfig.staticResidencySet
                 ? Qwen4NativeResidency(
                     device: device, queue: queue, requestResidency: driverConfig.requestResidency,
-                    idleRefreshSeconds: driverConfig.idleRefreshSeconds)
+                    idleRefreshSeconds: driverConfig.idleRefreshSeconds,
+                    reservedHeadroomBytes: driverConfig.residencyReservedHeadroomBytes)
                 : nil
             self.orderEvent = driverConfig.untrackedBuffers ? device.makeEvent() : nil
             for name in Qwen4NativeLayerKernels.names { _ = try specialized(name, (8, 64)) }
@@ -1590,10 +1648,19 @@ public final class Qwen4NativeLayer {
         position = positions
     }
 
+    /// Releases the QSA cache binding (`cacheBinding`, including its retained
+    /// `MLXArray`s and `bytesNoCopy` `MTLBuffer` wrappers) after GPU execution
+    /// completes so replaced KV tails are not retained until the next pass.
+    func clearBoundCache() {
+        cacheBinding = nil
+    }
+
     /// Releases transient `StatePool` buffers bound by `bindState(...)` on a
-    /// pass's Gated DeltaNet layer so finished turns do not retain dropped pool
-    /// buffers across turn boundaries.
+    /// pass's Gated DeltaNet layer and transient QSA `cacheBinding` arrays on
+    /// sparse-attention layers so finished passes and turns do not retain
+    /// dropped buffers or superseded KV cache tails.
     func clearBoundState() {
+        cacheBinding = nil
         guard var part = gatedDeltaNetPart, part.own == nil else { return }
         let unbound = Ref(workspace.convOut)
         part.convStateIn = unbound

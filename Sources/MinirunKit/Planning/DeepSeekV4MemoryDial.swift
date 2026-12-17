@@ -197,6 +197,19 @@ public enum DeepSeekV4MemoryDial {
         /// the type's own note for why that is the chosen form.
         public let layerResidentBytes: [UInt64]
 
+        /// Per layer, the portion of ``layerResidentBytes`` backed by read-only
+        /// clean file mappings (`PROT_READ`, `MAP_SHARED`) when clean `mmap` is
+        /// enabled on confirmed local internal non-removable storage.
+        ///
+        /// Clean file-backed pages stay outside the process's dirty
+        /// `phys_footprint` and are credited against the `phys_footprint` budget
+        /// (charging only ``layerChargedResidentBytes`` = `layerResidentBytes[i]
+        /// - layerCleanMappableDenseBytes[i]`, such as expanded scale grids,
+        /// dequantized matrices, and plain tensors). All zeros when clean `mmap`
+        /// is disabled or on removable storage. Clean-mapped bytes are still
+        /// counted against `residencyCeilingBytes` (Metal GPU working set).
+        public let layerCleanMappableDenseBytes: [UInt64]
+
         /// Deterministic bytes a pass reads that belong to no layer: the output
         /// head's walk and the token's embedding row, each with the residency
         /// pinning it would cost. The head is a rung of the ladder; the
@@ -237,6 +250,7 @@ public enum DeepSeekV4MemoryDial {
         public init(
             layerReadBytes: [UInt64],
             layerResidentBytes: [UInt64],
+            layerCleanMappableDenseBytes: [UInt64]? = nil,
             globals: Globals,
             expertBytesPerToken: UInt64,
             routedExpertParts: [RoutedExpertPart] = []
@@ -247,13 +261,32 @@ public enum DeepSeekV4MemoryDial {
                     storedCount: layerReadBytes.count,
                     residentCount: layerResidentBytes.count)
             }
+            let cleanMappable =
+                layerCleanMappableDenseBytes
+                ?? [UInt64](repeating: 0, count: layerReadBytes.count)
+            guard cleanMappable.count == layerReadBytes.count else {
+                throw MemoryDialError.layerTableRagged(
+                    storedCount: layerReadBytes.count,
+                    residentCount: cleanMappable.count)
+            }
             // A layer that costs less resident than it reads would be a census
             // describing a compression the loader does not perform, and every
             // ratio above 1.0 it produced would outrank a real one.
-            for (layer, read) in layerReadBytes.enumerated()
-            where layerResidentBytes[layer] < read {
-                throw MemoryDialError.residentSmallerThanStored(
-                    layer: layer, stored: read, resident: layerResidentBytes[layer])
+            for (layer, read) in layerReadBytes.enumerated() {
+                if layerResidentBytes[layer] < read {
+                    throw MemoryDialError.residentSmallerThanStored(
+                        layer: layer, stored: read, resident: layerResidentBytes[layer])
+                }
+                if cleanMappable[layer] > layerResidentBytes[layer] {
+                    throw MemoryDialError.cleanMappableExceedsResident(
+                        layer: layer,
+                        cleanMappable: cleanMappable[layer],
+                        resident: layerResidentBytes[layer])
+                }
+            }
+            guard !PlanningUInt64Arithmetic.sum(cleanMappable).overflow else {
+                throw MemoryDialError.byteCountUnrepresentable(
+                    context: "V4 clean-mappable dense bytes")
             }
             // The same rule as a layer's, for the same reason: a globals unit
             // that held less than it saves would rank above 1.0 on a ladder
@@ -325,9 +358,44 @@ public enum DeepSeekV4MemoryDial {
 
             self.layerReadBytes = layerReadBytes
             self.layerResidentBytes = layerResidentBytes
+            self.layerCleanMappableDenseBytes = cleanMappable
             self.globals = globals
             self.expertBytesPerToken = expertBytesPerToken
             self.routedExpertParts = routedExpertParts
+        }
+
+        /// Total bytes across all layers backed by clean read-only file mappings
+        /// (credited out of `phys_footprint`). Zero when disabled or on removable
+        /// storage.
+        public var cleanMappableDenseBytes: UInt64 {
+            PlanningUInt64Arithmetic.sum(layerCleanMappableDenseBytes).value
+        }
+
+        /// Per layer, the dirty/anonymous resident bytes charged against the
+        /// `phys_footprint` budget (`layerResidentBytes[i] -
+        /// layerCleanMappableDenseBytes[i]`).
+        public var layerChargedResidentBytes: [UInt64] {
+            zip(layerResidentBytes, layerCleanMappableDenseBytes).map(-)
+        }
+
+        /// Total dirty/anonymous resident bytes across all deterministic layers.
+        public var chargedDeterministicLayerResidentBytes: UInt64 {
+            PlanningUInt64Arithmetic.sum(layerChargedResidentBytes).value
+        }
+
+        /// The same census with zero clean-mapping credit (as on removable
+        /// storage or when clean `mmap` is disabled).
+        public func withoutCleanMappingCredit() -> Census {
+            // Every invariant already passed on `self`, and zeroing the credit
+            // preserves all bounds (`0 <= layerResidentBytes[i]`).
+            try! Census(
+                layerReadBytes: layerReadBytes,
+                layerResidentBytes: layerResidentBytes,
+                layerCleanMappableDenseBytes: [UInt64](
+                    repeating: 0, count: layerReadBytes.count),
+                globals: globals,
+                expertBytesPerToken: expertBytesPerToken,
+                routedExpertParts: routedExpertParts)
         }
 
         /// What holding every part costs: the expert tier's whole extent.
@@ -380,16 +448,28 @@ public enum DeepSeekV4MemoryDial {
         /// Tie-break inside a rung: layer order, so two runs of one budget
         /// produce the same plan.
         let orderKey: Int
+        /// Dirty/anonymous bytes charged against `phys_footprint` (after
+        /// crediting clean-mappable dense bytes).
         let residentBytes: UInt64
+        /// Total GPU-resident bytes (dirty + clean-mapped) charged against
+        /// `residencyCeilingBytes`.
+        let gpuResidentBytes: UInt64
         let readBytesPerToken: UInt64
-        /// What the budget pays to hold it: its residency, and for a
-        /// deterministic layer the floor's per-pinned-layer transient
-        /// (``WorkingSetFloor/transientBytesPerPinnedLayer``).
+        /// What the `phys_footprint` budget pays to hold it: its charged
+        /// residency, and for a deterministic layer the floor's per-pinned-layer
+        /// transient (``WorkingSetFloor/transientBytesPerPinnedLayer``).
         let costBytes: UInt64
+        /// What the GPU residency ceiling counts for it: gross residency plus
+        /// the per-pinned-layer transient.
+        let gpuCostBytes: UInt64
 
         var savedPerResidentByte: Double {
-            guard residentBytes > 0 else { return 0 }
-            return Double(readBytesPerToken) / Double(residentBytes)
+            if residentBytes > 0 {
+                return Double(readBytesPerToken) / Double(residentBytes)
+            }
+            // A 100% clean-mapped layer charges 0 dirty bytes; return a finite
+            // JSON-encodable score bounded above any `residentBytes >= 1` layer.
+            return Double(readBytesPerToken)
         }
     }
 
@@ -617,16 +697,19 @@ public enum DeepSeekV4MemoryDial {
     ) -> [UInt64] {
         var points = [floor.totalBytes]
         var running = floor.totalBytes
+        var runningGPU = floor.totalBytes
         for candidate in rank(census, transientPerLayer: floor.perPinnedLayerTransientBytes) {
             if !includingExpertRungs, candidate.unit.isExpertRung { break }
             let next = running.addingReportingOverflow(candidate.costBytes)
+            let nextGPU = runningGPU.addingReportingOverflow(candidate.gpuCostBytes)
             guard !next.overflow else { break }
             if candidate.rung == .routedExperts, let ceiling = residencyCeilingBytes,
-                next.partialValue > ceiling
+                nextGPU.overflow || nextGPU.partialValue > ceiling
             {
                 break
             }
             running = next.partialValue
+            runningGPU = nextGPU.overflow ? .max : nextGPU.partialValue
             points.append(running)
         }
         return points
@@ -653,12 +736,17 @@ public enum DeepSeekV4MemoryDial {
         guard !offered.overflow, offered.value == census.expertBytesPerToken else {
             return .notEveryExpertOffered
         }
-        let held = PlanningUInt64Arithmetic.sum(
-            rank(census, transientPerLayer: floor.perPinnedLayerTransientBytes).map(\.costBytes))
+        let ranked = rank(census, transientPerLayer: floor.perPinnedLayerTransientBytes)
+        let held = PlanningUInt64Arithmetic.sum(ranked.map(\.costBytes))
         let total = PlanningUInt64Arithmetic.add(floor.totalBytes, held.value)
         guard !held.overflow, !total.overflow else { return .unrepresentable }
-        if let ceiling = residencyCeilingBytes, total.value > ceiling {
-            return .aboveResidencyCeiling(requiredBytes: total.value, ceilingBytes: ceiling)
+        if let ceiling = residencyCeilingBytes {
+            let gpuHeld = PlanningUInt64Arithmetic.sum(ranked.map(\.gpuCostBytes))
+            let gpuTotal = PlanningUInt64Arithmetic.add(floor.totalBytes, gpuHeld.value)
+            guard !gpuHeld.overflow, !gpuTotal.overflow else { return .unrepresentable }
+            if gpuTotal.value > ceiling {
+                return .aboveResidencyCeiling(requiredBytes: gpuTotal.value, ceilingBytes: ceiling)
+            }
         }
         return .reachable(budgetBytes: total.value)
     }
@@ -704,20 +792,30 @@ public enum DeepSeekV4MemoryDial {
     private static func rank(_ census: Census, transientPerLayer: UInt64 = 0) -> [Candidate] {
         var candidates = census.layerReadBytes.enumerated().compactMap {
             layer, read -> Candidate? in
-            guard read > 0, census.layerResidentBytes[layer] > 0 else { return nil }
-            let cost = census.layerResidentBytes[layer].addingReportingOverflow(transientPerLayer)
+            let grossResident = census.layerResidentBytes[layer]
+            guard read > 0, grossResident > 0 else { return nil }
+            let cleanMappable = census.layerCleanMappableDenseBytes[layer]
+            let chargedResident = grossResident - cleanMappable
+            let cost = chargedResident.addingReportingOverflow(transientPerLayer)
+            let gpuCost = grossResident.addingReportingOverflow(transientPerLayer)
             return Candidate(
                 unit: .deterministicLayer(layer),
                 rung: .deterministicLayer,
                 orderKey: layer,
-                residentBytes: census.layerResidentBytes[layer],
+                residentBytes: chargedResident,
+                gpuResidentBytes: grossResident,
                 readBytesPerToken: read,
-                costBytes: cost.overflow ? .max : cost.partialValue)
+                costBytes: cost.overflow ? .max : cost.partialValue,
+                gpuCostBytes: gpuCost.overflow ? .max : gpuCost.partialValue)
         }
-        candidates.sort {
-            $0.savedPerResidentByte == $1.savedPerResidentByte
-                ? $0.orderKey < $1.orderKey
-                : $0.savedPerResidentByte > $1.savedPerResidentByte
+        candidates.sort { lhs, rhs in
+            let lhsZero = lhs.residentBytes == 0
+            let rhsZero = rhs.residentBytes == 0
+            if lhsZero != rhsZero { return lhsZero }
+            if lhs.savedPerResidentByte == rhs.savedPerResidentByte {
+                return lhs.orderKey < rhs.orderKey
+            }
+            return lhs.savedPerResidentByte > rhs.savedPerResidentByte
         }
         if census.globals.isHeadPinnable {
             candidates.append(
@@ -726,8 +824,10 @@ public enum DeepSeekV4MemoryDial {
                     rung: .outputHead,
                     orderKey: 0,
                     residentBytes: census.globals.headResidentBytes,
+                    gpuResidentBytes: census.globals.headResidentBytes,
                     readBytesPerToken: census.globals.headReadBytesPerToken,
-                    costBytes: census.globals.headResidentBytes))
+                    costBytes: census.globals.headResidentBytes,
+                    gpuCostBytes: census.globals.headResidentBytes))
         }
         // The embedding table is deliberately absent: 1.06 GB resident against
         // one 8 KB row a token is ~0.0000077 bytes saved per resident byte,
@@ -745,8 +845,10 @@ public enum DeepSeekV4MemoryDial {
                 rung: .routedExperts,
                 orderKey: part.layer * 16 + min(part.projection, 15),
                 residentBytes: part.residentBytes,
+                gpuResidentBytes: part.residentBytes,
                 readBytesPerToken: part.readBytesPerToken,
-                costBytes: part.residentBytes)
+                costBytes: part.residentBytes,
+                gpuCostBytes: part.residentBytes)
         }
         experts.sort {
             $0.savedPerResidentByte == $1.savedPerResidentByte
@@ -780,7 +882,7 @@ public enum DeepSeekV4MemoryDial {
         ranked: [Candidate], headroomBytes: UInt64, residencyHeadroomBytes: UInt64? = nil
     ) -> Fill {
         var remaining = headroomBytes
-        var held: UInt64 = 0
+        var heldGPU: UInt64 = 0
         var pinned: [(candidate: Candidate, decision: PinDecision)] = []
         var skipped: [Candidate] = []
 
@@ -788,19 +890,20 @@ public enum DeepSeekV4MemoryDial {
             guard candidate.rung == .routedExperts, let ceiling = residencyHeadroomBytes else {
                 return true
             }
-            let after = held.addingReportingOverflow(candidate.costBytes)
+            let after = heldGPU.addingReportingOverflow(candidate.gpuCostBytes)
             return !after.overflow && after.partialValue <= ceiling
         }
 
-        // Every comparison is on the cost: a layer's residency and its share
-        // of the transient, which is what the budget spends on it.
+        // Every comparison is on the cost: a layer's charged residency and its
+        // share of the transient, which is what the budget spends on it.
         for (rank, candidate) in ranked.enumerated() {
             guard candidate.costBytes <= remaining, underCeiling(candidate) else {
                 skipped.append(candidate)
                 continue
             }
             remaining -= candidate.costBytes
-            held += candidate.costBytes
+            let nextGPU = heldGPU.addingReportingOverflow(candidate.gpuCostBytes)
+            heldGPU = nextGPU.overflow ? .max : nextGPU.partialValue
             pinned.append((
                 candidate,
                 PinDecision(
@@ -833,7 +936,7 @@ public enum DeepSeekV4MemoryDial {
         let nextPin = skipped.compactMap { candidate -> (UInt64, PinDecision.Unit)? in
             guard candidate.costBytes > remaining else { return nil }
             if candidate.rung == .routedExperts, let ceiling = residencyHeadroomBytes {
-                let after = held.addingReportingOverflow(candidate.costBytes)
+                let after = heldGPU.addingReportingOverflow(candidate.gpuCostBytes)
                 guard !after.overflow, after.partialValue <= ceiling else { return nil }
             }
             return (candidate.costBytes - remaining, candidate.unit)

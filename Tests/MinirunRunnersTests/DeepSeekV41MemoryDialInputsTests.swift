@@ -36,7 +36,40 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
         // two columns rather than one.
         XCTAssertEqual(census.readBytesPerPass, 2_654_208)
         XCTAssertEqual(census.pinnedResidentBytes, 2_621_440 + 81_920)
+        // Clean-mapping credits ONLY the packed FP8 bytes (2,621,440), never the
+        // expanded 32-col scale grid (81,920) or container padding/compact scales.
+        XCTAssertEqual(census.cleanMappableDenseBytes, 2_621_440)
         XCTAssertEqual(census.widestExpertSlotBytes, 0)
+    }
+
+    /// Page-aligned FP8 dense matrices (including `attn.wo_a.weight`, retained
+    /// as `BlockFP8Weights`) earn clean-mapping credit for their packed bytes;
+    /// plain blobs and unaligned containers do not.
+    func testCleanMappingCreditIncludesWoAAndExcludesPlainBlobsAndUnalignedContainers() throws {
+        let manifest = """
+            {"unit": "layers00", "files": [
+              {"name": "layers00-attn_wkv_weight.fp8tile", "kind": "tile-container",
+               "bytes": 2654208, "rows": 512, "cols": 5120, "count": 1,
+               "element_bits": 8, "group": 32, "block_rows": 32,
+               "layout": "fp8-e4m3-block", "source_tensor": "layers.0.attn.wkv.weight"},
+              {"name": "layers00-attn_wo_a_weight.fp8tile", "kind": "tile-container",
+               "bytes": 33603584, "rows": 8192, "cols": 4096, "count": 1,
+               "element_bits": 8, "group": 32, "block_rows": 32,
+               "layout": "fp8-e4m3-block", "source_tensor": "layers.0.attn.wo_a.weight"},
+              {"name": "layers00-unaligned.fp8tile", "kind": "tile-container",
+               "bytes": 20480, "rows": 64, "cols": 64, "count": 1,
+               "element_bits": 8, "group": 32, "block_rows": 32,
+               "layout": "fp8-e4m3-block", "source_tensor": "layers.0.attn.wq_a.weight"},
+              {"name": "layers00-plain.bin", "kind": "blob", "bytes": 7891928}
+            ]}
+            """
+        let census = try DeepSeekV41MemoryDialInputs.blockCensus(
+            manifestData: Data(manifest.utf8), unitReference: "layers00", pageSize: 16_384)
+        // Both `attn.wkv` (packed 2,621,440 B) and `attn.wo_a` (packed
+        // 33,554,432 B) are credited; `unaligned` has stride 4,096 < 16,384,
+        // and `plain.bin` is a plain blob.
+        XCTAssertEqual(census.cleanMappableDenseBytes, 2_621_440 + 33_554_432)
+        XCTAssertLessThan(census.cleanMappableDenseBytes, census.pinnedResidentBytes)
     }
 
     /// A routed-expert container has no `source_tensor` — the same test the
@@ -222,7 +255,7 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
         XCTAssertEqual(
             DeepSeekV41MemoryDialInputs.budgetThatPinsEverything(
                 census: census, floor: floor),
-            14_934_376_896,
+            13_734_376_896,
             "Balanced on this owner's Mac, from the catalog entry's floor terms")
 
         // And the floor `inspect` actually prices, which differs from the one
@@ -256,9 +289,9 @@ final class DeepSeekV41MemoryDialInputsTests: XCTestCase {
             "[v41-ladder] measured floor \(measuredFloor.totalBytes) B, state "
                 + "\(priced.retainedStateBytes) + \(priced.replacementBlockStateBytes) B, "
                 + "Balanced \(measuredBalanced) B")
-        XCTAssertGreaterThan(measuredBalanced, 14_934_376_896)
+        XCTAssertGreaterThan(measuredBalanced, 13_734_376_896)
         XCTAssertLessThan(
-            measuredBalanced - 14_934_376_896, 32 << 20,
+            measuredBalanced - 13_734_376_896, 32 << 20,
             "the entry's floor may omit the bounded state; it may not omit a tier")
     }
 }

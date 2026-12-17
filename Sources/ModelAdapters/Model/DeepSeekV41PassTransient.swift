@@ -175,8 +175,17 @@ public struct DeepSeekV41PassTransient: Codable, Equatable, Sendable {
 
         // [T, heads, keys]: the einsum in float32 and bfloat16, the rectified,
         // the weighted product in float32, bfloat16 and float32 again; the
-        // [T, keys] sum and its rounding; the keys widened once.
-        indexScoreBytes = t * k * (ih * (f + e + f + f + e + f) + f + e) + k * id * f
+        // [T, keys] sum and its rounding; the packed index keys joined across
+        // blocks (`index_head_dim / 2 + index_head_dim / 32` B/key, `68 B/key`
+        // for 128) and widened once to float32.
+        let packedIndexKeyRowBytes: UInt64 =
+            id > 0 && id % UInt64(DeepSeekV41PackedKV.indexKeyBlockSize) == 0
+            ? UInt64(DeepSeekV41PackedKV.indexKeyRowBytes(indexHeadDimension: Int(id)))
+            : (id / 2 + (id + UInt64(DeepSeekV41PackedKV.indexKeyBlockSize) - 1)
+                / UInt64(DeepSeekV41PackedKV.indexKeyBlockSize))
+        indexScoreBytes =
+            t * k * (ih * (f + e + f + f + e + f) + f + e)
+            + k * (packedIndexKeyRowBytes + id * f)
 
         // The key table: a first pass's rows and every compressed row; a
         // later pass's ring, rows and every compressed row at most. Every

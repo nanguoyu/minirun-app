@@ -205,15 +205,7 @@ public final class Qwen4Container: @unchecked Sendable {
     /// Whether `directory` is confirmed to live on a local, internal,
     /// non-removable volume (ADR 0001 / Spec 4.5).
     public static func isInternalNonRemovableStorage(_ directory: URL) -> Bool {
-        guard directory.isFileURL else { return false }
-        guard
-            let values = try? directory.resourceValues(forKeys: [
-                .volumeIsInternalKey, .volumeIsRemovableKey, .volumeIsLocalKey,
-            ])
-        else { return false }
-        return values.volumeIsInternal == true
-            && values.volumeIsRemovable == false
-            && values.volumeIsLocal == true
+        CleanFileMapping.isInternalNonRemovableStorage(directory)
     }
 
     /// A container on a filesystem path.

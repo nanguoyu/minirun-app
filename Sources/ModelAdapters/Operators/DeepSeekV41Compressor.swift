@@ -195,12 +195,19 @@ public enum DeepSeekV41Compressor {
     private static func replacingRow(
         _ table: MLXArray, at row: Int, with values: MLXArray
     ) -> MLXArray {
-        var rows = [MLXArray]()
-        rows.reserveCapacity(table.shape[0])
-        for index in 0..<table.shape[0] {
-            rows.append(index == row ? values.asType(table.dtype) : table[index])
+        let count = table.shape[0]
+        let replacement = expandedDimensions(values.asType(table.dtype), axis: 0)
+        if count == 1 {
+            return replacement
         }
-        return stacked(rows, axis: 0)
+        if row == 0 {
+            return concatenated([replacement, table[1..., 0...]], axis: 0)
+        }
+        if row == count - 1 {
+            return concatenated([table[0..<row, 0...], replacement], axis: 0)
+        }
+        return concatenated(
+            [table[0..<row, 0...], replacement, table[(row + 1)..., 0...]], axis: 0)
     }
 
     private static func replacingLeadingRows(

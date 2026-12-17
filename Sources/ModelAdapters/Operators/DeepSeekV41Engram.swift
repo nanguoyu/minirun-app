@@ -150,12 +150,9 @@ public enum DeepSeekV41Engram {
         phaseAccounting: DeepSeekV4PhaseAccounting?,
         diagnostics: DeepSeekV4Diagnostics
     ) throws -> MLXArray {
-        let widened = try DeepSeekV4BlockFP8LinearReference.project(
+        let widened = try DeepSeekV41FP8Linear.project(
             activation.asType(.float32),
             weights: wkv,
-            activationBlockSize: DeepSeekV4BlockFP8LinearReference.v41BlockSize,
-            weightBlockRows: DeepSeekV4BlockFP8LinearReference.v41BlockSize,
-            weightBlockColumns: DeepSeekV4BlockFP8LinearReference.v41BlockSize,
             stream: stream, phaseAccounting: phaseAccounting,
             diagnostics: diagnostics)
         return widened.asType(projectionDType)

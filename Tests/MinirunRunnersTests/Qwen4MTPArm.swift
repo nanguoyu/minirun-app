@@ -408,7 +408,7 @@ enum Qwen4MTPArm {
         let census = try Qwen4ByteCensus(manifest: container.manifest, config: container.config)
         let depth = Swift.max(1, configuration.maximumDepth)
         let terms = Qwen4MTPPlan.terms(depth: depth, plan: plan, census: census, config: container.config)
-        var options = stated.options
+        var options = stated.resolvedModelOptions(for: census)
         options.residency = residency
         options.heldExpertsPerLayer = plan.heldExpertsPerLayer
         options.streamSchedule = plan.streamSchedule

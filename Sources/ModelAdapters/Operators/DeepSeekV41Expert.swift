@@ -31,7 +31,8 @@ public enum DeepSeekV41ExpertActivation: Sendable, Equatable {
 
     func applied(
         _ input: MLXArray, diagnostics: DeepSeekV4Diagnostics,
-        phaseAccounting: DeepSeekV4PhaseAccounting? = nil
+        phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
+        stream: StreamOrDevice = .default
     ) throws -> MLXArray {
         switch self {
         case .exact:
@@ -48,8 +49,8 @@ public enum DeepSeekV41ExpertActivation: Sendable, Equatable {
                 excludingGPUBoundaryFrom: phaseAccounting?
                     .recordExpertActivationRound(nanoseconds:)
             ) {
-                try DeepSeekV4FP8ActivationReference.quantizeDequantize(
-                    input, blockSize: Self.blockSize, diagnostics: diagnostics)
+                try DeepSeekV41FP8Linear.quantizeDequantizeActivation(
+                    input, stream: stream, diagnostics: diagnostics)
             }
         }
     }
@@ -158,6 +159,28 @@ public enum DeepSeekV41RoutedExperts {
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         stream: StreamOrDevice = .default
     ) throws -> MLXArray {
+        try perExpertOutputs(
+            input, expertIDs: expertIDs, routingWeights: routingWeights,
+            swiGLULimit: swiGLULimit, source: source, activation: activation,
+            preRoundedInput: nil, boundsLiveOperands: boundsLiveOperands,
+            schedule: schedule, diagnostics: diagnostics,
+            phaseAccounting: phaseAccounting, stream: stream)
+    }
+
+    static func perExpertOutputs(
+        _ input: MLXArray,
+        expertIDs: [[Int]],
+        routingWeights: MLXArray,
+        swiGLULimit: Float,
+        source: DeepSeekV41RoutedExpertSource,
+        activation: DeepSeekV41ExpertActivation,
+        preRoundedInput: MLXArray?,
+        boundsLiveOperands: Bool,
+        schedule: DeepSeekV41ExpertSchedule,
+        diagnostics: DeepSeekV4Diagnostics,
+        phaseAccounting: DeepSeekV4PhaseAccounting?,
+        stream: StreamOrDevice
+    ) throws -> MLXArray {
         guard input.ndim == 2, input.shape[0] > 0, input.shape[1] > 0 else {
             throw DeepSeekV41Error.experts(
                 "routed experts: input must be a non-empty [tokens, dim] matrix, got "
@@ -186,7 +209,8 @@ public enum DeepSeekV41RoutedExperts {
             return try expertMajorOutputs(
                 input, expertIDs: expertIDs, weights: weights, slots: slots,
                 swiGLULimit: swiGLULimit, source: source, activation: activation,
-                diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
+                preRoundedInput: preRoundedInput, diagnostics: diagnostics,
+                phaseAccounting: phaseAccounting, stream: stream)
         }
         var perToken = [MLXArray]()
         perToken.reserveCapacity(tokens)
@@ -199,42 +223,71 @@ public enum DeepSeekV41RoutedExperts {
             // experts, so a read-ahead has its whole list at this point.
             try source.prefetch(ids)
 
-            let row = input[token..<(token + 1), 0...]
-            let rounded = try activation.applied(
-                row, diagnostics: diagnostics, phaseAccounting: phaseAccounting)
+            let rounded: MLXArray
+            if let preRoundedInput {
+                rounded = tokens == 1 ? preRoundedInput : preRoundedInput[token..<(token + 1), 0...]
+            } else {
+                let row = tokens == 1 ? input : input[token..<(token + 1), 0...]
+                rounded = try activation.applied(
+                    row, diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
+            }
             // Position `j` of each operand is slot `j` of the routed set. The
             // operand turns it into the stack row or slab slot that holds it.
             let positions = (0..<slots).map { Int32($0) }
 
             let gateOperand = try source.gatherOperand(ids, projection: .gate)
             let upOperand = try source.gatherOperand(ids, projection: .up)
-            var gate = try gateOperand.gather(
+            let gateRaw = try gateOperand.gather(
                 rounded, positions: positions, shape: [1, slots], stream: stream)
-                .asType(.float32)
-            var up = try upOperand.gather(
+            let upRaw = try upOperand.gather(
                 rounded, positions: positions, shape: [1, slots], stream: stream)
-                .asType(.float32)
             let intermediate = gateOperand.outFeatures
-            guard gate.shape == [1, slots, intermediate], up.shape == gate.shape else {
+            guard gateRaw.shape == [1, slots, intermediate], upRaw.shape == gateRaw.shape else {
                 throw DeepSeekV41Error.experts(
                     "routed experts: w1/w3 gather must be [1, \(slots), \(intermediate)], "
-                        + "got \(gate.shape) and \(up.shape)")
+                        + "got \(gateRaw.shape) and \(upRaw.shape)")
             }
-            if swiGLULimit > 0 {
-                let upper = MLXArray(swiGLULimit)
-                gate = minimum(gate, upper, stream: stream)
-                up = minimum(maximum(up, MLXArray(-swiGLULimit), stream: stream), upper,
-                             stream: stream)
-            }
-            let hidden = K3Activation.silu(gate) * up
-                * expandedDimensions(
-                    weights[token..<(token + 1), 0...], axis: -1)
+            let downInput: MLXArray
+            if let fused = DeepSeekV41MetalKernels.moeSwiGLUFP8Quant32(
+                gate: gateRaw.reshaped([slots, intermediate]),
+                up: upRaw.reshaped([slots, intermediate]),
+                routingWeights: weights[token],
+                swiGLULimit: swiGLULimit,
+                outputDType: dtype,
+                quantizeFP8: activation == .referenceFP8,
+                stream: stream)
+            {
+                if diagnostics.validateFiniteness, activation == .referenceFP8 {
+                    guard isFinite(fused.asType(.float32)).all().item(Bool.self) else {
+                        throw DeepSeekV4Error.attention(
+                            "FP8 activation input contains a non-finite value")
+                    }
+                }
+                downInput = fused
+            } else {
+                var gate = gateRaw.asType(.float32)
+                var up = upRaw.asType(.float32)
+                if swiGLULimit > 0 {
+                    let upper = MLXArray(swiGLULimit)
+                    gate = minimum(gate, upper, stream: stream)
+                    up = minimum(maximum(up, MLXArray(-swiGLULimit), stream: stream), upper,
+                                 stream: stream)
+                }
+                let hidden = K3Activation.silu(gate) * up
+                    * expandedDimensions(
+                        weights[token..<(token + 1), 0...], axis: -1)
 
-            // `x.to(dtype)` before `w2`, then the same activation rounding the
-            // reference applies to every quantized GEMM's left operand.
-            let downInput = try activation.applied(
-                hidden.asType(dtype).reshaped([slots, intermediate]),
-                diagnostics: diagnostics, phaseAccounting: phaseAccounting)
+                // `x.to(dtype)` before `w2`, then the same activation rounding the
+                // reference applies to every quantized GEMM's left operand.
+                downInput = try activation.applied(
+                    hidden.asType(dtype).reshaped([slots, intermediate]),
+                    diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
+            }
+            if tokens == 1 {
+                // Submit w1/w3 + SwiGLU + activation rounding before waiting on
+                // `.down` tile reads so GPU compute overlaps with disk wait.
+                MLX.asyncEval(downInput)
+            }
             let downOperand = try source.gatherOperand(ids, projection: .down)
             let down = try downOperand.gather(
                 downInput, positions: positions, shape: [slots, 1], stream: stream)
@@ -269,7 +322,7 @@ public enum DeepSeekV41RoutedExperts {
             }
             }
         }
-        return concatenated(perToken, axis: 0, stream: stream)
+        return perToken.count == 1 ? perToken[0] : concatenated(perToken, axis: 0, stream: stream)
     }
 
     // MARK: - Expert-major
@@ -311,6 +364,7 @@ public enum DeepSeekV41RoutedExperts {
         swiGLULimit: Float,
         source: DeepSeekV41RoutedExpertSource,
         activation: DeepSeekV41ExpertActivation,
+        preRoundedInput: MLXArray?,
         diagnostics: DeepSeekV4Diagnostics,
         phaseAccounting: DeepSeekV4PhaseAccounting?,
         stream: StreamOrDevice
@@ -338,9 +392,14 @@ public enum DeepSeekV41RoutedExperts {
                     + "expert exactly once in runs of at most \(slots)")
         }
 
-        let rounded = try measuringExpertExpression(phaseAccounting) {
-            try activation.applied(
-                input, diagnostics: diagnostics, phaseAccounting: phaseAccounting)
+        let rounded: MLXArray
+        if let preRoundedInput {
+            rounded = preRoundedInput
+        } else {
+            rounded = try measuringExpertExpression(phaseAccounting) {
+                try activation.applied(
+                    input, diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
+            }
         }
         let flatWeights = weights.reshaped([tokens * slots])
 
@@ -384,33 +443,52 @@ public enum DeepSeekV41RoutedExperts {
                         rounded, MLXArray(chunk.map { Int32($0 / slots) }), axis: 0,
                         stream: stream)
 
-                    var gate = try gateOperand.gather(
-                        rows, positions: positions, shape: [count, 1], stream: stream
-                    ).asType(.float32)
-                    var up = try upOperand.gather(
-                        rows, positions: positions, shape: [count, 1], stream: stream
-                    ).asType(.float32)
-                    guard gate.shape == [count, 1, intermediate], up.shape == gate.shape else {
+                    let gateRaw = try gateOperand.gather(
+                        rows, positions: positions, shape: [count, 1], stream: stream)
+                    let upRaw = try upOperand.gather(
+                        rows, positions: positions, shape: [count, 1], stream: stream)
+                    guard gateRaw.shape == [count, 1, intermediate], upRaw.shape == gateRaw.shape else {
                         throw DeepSeekV41Error.experts(
                             "routed experts: w1/w3 gather must be [\(count), 1, "
-                                + "\(intermediate)], got \(gate.shape) and \(up.shape)")
+                                + "\(intermediate)], got \(gateRaw.shape) and \(upRaw.shape)")
                     }
-                    if swiGLULimit > 0 {
-                        let upper = MLXArray(swiGLULimit)
-                        gate = minimum(gate, upper, stream: stream)
-                        up = minimum(
-                            maximum(up, MLXArray(-swiGLULimit), stream: stream), upper,
-                            stream: stream)
-                    }
-                    let routing = take(
+                    let routingFlat = take(
                         flatWeights, MLXArray(chunk.map { Int32($0) }), axis: 0,
-                        stream: stream
-                    ).reshaped([count, 1, 1])
-                    let hidden = K3Activation.silu(gate) * up * routing
+                        stream: stream)
+                    let downInput: MLXArray
+                    if let fused = DeepSeekV41MetalKernels.moeSwiGLUFP8Quant32(
+                        gate: gateRaw.reshaped([count, intermediate]),
+                        up: upRaw.reshaped([count, intermediate]),
+                        routingWeights: routingFlat,
+                        swiGLULimit: swiGLULimit,
+                        outputDType: dtype,
+                        quantizeFP8: activation == .referenceFP8,
+                        stream: stream)
+                    {
+                        if diagnostics.validateFiniteness, activation == .referenceFP8 {
+                            guard isFinite(fused.asType(.float32)).all().item(Bool.self) else {
+                                throw DeepSeekV4Error.attention(
+                                    "FP8 activation input contains a non-finite value")
+                            }
+                        }
+                        downInput = fused
+                    } else {
+                        var gate = gateRaw.asType(.float32)
+                        var up = upRaw.asType(.float32)
+                        if swiGLULimit > 0 {
+                            let upper = MLXArray(swiGLULimit)
+                            gate = minimum(gate, upper, stream: stream)
+                            up = minimum(
+                                maximum(up, MLXArray(-swiGLULimit), stream: stream), upper,
+                                stream: stream)
+                        }
+                        let routing = routingFlat.reshaped([count, 1, 1])
+                        let hidden = K3Activation.silu(gate) * up * routing
 
-                    let downInput = try activation.applied(
-                        hidden.asType(dtype).reshaped([count, intermediate]),
-                        diagnostics: diagnostics, phaseAccounting: phaseAccounting)
+                        downInput = try activation.applied(
+                            hidden.asType(dtype).reshaped([count, intermediate]),
+                            diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
+                    }
                     let down = try downOperand.gather(
                         downInput, positions: positions, shape: [count, 1], stream: stream)
                     guard down.shape == [count, 1, dimension] else {

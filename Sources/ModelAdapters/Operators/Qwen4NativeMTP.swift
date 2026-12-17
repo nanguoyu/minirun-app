@@ -468,46 +468,48 @@ public final class Qwen4NativeMTP {
 
     /// Runs the input fusion stage alone, returning `[n, S * D]` (for unit tests).
     func runFusion(embedded: MLXArray, streams: MLXArray) throws -> MLXArray {
-        let n = embedded.dim(0)
-        guard embedded.ndim == 2, n >= 1, n <= Self.maximumRows, embedded.dim(1) == hidden,
-            streams.ndim == 2, streams.dim(0) == n, streams.dim(1) == self.streams * hidden
-        else {
-            throw Qwen4Error.operatorInput(
-                "native MTP fusion: embedded \(embedded.shape), streams \(streams.shape)")
-        }
-        try ensureRowCapacity(n)
-        let e = kernels.activationBytes
-        let dtype = kernels.activationDType
-        let typedEmbed = embedded.dtype == dtype ? embedded : embedded.asType(dtype)
-        let typedStreams = streams.dtype == dtype ? streams : streams.asType(dtype)
-        Qwen4NativeLayer.copy(typedEmbed, into: Qwen4NativeLayer.Ref(embeddedStaging))
-        let streamsRef: Qwen4NativeLayer.Ref
-        if let bound = Qwen4NativeLayer.boundInPlace(
-            typedStreams, device: kernels.device, options: kernels.sharedBufferOptions)
-        {
-            streamsRef = bound
-        } else {
-            Qwen4NativeLayer.copy(typedStreams, into: Qwen4NativeLayer.Ref(streamsStaging))
-            streamsRef = Qwen4NativeLayer.Ref(streamsStaging)
-        }
-        guard let outBuf = kernels.device.makeBuffer(
-            length: Swift.max(16, n * self.streams * hidden * e), options: kernels.sharedBufferOptions)
-        else {
-            throw Qwen4Error.operatorInput("native MTP fusion: no output buffer")
-        }
-        kernels.refreshResidencyIfIdle()
-        try withExtendedLifetime((self, typedStreams, streamsRef, outBuf)) {
-            _ = try Qwen4NativeLayer.run(on: kernels) { commandBuffer in
-                guard let encoder = kernels.makeComputeEncoder(on: commandBuffer) else {
-                    throw Qwen4Error.operatorInput("native MTP fusion: no compute encoder")
-                }
-                encodeFusion(
-                    into: encoder, embedded: Qwen4NativeLayer.Ref(embeddedStaging),
-                    streams: streamsRef, rows: n, output: Qwen4NativeLayer.Ref(outBuf))
-                encoder.endEncoding()
+        try autoreleasepool {
+            let n = embedded.dim(0)
+            guard embedded.ndim == 2, n >= 1, n <= Self.maximumRows, embedded.dim(1) == hidden,
+                streams.ndim == 2, streams.dim(0) == n, streams.dim(1) == self.streams * hidden
+            else {
+                throw Qwen4Error.operatorInput(
+                    "native MTP fusion: embedded \(embedded.shape), streams \(streams.shape)")
             }
+            try ensureRowCapacity(n)
+            let e = kernels.activationBytes
+            let dtype = kernels.activationDType
+            let typedEmbed = embedded.dtype == dtype ? embedded : embedded.asType(dtype)
+            let typedStreams = streams.dtype == dtype ? streams : streams.asType(dtype)
+            Qwen4NativeLayer.copy(typedEmbed, into: Qwen4NativeLayer.Ref(embeddedStaging))
+            let streamsRef: Qwen4NativeLayer.Ref
+            if let bound = Qwen4NativeLayer.boundInPlace(
+                typedStreams, device: kernels.device, options: kernels.sharedBufferOptions)
+            {
+                streamsRef = bound
+            } else {
+                Qwen4NativeLayer.copy(typedStreams, into: Qwen4NativeLayer.Ref(streamsStaging))
+                streamsRef = Qwen4NativeLayer.Ref(streamsStaging)
+            }
+            guard let outBuf = kernels.device.makeBuffer(
+                length: Swift.max(16, n * self.streams * hidden * e), options: kernels.sharedBufferOptions)
+            else {
+                throw Qwen4Error.operatorInput("native MTP fusion: no output buffer")
+            }
+            kernels.refreshResidencyIfIdle()
+            try withExtendedLifetime((self, typedStreams, streamsRef, outBuf)) {
+                _ = try Qwen4NativeLayer.run(on: kernels) { commandBuffer in
+                    guard let encoder = kernels.makeComputeEncoder(on: commandBuffer) else {
+                        throw Qwen4Error.operatorInput("native MTP fusion: no compute encoder")
+                    }
+                    encodeFusion(
+                        into: encoder, embedded: Qwen4NativeLayer.Ref(embeddedStaging),
+                        streams: streamsRef, rows: n, output: Qwen4NativeLayer.Ref(outBuf))
+                    encoder.endEncoding()
+                }
+            }
+            return Qwen4NativeLayer.array(outBuf, [n, self.streams * hidden], dtype)
         }
-        return Qwen4NativeLayer.array(outBuf, [n, self.streams * hidden], dtype)
     }
 
     // MARK: - Full pass
@@ -552,36 +554,36 @@ public final class Qwen4NativeMTP {
             throw Qwen4Error.operatorInput(
                 "native MTP: streams \(inputStreams.shape) for \(n) rows")
         }
-        try ensureRowCapacity(n)
-
-        let dtype = kernels.activationDType
-        let typedStreams = inputStreams.dtype == dtype ? inputStreams : inputStreams.asType(dtype)
-
-        let embedRef = Qwen4NativeLayer.Ref(embeddedStaging)
-        let embedEncode: ((MTLComputeCommandEncoder) -> Void)?
-        if let stagedEmbedding {
-            embedEncode = { encoder in
-                stagedEmbedding.embedding.encode(
-                    into: encoder, staged: stagedEmbedding.staged, output: embedRef)
-            }
-        } else {
-            let typedEmbed = embedded!.dtype == dtype ? embedded! : embedded!.asType(dtype)
-            Qwen4NativeLayer.copy(typedEmbed, into: embedRef)
-            embedEncode = nil
-        }
-        let streamsRef: Qwen4NativeLayer.Ref
-        if let bound = Qwen4NativeLayer.boundInPlace(
-            typedStreams, device: kernels.device, options: kernels.sharedBufferOptions)
-        {
-            streamsRef = bound
-        } else {
-            Qwen4NativeLayer.copy(typedStreams, into: Qwen4NativeLayer.Ref(streamsStaging))
-            streamsRef = Qwen4NativeLayer.Ref(streamsStaging)
-        }
-
-        kernels.refreshResidencyIfIdle()
         return try autoreleasepool {
-            try withExtendedLifetime((self, typedStreams, streamsRef)) {
+            try ensureRowCapacity(n)
+
+            let dtype = kernels.activationDType
+            let typedStreams = inputStreams.dtype == dtype ? inputStreams : inputStreams.asType(dtype)
+
+            let embedRef = Qwen4NativeLayer.Ref(embeddedStaging)
+            let embedEncode: ((MTLComputeCommandEncoder) -> Void)?
+            if let stagedEmbedding {
+                embedEncode = { encoder in
+                    stagedEmbedding.embedding.encode(
+                        into: encoder, staged: stagedEmbedding.staged, output: embedRef)
+                }
+            } else {
+                let typedEmbed = embedded!.dtype == dtype ? embedded! : embedded!.asType(dtype)
+                Qwen4NativeLayer.copy(typedEmbed, into: embedRef)
+                embedEncode = nil
+            }
+            let streamsRef: Qwen4NativeLayer.Ref
+            if let bound = Qwen4NativeLayer.boundInPlace(
+                typedStreams, device: kernels.device, options: kernels.sharedBufferOptions)
+            {
+                streamsRef = bound
+            } else {
+                Qwen4NativeLayer.copy(typedStreams, into: Qwen4NativeLayer.Ref(streamsStaging))
+                streamsRef = Qwen4NativeLayer.Ref(streamsStaging)
+            }
+
+            kernels.refreshResidencyIfIdle()
+            return try withExtendedLifetime((self, typedStreams, streamsRef)) {
                 if n == 1 {
                     return try runOneRow(
                         embedded: embedRef, embedEncode: embedEncode, streams: streamsRef, cache: &cache,
@@ -605,6 +607,10 @@ public final class Qwen4NativeMTP {
         unit: String,
         drafts: Bool
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
+        defer {
+            mtpLayer.clearBoundCache()
+            kernels.pruneDeadKVWrappers()
+        }
         mtpLayer.hiddenIn = Qwen4NativeLayer.Ref(mtpLayer.workspace.hidden[0])
         mtpLayer.hiddenOut = mtpLayer.workspace.hidden[1]
         try mtpLayer.setCache(cache)
@@ -794,6 +800,10 @@ public final class Qwen4NativeMTP {
         }
         try prepareRows(workspace: rw)
 
+        defer {
+            mtpLayer.clearBoundCache()
+            kernels.pruneDeadKVWrappers()
+        }
         try mtpLayer.setCacheRows(cache, rows: n)
         try mtpLayer.checkReady()
 
@@ -844,60 +854,62 @@ public final class Qwen4NativeMTP {
 
         var first = 0
         for (runIndex, run) in runs.enumerated() {
-            var operand: Qwen4ExpertOperand?
-            if !resident {
-                guard let experts else {
-                    throw Qwen4Error.operatorInput("native MTP: held experts store missing")
-                }
-                try experts.prefetch(unit: unit, experts: run)
-                operand = try experts.operand(
-                    unit: unit, experts: run, profile: nil, clock: nil, prefetched: true)
-            }
-            defer { operand?.complete() }
-            try mtpLayer.bindExperts(operand?.stacks)
-            let pairEntries: [(stackRow: Int32, slots: [Int32])] = try run.map { expert in
-                let stackRow: Int32
-                if let operand {
-                    guard let slot = operand.slot[expert] else {
-                        throw Qwen4Error.operatorInput(
-                            "native MTP: expert \(expert) of \(unit) has no slot")
+            try autoreleasepool {
+                var operand: Qwen4ExpertOperand?
+                if !resident {
+                    guard let experts else {
+                        throw Qwen4Error.operatorInput("native MTP: held experts store missing")
                     }
-                    stackRow = slot
-                } else {
-                    stackRow = Int32(expert)
+                    try experts.prefetch(unit: unit, experts: run)
+                    operand = try experts.operand(
+                        unit: unit, experts: run, profile: nil, clock: nil, prefetched: true)
                 }
-                return (stackRow, ids.map { Int32($0.firstIndex(of: expert) ?? -1) })
-            }
-            let pairCount = mtpLayer.setEntries(pairEntries, first: first)
-            let isLast = (runIndex + 1 == runs.count)
+                defer { operand?.complete() }
+                try mtpLayer.bindExperts(operand?.stacks)
+                let pairEntries: [(stackRow: Int32, slots: [Int32])] = try run.map { expert in
+                    let stackRow: Int32
+                    if let operand {
+                        guard let slot = operand.slot[expert] else {
+                            throw Qwen4Error.operatorInput(
+                                "native MTP: expert \(expert) of \(unit) has no slot")
+                        }
+                        stackRow = slot
+                    } else {
+                        stackRow = Int32(expert)
+                    }
+                    return (stackRow, ids.map { Int32($0.firstIndex(of: expert) ?? -1) })
+                }
+                let pairCount = mtpLayer.setEntries(pairEntries, first: first)
+                let isLast = (runIndex + 1 == runs.count)
 
-            guard let cb = kernels.makeCommandBuffer(),
-                let enc = kernels.makeComputeEncoder(on: cb)
-            else {
-                throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
-            }
-            mtpLayer.encodeRowsExperts(enc, rows: n, first: first, count: pairCount)
-            if isLast {
-                kernels.barrier(enc)
-                mtpLayer.encodeRowsCombine(enc, rows: n)
-                if drafts {
-                    kernels.barrier(enc)
-                    let lastOffset = (n - 1) * streams * hidden * kernels.activationBytes
-                    let lastRef = Qwen4NativeLayer.Ref(mtpLayer.rows!.hiddenOut, offset: lastOffset)
-                    try mtpHead.encodeMargin(into: enc, streams: lastRef)
+                guard let cb = kernels.makeCommandBuffer(),
+                    let enc = kernels.makeComputeEncoder(on: cb)
+                else {
+                    throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
                 }
+                mtpLayer.encodeRowsExperts(enc, rows: n, first: first, count: pairCount)
+                if isLast {
+                    kernels.barrier(enc)
+                    mtpLayer.encodeRowsCombine(enc, rows: n)
+                    if drafts {
+                        kernels.barrier(enc)
+                        let lastOffset = (n - 1) * streams * hidden * kernels.activationBytes
+                        let lastRef = Qwen4NativeLayer.Ref(mtpLayer.rows!.hiddenOut, offset: lastOffset)
+                        try mtpHead.encodeMargin(into: enc, streams: lastRef)
+                    }
+                }
+                enc.endEncoding()
+                cb.commit()
+                if isLast && !cacheEvaluated {
+                    eval(nextCache.arrays)
+                    cacheEvaluated = true
+                }
+                cb.waitUntilCompleted()
+                if let error = cb.error {
+                    throw Qwen4Error.operatorInput("native MTP: rows back command buffer failed: \(error)")
+                }
+                first += pairCount
             }
-            enc.endEncoding()
-            cb.commit()
-            if isLast && !cacheEvaluated {
-                eval(nextCache.arrays)
-                cacheEvaluated = true
-            }
-            cb.waitUntilCompleted()
-            if let error = cb.error {
-                throw Qwen4Error.operatorInput("native MTP: rows back command buffer failed: \(error)")
-            }
-            first += pairCount
         }
         if !cacheEvaluated { eval(nextCache.arrays) }
 

@@ -193,7 +193,8 @@ public struct Qwen4DialLadder: Sendable, Equatable {
         }
         guard heldExpertRule != nil, heldExpertsByHand == nil,
             let top = choice(budgetBytes: ceilingBytes, positions: positions),
-            top.rung == .layerDenseAndHead, let held = top.heldWidthChoice, held.bound == .margin,
+            top.rung == .layerDenseAndHead, let held = top.heldWidthChoice,
+            (held.bound == .margin || held.bound == .adaptive),
             held.width > 0
         else { return nil }
         var stated = policy.withContext(clamped(positions))

@@ -114,6 +114,33 @@ public final class Qwen4Conversation {
         state = try model.makeState()
     }
 
+    /// Resume a conversation over `model` from a restored `.qwen4session`.
+    public init(
+        model: Qwen4Model,
+        restored: Qwen4RestoredSession,
+        passTokens: Int? = nil,
+        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs
+    ) throws {
+        if let passTokens, passTokens < 1 {
+            throw Qwen4Error.configuration("a prefill pass of \(passTokens) tokens")
+        }
+        guard !stopTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a conversation needs an end-of-turn id")
+        }
+        guard restored.state.position == restored.consumedTokenIDs.count else {
+            throw Qwen4Error.configuration(
+                "restored state position \(restored.state.position) disagrees with "
+                    + "\(restored.consumedTokenIDs.count) consumed token ids")
+        }
+        self.model = model
+        self.passTokens = passTokens
+        self.stopTokenIDs = stopTokenIDs
+        self.state = restored.state
+        self.consumedTokenIDs = restored.consumedTokenIDs
+        self.pendingTokenID = restored.pendingTokenID
+        self.turnCount = restored.turnCount
+    }
+
     /// One turn: what it fed, generated and cost.
     public struct Turn: Codable, Sendable {
         public let index: Int

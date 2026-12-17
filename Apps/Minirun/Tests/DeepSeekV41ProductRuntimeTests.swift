@@ -349,12 +349,12 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         let deterministicTop = plan.snapPoints[41]
         XCTAssertEqual(
             deterministicTop,
-            14_860_526_016
+            13_660_526_016
                 + DeepSeekV41MemoryDialInputs.publishedRetainedHostBytes(
                     policy: DeepSeekV41ProductMemoryBudget.currentPolicy))
         XCTAssertEqual(balanced, deterministicTop)
         #if os(macOS)
-            XCTAssertEqual(deterministicTop, 14_934_376_896)
+            XCTAssertEqual(deterministicTop, 13_734_376_896)
         #endif
         XCTAssertEqual(plan.with(budgetBytes: balanced).pinnedLayerCount, 40)
         XCTAssertEqual(
@@ -387,10 +387,10 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
 
     /// Every block, the head and two expert parts: the rung two stops above
     /// Balanced on the reference Mac, where a dragged dial lands.
-    private var twoExpertPartsBudget: UInt64 { 14_934_376_896 + 2 * 2_406_481_920 }
+    private var twoExpertPartsBudget: UInt64 { 13_734_376_896 + 2 * 2_406_481_920 }
 
     /// **What happened before 0.7.** A budget that holds every block, the
-    /// head and two expert parts, on a device that reports 19.90 GB
+    /// head and two expert parts, on a device that reports 18.70 GB
     /// available, 0.04 GB short of the budget and its stated overshoot: the
     /// runner was built at the product scale, the floor plan with nothing
     /// pinned. `runnerScale` itself keeps that answer for a budget the device
@@ -402,7 +402,7 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         XCTAssertEqual(mac.budgetOvershootAllowanceBytes, 192_000_000)
         XCTAssertEqual(
             DeepSeekV41ProductRuntimeProvider.runnerScale(
-                statedBudgetBytes: stated, policy: mac, availableMemoryBytes: 19_900_000_000),
+                statedBudgetBytes: stated, policy: mac, availableMemoryBytes: 18_700_000_000),
             .product)
     }
 
@@ -414,7 +414,7 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         let rungs = plan.snapPoints
         let stated = twoExpertPartsBudget
         let oneExpertPart = stated - 2_406_481_920
-        let everyBlockAndTheHead: UInt64 = 14_934_376_896
+        let everyBlockAndTheHead: UInt64 = 13_734_376_896
         XCTAssertTrue(rungs.contains(oneExpertPart))
         XCTAssertTrue(rungs.contains(everyBlockAndTheHead))
 
@@ -426,9 +426,9 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         // It fits: unchanged.
         XCTAssertEqual(admitted(stated + 192_000_000), stated)
         // 0.04 GB short: one expert part fewer, not the floor.
-        XCTAssertEqual(admitted(19_900_000_000), oneExpertPart)
+        XCTAssertEqual(admitted(18_700_000_000), oneExpertPart)
         // Short of that part too: every block and the head.
-        XCTAssertEqual(admitted(17_000_000_000), everyBlockAndTheHead)
+        XCTAssertEqual(admitted(15_800_000_000), everyBlockAndTheHead)
         // Short of the head: the largest block rung that fits.
         let available: UInt64 = 12_000_000_000
         let expected = rungs.filter { $0 + 192_000_000 <= available }.max()
@@ -440,7 +440,7 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         XCTAssertEqual(
             DeepSeekV41ProductRuntimeProvider.runnerScale(
                 statedBudgetBytes: oneExpertPart, policy: mac,
-                availableMemoryBytes: 19_900_000_000),
+                availableMemoryBytes: 18_700_000_000),
             .stated(
                 minimumBudgetBytes: oneExpertPart,
                 maximumNewTokens: DeepSeekV41ProductMemoryBudget.replyCeiling(
@@ -467,7 +467,7 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         let conversation = try XCTUnwrap(app.conversation(id))
         XCTAssertEqual(conversation.settings.memoryBudgetBytes, stated)
 
-        let turn = app.admittedConversation(conversation, availableMemoryBytes: 19_900_000_000)
+        let turn = app.admittedConversation(conversation, availableMemoryBytes: 18_700_000_000)
         XCTAssertEqual(turn.settings.memoryBudgetBytes, stated - 2_406_481_920)
         XCTAssertEqual(try XCTUnwrap(app.conversation(id)).settings.memoryBudgetBytes, stated)
         XCTAssertEqual(
@@ -757,7 +757,7 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
     func testBothPoliciesPriceAPinnedEnvelopeAndNeitherInventsOne() {
         XCTAssertEqual(
             DeepSeekV41ProductMemoryBudget.macOSProductPolicy.pinnedTransientExecutionBytes,
-            5_200_000_000)
+            4_000_000_000)
         XCTAssertEqual(
             DeepSeekV41ProductMemoryBudget.macOSProductPolicy.pinnedTransientBytesPerBlock, 0)
         XCTAssertEqual(iOS.pinnedTransientExecutionBytes, 1_600_000_000)

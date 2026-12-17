@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.7.4 (2026121701), 2026-12-17
+
+- DeepSeek V4.1 Flash native Metal layer chain enabled by default: decode now
+  runs the full 40-block native Metal layer chain by default with clean-mapped
+  Block-FP8 `attn.wo_a` on both pinned and streamed blocks (eliminating the
+  `2.68 GB` dirty BF16 copy and expanding the per-layer expert cache from 9 to
+  11 slots at 15 GB Balanced), alongside calibrated transient execution memory
+  and UBC victim-cache thresholds.
+- Native packed DeepSeek V4.1 KV caches and full 1M context on 8 GB iPhone:
+  sliding window (`528 B/row`), compressed KV (`288 B/row`), and blocked index
+  keys (`68 B/row`) now stay in their native packed FP8/FP4 layouts with
+  bit-exact direct-read Metal kernels and zero bit differences. Long-context KV
+  memory drops `3.45x-3.59x` (`32K: 110.1 -> 31.9 MB`, `128K: 424.7 -> 119.4 MB`,
+  `1M: 3.36 GB -> 936 MB`), lifting floor context ceilings `3x` and enabling the
+  full `1,048,576`-position checkpoint on 5.0 GB and 8 GB iPhone budgets.
+- Append-only incremental DeepSeek V4.1 session checkpoints: multi-turn and
+  per-pass (iOS/iPadOS) session snapshots now append self-verifying `MRV41SD`
+  delta frames inside the same `.v41session` file with sparse window-slot
+  updates, automatic compaction, and crash-safe recovery. Single-token
+  `.everyPass` writes drop from `43.7 MB / 166.7 MB` to `54-68 KB`
+  (`783x-2,507x` less SSD write, `26x-75x` faster), and 512-token multi-turn
+  appends write `~3.2 MB` regardless of context length.
+- O(1) long-context Qwen4 QSA prefill, decode, and verify: chunked indexer
+  scoring (`16,384`-group chunks) and union-gathered sparse K/V tiling eliminate
+  the `1.61 GB` 256K / `10.94 GB` 1M QSA prefill transient spike (`<= 58.7 MB`
+  at all lengths up to 1M) and bound MLX decode/verify transient memory
+  (`12.9x-130x` smaller at 262K), expanding 12 GB iPad mini context past 256K
+  and reaching full 1M on 32 GiB Macs.
+- Long-prefill reliability fix: fixed a Metal kernel library invalidation race
+  on long DeepSeek V4.1 prefills by padding tile argument arrays to a constant
+  minimum width.
+
 ## 0.7.3 (2026121601), 2026-12-16
 
 - Native Metal Qwen4 decode, verify, and drafting: Qwen4 now runs its full

@@ -48,8 +48,24 @@ public enum DeepSeekV41SharedExpert {
                 "shared expert weights must use a \(blockSize)x\(blockSize) scale grid; "
                     + "got \(weights.scaleBlockRows)x\(weights.scaleBlockColumns)")
         }
-        let rounded = try activation.applied(input, diagnostics: diagnostics)
+        let rounded = try activation.applied(input, diagnostics: diagnostics, stream: stream)
         return try blockFP8MM(rounded, weights, stream: stream)
+    }
+
+    /// `Linear.forward` over an already-rounded activation for an FP8 weight.
+    static func projectPreRounded(
+        _ roundedInput: MLXArray,
+        weights: BlockFP8Weights,
+        stream: StreamOrDevice = .default
+    ) throws -> MLXArray {
+        guard weights.scaleBlockRows == blockSize,
+            weights.scaleBlockColumns == blockSize
+        else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "shared expert weights must use a \(blockSize)x\(blockSize) scale grid; "
+                    + "got \(weights.scaleBlockRows)x\(weights.scaleBlockColumns)")
+        }
+        return try blockFP8MM(roundedInput, weights, stream: stream)
     }
 
     /// `Expert.forward` with `weights=None` — the same clamps, no routing
@@ -63,6 +79,23 @@ public enum DeepSeekV41SharedExpert {
         activation: DeepSeekV41ExpertActivation = .referenceFP8,
         diagnostics: DeepSeekV4Diagnostics = .validating,
         stream: StreamOrDevice = .default
+    ) throws -> MLXArray {
+        try forward(
+            input, gate: gateWeights, down: downWeights, up: upWeights,
+            swiGLULimit: swiGLULimit, activation: activation,
+            preRoundedInput: nil, diagnostics: diagnostics, stream: stream)
+    }
+
+    static func forward(
+        _ input: MLXArray,
+        gate gateWeights: BlockFP8Weights,
+        down downWeights: BlockFP8Weights,
+        up upWeights: BlockFP8Weights,
+        swiGLULimit: Float,
+        activation: DeepSeekV41ExpertActivation,
+        preRoundedInput: MLXArray?,
+        diagnostics: DeepSeekV4Diagnostics,
+        stream: StreamOrDevice
     ) throws -> MLXArray {
         guard input.ndim == 2, input.shape[0] > 0, input.shape[1] > 0 else {
             throw DeepSeekV41Error.experts(
@@ -87,12 +120,32 @@ public enum DeepSeekV41SharedExpert {
         }
 
         let dtype = input.dtype
-        var gate = try project(
-            input, weights: gateWeights, activation: activation,
-            diagnostics: diagnostics, stream: stream).asType(.float32)
-        var up = try project(
-            input, weights: upWeights, activation: activation,
-            diagnostics: diagnostics, stream: stream).asType(.float32)
+        let roundedInput: MLXArray
+        if let preRoundedInput {
+            roundedInput = preRoundedInput
+        } else {
+            roundedInput = try activation.applied(input, diagnostics: diagnostics, stream: stream)
+        }
+        let gateRaw = try projectPreRounded(
+            roundedInput, weights: gateWeights, stream: stream)
+        let upRaw = try projectPreRounded(
+            roundedInput, weights: upWeights, stream: stream)
+        if let fused = DeepSeekV41MetalKernels.moeSwiGLUFP8Quant32(
+            gate: gateRaw, up: upRaw, routingWeights: nil,
+            swiGLULimit: swiGLULimit, outputDType: dtype,
+            quantizeFP8: activation == .referenceFP8, stream: stream)
+        {
+            if diagnostics.validateFiniteness, activation == .referenceFP8 {
+                guard isFinite(fused.asType(.float32)).all().item(Bool.self) else {
+                    throw DeepSeekV4Error.attention(
+                        "FP8 activation input contains a non-finite value")
+                }
+            }
+            return try projectPreRounded(
+                fused, weights: downWeights, stream: stream).asType(.float32)
+        }
+        var gate = gateRaw.asType(.float32)
+        var up = upRaw.asType(.float32)
         if swiGLULimit > 0 {
             let upper = MLXArray(swiGLULimit)
             gate = minimum(gate, upper, stream: stream)

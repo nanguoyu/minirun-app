@@ -92,16 +92,30 @@ public enum DeepSeekV41MoE {
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         stream: StreamOrDevice = .default
     ) throws -> Output {
-        let perExpert = try DeepSeekV41RoutedExperts.perExpertOutputs(
-            input, expertIDs: selection.ids, routingWeights: selection.weights,
-            swiGLULimit: swiGLULimit, source: source, activation: activation,
-            boundsLiveOperands: boundsLiveOperands, schedule: schedule,
-            diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
-        let routed = sum(perExpert, axis: 1, stream: stream)
+        let preRounded: MLXArray?
+        if input.ndim == 2, input.shape[0] > 0, input.shape[1] > 0,
+            input.shape[1].isMultiple(of: DeepSeekV41ExpertActivation.blockSize),
+            input.dtype.isFloatingPoint, !input.dtype.isComplex
+        {
+            preRounded = try activation.applied(
+                input, diagnostics: diagnostics, phaseAccounting: phaseAccounting, stream: stream)
+        } else {
+            preRounded = nil
+        }
+        // Run the shared expert and submit it to the GPU before waiting on
+        // routed expert disk reads so shared compute overlaps with expert I/O.
         let shared = try DeepSeekV41SharedExpert.forward(
             input, gate: sharedGate, down: sharedDown, up: sharedUp,
             swiGLULimit: swiGLULimit, activation: activation,
-            diagnostics: diagnostics, stream: stream)
+            preRoundedInput: preRounded, diagnostics: diagnostics, stream: stream)
+        MLX.asyncEval(shared)
+        let perExpert = try DeepSeekV41RoutedExperts.perExpertOutputs(
+            input, expertIDs: selection.ids, routingWeights: selection.weights,
+            swiGLULimit: swiGLULimit, source: source, activation: activation,
+            preRoundedInput: preRounded, boundsLiveOperands: boundsLiveOperands,
+            schedule: schedule, diagnostics: diagnostics,
+            phaseAccounting: phaseAccounting, stream: stream)
+        let routed = sum(perExpert, axis: 1, stream: stream)
         return Output(
             routed: routed,
             shared: shared,

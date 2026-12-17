@@ -319,6 +319,39 @@ public enum Qwen4GatedDeltaNet {
             return (convBuffer, recurrentBuffer)
         }
 
+        /// Reads raw little-endian bytes for both state tensors without
+        /// materializing `MLXArray`s (avoiding MLX finalizer allocations).
+        /// Falls back to the materialized arrays only when the native buffers
+        /// were already returned after a copying wrap.
+        func withRawBytes<Result>(
+            _ body: (
+                _ conv: (dtype: DType, shape: [Int], bytes: UnsafeRawBufferPointer),
+                _ recurrent: (dtype: DType, shape: [Int], bytes: UnsafeRawBufferPointer)
+            ) throws -> Result
+        ) rethrows -> Result {
+            lock.lock()
+            defer { lock.unlock() }
+            if nativeBuffersValid {
+                let convPtr = UnsafeRawBufferPointer(
+                    start: convBuffer.contents(), count: convByteCount)
+                let recPtr = UnsafeRawBufferPointer(
+                    start: recurrentBuffer.contents(), count: recurrentByteCount)
+                return try body(
+                    (convDType, convShape, convPtr),
+                    (.float32, recurrentShape, recPtr))
+            }
+            let existing = materialized!
+            let convData = existing.conv.asData(access: .copy)
+            let recData = existing.recurrent.asData(access: .copy)
+            return try convData.data.withUnsafeBytes { convPtr in
+                try recData.data.withUnsafeBytes { recPtr in
+                    try body(
+                        (convData.dType, convData.shape, convPtr),
+                        (recData.dType, recData.shape, recPtr))
+                }
+            }
+        }
+
         /// Lazily wraps the native Metal buffers as bit-exact `MLXArray`s,
         /// transferring pool return ownership from `deinit` to the MLX array
         /// finalizers. Thread-safe and idempotent.

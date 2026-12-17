@@ -185,8 +185,8 @@ public enum DeepSeekV41DenseBlock {
             normEpsilon: hyperGeometry.normEpsilon,
             phaseAccounting: phaseAccounting,
             diagnostics: diagnostics)
-        let attentionInput = try DeepSeekV41RMSNorm.apply(
-            try DeepSeekV41HyperConnections.contract(stream: current, preMix: preMix),
+        let attentionInput = try DeepSeekV41HyperConnections.contractAndRMSNorm(
+            stream: current, preMix: preMix,
             weight: hyper.attentionNorm, epsilon: hyperGeometry.normEpsilon)
         profile?.charge(.attentionMix, forcing: [attentionInput, attentionCoefficients.pre])
         let attended = try attention(attentionInput)
@@ -210,9 +210,8 @@ public enum DeepSeekV41DenseBlock {
             diagnostics: diagnostics)
         // The one-block shift: the FFN contracts with what *this block's
         // attention* produced, not with what it produced itself.
-        let feedForwardInput = try DeepSeekV41RMSNorm.apply(
-            try DeepSeekV41HyperConnections.contract(
-                stream: current, preMix: attentionCoefficients.pre),
+        let feedForwardInput = try DeepSeekV41HyperConnections.contractAndRMSNorm(
+            stream: current, preMix: attentionCoefficients.pre,
             weight: hyper.feedForwardNorm, epsilon: hyperGeometry.normEpsilon)
         profile?.charge(.feedForwardMix, forcing: [feedForwardInput, current])
         current = try DeepSeekV41HyperConnections.expand(

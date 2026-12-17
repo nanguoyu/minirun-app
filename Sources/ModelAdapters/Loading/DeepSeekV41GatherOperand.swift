@@ -28,10 +28,18 @@ public final class DeepSeekV41GatherOperand {
     /// Experts this operand serves, in the order they were asked for.
     public let count: Int
 
+    private enum SlabLease {
+        case legacy(DeepSeekV41ExpertSlabPool.Lease)
+        case perLayer(ExpertSlabPool.Lease)
+    }
+
     private let weights: MXFP4Weights
     /// Position `i` -> the leading index of its expert in ``weights``.
     private let leadingIndex: [Int32]
-    private let lease: DeepSeekV41ExpertSlabPool.Lease?
+    private let lease: SlabLease?
+    /// Gathers built by this operand since its last `willGather()` when backed
+    /// by a Layer 2 ``ExpertSlabPool``.
+    private var latestPerLayerFences: [MLXArray] = []
 
     /// A stack a source built for these experts alone: position `i` is stack
     /// row `i`. A single expert comes back from a source as a plain matrix and
@@ -54,15 +62,28 @@ public final class DeepSeekV41GatherOperand {
         self.count = experts
     }
 
-    /// A view of the pool's slab: position `i` is slab row `leadingIndex[i]`,
-    /// held for as long as this operand is alive and fenced for as long as a
-    /// gather built from it is unevaluated.
+    /// A view of the legacy slab pool: position `i` is slab row
+    /// `leadingIndex[i]`, held for as long as this operand is alive and fenced
+    /// for as long as a gather built from it is unevaluated.
     init(
         slab: MXFP4Weights, leadingIndex: [Int32], lease: DeepSeekV41ExpertSlabPool.Lease
     ) {
         self.weights = slab
         self.leadingIndex = leadingIndex
-        self.lease = lease
+        self.lease = .legacy(lease)
+        self.outFeatures = slab.outFeatures
+        self.inFeatures = slab.inFeatures
+        self.count = leadingIndex.count
+    }
+
+    /// A view of the parameterized Layer 2 per-layer ``ExpertSlabPool``:
+    /// position `i` is slab slot `leadingIndex[i]`.
+    init(
+        slab: MXFP4Weights, leadingIndex: [Int32], lease: ExpertSlabPool.Lease
+    ) {
+        self.weights = slab
+        self.leadingIndex = leadingIndex
+        self.lease = .perLayer(lease)
         self.outFeatures = slab.outFeatures
         self.inFeatures = slab.inFeatures
         self.count = leadingIndex.count
@@ -96,10 +117,29 @@ public final class DeepSeekV41GatherOperand {
             }
             indices.append(leadingIndex[Int(position)])
         }
-        lease?.willGather()
+        switch lease {
+        case .legacy(let legacyLease):
+            legacyLease.willGather()
+        case .perLayer(let perLayerLease):
+            if !latestPerLayerFences.isEmpty {
+                let completed = latestPerLayerFences
+                latestPerLayerFences.removeAll()
+                perLayerLease.completeFences(completed)
+            }
+        case nil:
+            break
+        }
         let result = mxfp4GatherMM(
             x, weights, rhsIndices: MLXArray(indices, shape), stream: stream)
-        lease?.fence(result)
+        switch lease {
+        case .legacy(let legacyLease):
+            legacyLease.fence(result)
+        case .perLayer(let perLayerLease):
+            latestPerLayerFences.append(result)
+            perLayerLease.fence([result])
+        case nil:
+            break
+        }
         return result
     }
 

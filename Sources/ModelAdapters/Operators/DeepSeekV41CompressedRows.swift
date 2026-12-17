@@ -96,6 +96,33 @@ public struct DeepSeekV41CompressedRows {
         return concatenated(pieces, axis: 0)
     }
 
+    /// The contiguous slices covering rows `range` (`0 <= lower <= upper <= count`),
+    /// each a slice of an existing block without joining the table.
+    public func rowSlices(in range: Range<Int>) -> [MLXArray] {
+        precondition(range.lowerBound >= 0 && range.upperBound <= count)
+        guard !range.isEmpty else { return [] }
+        var pieces = [MLXArray]()
+        var rowStart = 0
+        for block in blocks {
+            let blockCount = block.shape[0]
+            let rowEnd = rowStart + blockCount
+            if rowEnd <= range.lowerBound {
+                rowStart = rowEnd
+                continue
+            }
+            if rowStart >= range.upperBound { break }
+            let localStart = Swift.max(0, range.lowerBound - rowStart)
+            let localEnd = Swift.min(blockCount, range.upperBound - rowStart)
+            if localStart == 0 && localEnd == blockCount {
+                pieces.append(block)
+            } else {
+                pieces.append(block[localStart..<localEnd, 0...])
+            }
+            rowStart = rowEnd
+        }
+        return pieces
+    }
+
     /// Every row, joined.
     public var joined: MLXArray { prefix(count) }
 
@@ -148,7 +175,8 @@ extension DeepSeekV41AttentionForward {
         compressed: DeepSeekV41CompressedRows,
         compressedLength: Int,
         indices: [[Int]],
-        offset: Int
+        offset: Int,
+        unpackCompressed: ((MLXArray) throws -> MLXArray)? = nil
     ) throws -> (keysAndValues: MLXArray, indices: [[Int]]) {
         guard offset == window.shape[0], compressedLength <= compressed.count else {
             throw DeepSeekV41Error.configuration(
@@ -176,10 +204,16 @@ extension DeepSeekV41AttentionForward {
         let mapped = indices.map { row in
             row.map { index in index >= offset ? renumbered[index - offset]! : index }
         }
-        // One join: the ring and the gathered pieces, never an intermediate
-        // table of the selected rows on its own.
-        let table = concatenated(
-            [window] + compressed.gatheredPieces(rows: ordered), axis: 0)
+        // One join: the ring and the gathered (and optionally unpacked) pieces,
+        // never an intermediate table of the whole cache.
+        let rawPieces = compressed.gatheredPieces(rows: ordered)
+        let pieces: [MLXArray]
+        if let unpackCompressed {
+            pieces = try rawPieces.map(unpackCompressed)
+        } else {
+            pieces = rawPieces
+        }
+        let table = concatenated([window] + pieces, axis: 0)
         return (table, mapped)
     }
 }

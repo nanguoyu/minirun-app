@@ -223,12 +223,171 @@ enum DeepSeekV41RunPositions {
 /// root as `inference-config.json` with `index.json` naming it under
 /// `arguments`. A runner that read only the file `index.json` calls
 /// `configuration` would be running a different model than the reference.
+/// Layer 1+2 storage, clean-mapping, and per-layer SLRU configuration for a
+/// DeepSeek V4.1 run, resolved from storage capability, scale, knobs, and
+/// (only when the run claims environment instruments) `MINIRUN_V41_*` overrides.
+struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
+    let mapsCleanDenseWeights: Bool
+    let allowsAdaptivePerLayerSlab: Bool
+    let explicitPerLayerSlabWidth: Int?
+    let expertCachePolicy: ExpertCachePolicy
+    let expertsBypassFileCache: Bool
+    let expertsUseUBCVictimCache: Bool
+    let ubcCompressedBytesTripThreshold: UInt64
+    let ubcCompressedBytesRecoverThreshold: UInt64
+    let locksResidentWeights: Bool
+
+    var ubcVictimCacheConfiguration: UBCVictimCache.Configuration? {
+        guard expertsUseUBCVictimCache else { return nil }
+        return UBCVictimCache.Configuration(
+            compressedBytesTripThreshold: ubcCompressedBytesTripThreshold,
+            compressedBytesRecoverThreshold: ubcCompressedBytesRecoverThreshold)
+    }
+
+    static func resolve(
+        artifactRoot: URL,
+        allowsAdaptivePerLayerSlab: Bool,
+        knobs: DeepSeekV41EffectiveKnobs,
+        declaredBudgetBytes: UInt64 = 0,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
+        environment: [String: String]?
+    ) throws -> DeepSeekV41Layer12Configuration {
+        try resolve(
+            isInternalNonRemovableStorage: CleanFileMapping.isInternalNonRemovableStorage(
+                artifactRoot),
+            allowsAdaptivePerLayerSlab: allowsAdaptivePerLayerSlab,
+            knobs: knobs,
+            declaredBudgetBytes: declaredBudgetBytes,
+            physicalMemoryBytes: physicalMemoryBytes,
+            hasProcessMemoryLimit: hasProcessMemoryLimit,
+            environment: environment)
+    }
+
+    static func resolve(
+        isInternalNonRemovableStorage: Bool,
+        allowsAdaptivePerLayerSlab: Bool,
+        knobs: DeepSeekV41EffectiveKnobs,
+        declaredBudgetBytes: UInt64 = 0,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
+        environment: [String: String]?
+    ) throws -> DeepSeekV41Layer12Configuration {
+        var mapsClean = isInternalNonRemovableStorage
+        var adaptiveSlab =
+            allowsAdaptivePerLayerSlab && !knobs.expertSlabPool && !knobs.expertTileAdoption
+        var explicitWidth: Int? = nil
+        var cachePolicy: ExpertCachePolicy = .slru
+        var bypassFileCache = true
+        var useUBCVictimCache = true
+        let scaledUBC = UBCVictimCache.Configuration.forBudget(
+            declaredBudgetBytes: declaredBudgetBytes,
+            physicalMemoryBytes: physicalMemoryBytes,
+            hasProcessMemoryLimit: hasProcessMemoryLimit)
+        var ubcTripThreshold = scaledUBC.compressedBytesTripThreshold
+        var ubcRecoverThreshold = scaledUBC.compressedBytesRecoverThreshold
+        var lockWeights = false
+
+        if let env = environment {
+            func parseFlag(_ key: String) throws -> Bool? {
+                guard let raw = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    !raw.isEmpty
+                else { return nil }
+                switch raw.lowercased() {
+                case "1", "true", "yes": return true
+                case "0", "false", "no": return false
+                default:
+                    throw RunError.knobOutOfRange(
+                        name: key, value: raw, allowed: "0/false/no or 1/true/yes")
+                }
+            }
+
+            if let raw = env["MINIRUN_V41_PER_LAYER_SLAB_WIDTH"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            {
+                guard let parsed = Int(raw), parsed >= 0 else {
+                    throw RunError.knobOutOfRange(
+                        name: "MINIRUN_V41_PER_LAYER_SLAB_WIDTH", value: raw,
+                        allowed: "a non-negative integer (0 to disable)")
+                }
+                if parsed == 0 {
+                    adaptiveSlab = false
+                    explicitWidth = nil
+                } else {
+                    adaptiveSlab = false
+                    explicitWidth = parsed
+                }
+            }
+            if let raw = env["MINIRUN_V41_EXPERT_CACHE_POLICY"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                !raw.isEmpty
+            {
+                switch raw {
+                case "slru": cachePolicy = .slru
+                case "lru": cachePolicy = .lru
+                default:
+                    throw RunError.knobOutOfRange(
+                        name: "MINIRUN_V41_EXPERT_CACHE_POLICY", value: raw,
+                        allowed: "slru or lru")
+                }
+            }
+            if let value = try parseFlag("MINIRUN_V41_EXPERT_NOCACHE") {
+                bypassFileCache = value
+            }
+            if let value = try parseFlag("MINIRUN_V41_EXPERT_UBC_VICTIM_CACHE") {
+                useUBCVictimCache = value
+            }
+            if let raw = env["MINIRUN_V41_UBC_TRIP_MIB"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            {
+                guard let mib = UInt64(raw), mib >= 1,
+                    !mib.multipliedReportingOverflow(by: 1 << 20).overflow
+                else {
+                    throw RunError.knobOutOfRange(
+                        name: "MINIRUN_V41_UBC_TRIP_MIB", value: raw,
+                        allowed: "a positive integer in MiB")
+                }
+                ubcTripThreshold = mib << 20
+                ubcRecoverThreshold = (ubcTripThreshold / 4) * 3
+            }
+            if let value = try parseFlag("MINIRUN_V41_CLEAN_MMAP") {
+                // Strict removable-storage guard: clean `mmap` is never enabled
+                // on external/removable storage even if requested.
+                mapsClean = value && isInternalNonRemovableStorage
+            }
+            if let value = try parseFlag("MINIRUN_V41_LOCK_WEIGHTS") {
+                lockWeights = value
+            }
+        }
+
+        return DeepSeekV41Layer12Configuration(
+            mapsCleanDenseWeights: mapsClean,
+            allowsAdaptivePerLayerSlab: adaptiveSlab,
+            explicitPerLayerSlabWidth: explicitWidth,
+            expertCachePolicy: cachePolicy,
+            expertsBypassFileCache: bypassFileCache,
+            expertsUseUBCVictimCache: useUBCVictimCache,
+            ubcCompressedBytesTripThreshold: ubcTripThreshold,
+            ubcCompressedBytesRecoverThreshold: ubcRecoverThreshold,
+            locksResidentWeights: lockWeights)
+    }
+}
+
 struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
     let requiresRuntimeAuthority = true
     /// Nil for every run that does not carry a conversation across turns.
     var session: DeepSeekV41SessionOptions?
     /// `.off` for every product run; see ``DeepSeekV41Instruments``.
     var instruments: DeepSeekV41Instruments = .off
+    /// Whether this run's scale may adaptively size a Layer 2 per-layer SLRU
+    /// expert slab pool from headroom after deterministic pinning (true for
+    /// `.stated`, false for `.product`).
+    var allowsAdaptivePerLayerSlab: Bool = false
+    /// Mirrors ``DeepSeekV41DecodeRunner/prefillsFirstBlockInOnePass`` so the
+    /// adaptive slab sizer prices the same prefill pass length as the engine.
+    var prefillsFirstBlockInOnePass: Bool = false
     var firstTurnTokenCount: Int? { session?.firstTurnTokenCount }
     var laterTurns: DeepSeekV41LaterTurnShape { session?.laterTurns ?? .oneIDPerPass }
     var laterTurnBlocks: [Range<Int>] { session?.laterTurnBlocks ?? [] }
@@ -329,8 +488,79 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
                 allowed: "a non-negative UInt64 byte count")
         }
         let declaredBudgetBytes = request.memoryBudgetBytes
+        let layer12 = try DeepSeekV41Layer12Configuration.resolve(
+            artifactRoot: request.artifact.root,
+            allowsAdaptivePerLayerSlab: allowsAdaptivePerLayerSlab,
+            knobs: knobs,
+            declaredBudgetBytes: declaredBudgetBytes,
+            environment: instruments.claimsEnvironment ? ProcessInfo.processInfo.environment : nil)
+        let perLayerSlabWidth = layer12.explicitPerLayerSlabWidth
+        let expertCachePolicy = layer12.expertCachePolicy
+        let expertsBypassFileCache = layer12.expertsBypassFileCache
+        let expertsUseUBCVictimCache = layer12.expertsUseUBCVictimCache
+        let mapsCleanDenseWeights = layer12.mapsCleanDenseWeights
+        let locksResidentWeights = layer12.locksResidentWeights
+
+        var perLayerSlabSelector: (
+            (
+                _ layerLayouts: [ExpertLayerLayout],
+                _ census: DeepSeekV4MemoryDial.Census,
+                _ minimumWidth: Int,
+                _ maximumWidth: Int,
+                _ retainedHostBytes: UInt64
+            ) throws -> Int?
+        )?
+        if layer12.allowsAdaptivePerLayerSlab,
+            case .tokenIDs(let promptIDs) = request.prompt,
+            !promptIDs.isEmpty
+        {
+            let positionLimit = promptIDs.count.addingReportingOverflow(
+                request.maximumNewTokens - 1)
+            if !positionLimit.overflow, positionLimit.partialValue <= config.maximumPositionCount {
+                let firstBlock = min(
+                    promptIDs.count, firstTurnTokenCount ?? promptIDs.count)
+                let laterBlock = DeepSeekV41PromptSchedule.longestLaterBlock(
+                    promptTokens: promptIDs.count, firstBlockTokens: firstBlock,
+                    laterTurns: laterTurns, laterTurnBlocks: laterTurnBlocks)
+                let statedPass = prefillsFirstBlockInOnePass ? firstBlock : nil
+                let limits = GPUResidencyLimits.current()
+                perLayerSlabSelector = {
+                    layerLayouts, census, minimumWidth, maximumWidth, retainedHostBytes in
+                    try DeepSeekV41ProductMemoryBudget.budgetPerLayerExpertSlabWidth(
+                        declaredBudgetBytes: declaredBudgetBytes,
+                        config: config,
+                        census: census,
+                        promptTokenCount: promptIDs.count,
+                        maximumNewTokens: request.maximumNewTokens,
+                        mlxCacheBytes: cacheBytes,
+                        retainedHostBytes: retainedHostBytes,
+                        minimumWidth: minimumWidth,
+                        maximumWidth: maximumWidth,
+                        slabBytes: { width in
+                            var sum: UInt64 = 0
+                            for layout in layerLayouts {
+                                let next = sum.addingReportingOverflow(
+                                    layout.reservedBytes(width: width))
+                                guard !next.overflow else { return nil }
+                                sum = next.partialValue
+                            }
+                            return sum
+                        },
+                        largestArrayBytes: { width in
+                            layerLayouts.map { $0.largestArrayBytes(width: width) }.max()
+                        },
+                        residencyCeilingBytes: limits.residencyCeilingBytes,
+                        maximumBufferBytes: limits.maximumBufferBytes,
+                        firstBlockTokenCount: firstBlock,
+                        prefillPassTokens: statedPass,
+                        laterBlockTokenCount: laterBlock)
+                }
+            }
+        }
         var slabWidth: ((_ reservedBytes: (Int) -> UInt64?, _ retained: UInt64) throws -> Int)?
-        if knobs.expertSlabPool, knobs.expertSlabSlotsSource == .budget {
+        if perLayerSlabWidth == nil, perLayerSlabSelector == nil, knobs.expertSlabPool,
+            knobs.expertSlabSlotsSource == .budget
+        {
             slabWidth = { slabBytes, retainedHostBytes in
                 try DeepSeekV41ProductMemoryBudget.budgetExpertSlabSlotsPerProjection(
                     declaredBudgetBytes: declaredBudgetBytes, config: config,
@@ -361,7 +591,7 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             // than once per pass (`DeepSeekV41PackedFinitenessMemo`).
             verifiesTileDigests: false,
             adoptsExpertOperands: knobs.expertTileAdoption,
-            expertSlabSlotsPerProjection: knobs.expertSlabPool
+            expertSlabSlotsPerProjection: (perLayerSlabWidth == nil && knobs.expertSlabPool)
                 ? knobs.expertSlabSlotsPerProjection : nil,
             expertSlabWidth: slabWidth,
             expertSpareEntryBuffers: spareEntryBuffers,
@@ -377,6 +607,13 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             cancellationCheck: profiledBudgetCheck(sentry.check, profile: profile),
             profile: profile,
             denseReadDepth: knobs.denseReadDepth,
+            perLayerExpertSlabWidth: perLayerSlabWidth,
+            perLayerExpertSlabWidthSelector: perLayerSlabSelector,
+            expertCachePolicy: expertCachePolicy,
+            expertsBypassFileCache: expertsBypassFileCache,
+            expertsUseUBCVictimCache: expertsUseUBCVictimCache,
+            ubcVictimCacheConfiguration: layer12.ubcVictimCacheConfiguration,
+            mapsCleanDenseWeights: mapsCleanDenseWeights,
             loadManifest: { unitID in
                 try cancellation.check()
                 return try authority.openFile("\(unitID)/manifest.json").readAll(
@@ -413,7 +650,8 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             sessionBinding: session.map { _ in
                 DeepSeekV41SessionBinding(authority: authority, indexData: indexData)
             },
-            instruments: instruments)
+            instruments: instruments,
+            locksResidentWeights: locksResidentWeights)
         // The step that killed three chats, and the reason it is named: this is
         // where forty blocks of rotary tables are built. See
         // ``DeepSeekV41RunPositions``.
@@ -458,6 +696,39 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     private let checkpointer: DeepSeekV41SessionCheckpointer?
     private var profile: DeepSeekV41DecodeProfile?
     var profileRecord: DeepSeekV41DecodeProfile.Record? { profile?.record }
+    var nativePassRecord: String? { model?.nativePass?.recordLine() }
+    var nativeChainRecord: String? { model?.nativeChain?.recordLine() }
+
+    /// What the run states about the native layer chain
+    /// (`MINIRUN_V41_NATIVE_CHAIN`), read only by a run that claims the
+    /// environment; every other run states nothing and takes the shipped
+    /// default (``DeepSeekV41NativeChain/isEnabled(stated:)``).
+    static func nativeChainSetting(instruments: DeepSeekV41Instruments) -> Bool? {
+        instruments.claimsEnvironment ? DeepSeekV41NativeChain.statedSetting() : nil
+    }
+    /// What the native chain holds for the run's positions, lent from the
+    /// envelope with the native pass's bytes; zero without it.
+    private var nativeChainHeldBytes: UInt64 = 0
+
+    /// What the run states about the native decode pass, and its schedule:
+    /// `MINIRUN_V41_NATIVE` and `MINIRUN_V41_NATIVE_OVERLAP`, read only by a
+    /// run that claims the environment; every other run states nothing and
+    /// takes the shipped defaults
+    /// (``DeepSeekV41NativePass/isEnabled(stated:expertsUseSlab:)``).
+    static func nativePassSetting(
+        instruments: DeepSeekV41Instruments
+    ) -> (stated: Bool?, schedule: DeepSeekV41NativePass.Schedule) {
+        guard instruments.claimsEnvironment else {
+            return (nil, DeepSeekV41NativePass.defaultSchedule)
+        }
+        return (
+            DeepSeekV41NativePass.environmentSetting,
+            DeepSeekV41NativePass.overlapSetting ?? DeepSeekV41NativePass.defaultSchedule
+        )
+    }
+    /// What the native pass holds, lent from the envelope
+    /// (``lendNativePass(denseReadAheadBytes:pinning:)``); zero without it.
+    private var nativePassHeldBytes: UInt64 = 0
     var sessionRecord: DeepSeekV41SessionRecord? {
         guard var record = sessionAccount else { return nil }
         checkpointer?.fill(&record)
@@ -495,6 +766,14 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         repeating: DeepSeekV41ExpertTileCounts(),
         count: DeepSeekV41ExpertCountingPhase.allCases.count)
     private var releasedSlabSlots: Int?
+    private var releasedUsesPerLayerSlab = false
+    private var releasedPerLayerSlabWidth: Int?
+    private var releasedMapsCleanDenseWeights = false
+    private var releasedMappedDenseBytes = 0
+    private var releasedExpertsBypassFileCache = false
+    private var releasedExpertsUseUBCVictimCache = false
+    private let locksResidentWeights: Bool
+    private var appliedResidentWeightLock = false
 
     init(
         artifact: DeepSeekV41ModelArtifact,
@@ -507,9 +786,11 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         positionCount: Int,
         session: DeepSeekV41SessionOptions? = nil,
         sessionBinding: DeepSeekV41SessionBinding? = nil,
-        instruments: DeepSeekV41Instruments = .off
+        instruments: DeepSeekV41Instruments = .off,
+        locksResidentWeights: Bool = false
     ) throws {
         let config = artifact.config
+        self.locksResidentWeights = locksResidentWeights
         self.session = session
         self.sessionBinding = sessionBinding
         self.sessionAccount = session.map { _ in DeepSeekV41SessionRecord() }
@@ -568,6 +849,23 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             diagnostics: .off)
         self.model?.profile = artifact.profile
         self.profile = artifact.profile
+        let native = Self.nativePassSetting(instruments: instruments)
+        if DeepSeekV41NativePass.isEnabled(
+            stated: native.stated, expertsUseSlab: artifact.usesExpertSlab),
+            let pass = DeepSeekV41NativePass(config: config, schedule: native.schedule)
+        {
+            self.model?.nativePass = pass
+            self.nativePassHeldBytes = DeepSeekV41ProductMemoryBudget.nativePassHeldBytes(
+                config: config)
+        }
+        if DeepSeekV41NativeChain.isEnabled(
+            stated: Self.nativeChainSetting(instruments: instruments)),
+            let chain = DeepSeekV41NativeChain(config: config)
+        {
+            self.model?.nativeChain = chain
+            self.nativeChainHeldBytes = DeepSeekV41NativeChain.heldBytes(
+                config: config, positions: positionCount)
+        }
         // Off in every product run; in an arm that allows the instruments, off
         // unless `MINIRUN_V41_DUMP_TRACE` names a directory or
         // `MINIRUN_V41_INDEX_PROBE` / `MINIRUN_V41_FORCE_SELECTIONS` is set.
@@ -631,7 +929,7 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         prefillPassTokens: Int?,
         laterBlockTokenCount: Int
     ) throws -> DeepSeekV41ProductMemoryPlan {
-        try DeepSeekV41ProductMemoryBudget.plan(
+        try Self.runPlan(
             declaredBudgetBytes: declaredBudgetBytes,
             config: config,
             promptTokenCount: promptTokenCount,
@@ -640,14 +938,120 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             mlxCacheBytes: mlxCacheBytes,
             pinnedDeterministicBytes: pinnedDeterministicBytes,
             expertTileStrideBytes: expertTileStrideBytes,
-            retainedHostBytes: plannedHostRetained.totalBytes,
+            hostRetainedBytes: plannedHostRetained.totalBytes,
+            usesExpertSlab: usesExpertSlab,
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillPassTokens,
+            laterBlockTokenCount: laterBlockTokenCount,
+            denseReadAheadBytes: artifact?.widestStreamedDenseReadBytes ?? 0,
+            nativePassHeldBytes: nativePassHeldBytes + nativeChainHeldBytes
+        ).plan
+    }
+
+    /// A run's plan, from its terms, and whether the envelope lends its
+    /// native pass (``DeepSeekV41NativePass``, `nativePassHeldBytes` its
+    /// buffers; zero without one) its bytes beside the read-ahead the plan
+    /// holds. The pass is not a term of the plan
+    /// (``DeepSeekV41ProductMemoryBudget/lendsNativePass(heldBytes:denseReadAheadBytes:policy:pinning:)``),
+    /// so a run with it is admitted against the plan the floor and the App's
+    /// reply ceiling price.
+    static func runPlan(
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        promptTokenCount: Int,
+        maximumNewTokens: Int,
+        expertPoolBytes: UInt64,
+        mlxCacheBytes: UInt64,
+        pinnedDeterministicBytes: UInt64,
+        expertTileStrideBytes: UInt64,
+        hostRetainedBytes: UInt64,
+        usesExpertSlab: Bool,
+        firstBlockTokenCount: Int,
+        prefillPassTokens: Int?,
+        laterBlockTokenCount: Int,
+        denseReadAheadBytes: UInt64,
+        nativePassHeldBytes: UInt64,
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget
+            .currentPolicy
+    ) throws -> (plan: DeepSeekV41ProductMemoryPlan, nativePassLent: Bool) {
+        let plan = try DeepSeekV41ProductMemoryBudget.plan(
+            declaredBudgetBytes: declaredBudgetBytes,
+            config: config,
+            promptTokenCount: promptTokenCount,
+            maximumNewTokens: maximumNewTokens,
+            expertPoolBytes: expertPoolBytes,
+            mlxCacheBytes: mlxCacheBytes,
+            pinnedDeterministicBytes: pinnedDeterministicBytes,
+            expertTileStrideBytes: expertTileStrideBytes,
+            retainedHostBytes: hostRetainedBytes,
+            policy: policy,
             // A slab run's gather reads the pool in place, and the pool is
             // already priced above as the slab's own bytes.
             gatherStacksOperands: !usesExpertSlab,
             firstBlockTokenCount: firstBlockTokenCount,
             prefillPassTokens: prefillPassTokens,
             laterBlockTokenCount: laterBlockTokenCount,
-            denseReadAheadBytes: artifact?.widestStreamedDenseReadBytes ?? 0)
+            denseReadAheadBytes: denseReadAheadBytes)
+        return (
+            plan,
+            DeepSeekV41ProductMemoryBudget.lendsNativePass(
+                heldBytes: nativePassHeldBytes, denseReadAheadBytes: plan.denseReadAheadBytes,
+                policy: policy)
+        )
+    }
+
+    /// Keeps the native pass when the envelope lends it its bytes beside the
+    /// dense read-ahead this run holds, and turns it off when it does not;
+    /// the line says which. Nil for a run without the pass.
+    func lendNativePass(denseReadAheadBytes: UInt64, pinning: Bool) -> String? {
+        var lines = [String]()
+        if model?.nativeChain != nil {
+            // The chain first, with the pass's bytes beside it: a run that
+            // cannot lend both keeps the pass alone when that fits.
+            let held = nativeChainHeldBytes + nativePassHeldBytes
+            if DeepSeekV41ProductMemoryBudget.lendsNativePass(
+                heldBytes: held, denseReadAheadBytes: denseReadAheadBytes, pinning: pinning)
+            {
+                lines.append(
+                    "V4.1 native chain: on, \(nativeChainHeldBytes) B lent from the envelope "
+                        + "beside the pass's \(nativePassHeldBytes) B and a "
+                        + "\(denseReadAheadBytes) B read-ahead")
+            } else {
+                model?.nativeChain = nil
+                lines.append(
+                    "V4.1 native chain: off, the envelope cannot lend its "
+                        + "\(nativeChainHeldBytes) B beside the pass's \(nativePassHeldBytes) B "
+                        + "and a \(denseReadAheadBytes) B read-ahead")
+                nativeChainHeldBytes = 0
+            }
+        }
+        if let pass = lendNativePassAlone(
+            denseReadAheadBytes: denseReadAheadBytes, chainBytes: nativeChainHeldBytes,
+            pinning: pinning)
+        {
+            lines.append(pass)
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+
+    private func lendNativePassAlone(
+        denseReadAheadBytes: UInt64, chainBytes: UInt64, pinning: Bool
+    ) -> String? {
+        guard model?.nativePass != nil else { return nil }
+        let held = nativePassHeldBytes
+        let beside =
+            "\(denseReadAheadBytes) B read-ahead"
+            + (chainBytes > 0 ? " and the chain's \(chainBytes) B" : "")
+        if DeepSeekV41ProductMemoryBudget.lendsNativePass(
+            heldBytes: held + chainBytes, denseReadAheadBytes: denseReadAheadBytes,
+            pinning: pinning)
+        {
+            return "V4.1 native pass: on, \(held) B lent from the envelope beside a " + beside
+        }
+        model?.nativePass = nil
+        nativePassHeldBytes = 0
+        return "V4.1 native pass: off, the envelope cannot lend its \(held) B beside a "
+            + beside
     }
 
     func setDenseReadAhead(allowed: Bool, pinning: Bool) -> (depth: Int, bytes: UInt64) {
@@ -680,6 +1084,10 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     ) throws {
         try artifact?.installPinnedTier(
             blocks: blocks, outputHead: outputHead, residentExperts: residentExperts)
+        if locksResidentWeights, !appliedResidentWeightLock {
+            _ = try artifact?.setLocksResidentWeights(true)
+            appliedResidentWeightLock = true
+        }
     }
 
     var pinnedResidentBytes: UInt64 { artifact?.pinnedResidentBytes ?? releasedPinnedBytes }
@@ -710,6 +1118,24 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     var expertSlabSlotsPerProjection: Int? {
         guard let artifact else { return releasedSlabSlots }
         return artifact.expertSlabSlotsPerProjection
+    }
+    var usesPerLayerExpertSlab: Bool {
+        artifact?.usesPerLayerExpertSlab ?? releasedUsesPerLayerSlab
+    }
+    var perLayerExpertSlabWidth: Int? {
+        artifact?.perLayerSlabPool?.width ?? releasedPerLayerSlabWidth
+    }
+    var mapsCleanDenseWeights: Bool {
+        artifact?.mapsCleanDenseWeights ?? releasedMapsCleanDenseWeights
+    }
+    var mappedDenseBytes: Int {
+        artifact?.mappedResidentBytes ?? releasedMappedDenseBytes
+    }
+    var expertsBypassFileCache: Bool {
+        artifact?.expertsBypassFileCache ?? releasedExpertsBypassFileCache
+    }
+    var expertsUseUBCVictimCache: Bool {
+        artifact?.expertsUseUBCVictimCache ?? releasedExpertsUseUBCVictimCache
     }
 
     func prefill(
@@ -871,6 +1297,30 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
                 artifact.expertTileCounts($0)
             }
             releasedSlabSlots = artifact.expertSlabSlotsPerProjection
+            releasedUsesPerLayerSlab = artifact.usesPerLayerExpertSlab
+            releasedPerLayerSlabWidth = artifact.perLayerSlabPool?.width
+            releasedMapsCleanDenseWeights = artifact.mapsCleanDenseWeights
+            releasedMappedDenseBytes = artifact.mappedResidentBytes
+            releasedExpertsBypassFileCache = artifact.expertsBypassFileCache
+            releasedExpertsUseUBCVictimCache = artifact.expertsUseUBCVictimCache
+            if artifact.usesPerLayerExpertSlab || artifact.mapsCleanDenseWeights
+                || locksResidentWeights
+            {
+                let lockBytes = artifact.weightLockOutcome?.lockedBytes ?? 0
+                let lockErr = artifact.weightLockOutcome?.error ?? "none"
+                let ubc = artifact.ubcVictimCacheStats.map {
+                    let peakCompressed = $0.peakCompressedBytes.map(String.init) ?? "none"
+                    return "ubcGhostHits=\($0.ghostHits) ubcCachedReads=\($0.cachedReads) "
+                        + "ubcNocacheReads=\($0.nocacheReads) ubcBreakerTrips=\($0.breakerTrips) "
+                        + "ubcPeakCompressedBytes=\(peakCompressed)"
+                } ?? "ubc=off"
+                print(
+                    "[v41-layer12] perLayerSlab=\(artifact.perLayerSlabPool?.width ?? 0) "
+                        + "mappedDenseBytes=\(artifact.mappedResidentBytes) "
+                        + "lockedBytes=\(lockBytes) lockErr=\(lockErr) "
+                        + "tileReads=\(artifact.expertTileReads) tileHits=\(artifact.expertTileHits) "
+                        + ubc)
+            }
         }
         writeSessionSnapshotIfAsked()
         state?.release()
@@ -910,6 +1360,10 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     }
 
     func prepareForExecution() throws {
+        if locksResidentWeights, !appliedResidentWeightLock {
+            _ = try artifact?.setLocksResidentWeights(true)
+            appliedResidentWeightLock = true
+        }
         MLX.Memory.cacheLimit = knobs.mlxCacheLimitBytes
         Self.reclaimTransientMemory()
         beganExecution = true
@@ -1195,7 +1649,10 @@ final class DeepSeekV41RunEngine {
             .log(
                 "V4.1 entry footprint " + ByteSize.format(entryFootprintBytes)
                     + " before pinning"))
-        if let pinPlan, pinPlan.pinnedBytes > 0 || pinPlan.expertHotSetBytes > 0 {
+        if let pinPlan,
+            !pinPlan.pinnedLayers.isEmpty || pinPlan.pinnedGlobals != nil
+                || pinPlan.pinnedBytes > 0 || pinPlan.expertHotSetBytes > 0
+        {
             try prepared.installPinnedTier(
                 blocks: Set(
                     pinPlan.pinnedLayers.compactMap { decision in
@@ -1231,6 +1688,12 @@ final class DeepSeekV41RunEngine {
                 "V4.1 dense read-ahead: \(readAhead.depth) block"
                     + (readAhead.depth > 0
                         ? ", " + ByteSize.format(readAhead.bytes) + " held" : "")))
+        // The native pass rides on the same envelope as the read-ahead, after it.
+        if let native = prepared.lendNativePass(
+            denseReadAheadBytes: readAhead.bytes, pinning: pinsABlock)
+        {
+            continuation.yield(.log(native))
+        }
 
         // The knobs the run took, with the read-ahead it holds stated in
         // RunKnobs' own two fields: the blocks read ahead and the bytes the
@@ -1273,6 +1736,15 @@ final class DeepSeekV41RunEngine {
                 "V4.1 source \(sourceRepository)@\(sourceRevision); "
                     + "\(prepared.blockCount) blocks; expert pool "
                     + ByteSize.format(prepared.expertPoolBudgetBytes)))
+        if prepared.mapsCleanDenseWeights || prepared.usesPerLayerExpertSlab {
+            continuation.yield(
+                .log(
+                    "V4.1 Layer 1+2: clean mmap \(prepared.mapsCleanDenseWeights) "
+                        + "(\(ByteSize.format(UInt64(max(0, prepared.mappedDenseBytes)))) mapped), "
+                        + "perLayerSlab=\(prepared.perLayerExpertSlabWidth ?? 0), "
+                        + "F_NOCACHE=\(prepared.expertsBypassFileCache), "
+                        + "UBC=\(prepared.expertsUseUBCVictimCache)"))
+        }
         if let plan = productMemoryPlan {
             continuation.yield(
                 .log(
@@ -1594,6 +2066,9 @@ final class DeepSeekV41RunEngine {
         completedTokenBytes = byteAccounting()
         if prefill { prefillBytes = completedTokenBytes }
         recordPhaseSplit(seconds: seconds, prefill: prefill)
+        // After every pass: a chained pass keeps no phase accounting, so the
+        // split's lines above are not written for it.
+        if let chain = workload?.nativeChainRecord { continuation.yield(.log(chain)) }
         tokenIDs.append(step.tokenID)
         lastLogits = step.logits
         logitsDump?.record(
@@ -1641,6 +2116,7 @@ final class DeepSeekV41RunEngine {
         if let pass = workload?.profileRecord?.passes.last {
             continuation.yield(.log(Self.profileLine(pass)))
         }
+        if let native = workload?.nativePassRecord { continuation.yield(.log(native)) }
     }
 
     /// One profiled pass in a line: its seconds, then every phase of at
@@ -1852,6 +2328,20 @@ final class DeepSeekV41RunEngine {
             record.logitsDump = directory.path
             instrumentRecord = record
         }
+        var configurationStrings = knobs.asStrings
+        if let workload {
+            if workload.usesPerLayerExpertSlab, let width = workload.perLayerExpertSlabWidth {
+                configurationStrings["expertPool"] = "per-layer-slru"
+                configurationStrings["perLayerExpertSlabWidth"] = "\(width)"
+                configurationStrings["expertsBypassFileCache"] = "\(workload.expertsBypassFileCache)"
+                configurationStrings["expertsUseUBCVictimCache"] =
+                    "\(workload.expertsUseUBCVictimCache)"
+            }
+            if workload.mapsCleanDenseWeights {
+                configurationStrings["mapsCleanDenseWeights"] = "true"
+                configurationStrings["mappedDenseBytes"] = "\(workload.mappedDenseBytes)"
+            }
+        }
         let payload = Payload(
             runner: "deepseek-v41-decode",
             handle: handle.rawValue.uuidString,
@@ -1887,7 +2377,7 @@ final class DeepSeekV41RunEngine {
             budgetRespected: telemetry.budgetRespected,
             telemetry: telemetry,
             thermalTrail: thermalTrail,
-            configuration: knobs.asStrings,
+            configuration: configurationStrings,
             productMemoryPlan: productMemoryPlan,
             pinPlan: pinPlan,
             firstBlockTokens: firstBlockTokenCount > 0 ? firstBlockTokenCount : nil,

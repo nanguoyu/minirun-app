@@ -1215,6 +1215,12 @@ struct BudgetPlan: Equatable, Sendable {
         return points[min(fallbackIndex, points.count - 1)]
     }
 
+    /// The held-width decision (budget, margin, adaptive, device bounds) for
+    /// Qwen4 at this budget, or nil for other models or rungs without a pool.
+    var qwen4HeldWidthChoice: Qwen4HeldWidthChoice? {
+        qwen4Plan?.heldWidthChoice
+    }
+
     /// A preset above the device ceiling is shown disabled with the deficit,
     /// never hidden.
     func presetDeficit(_ preset: Preset) -> UInt64? {
@@ -1270,15 +1276,28 @@ struct Qwen4DialProfile: Equatable, Sendable {
     /// had with nothing mapped, which Balanced chooses its rung by.
     let presetSnapPoints: [SnapPoint]
 
+    /// Capability-driven default for holding routed experts on `ladder` at
+    /// `positions`: delegates to ``Qwen4ExpertPoolSetting/defaultValue(physicalMemoryBytes:processLimitBytes:residencyCeilingBytes:everythingRequiredBytes:)``
+    /// using the exact `.everything` price of this ladder.
+    static func defaultHoldsExperts(for ladder: Qwen4DialLadder, positions: Int) -> Bool {
+        let everythingBytes = ladder.withoutNativePass.plan(.everything, positions: max(1, positions))
+            .requiredBytes
+        return Qwen4ExpertPoolSetting.defaultValue(
+            physicalMemoryBytes: ladder.policy.resolvedPhysicalMemoryBytes,
+            processLimitBytes: ladder.policy.processLimitBytes,
+            residencyCeilingBytes: ladder.residencyCeilingBytes,
+            everythingRequiredBytes: everythingBytes)
+    }
+
     init(
         ladder: Qwen4DialLadder,
         positions: Int,
-        holdsExperts: Bool = Qwen4ExpertPoolSetting.defaultValue
+        holdsExperts: Bool? = nil
     ) {
         let positions = max(1, positions)
         self.ladder = ladder
         self.positions = positions
-        self.holdsExperts = holdsExperts
+        self.holdsExperts = holdsExperts ?? Self.defaultHoldsExperts(for: ladder, positions: positions)
         self.snapPoints = ladder.snapPoints(positions: positions).map {
             SnapPoint(rung: $0.rung, bytes: $0.bytes)
         }

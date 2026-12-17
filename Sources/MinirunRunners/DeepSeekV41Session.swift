@@ -43,15 +43,20 @@ public struct DeepSeekV41SessionOptions: Sendable, Equatable {
         /// when it is stopped between passes.
         case atRelease = "at-release"
 
-        /// A phone is where a process is killed under a reply (Jetsam, the
-        /// app sent to the background), so it writes every pass. A Mac writes
-        /// when the turn ends.
+        /// Capability-driven checkpoint cadence: writes after every pass when
+        /// the OS enforces a per-process memory limit (Jetsam) or when memory
+        /// pressure is elevated, and once at turn release otherwise.
+        public static func capabilityDefault(
+            processLimitBytes: UInt64? = StatedDeviceCeiling.runningProcessLimitBytes,
+            underMemoryPressure: Bool = false
+        ) -> Checkpoint {
+            (processLimitBytes != nil || underMemoryPressure) ? .everyPass : .atRelease
+        }
+
+        /// The running device's default checkpoint cadence, derived from its
+        /// per-process memory limit capability (`DECISIONS.md` entry 3).
         public static var platformDefault: Checkpoint {
-            #if os(iOS)
-                return .everyPass
-            #else
-                return .atRelease
-            #endif
+            capabilityDefault()
         }
     }
 
@@ -166,6 +171,18 @@ public struct DeepSeekV41SessionRecord: Codable, Sendable, Equatable {
     /// Every write this run made, and the seconds each took, in order.
     public var snapshotWrites: Int?
     public var snapshotWriteSeconds: [Double]?
+    /// Bytes written by each snapshot call in order (full file bytes on a base
+    /// write or compaction, appended delta frame bytes on a delta write, 0 on
+    /// a no-op).
+    public var snapshotWriteBytes: [UInt64]?
+    /// Total bytes written across all snapshot calls in this run.
+    public var snapshotTotalWrittenBytes: UInt64?
+    /// Number of snapshot calls in this run that appended an incremental delta
+    /// frame.
+    public var snapshotDeltaWrites: Int?
+    /// Number of delta frames chained after the base frame in the session file
+    /// after the last write.
+    public var snapshotDeltaFrames: Int?
 
     public init() {}
 
@@ -211,6 +228,8 @@ final class DeepSeekV41SessionCheckpointer {
     let cadence: DeepSeekV41SessionOptions.Checkpoint
     private(set) var writtenPositions: Int?
     private(set) var seconds: [Double] = []
+    private(set) var writeBytes: [UInt64] = []
+    private(set) var deltaWrites = 0
     private(set) var lastSummary: DeepSeekV41SessionSnapshotSummary?
     private(set) var lastRefusal: String?
 
@@ -245,11 +264,15 @@ final class DeepSeekV41SessionCheckpointer {
     private func perform(positions: Int, write: Write) {
         let started = MonotonicClock.now()
         do {
-            lastSummary = try write(url)
+            let summary = try write(url)
+            lastSummary = summary
             writtenPositions = positions
             lastRefusal = nil
+            writeBytes.append(summary.writtenBytes)
+            if summary.isDelta { deltaWrites += 1 }
         } catch {
             lastRefusal = "\(error)"
+            writeBytes.append(0)
         }
         seconds.append(MonotonicClock.seconds(since: started))
     }
@@ -261,11 +284,17 @@ final class DeepSeekV41SessionCheckpointer {
             record.snapshotBytes = summary.fileBytes
             record.snapshotPositions = summary.positions
             record.snapshotTokenSHA256 = summary.tokenSHA256
+            record.snapshotDeltaFrames = summary.deltaFrameCount
         }
         record.snapshotRefusal = lastRefusal
         record.snapshotSeconds = seconds.last
         record.snapshotWrites = seconds.count
         record.snapshotWriteSeconds = seconds
+        if !writeBytes.isEmpty {
+            record.snapshotWriteBytes = writeBytes
+            record.snapshotTotalWrittenBytes = writeBytes.reduce(0, +)
+            record.snapshotDeltaWrites = deltaWrites
+        }
     }
 }
 

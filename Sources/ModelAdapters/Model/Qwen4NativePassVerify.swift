@@ -26,8 +26,9 @@ import StorageCore
 /// a layer has both held and missed experts, the held routed experts launch
 /// in their own command buffer while the host waits for the missed reads,
 /// and the missed experts run with the combine in the next command buffer.
-/// Outside a profiled or overlapping pass (`!profile && !splits`), the
-/// walk's buffers are chained by ``Qwen4NativePass/walkEvent`` (the host
+/// Outside a profiled, overlapping (`!splits`), or non-resident flash-bypass
+/// (`F_NOCACHE`) pass, the walk's buffers are chained by
+/// ``Qwen4NativePass/walkEvent`` (the host
 /// waiting on the event rather than `waitUntilCompleted()`, reading GPU times
 /// and status once the last buffer ends) and each back buffer is encoded ahead
 /// while the preceding front or intermediate run is in flight, committed as
@@ -209,6 +210,7 @@ extension Qwen4NativePass {
         var outputs = [Int: (conv: MTLBuffer, recurrent: MTLBuffer)]()
         defer {
             for layer in layers { layer.clearBoundState() }
+            kernels.pruneDeadKVWrappers()
             for (_, out) in outputs {
                 pool.give(out.conv)
                 pool.give(out.recurrent)
@@ -328,10 +330,13 @@ extension Qwen4NativePass {
         // The held experts' lease while a layer's misses are read.
         var launched: Qwen4ExpertOperand?
         let splits = !resident && overlapsMissedReads && !profile
+        let bypassesFileCache = !resident && (expertsStore?.expertsBypassFileCache ?? false)
         // Buffers chained by the walk's event, each encoded ahead where it can
         // be. Disabled when overlapping missed reads so speculative whole-back
-        // buffers are not encoded and discarded.
-        let chains = !profile && !splits
+        // buffers are not encoded and discarded, and disabled on non-resident
+        // flash-bypass (`F_NOCACHE`) runs where blocking storage reads between
+        // chained event waits depress GPU DVFS residency.
+        let chains = !profile && !splits && !bypassesFileCache
         // Where the time between buffers goes, for a chained walk.
         let timeline = chains ? WalkTimeline() : nil
         // Every buffer a chained walk committed: their GPU times and status are
@@ -896,6 +901,7 @@ extension Qwen4NativePass {
             }
         }
         for (index, state) in restored { states[index] = .gatedDeltaNet(state) }
+        kernels.pruneDeadKVWrappers()
     }
 
     /// The rows' PLE addition before layer `layer`, as the MLX verify makes

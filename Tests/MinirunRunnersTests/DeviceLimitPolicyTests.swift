@@ -165,14 +165,21 @@ final class DeviceLimitPolicyTests: XCTestCase {
         XCTAssertEqual(
             DeepSeekV41ProductMemoryBudget.deviceMemoryBytes,
             StatedDeviceCeiling.runningLargestBudgetBytes)
+        let tight = DeepSeekV41ProductMemoryBudget.replyCeiling(
+            declaredBudgetBytes: 2_500_000_000,
+            policy: DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
         let phone = DeepSeekV41ProductMemoryBudget.replyCeiling(
             declaredBudgetBytes: StatedDeviceCeiling.iPhone8GBBytes,
             policy: DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
         let pad = DeepSeekV41ProductMemoryBudget.replyCeiling(
             declaredBudgetBytes: StatedDeviceCeiling.iPadMiniBytes,
             policy: DeepSeekV41ProductMemoryBudget.iOSProductPolicy)
-        XCTAssertGreaterThan(pad, phone)
-        XCTAssertGreaterThan(phone, 512 + 64)
+        // With native packed KV caches (2,072 B/pos), even an 8 GB iPhone's
+        // 5.8 GB ceiling reaches the full 1,048,576-position checkpoint limit.
+        XCTAssertEqual(phone, DeepSeekV41ProductMemoryBudget.publishedPositionCount)
+        XCTAssertEqual(pad, DeepSeekV41ProductMemoryBudget.publishedPositionCount)
+        XCTAssertGreaterThan(phone, tight)
+        XCTAssertGreaterThan(tight, 512 + 64)
     }
 
     /// A budget above the device's computed ceiling is not admitted as one the
@@ -246,10 +253,16 @@ final class DeviceLimitPolicyTests: XCTestCase {
             5_800_000_000, 7_733_333_333, 11_600_000_000, 15_466_666_666, 23_200_000_000,
         ])
         XCTAssertEqual(rows.map(\.k3Reply), [2, 7_762, 77_688, 147_615, 287_468])
+        // With native packed KV caches, every 6..24 GiB iOS device ceiling
+        // holds the entire 1,048,576-position checkpoint (6 GiB / 8 GiB rose
+        // from 701,983 / 948,644 before packed KV).
         XCTAssertEqual(
-            rows.map(\.v41Positions), [701_983, 948_644, 1_048_576, 1_048_576, 1_048_576])
+            rows.map(\.v41Positions), [1_048_576, 1_048_576, 1_048_576, 1_048_576, 1_048_576])
+        // Chunked QSA prefill bounds indexer and K/V operands to O(1)
+        // (58.7 MB vs up to 4.18 GB before), raising floor-rung capacity from
+        // [124_583, 182_123, 297_203, 412_283, 642_441].
         XCTAssertEqual(
-            rows.map(\.qwen4Positions), [124_583, 182_123, 297_203, 412_283, 642_441])
+            rows.map(\.qwen4Positions), [128_959, 220_499, 403_580, 586_661, 952_823])
         // The pinned envelope at one block since it is priced per block
         // (1.6 GB + 80 MB, 2026-12-05), the saturated cache and the pin
         // margin; 4,805,306,368 B under the flat 4.0 GB envelope and

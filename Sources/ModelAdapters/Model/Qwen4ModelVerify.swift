@@ -469,6 +469,7 @@ extension Qwen4Model {
         }
 
         state.layers = layers
+        pruneNativeKVWrappers()
         state.ple = ple
         state.position = start + rows
         if options.recordsRouting {
@@ -503,6 +504,7 @@ extension Qwen4Model {
     ) throws {
         let arrays = try rollbackArrays(&state, keeping: rows, after: step)
         if !arrays.isEmpty { eval(arrays) }
+        pruneNativeKVWrappers()
     }
 
     /// ``rollback(_:keeping:after:)`` without evaluating the restored state
@@ -665,6 +667,7 @@ extension Qwen4Model {
         }
 
         state.layers = layers
+        pruneNativeKVWrappers()
         if pleAlreadyEvaluated {
             state.ple = ple
         } else {

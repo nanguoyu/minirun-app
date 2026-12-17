@@ -110,6 +110,68 @@ public final class DeepSeekV41SplitExpertSource: DeepSeekV41RoutedExpertSource {
     }
 }
 
+// MARK: - Read in place by the native pass
+
+extension DeepSeekV41SplitExpertSource: DeepSeekV41NativeExpertSource {
+    private func nativeSource(
+        for projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41NativeExpertSource {
+        guard let native = source(for: projection) as? DeepSeekV41NativeExpertSource else {
+            throw NativeMetalRuntimeError.wrap(
+                "the split source's \(projection.rawValue) side is not read in place")
+        }
+        return native
+    }
+
+    /// The narrower side bounds the pass: a slot pins entries in both.
+    var nativePinCapacity: Int {
+        let resident = (self.resident as DeepSeekV41NativeExpertSource).nativePinCapacity
+        guard let streamed = streamed as? DeepSeekV41NativeExpertSource else { return 0 }
+        return Swift.min(resident, streamed.nativePinCapacity)
+    }
+
+    func nativeLayout(
+        _ expert: Int, projection: DeepSeekV41ExpertProjection
+    ) throws -> DeepSeekV41NativeExpertLayout {
+        try nativeSource(for: projection).nativeLayout(expert, projection: projection)
+    }
+
+    /// The side that serves `.gate` records the routed set, as
+    /// ``expertMajorRuns(routedSets:width:)`` has it; the other side runs its
+    /// check, as its own operands would.
+    func willServeNatively(_ experts: [Int], recordsRoutedSet: Bool) throws {
+        try nativeSource(for: .gate).willServeNatively(
+            experts, recordsRoutedSet: recordsRoutedSet)
+        if let other = DeepSeekV41ExpertProjection.allCases.first(where: {
+            residentProjections.contains($0) != residentProjections.contains(.gate)
+        }) {
+            try nativeSource(for: other).willServeNatively(experts, recordsRoutedSet: false)
+        }
+    }
+
+    func nativeTake(
+        _ entries: [DeepSeekV41NativeEntry], waiting: Bool, wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?] {
+        var taken = [DeepSeekV41NativeExpertBytes?](repeating: nil, count: entries.count)
+        do {
+            for resident in [true, false] {
+                let indices = entries.indices.filter {
+                    residentProjections.contains(entries[$0].projection) == resident
+                }
+                guard !indices.isEmpty else { continue }
+                let side = try nativeSource(for: entries[indices[0]].projection)
+                let part = try side.nativeTake(
+                    indices.map { entries[$0] }, waiting: waiting, wrap: wrap)
+                for (position, index) in indices.enumerated() { taken[index] = part[position] }
+            }
+        } catch {
+            for bytes in taken { bytes?.release() }
+            throw error
+        }
+        return taken
+    }
+}
+
 /// The slots a whole-projection pool needs, and what it reserves.
 public enum DeepSeekV41ResidentExperts {
     /// One slot per key the block can name: every expert when the pool reads

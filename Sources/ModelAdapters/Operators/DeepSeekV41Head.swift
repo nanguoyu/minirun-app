@@ -41,10 +41,8 @@ public enum DeepSeekV41Head {
         finalNormWeight: MLXArray,
         normEpsilon: Float
     ) throws -> MLXArray {
-        let collapsed = try DeepSeekV41HyperConnections.collapse(
-            stream: stream, preMix: preMix)
-        return try DeepSeekV41RMSNorm.apply(
-            collapsed, weight: finalNormWeight, epsilon: normEpsilon)
+        try DeepSeekV41HyperConnections.contractAndRMSNorm(
+            stream: stream, preMix: preMix, weight: finalNormWeight, epsilon: normEpsilon)
     }
 
     /// `F.linear(x.float(), head.float())` over one resident head matrix.
@@ -60,6 +58,9 @@ public enum DeepSeekV41Head {
             throw DeepSeekV41Error.configuration(
                 "head weight \(headWeight.shape) does not match a [tokens, hidden] "
                     + "\(normalized.shape)")
+        }
+        if let fused = DeepSeekV41MetalKernels.bf16MatvecF32(normalized, weight: headWeight) {
+            return fused
         }
         return k3Linear(normalized.asType(.float32), headWeight.asType(.float32))
     }
@@ -217,6 +218,7 @@ public enum DeepSeekV41Head {
         }
         let widened = normalized.asType(.float32)
         var spans = [MLXArray]()
+        var pendingSpan: MLXArray?
         var first = 0
         while first < vocabularySize {
             try cancellationCheck()
@@ -227,36 +229,33 @@ public enum DeepSeekV41Head {
             ) {
                 try rows(first, count)
             }
-            spans.append(
-                measuringPhase(
-                    phaseAccounting,
-                    excludingGPUBoundaryFrom: phaseAccounting?
-                        .recordOutputHeadCompute(nanoseconds:)
-                ) {
-                    k3Linear(widened, window.asType(.float32))
-                })
-            // Windowing the *read* is not windowing the *residency*. MLX is
-            // lazy, so a span that is only appended keeps its own bfloat16
-            // window alive until something evaluates it — and nothing does
-            // until the caller asks for the logits, by which point all
-            // `vocabularySize / windowRows` windows are resident and the walk
-            // is holding the whole 1.32 GB table it was walked to avoid.
-            //
-            // Evaluating the span here is what makes the window a window: the
-            // product is 4 KB, the window it consumed is freed, and the peak
-            // is one window rather than the table. It forces exactly the
-            // computation the caller's `eval` would force, in the same order,
-            // so the logits are bit-identical — `DeepSeekV41HeadTests` holds
-            // both modes to the same bits.
-            //
-            // A blocking wait, bracketed as one since 2026-12-04: until then it
-            // sat outside every bracket, so its seconds were in the pass
-            // residual and `gpuWaitCount` did not count it.
-            if boundsLiveWindows, let span = spans.last {
-                waitingForGPU(phaseAccounting, .outputHead) { MLX.eval(span) }
+            // Depth-1 async pipelining: while `rows(first, count)` read window i,
+            // the GPU was computing window i-1. Drain window i-1 before widening
+            // window i so only one float32 window is ever resident.
+            if let pending = pendingSpan {
+                waitingForGPU(phaseAccounting, .outputHead) { MLX.eval(pending) }
+                pendingSpan = nil
+            }
+            let span = measuringPhase(
+                phaseAccounting,
+                excludingGPUBoundaryFrom: phaseAccounting?
+                    .recordOutputHeadCompute(nanoseconds:)
+            ) {
+                if let fused = DeepSeekV41MetalKernels.bf16MatvecF32(normalized, weight: window) {
+                    return fused
+                }
+                return k3Linear(widened, window.asType(.float32))
+            }
+            spans.append(span)
+            if boundsLiveWindows {
+                MLX.asyncEval(span)
+                pendingSpan = span
             }
             first += count
         }
-        return concatenated(spans, axis: -1)
+        if let pending = pendingSpan {
+            waitingForGPU(phaseAccounting, .outputHead) { MLX.eval(pending) }
+        }
+        return spans.count == 1 ? spans[0] : concatenated(spans, axis: -1)
     }
 }

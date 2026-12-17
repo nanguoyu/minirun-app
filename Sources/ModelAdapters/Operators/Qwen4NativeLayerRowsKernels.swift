@@ -1230,7 +1230,14 @@ enum Qwen4NativeLayerRowsKernels {
           const device bfloat* BI = (which == 0 ? gb : ub) + e * gstride;
           int xoff[1] = { rowIdx * p.D };
           float res[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-          q4n_rows_any_t<1>(FC_A_BITS, FC_A_GS, W, SC, BI, p.D, row0, p.I, x, xoff, 0, p.D, lane, res);
+          #if Q4N_EXPERT_FP16 != 0
+          if (FC_A_BITS == 4) {
+            q4n_rows_exp_4bit_any(FC_A_GS, W, SC, BI, p.D, row0, p.I, x + rowIdx * p.D, 0, p.D, lane, res);
+          } else
+          #endif
+          {
+            q4n_rows_any_t<1>(FC_A_BITS, FC_A_GS, W, SC, BI, p.D, row0, p.I, x, xoff, 0, p.D, lane, res);
+          }
           Q4N_UNROLL for (int r = 0; r < 4; ++r) {
             float v = simd_sum(res[r]);
             if (lane == 0) gu[which * 64 + rg * 4 + r] = v;
@@ -1282,12 +1289,28 @@ enum Qwen4NativeLayerRowsKernels {
           const int in_vec_size_w = 512 / 2;
           const int in_vec_size_g = 512 / FC_A_GS;
           const int scale_step_per_thread = FC_A_GS / VPT;
-          thread U x_thread[VPT];
-          const U sum = q4n_load_vector_rows<device const q4n_act*, U, VPT, 4>(
-              act + xbase + int(lane) * VPT, x_thread);
           const device uint8_t* ws = W + lane * 8;
           const device bfloat* sc = SC + lane / scale_step_per_thread;
           const device bfloat* bi = BI + lane / scale_step_per_thread;
+          #if Q4N_EXPERT_FP16 != 0
+          const Q4NExpVec4 v_exp = q4n_load_exp_4bit(act + xbase + int(lane) * VPT);
+          for (int q = 0; q < QUADS; ++q) {
+            const int row0 = rowBase + 4 * q;
+            if (row0 >= p.D) break;
+            Q4N_UNROLL for (int r = 0; r < 4; ++r) {
+              const int row = min(row0 + r, p.D - 1);
+              float acc = 0.0f;
+              acc += q4n_qdot_exp_4bit(
+                  ws + row * in_vec_size_w, v_exp, float(sc[row * in_vec_size_g]),
+                  float(bi[row * in_vec_size_g]));
+              float v = simd_sum(acc);
+              if (lane == 0 && row0 + r < p.D) downOut[outBase + row0 + r] = v;
+            }
+          }
+          #else
+          thread U x_thread[VPT];
+          const U sum = q4n_load_vector_rows<device const q4n_act*, U, VPT, 4>(
+              act + xbase + int(lane) * VPT, x_thread);
           for (int q = 0; q < QUADS; ++q) {
             const int row0 = rowBase + 4 * q;
             if (row0 >= p.D) break;
@@ -1301,6 +1324,7 @@ enum Qwen4NativeLayerRowsKernels {
               if (lane == 0 && row0 + r < p.D) downOut[outBase + row0 + r] = v;
             }
           }
+          #endif
         }
 
         // Generic routed down for flattened routed pairs when down is not 4-bit
@@ -1335,7 +1359,15 @@ enum Qwen4NativeLayerRowsKernels {
             const int row0 = rowBase + 4 * q;
             if (row0 >= p.D) break;
             float res[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            q4n_rows_any_t<1>(FC_A_BITS, FC_A_GS, W, SC, BI, p.I, row0, p.D, act, xoff, 0, p.I, lane, res);
+            #if Q4N_EXPERT_FP16 != 0
+            if (FC_A_BITS == 4) {
+              q4n_rows_exp_4bit_any(FC_A_GS, W, SC, BI, p.I, row0, p.D,
+                  act + (rowIdx * p.topK + slotIdx) * p.I, 0, p.I, lane, res);
+            } else
+            #endif
+            {
+              q4n_rows_any_t<1>(FC_A_BITS, FC_A_GS, W, SC, BI, p.I, row0, p.D, act, xoff, 0, p.I, lane, res);
+            }
             Q4N_UNROLL for (int r = 0; r < 4; ++r) {
               float v = simd_sum(res[r]);
               if (lane == 0 && row0 + r < p.D) downOut[outBase + row0 + r] = v;

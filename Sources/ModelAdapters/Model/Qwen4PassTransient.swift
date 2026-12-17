@@ -39,9 +39,8 @@ public struct Qwen4PassTransient: Codable, Equatable, Sendable {
     /// one Metal buffer (`MTLDevice.maxBufferLength`), or MLX refuses the
     /// allocation. The larger of the widest array a token adds a row to (the
     /// routed outputs weighted in float32, `k x D x 4` a token), one Gated
-    /// DeltaNet state, a QSA layer's keys or values joined in float32, the
-    /// indexer's dot products of every selecting query with every group,
-    /// and one block of attention scores.
+    /// DeltaNet state, one QSA K/V tile in float32, one indexer group-key
+    /// chunk or score tile, and one block of attention scores.
     public let largestArrayBytes: UInt64
 
     public var gatedDeltaNetHalfBytes: UInt64 { mixerBytes + gatedDeltaNetBytes + updateBytes }
@@ -132,29 +131,53 @@ public struct Qwen4PassTransient: Codable, Equatable, Sendable {
             normEpsilon: config.rmsNormEpsilon, normConvention: .offsetOne,
             tieRule: .lowerGroupIndex)
         {
-            let selecting = Swift.max(
-                0, n - Swift.max(n - t, geometry.firstSelectingPosition))
-            let groups = n / geometry.compressRatio
-            // The indexer's operands and the host copy of its scores.
+            let p = Qwen4SparseAttention.prefillPricing(
+                geometry: geometry, length: n, tokens: t,
+                attentionScoreBytes: attentionScoreBytes)
+            // The indexer's device operands plus the host copy of one score
+            // tile and the running top-(groupBudget + 1) heaps for one query
+            // super-tile.
+            let indexerHost =
+                p.selecting == 0
+                ? 0
+                : p.scorePairs * f + p.superCount * (geometry.groupBudget + 1) * 8
             let indexer =
                 Qwen4SparseAttention.prefillOperandBytes(
-                    geometry: geometry, length: n, tokens: t, elementBytes: e)
-                + selecting * groups * f
-            // Every key and value joined and in float32, the float32 queries, one block of scores four times over (scaled,
-            // masked, normalised) and its mask, every block's output, joined
-            // and cast, the gate and the output projection.
+                    geometry: geometry, length: n, tokens: t, elementBytes: e,
+                    attentionScoreBytes: attentionScoreBytes)
+                + indexerHost
+            // One K/V tile joined and in float32 (dense prefix or sparse union
+            // gather), the float32 queries, one block of scores four times over
+            // (scaled, masked, normalised) and its mask, every block's output,
+            // joined and cast, the gate and the output projection.
+            let kvBytes =
+                p.selecting == 0
+                ? 2 * n * kvd * (e + f)
+                : 2 * p.kvTile * (kvd * (2 * e + f) + f)
             attention =
-                2 * n * kvd * (e + f) + t * hd * f
+                kvBytes + t * hd * f
                 + 4 * attentionScoreBytes + attentionScoreBytes / 8
                 + 2 * t * hd * f + 3 * t * hd * e + t * d * e
             operands = Swift.max(indexer, attention)
-            // One array each: the keys (or the values) joined in float32;
-            // the indexer's dot products `[S x h_i, G]` and their rectified
-            // copy; one block's scores `[kv, block x heads / kv, N]`, whose
-            // block is at least one query whatever the bound.
-            largestContextArray = Swift.max(
-                n * kvd * f, selecting * ih * groups * f,
-                Swift.max(attentionScoreBytes, heads * n * f))
+            // One array each: a K/V tile in float32; one chunk of group keys
+            // in float32; one indexer dot-product tile `[qBlock x h_i, gChunk]`;
+            // one block's attention scores `[kv, block x heads / kv, kvTile]`.
+            let rowScoreBytes = heads * p.kvTile * f
+            let scoreBlockCap = Swift.max(attentionScoreBytes, rowScoreBytes)
+            let scoreBlockArray: Int
+            if rowScoreBytes == 0 {
+                scoreBlockArray = 0
+            } else if t >= scoreBlockCap / rowScoreBytes + 1 {
+                scoreBlockArray = scoreBlockCap
+            } else {
+                scoreBlockArray = Swift.min(t * rowScoreBytes, scoreBlockCap)
+            }
+            largestContextArray = [
+                p.kvTile * kvd * f,
+                p.groupChunk * di * f,
+                p.scorePairs * ih * f,
+                scoreBlockArray,
+            ].max()!
         }
         let sparseAttention = projections + operands
 
