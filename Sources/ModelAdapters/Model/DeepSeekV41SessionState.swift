@@ -2218,7 +2218,8 @@ public enum DeepSeekV41SessionState {
                     var row = [Bool]()
                     row.reserveCapacity(count)
                     for _ in 0..<count {
-                        row.append(((raw[bitIndex >> 3] >> (bitIndex & 7)) & 1) != 0)
+                        let byte: UInt8 = raw[bitIndex >> 3]
+                        row.append(((byte >> (bitIndex & 7)) & 1) != 0)
                         bitIndex += 1
                     }
                     result.append(row)
