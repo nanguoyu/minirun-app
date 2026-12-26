@@ -37,6 +37,7 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     public var bypassesFileCache: Bool { inner.bypassesFileCache }
     public var usesUBCVictimCache: Bool { inner.usesUBCVictimCache }
     public var cachePolicy: Qwen4ExpertCachePolicy { inner.cachePolicy }
+    public var readerQoS: DispatchQoS { inner.readerQoS }
     var readAccounting: DeepSeekV4ReadAccounting? { inner.readAccounting }
     var readTimings: DeepSeekV41ExpertReadTimings? { inner.readTimings }
 
@@ -187,6 +188,8 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             ubcVictimCacheConfiguration: ubcVictimCacheConfiguration,
             cachePolicy: cachePolicy,
             slotBacking: slotBacking,
+            readerQoS: .userInteractive,
+            allowsDirectMappedFullBank: false,
             fill: adaptedFill)
     }
 
@@ -293,6 +296,13 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
 
     public func shutdown() {
         inner.shutdown()
+    }
+
+    public func seedPrefillResidency(
+        layer: Int, rankedExperts: [Int], multiHitCount: Int
+    ) {
+        inner.seedPrefillResidency(
+            layer: layer, rankedExperts: rankedExperts, multiHitCount: multiHitCount)
     }
 
     func slabStacks(layer: Int) throws -> Qwen4MoE.ExpertStacks {

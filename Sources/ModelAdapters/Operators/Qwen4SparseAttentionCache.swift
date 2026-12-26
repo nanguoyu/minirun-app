@@ -58,6 +58,8 @@ public struct Qwen4SparseAttentionCache {
     public let rollbackWindow: Int
     /// Positions a full block holds: a multiple of the compress ratio.
     public let blockPositions: Int
+    /// Storage quantization mode for K and V cache blocks (`.bf16` default).
+    public let quantMode: Qwen4KVQuantMode
 
     /// Positions held: `0 ..< length`.
     public private(set) var length: Int = 0
@@ -71,7 +73,8 @@ public struct Qwen4SparseAttentionCache {
 
     public init(
         geometry: Qwen4SparseAttentionGeometry, rollbackWindow: Int,
-        blockPositions: Int = defaultBlockPositions
+        blockPositions: Int = defaultBlockPositions,
+        quantMode: Qwen4KVQuantMode = .bf16
     ) throws {
         guard rollbackWindow >= 0 else {
             throw Qwen4SparseAttentionError.configuration(
@@ -82,9 +85,11 @@ public struct Qwen4SparseAttentionCache {
                 "a block of \(blockPositions) positions is not a positive multiple of the "
                     + "compress ratio \(geometry.compressRatio)")
         }
+        try quantMode.validate(headDimension: geometry.headDimension)
         self.geometry = geometry
         self.rollbackWindow = rollbackWindow
         self.blockPositions = blockPositions
+        self.quantMode = quantMode
         keyRows = Qwen4BlockRows(blockRows: blockPositions)
         valueRows = Qwen4BlockRows(blockRows: blockPositions)
         groupKeyRows = Qwen4BlockRows(blockRows: blockPositions / geometry.compressRatio)
@@ -97,6 +102,7 @@ public struct Qwen4SparseAttentionCache {
         geometry: Qwen4SparseAttentionGeometry,
         rollbackWindow: Int,
         blockPositions: Int = defaultBlockPositions,
+        quantMode: Qwen4KVQuantMode = .bf16,
         length: Int,
         keyBlocks: [MLXArray],
         valueBlocks: [MLXArray],
@@ -105,7 +111,8 @@ public struct Qwen4SparseAttentionCache {
         rawIndexKeys: MLXArray?
     ) throws -> Qwen4SparseAttentionCache {
         var cache = try Qwen4SparseAttentionCache(
-            geometry: geometry, rollbackWindow: rollbackWindow, blockPositions: blockPositions)
+            geometry: geometry, rollbackWindow: rollbackWindow, blockPositions: blockPositions,
+            quantMode: quantMode)
         guard length >= 0 else {
             throw Qwen4SparseAttentionError.configuration("restored cache length \(length) is negative")
         }
@@ -135,6 +142,21 @@ public struct Qwen4SparseAttentionCache {
             }
             cache.rawIndexKeys = nil
         }
+        if quantMode != .bf16 {
+            let packedWidth = quantMode.packedHeadBytes(headDimension: geometry.headDimension)
+            for (kind, blocks) in [("key", keyBlocks), ("value", valueBlocks)] {
+                for (index, block) in blocks.enumerated() {
+                    guard block.dtype == .uint8, block.ndim == 3,
+                        block.shape[1] == geometry.keyValueHeads,
+                        block.shape[2] == packedWidth
+                    else {
+                        throw Qwen4SparseAttentionError.configuration(
+                            "restored \(quantMode.rawValue) \(kind) block \(index) has \(block.dtype) "
+                                + "\(block.shape), expected uint8 [rows, \(geometry.keyValueHeads), \(packedWidth)]")
+                    }
+                }
+            }
+        }
         cache.keyRows = try Qwen4BlockRows(
             blockRows: blockPositions, chunks: keyBlocks, expectedCount: length)
         cache.valueRows = try Qwen4BlockRows(
@@ -150,21 +172,37 @@ public struct Qwen4SparseAttentionCache {
     public var completeGroups: Int { length / geometry.compressRatio }
 
     /// `[length, kv_heads, head_dim]`, after `k_norm` and RoPE, joined from the
-    /// blocks (a copy when there is more than one); `nil` when empty.
-    public var keys: MLXArray? { keyRows.whole }
+    /// blocks (a copy when there is more than one, or dequantized to float32
+    /// when `quantMode != .bf16`); `nil` when empty.
+    public var keys: MLXArray? {
+        guard length > 0 else { return nil }
+        return quantMode == .bf16 ? keyRows.whole : float32Keys(0..<length)
+    }
     /// `[length, kv_heads, head_dim]`, joined as ``keys`` is.
-    public var values: MLXArray? { valueRows.whole }
+    public var values: MLXArray? {
+        guard length > 0 else { return nil }
+        return quantMode == .bf16 ? valueRows.whole : float32Values(0..<length)
+    }
     /// `[length / c, indexer_head_dim]`, one row per complete group, joined as
     /// ``keys`` is.
     public var groupKeys: MLXArray? { groupKeyRows.whole }
 
     /// Bytes of keys and values a position adds, and of group key a group adds,
-    /// at `elementBytes` per element (2 for BF16).
+    /// at `elementBytes` per element (2 for BF16) under `quantMode`.
     public static func bytes(
-        geometry g: Qwen4SparseAttentionGeometry, elementBytes: Int
+        geometry g: Qwen4SparseAttentionGeometry, elementBytes: Int,
+        quantMode: Qwen4KVQuantMode = .bf16
     ) -> (perPosition: Int, perGroup: Int, rawWindowPerPosition: Int) {
-        (
-            2 * g.keyValueHeads * g.headDimension * elementBytes,
+        let kvPerPosition: Int
+        switch quantMode {
+        case .bf16:
+            kvPerPosition = 2 * g.keyValueHeads * g.headDimension * elementBytes
+        case .q8, .q4:
+            kvPerPosition = 2 * g.keyValueHeads
+                * quantMode.packedHeadBytes(headDimension: g.headDimension)
+        }
+        return (
+            kvPerPosition,
             g.indexerHeadDimension * elementBytes,
             g.indexerHeadDimension * elementBytes
         )
@@ -174,9 +212,9 @@ public struct Qwen4SparseAttentionCache {
     /// raw window included at its largest.
     public static func bytes(
         geometry g: Qwen4SparseAttentionGeometry, length: Int, rollbackWindow: Int,
-        elementBytes: Int
+        elementBytes: Int, quantMode: Qwen4KVQuantMode = .bf16
     ) -> Int {
-        let unit = bytes(geometry: g, elementBytes: elementBytes)
+        let unit = bytes(geometry: g, elementBytes: elementBytes, quantMode: quantMode)
         let window = Swift.min(length, rollbackWindow + g.compressRatio - 1)
         return length * unit.perPosition + length / g.compressRatio * unit.perGroup
             + window * unit.rawWindowPerPosition
@@ -190,19 +228,22 @@ public struct Qwen4SparseAttentionCache {
     /// `rollbackWindow + c - 1` positions) are alive while their replacements
     /// are built, and the pass's new rows (`positions` of each, and the groups
     /// they complete, at most `ceil(positions / c)`) while they are copied into
-    /// blocks. The length of the cache does not appear. The first cache
-    /// concatenated, which held the whole layer a second time on every append
-    /// (design section 4).
+    /// blocks. For quantized KV modes, also prices the MLX packing scratch for
+    /// `positions` new K and V rows. The length of the cache does not appear.
     public static func appendTransientBytes(
         geometry g: Qwen4SparseAttentionGeometry, positions: Int, rollbackWindow: Int,
-        blockPositions: Int = defaultBlockPositions, elementBytes: Int
+        blockPositions: Int = defaultBlockPositions, elementBytes: Int,
+        quantMode: Qwen4KVQuantMode = .bf16
     ) -> Int {
-        let unit = bytes(geometry: g, elementBytes: elementBytes)
+        let unit = bytes(geometry: g, elementBytes: elementBytes, quantMode: quantMode)
         let c = g.compressRatio
         let groups = (positions + c - 1) / c
-        return (blockPositions - 1 + positions) * unit.perPosition
+        let base = (blockPositions - 1 + positions) * unit.perPosition
             + (blockPositions / c - 1 + groups) * unit.perGroup
             + (rollbackWindow + c - 1 + positions) * unit.rawWindowPerPosition
+        guard quantMode != .bf16 else { return base }
+        return base + 2 * Qwen4KVQuantization.packScratchBytes(
+            geometry: g, positions: positions, mode: quantMode)
     }
 
     /// Every array held, for a caller that evaluates the cache between passes
@@ -260,8 +301,13 @@ public struct Qwen4SparseAttentionCache {
         let c = geometry.compressRatio
         precondition(newKeys.dim(0) == n && newValues.dim(0) == n)
         precondition((newGroupKeys?.dim(0) ?? 0) == (length + n) / c - length / c)
-        keyRows.append(newKeys)
-        valueRows.append(newValues)
+        if quantMode == .bf16 {
+            keyRows.append(newKeys)
+            valueRows.append(newValues)
+        } else {
+            keyRows.append(Qwen4KVQuantization.pack(newKeys, mode: quantMode))
+            valueRows.append(Qwen4KVQuantization.pack(newValues, mode: quantMode))
+        }
         if let newGroupKeys { groupKeyRows.append(newGroupKeys) }
         var raw: MLXArray? = Self.joined(rawIndexKeys, newRaw)
         length += n
@@ -271,6 +317,34 @@ public struct Qwen4SparseAttentionCache {
             rawIndexKeyStart = start
         }
         // Its own buffer, never a view that keeps a pass's projection alive.
+        rawIndexKeys = raw.map { contiguous($0) }
+    }
+
+    /// Commits already-quantized packed `.uint8` K and V rows (`[n, kv_heads, packedHeadBytes]`)
+    /// produced directly by the native Metal `q4n_qsa_prep_q` kernel.
+    mutating func commitPacked(
+        packedKeys: MLXArray, packedValues: MLXArray, groupKeys newGroupKeys: MLXArray?,
+        rawIndexKeys newRaw: MLXArray
+    ) {
+        precondition(quantMode != .bf16, "commitPacked is only for quantized KV modes")
+        let n = newRaw.dim(0)
+        let c = geometry.compressRatio
+        let packedWidth = quantMode.packedHeadBytes(headDimension: geometry.headDimension)
+        precondition(
+            packedKeys.dtype == .uint8 && packedValues.dtype == .uint8
+                && packedKeys.shape == [n, geometry.keyValueHeads, packedWidth]
+                && packedValues.shape == [n, geometry.keyValueHeads, packedWidth])
+        precondition((newGroupKeys?.dim(0) ?? 0) == (length + n) / c - length / c)
+        keyRows.append(packedKeys)
+        valueRows.append(packedValues)
+        if let newGroupKeys { groupKeyRows.append(newGroupKeys) }
+        var raw: MLXArray? = Self.joined(rawIndexKeys, newRaw)
+        length += n
+        let start = Swift.max(rawIndexKeyStart, Swift.max(0, length - rollbackWindow) / c * c)
+        if start > rawIndexKeyStart {
+            raw = start == length ? nil : raw![(start - rawIndexKeyStart)...]
+            rawIndexKeyStart = start
+        }
         rawIndexKeys = raw.map { contiguous($0) }
     }
 
@@ -285,22 +359,46 @@ public struct Qwen4SparseAttentionCache {
 
     /// Keys of positions `range`, `[count, kv_heads, head_dim]` in float32.
     func float32Keys(_ range: Range<Int>) -> MLXArray {
-        Qwen4BlockRows.float32(keyRows.pieces(range))
+        let pieces = keyRows.pieces(range)
+        if quantMode == .bf16 {
+            return Qwen4BlockRows.float32(pieces)
+        }
+        let joined = pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0)
+        return Qwen4KVQuantization.unpackToFloat32(
+            joined, headDimension: geometry.headDimension, mode: quantMode)
     }
 
     /// Values of positions `range`, in float32.
     func float32Values(_ range: Range<Int>) -> MLXArray {
-        Qwen4BlockRows.float32(valueRows.pieces(range))
+        let pieces = valueRows.pieces(range)
+        if quantMode == .bf16 {
+            return Qwen4BlockRows.float32(pieces)
+        }
+        let joined = pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0)
+        return Qwen4KVQuantization.unpackToFloat32(
+            joined, headDimension: geometry.headDimension, mode: quantMode)
     }
 
     /// Keys of `positions`, in that order, in float32.
     func float32Keys(at positions: [Int]) -> MLXArray {
-        Qwen4BlockRows.float32(keyRows.pieces(at: positions))
+        let pieces = keyRows.pieces(at: positions)
+        if quantMode == .bf16 {
+            return Qwen4BlockRows.float32(pieces)
+        }
+        let joined = pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0)
+        return Qwen4KVQuantization.unpackToFloat32(
+            joined, headDimension: geometry.headDimension, mode: quantMode)
     }
 
     /// Values of `positions`, in that order, in float32.
     func float32Values(at positions: [Int]) -> MLXArray {
-        Qwen4BlockRows.float32(valueRows.pieces(at: positions))
+        let pieces = valueRows.pieces(at: positions)
+        if quantMode == .bf16 {
+            return Qwen4BlockRows.float32(pieces)
+        }
+        let joined = pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 0)
+        return Qwen4KVQuantization.unpackToFloat32(
+            joined, headDimension: geometry.headDimension, mode: quantMode)
     }
 
     /// The arrays that hold the keys, in position order: every full block,

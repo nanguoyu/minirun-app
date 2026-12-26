@@ -104,6 +104,7 @@ struct GeneralSettingsView: View {
             }
 
             #if os(macOS)
+                LocalServerSettingsSection()
                 if let updater, updater.state == .running {
                     updates(updater)
                 }
@@ -215,6 +216,182 @@ enum GeneralSettingsCopy {
     static let filesAtOnce = "Files at once"
     static let checkEachFile = "Check each file as it arrives"
 }
+
+#if os(macOS)
+    /// Local OpenAI-compatible HTTP server controls in Settings -> General.
+    private struct LocalServerSettingsSection: View {
+        @Environment(AppModel.self) private var model
+        @State private var portText = ""
+        @State private var accessKeyText = ""
+        @State private var optionsExpanded = false
+        @FocusState private var portFocused: Bool
+        @FocusState private var accessKeyFocused: Bool
+
+        private var server: LocalAPIServerController { model.localAPIServer }
+
+        var body: some View {
+            MRSection(LocalServerCopy.sectionTitle) {
+                Toggle(LocalServerCopy.runToggle, isOn: enabledBinding)
+                    .accessibilityIdentifier("local-server-toggle")
+
+                LabeledContent(LocalServerCopy.status) {
+                    statusLabel
+                        .accessibilityIdentifier("local-server-status")
+                }
+
+                LabeledContent(LocalServerCopy.port) {
+                    TextField(LocalServerCopy.port, text: $portText)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(width: 76)
+                        .focused($portFocused)
+                        .onSubmit { commitPort() }
+                        .accessibilityIdentifier("local-server-port")
+                }
+
+                LabeledContent(LocalServerCopy.address) {
+                    HStack(spacing: MRSpace.s2) {
+                        Text(server.endpointAddress)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityIdentifier("local-server-address")
+                        Button(LocalServerCopy.copy) {
+                            copyToPasteboard(server.endpointAddress)
+                        }
+                        .accessibilityIdentifier("local-server-copy-address")
+                    }
+                }
+
+                DisclosureGroup(LocalServerCopy.serverOptions, isExpanded: $optionsExpanded) {
+                    Toggle(LocalServerCopy.allowLocalNetwork, isOn: allowLocalNetworkBinding)
+                        .accessibilityIdentifier("local-server-allow-lan")
+
+                    Toggle(LocalServerCopy.requireAccessKey, isOn: requireAccessKeyBinding)
+                        .accessibilityIdentifier("local-server-require-key")
+
+                    if server.requireAccessKey {
+                        LabeledContent(LocalServerCopy.accessKey) {
+                            HStack(spacing: MRSpace.s2) {
+                                SecureField(LocalServerCopy.accessKey, text: $accessKeyText)
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 160)
+                                    .focused($accessKeyFocused)
+                                    .onSubmit { commitAccessKey() }
+                                    .accessibilityIdentifier("local-server-access-key")
+                                Button(LocalServerCopy.generate) {
+                                    server.regenerateAccessKey()
+                                }
+                                .accessibilityIdentifier("local-server-generate-key")
+                                Button(LocalServerCopy.copy) {
+                                    commitAccessKey()
+                                    copyToPasteboard(server.accessKey)
+                                }
+                                .disabled(
+                                    accessKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        .isEmpty && server.accessKey.isEmpty)
+                                .accessibilityIdentifier("local-server-copy-key")
+                            }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("local-server-options")
+            }
+            .onAppear {
+                portText = String(server.port)
+                accessKeyText = server.accessKey
+            }
+            .onChange(of: server.port) { _, updated in
+                let formatted = String(updated)
+                if portText != formatted {
+                    portText = formatted
+                }
+            }
+            .onChange(of: server.accessKey) { _, updated in
+                if accessKeyText != updated {
+                    accessKeyText = updated
+                }
+            }
+            .onChange(of: portFocused) { _, focused in
+                if !focused { commitPort() }
+            }
+            .onChange(of: accessKeyFocused) { _, focused in
+                if !focused { commitAccessKey() }
+            }
+        }
+
+        @ViewBuilder private var statusLabel: some View {
+            switch server.state {
+            case .running:
+                Label(LocalServerCopy.running, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case .starting:
+                Text(LocalServerCopy.starting)
+                    .foregroundStyle(.secondary)
+            case .stopped:
+                Text(LocalServerCopy.stopped)
+                    .foregroundStyle(.secondary)
+            case .portInUse:
+                Label(LocalServerCopy.portInUse, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+            case .unavailable(let diagnostic):
+                Label(LocalServerCopy.unavailable, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                    .contextMenu {
+                        Button(LocalServerCopy.copyDetails) {
+                            copyToPasteboard(diagnostic)
+                        }
+                    }
+            }
+        }
+
+        private var enabledBinding: Binding<Bool> {
+            Binding(
+                get: { server.isEnabled },
+                set: { server.setEnabled($0) })
+        }
+
+        private var allowLocalNetworkBinding: Binding<Bool> {
+            Binding(
+                get: { server.allowLocalNetwork },
+                set: { server.setAllowLocalNetwork($0) })
+        }
+
+        private var requireAccessKeyBinding: Binding<Bool> {
+            Binding(
+                get: { server.requireAccessKey },
+                set: { server.setRequireAccessKey($0) })
+        }
+
+        private func commitAccessKey() {
+            let trimmed = accessKeyText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != server.accessKey {
+                server.setAccessKey(trimmed)
+            }
+            accessKeyText = server.accessKey
+        }
+
+        private func commitPort() {
+            let trimmed = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let value = Int(trimmed), LocalAPIServerDefaults.userPortRange.contains(value) {
+                server.setPort(UInt16(value))
+                portText = String(value)
+            } else {
+                portText = String(server.port)
+            }
+        }
+
+        private func copyToPasteboard(_ text: String) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+        }
+    }
+#endif
 
 // MARK: - General, Advanced (decision D6)
 

@@ -205,9 +205,15 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     /// Parameterized Layer 2 per-layer SLRU / `mlock` / Dual-FD UBC slab pool,
     /// when `perLayerExpertSlabWidth` is stated.
     public let perLayerSlabPool: ExpertSlabPool?
+    /// Per-layer expert layouts, minimum width, and maximum width when
+    /// ``perLayerSlabPool`` is active (empty / 0 otherwise).
+    public let perLayerExpertLayouts: [ExpertLayerLayout]
+    public let perLayerExpertMinimumWidth: Int
+    public let perLayerExpertMaximumWidth: Int
     /// What the slab pool reserves, priced from the manifests before a byte is
-    /// read. Zero when the run copies.
-    private let slabReservedBytes: UInt64
+    /// read (updated under ``lock`` on on-demand slab shedding). Zero when the
+    /// run copies.
+    private var slabReservedBytes: UInt64
     /// Whether pinned dense FP8 matrices use read-only clean `mmap`
     /// (``CleanFileMapping``) on confirmed local internal non-removable storage.
     public let mapsCleanDenseWeights: Bool
@@ -229,6 +235,13 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     private let boundsLiveOperands: Bool
 
     private let lock = NSLock()
+    /// Default concurrent NVMe reader queue depth for the per-layer SLRU expert
+    /// slab pool when the caller does not state an explicit `queueDepth` knob.
+    /// Raising concurrency from 4 to 16 saturates Apple NVMe across up to 18
+    /// per-block projection reads (`6 experts x 3 projections`) at 0 B extra
+    /// retained host memory (`spares == 0` for slab pools).
+    public static let defaultPerLayerExpertQueueDepth = 16
+
     /// The file access the run opened its units with, for the pools that hold
     /// whole expert projections.
     private let fileAccess: ModelFileAccess
@@ -242,9 +255,31 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     private var pinnedBlocks: [Int: DeepSeekV41BlockWeights] = [:]
     private var pinnedHead: MLXArray?
     private var finalNorm: MLXArray?
+    /// Lazy manifest loader kept solely for opted-in ``openDraftBlocks()`` (`mtp00..02`).
+    /// Never called unless full-residency surplus triggers `DSpark` (`0` draft files opened
+    /// on streamed or tight-budget runs).
+    private var draftManifestLoader: ManifestLoader?
+    private var openedDraftBlocks: [DeepSeekV41BlockArtifact]?
+    private var dsparkRegions = RegionCollector(kind: "dsparkDense")
+    private var dsparkMappedDenseBytes = 0
+    private var dsparkExpertSlabPool: ExpertSlabPool?
+    private var pinnedDSparkWeights: DeepSeekV41DSparkWeights?
+    private var pinnedDSparkChargedBytes: UInt64 = 0
+    private var pinnedDSparkGrossBytes: UInt64 = 0
     /// `[engram ordinal][row] -> row bytes`, filled at the start of a token and
     /// dropped at the start of the next one.
     private var engramRows: [[UInt64: EngramRowPageContainer.Row]] = []
+    /// Per-ordinal asynchronous Engram page prefetch issued before block 0:
+    /// ordinal 0 (block 1) runs first on a dedicated serial queue behind block 0,
+    /// followed by ordinal 1 (block 14) behind blocks 1..13, and each ordinal is
+    /// awaited only when its Engram block actually reads its rows.
+    private final class PendingEngramPrefetch: @unchecked Sendable {
+        let done = DispatchGroup()
+        var result: Result<(table: [UInt64: EngramRowPageContainer.Row], pages: Int, bytes: UInt64), Error>?
+    }
+    private let engramPrefetchQueue = DispatchQueue(
+        label: "minirun.v41-engram-prefetch", qos: .userInitiated)
+    private var pendingEngramPrefetches: [PendingEngramPrefetch?] = []
     private var pinnedTierBytes: UInt64 = 0
     /// Where a profiled run charges its passes (``DeepSeekV41DecodeProfile``);
     /// nil in every other run, which then takes no timestamps.
@@ -301,9 +336,10 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         /// Per-layer SLRU slab width (in experts per layer) backed by Layer 2
         /// ``ExpertSlabPool``; mutually exclusive with `expertSlabSlotsPerProjection`.
         perLayerExpertSlabWidth: Int? = nil,
-        /// Adaptive selector for the per-layer SLRU slab width once manifests
-        /// and clean-mapping credit are known. Ignored if `perLayerExpertSlabWidth`
-        /// or `expertSlabSlotsPerProjection` is explicitly set.
+        /// Adaptive selector for the per-layer SLRU slab width and staging slot
+        /// count once manifests and clean-mapping credit are known. Ignored if
+        /// `perLayerExpertSlabWidth` or `expertSlabSlotsPerProjection` is
+        /// explicitly set.
         perLayerExpertSlabWidthSelector: (
             (
                 _ layerLayouts: [ExpertLayerLayout],
@@ -311,10 +347,15 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                 _ minimumWidth: Int,
                 _ maximumWidth: Int,
                 _ retainedHostBytes: UInt64
-            ) throws -> Int?
+            ) throws -> (width: Int, stagingSlots: Int)?
         )? = nil,
         expertCachePolicy: ExpertCachePolicy = .slru,
         expertsBypassFileCache: Bool = false,
+        perLayerExpertQueueDepth: Int? = nil,
+        /// Number of shared staging slots allocated on `perLayerSlabPool` for
+        /// pre-attention speculative expert reads (`0` disables staging, and
+        /// Floor runs without `perLayerSlabPool` always hold `0`).
+        perLayerExpertStagingSlots: Int = 0,
         expertsUseUBCVictimCache: Bool = false,
         ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil,
         expertSlotBacking: ExpertSlotBacking = .perArrayAnonymous,
@@ -322,7 +363,7 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         /// mappings (``CleanFileMapping``). Callers should set this only for
         /// containers confirmed on local internal non-removable storage.
         mapsCleanDenseWeights: Bool = false,
-        loadManifest: ManifestLoader
+        loadManifest: @escaping ManifestLoader
     ) throws {
         let index = try DeepSeekV41ArtifactIndex(json: indexData)
         guard index.blockUnits.count == config.numberOfLayers else {
@@ -390,9 +431,11 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         self.fileAccess = fileAccess
         self.expertQueueDepth = expertQueueDepth
         self.mapsCleanDenseWeights = mapsCleanDenseWeights
+        self.draftManifestLoader = loadManifest
         let host = try DeepSeekV41ModelArtifact.hostGeometry(
             blocks: blocks, config: config, verifiesTileDigests: verifiesTileDigests)
         var resolvedPerLayerWidth = perLayerExpertSlabWidth
+        var resolvedPerLayerStagingSlots = perLayerExpertStagingSlots
         var prebuiltLayerLayouts: [ExpertLayerLayout]?
         var prebuiltMinWidth = 1
         var prebuiltMaxWidth = 0
@@ -420,7 +463,8 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                     layerLayouts, census, minWidth, max(minWidth, maxWidth),
                     UInt64(host.scaleGridBytes))
                 {
-                    resolvedPerLayerWidth = chosen
+                    resolvedPerLayerWidth = chosen.width
+                    resolvedPerLayerStagingSlots = chosen.stagingSlots
                     prebuiltLayerLayouts = layerLayouts
                     prebuiltMinWidth = minWidth
                     prebuiltMaxWidth = maxWidth
@@ -457,13 +501,13 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
             for layout in layerLayouts {
                 reserved &+= layout.reservedBytes(width: perLayerWidth)
             }
-            self.perLayerSlabPool = try ExpertSlabPool(
+            let pool = try ExpertSlabPool(
                 layers: layerLayouts,
                 width: perLayerWidth,
                 minimumWidth: minWidth,
                 maximumWidth: max(minWidth, maxWidth),
                 eagerLockLayerCount: blocks.count,
-                queueDepth: expertQueueDepth,
+                queueDepth: perLayerExpertQueueDepth ?? expertQueueDepth,
                 fileAccess: fileAccess,
                 verifiesTileDigests: verifiesTileDigests,
                 readAccounting: readAccounting,
@@ -475,9 +519,24 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                 ubcVictimCacheConfiguration: ubcVictimCacheConfiguration,
                 cachePolicy: expertCachePolicy,
                 slotBacking: expertSlotBacking)
+            let uniformProjections = layerLayouts.first.map { first in
+                layerLayouts.allSatisfy { $0.projections == first.projections }
+            } ?? false
+            if resolvedPerLayerStagingSlots > 0, perLayerWidth < maxWidth, uniformProjections {
+                let effectiveSlots = min(resolvedPerLayerStagingSlots, max(minWidth, maxWidth))
+                try pool.setStagingSlots(effectiveSlots)
+                reserved &+= pool.stagingBytes
+            }
+            self.perLayerSlabPool = pool
+            self.perLayerExpertLayouts = layerLayouts
+            self.perLayerExpertMinimumWidth = minWidth
+            self.perLayerExpertMaximumWidth = max(minWidth, maxWidth)
             self.slabPool = nil
             self.slabReservedBytes = reserved
         } else if let statedSlabSlots = expertSlabSlotsPerProjection {
+            self.perLayerExpertLayouts = []
+            self.perLayerExpertMinimumWidth = 0
+            self.perLayerExpertMaximumWidth = 0
             guard !adoptsExpertOperands else {
                 throw DeepSeekV41Error.configuration(
                     "a slab pool has no operand to adopt; turn tile adoption off to use it")
@@ -518,6 +577,9 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         } else {
             self.slabReservedBytes = 0
             self.perLayerSlabPool = nil
+            self.perLayerExpertLayouts = []
+            self.perLayerExpertMinimumWidth = 0
+            self.perLayerExpertMaximumWidth = 0
             self.slabPool = nil
         }
 
@@ -555,6 +617,13 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         self.scaleScratch = ScaleExpansionScratch(retainedLimitBytes: host.scaleGridBytes)
         self.engramRows = Array(
             repeating: [:], count: config.engramLayerIDs.count)
+        self.pendingEngramPrefetches = Array(
+            repeating: nil, count: config.engramLayerIDs.count)
+    }
+
+    deinit {
+        drainEngramPrefetch()
+        for block in blocks { block.closeEngramDescriptors() }
     }
 
     /// The widths the run's retained host buffers are priced in, from the
@@ -614,8 +683,13 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
 
     /// The census, with a routed-expert part for every projection of every
     /// block whose whole-projection slab fits in one buffer of
-    /// `maximumBufferBytes` (nil: no limit). A part that does not fit is not
-    /// offered; MLX would refuse to allocate it.
+    /// `maximumBufferBytes` (nil: no limit), unless ``perLayerSlabPool`` is
+    /// already full-bank resident (`width == expertCount`). A part that does
+    /// not fit is not offered; MLX would refuse to allocate it. When
+    /// ``perLayerSlabPool`` already holds every routed expert of every layer,
+    /// `routedExpertParts` is omitted so `DeepSeekV4MemoryDial` does not
+    /// allocate duplicate `residentExpertPools` or wrap
+    /// ``DeepSeekV41PerLayerSlabSource`` in `DeepSeekV41SplitExpertSource`.
     ///
     /// A part's read is what one decode pass reads of it when it is not held:
     /// `expertsPerToken` experts' packed and scale runs (whole pair tiles on a
@@ -627,7 +701,8 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
             blocks: blocks, global: global, config: config,
             verifiesTileDigests: verifiesTileDigests,
             mapsCleanDenseWeights: mapsCleanDenseWeights,
-            maximumBufferBytes: maximumBufferBytes)
+            maximumBufferBytes: maximumBufferBytes,
+            includesRoutedExpertParts: !(perLayerSlabPool?.isFullBankResident ?? false))
     }
 
     private static func buildCensus(
@@ -636,7 +711,8 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         config: DeepSeekV41Config,
         verifiesTileDigests: Bool,
         mapsCleanDenseWeights: Bool,
-        maximumBufferBytes: UInt64?
+        maximumBufferBytes: UInt64?,
+        includesRoutedExpertParts: Bool = true
     ) -> DeepSeekV4MemoryDial.Census? {
         guard let embed = global.record(of: DeepSeekV41GlobalTensor.embed.rawValue),
             let head = global.record(of: DeepSeekV41GlobalTensor.head.rawValue),
@@ -656,6 +732,7 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                     ? placement.tileStride : placement.packedBytes + placement.scaleBytes
                 let read = UInt64(perToken) * UInt64(perExpert)
                 expertReads.add(read)
+                guard includesRoutedExpertParts else { continue }
                 guard let resident = DeepSeekV41ResidentExperts.reservedBytes(
                     routedExpertCount: block.routedExpertCount, membersPerTile: members,
                     verifiesTileDigests: verifiesTileDigests,
@@ -743,11 +820,51 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     /// projection as MLX allocates them, or the copying pool's
     /// `slots x stride`.
     public var expertPoolBudgetBytes: UInt64 {
-        if slabPool != nil || perLayerSlabPool != nil { return slabReservedBytes }
+        if slabPool != nil || perLayerSlabPool != nil {
+            return lock.withLock { slabReservedBytes }
+        }
         return (try? expertTileStrideBytes()).map {
             UInt64($0).multipliedReportingOverflow(
                 by: UInt64(expertPool.slots)).partialValue
         } ?? 0
+    }
+
+    /// Monotonically shrinks the per-layer expert slab staging slots and/or
+    /// slab width strictly before growing long-context KV buffers, releasing
+    /// MLX slab views and clearing the MLX cache before updating
+    /// ``slabReservedBytes``.
+    ///
+    /// Returns `true` when either staging slots or slab width decreased.
+    @discardableResult
+    public func shedPerLayerExpertSlab(
+        width newWidth: Int, stagingSlots newStagingSlots: Int
+    ) throws -> Bool {
+        guard let pool = perLayerSlabPool else { return false }
+        let targetWidth = Swift.min(pool.width, newWidth)
+        let targetStaging = Swift.min(pool.stagingSlots, Swift.max(0, newStagingSlots))
+        let shrinkStaging = targetStaging < pool.stagingSlots
+        let shrinkWidth = targetWidth < pool.width
+        guard shrinkStaging || shrinkWidth else { return false }
+        defer {
+            var reserved: UInt64 = 0
+            for layout in perLayerExpertLayouts {
+                reserved &+= layout.reservedBytes(width: pool.width)
+            }
+            reserved &+= pool.stagingBytes
+            lock.lock()
+            slabReservedBytes = reserved
+            lock.unlock()
+        }
+        if shrinkStaging {
+            try pool.setStagingSlots(targetStaging)
+            MLX.Memory.clearCache()
+        }
+        if shrinkWidth {
+            try pool.resize(width: targetWidth)
+        }
+        _ = pool.releaseMLXViews()
+        MLX.Memory.clearCache()
+        return true
     }
 
     /// Hold these blocks — and, when the plan reached the globals rung, the
@@ -920,6 +1037,10 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     /// copied out of the pool. A slab run has no gather operands to price.
     public var usesExpertSlab: Bool { slabPool != nil || perLayerSlabPool != nil }
 
+    /// Whether the Layer 2 per-layer slab pool holds every routed expert of
+    /// every layer (`width == expertCount`) for GPU-indirect single-CB decode.
+    public var isFullBankResident: Bool { perLayerSlabPool?.isFullBankResident ?? false }
+
     /// Whether the routed gather uses the Layer 2 per-layer SLRU slab pool.
     public var usesPerLayerExpertSlab: Bool { perLayerSlabPool != nil }
 
@@ -943,6 +1064,18 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         perLayerSlabPool?.ubcVictimCacheStats
     }
 
+    /// Staging slots allocated on the Layer 2 per-layer slab pool (`0` when
+    /// disabled or on Floor budgets without a per-layer slab pool).
+    public var perLayerStagingSlots: Int { perLayerSlabPool?.stagingSlots ?? 0 }
+
+    /// Bytes reserved by the Layer 2 per-layer staging slab (`0` when disabled).
+    public var perLayerStagingBytes: UInt64 { perLayerSlabPool?.stagingBytes ?? 0 }
+
+    /// Speculative staging counters on the Layer 2 per-layer slab pool.
+    public var perLayerStagingCounts: ExpertSlabPool.StagingCounts? {
+        perLayerSlabPool?.stagingCounts
+    }
+
     /// Wires pinned dense clean mappings and/or Layer 2 per-layer expert slabs
     /// in physical memory via Layer 1 ``MemoryLock``, or unwires them.
     @discardableResult
@@ -951,13 +1084,15 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     ) throws -> MemoryLockOutcome? {
         if !locks {
             for region in denseRegions.regions { region.unlock() }
+            for region in dsparkRegions.regions { region.unlock() }
             lock.lock()
             denseWeightLock = nil
             lock.unlock()
             _ = try perLayerSlabPool?.setLocksSlabs(false, calls: calls)
+            _ = try dsparkExpertSlabPool?.setLocksSlabs(false, calls: calls)
             return nil
         }
-        let regions = denseRegions.regions
+        let regions = denseRegions.regions + dsparkRegions.regions
         let denseOutcome: MemoryLockOutcome? =
             regions.isEmpty ? nil : MemoryLock.lock(regions, calls: calls)
         lock.lock()
@@ -965,7 +1100,10 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         lock.unlock()
         let slabOutcome = try perLayerSlabPool?.setLocksSlabs(
             true, calls: calls, alongsideLockedBytes: denseOutcome?.lockedBytes ?? 0)
-        return MemoryLock.merged(denseOutcome, slabOutcome)
+        let mergedBackbone = MemoryLock.merged(denseOutcome, slabOutcome)
+        let dsparkSlabOutcome = try dsparkExpertSlabPool?.setLocksSlabs(
+            true, calls: calls, alongsideLockedBytes: mergedBackbone?.lockedBytes ?? 0)
+        return MemoryLock.merged(mergedBackbone, dsparkSlabOutcome)
     }
 
     /// Combined physical-memory lock status of pinned dense mappings and Layer 2
@@ -976,9 +1114,11 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         lock.unlock()
         let liveDense = dense.map {
             MemoryLock.state(
-                of: denseRegions.regions, error: $0.error, memlockLimitBytes: $0.memlockLimitBytes)
+                of: denseRegions.regions + dsparkRegions.regions,
+                error: $0.error, memlockLimitBytes: $0.memlockLimitBytes)
         }
-        return MemoryLock.merged(liveDense, perLayerSlabPool?.lockOutcome)
+        let mergedBackbone = MemoryLock.merged(liveDense, perLayerSlabPool?.lockOutcome)
+        return MemoryLock.merged(mergedBackbone, dsparkExpertSlabPool?.lockOutcome)
     }
 
     /// What one block's read-ahead holds at most: the widest dense read of a
@@ -1125,14 +1265,20 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
 
     /// Drop every resident byte. A run that finished must not still hold them.
     public func release() {
+        releaseDSpark()
         finishPendingStage(keeping: nil)
+        drainEngramPrefetch()
+        for block in blocks { block.closeEngramDescriptors() }
         for region in denseRegions.regions { region.unlock() }
         denseRegions.removeAll()
         lock.lock()
+        draftManifestLoader = nil
+        openedDraftBlocks = nil
         pinnedBlocks.removeAll(keepingCapacity: false)
         pinnedHead = nil
         finalNorm = nil
         engramRows = Array(repeating: [:], count: config.engramLayerIDs.count)
+        pendingEngramPrefetches = Array(repeating: nil, count: config.engramLayerIDs.count)
         pinnedTierBytes = 0
         pinnedMappedDenseBytes = 0
         denseWeightLock = nil
@@ -1146,6 +1292,445 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         slabPool?.shutdown()
         perLayerSlabPool?.shutdown()
         scaleScratch.release()
+    }
+
+    // MARK: - Lazy DSpark (`mtp00..02`) Opening, Pinning & Eviction
+
+    /// Whether `mtp00..02` draft block manifests have been opened (`false` on
+    /// streamed runs and whenever `DSpark` was not opted in).
+    public var hasOpenedDraftBlocks: Bool {
+        lock.withLock { openedDraftBlocks != nil }
+    }
+
+    /// Whether `DSpark` weights and expert slabs are currently pinned resident.
+    public var hasPinnedDSpark: Bool {
+        lock.withLock { pinnedDSparkWeights != nil }
+    }
+
+    /// Charged (dirty) bytes currently held by pinned `DSpark` dense scales/plain
+    /// tensors and full-bank `mtp00..02` routed expert slabs (`0` when unpinned).
+    public var dsparkResidentBytes: UInt64 {
+        lock.withLock { pinnedDSparkChargedBytes }
+    }
+
+    /// Gross bytes currently held by pinned `DSpark` weights (including
+    /// clean-mapped FP8 packed bytes; `0` when unpinned).
+    public var dsparkGrossResidentBytes: UInt64 {
+        lock.withLock { pinnedDSparkGrossBytes }
+    }
+
+    /// Bytes of pinned `DSpark` dense FP8 matrices backed by clean read-only
+    /// `mmap` (`0` when unpinned or on removable storage).
+    public var dsparkMappedBytes: Int {
+        lock.withLock { dsparkMappedDenseBytes }
+    }
+
+    /// Lazily opens and validates `mtp00..02` (`index.draftUnits`). Never called
+    /// during `init`; invoked strictly when `DSpark` is opted in.
+    public func openDraftBlocks() throws -> [DeepSeekV41BlockArtifact] {
+        if let existing = lock.withLock({ openedDraftBlocks }) {
+            return existing
+        }
+        guard let loader = lock.withLock({ draftManifestLoader }) else {
+            throw DeepSeekV41Error.artifact("draft manifest loader is unavailable after release")
+        }
+        let opened = try Self.openDraftBlockArtifacts(
+            config: config, index: index, fileAccess: fileAccess,
+            loadManifest: loader, cancellationCheck: cancellationCheck)
+        lock.withLock { openedDraftBlocks = opened }
+        return opened
+    }
+
+    /// Pins all `mtp00..02` dense weights (clean-mapped when `mapsCleanDenseWeights`)
+    /// and a full-bank `128`-expert `ExpertSlabPool`, reusing the backbone's
+    /// already-pinned `lm_head`. Throws if `lm_head` is not pinned or `mtp` units
+    /// are absent.
+    public func pinDSpark(
+        slotBacking: ExpertSlotBacking = .perArrayAnonymous
+    ) throws -> DeepSeekV41DSparkWeights {
+        if let existing = lock.withLock({ pinnedDSparkWeights }) {
+            return existing
+        }
+        guard let residentHead = pinnedHeadWeight() else {
+            throw DeepSeekV41Error.artifact("pinDSpark requires a pinned output head")
+        }
+        let draftBlocks = try openDraftBlocks()
+        guard !draftBlocks.isEmpty else {
+            throw DeepSeekV41Error.configuration("this artifact publishes no DSpark draft blocks")
+        }
+        let loaded = try Self.loadPinnedDSparkBundle(
+            config: config, draftBlocks: draftBlocks, global: global,
+            pinnedHead: residentHead, fileAccess: fileAccess,
+            verifiesTileDigests: verifiesTileDigests,
+            mapsCleanDenseWeights: mapsCleanDenseWeights,
+            expertQueueDepth: Swift.max(expertQueueDepth, Self.defaultPerLayerExpertQueueDepth),
+            slotBacking: slotBacking,
+            readAccounting: readAccounting, phaseAccounting: phaseAccounting,
+            scaleScratch: scaleScratch, cancellationCheck: cancellationCheck)
+        lock.lock()
+        dsparkRegions = loaded.regions
+        dsparkMappedDenseBytes = loaded.mappedBytes
+        dsparkExpertSlabPool = loaded.pool
+        pinnedDSparkWeights = loaded.weights
+        pinnedDSparkChargedBytes = loaded.chargedBytes
+        pinnedDSparkGrossBytes = loaded.grossBytes
+        lock.unlock()
+        return loaded.weights
+    }
+
+    /// Releases all resident `DSpark` dense weights, clean mappings, and expert
+    /// slabs immediately without touching any backbone residency. Safe to call
+    /// repeatedly.
+    public func releaseDSpark() {
+        lock.lock()
+        let regions = dsparkRegions
+        dsparkRegions = RegionCollector(kind: "dsparkDense")
+        let pool = dsparkExpertSlabPool
+        dsparkExpertSlabPool = nil
+        pinnedDSparkWeights = nil
+        dsparkMappedDenseBytes = 0
+        pinnedDSparkChargedBytes = 0
+        pinnedDSparkGrossBytes = 0
+        lock.unlock()
+        for region in regions.regions { region.unlock() }
+        regions.removeAll()
+        pool?.shutdown()
+    }
+
+    /// Standalone `DSpark`-only loader for offline M1 Max `~10.6 GB` replay:
+    /// opens ONLY `global00` (pinning `head.weight` + on-demand `embed` row reads)
+    /// and `mtp00..02` (`128`-expert full-bank slab pool + dense weights), never
+    /// touching `layers00..39`.
+    public final class StandaloneDSparkBundle: @unchecked Sendable {
+        public let config: DeepSeekV41Config
+        public let weights: DeepSeekV41DSparkWeights
+        public let chargedBytes: UInt64
+        public let grossBytes: UInt64
+        public let mappedDenseBytes: Int
+        private let pool: ExpertSlabPool
+        private let regions: RegionCollector
+        private let scaleScratch: ScaleExpansionScratch
+
+        init(
+            config: DeepSeekV41Config, weights: DeepSeekV41DSparkWeights,
+            chargedBytes: UInt64, grossBytes: UInt64, mappedDenseBytes: Int,
+            pool: ExpertSlabPool, regions: RegionCollector, scaleScratch: ScaleExpansionScratch
+        ) {
+            self.config = config
+            self.weights = weights
+            self.chargedBytes = chargedBytes
+            self.grossBytes = grossBytes
+            self.mappedDenseBytes = mappedDenseBytes
+            self.pool = pool
+            self.regions = regions
+            self.scaleScratch = scaleScratch
+        }
+
+        public func release() {
+            for region in regions.regions { region.unlock() }
+            regions.removeAll()
+            pool.shutdown()
+            scaleScratch.release()
+            MLX.Memory.clearCache()
+        }
+
+        deinit { release() }
+    }
+
+    /// Loads ONLY `global00` (`head.weight` + on-demand `embed` row reader) and
+    /// `mtp00..02` (`~9.3 GB` total on published V4.1, well inside `15 GB` M1 Max
+    /// budget) without opening any of the 40 backbone layers.
+    public static func loadStandaloneDSpark(
+        config: DeepSeekV41Config,
+        indexData: Data,
+        fileAccess: ModelFileAccess,
+        verifiesTileDigests: Bool = false,
+        mapsCleanDenseWeights: Bool = false,
+        headWindowRows: Int = 4_096,
+        expertQueueDepth: Int = defaultPerLayerExpertQueueDepth,
+        cancellationCheck: @escaping () throws -> Void = {},
+        loadManifest: ManifestLoader
+    ) throws -> StandaloneDSparkBundle {
+        let index = try DeepSeekV41ArtifactIndex(json: indexData)
+        let draftBlocks = try openDraftBlockArtifacts(
+            config: config, index: index, fileAccess: fileAccess,
+            loadManifest: loadManifest, cancellationCheck: cancellationCheck)
+        guard !draftBlocks.isEmpty else {
+            throw DeepSeekV41Error.configuration("artifact publishes no mtp draft blocks")
+        }
+        let global = try DeepSeekV41GlobalArtifact(
+            manifestData: try loadManifest(index.globalUnit.id),
+            unitReference: index.globalUnit.id,
+            fileAccess: fileAccess,
+            expectedSourceRepository: index.sourceRepository,
+            expectedSourceRevision: index.sourceRevision,
+            maximumRowsPerRead: headWindowRows)
+        try global.validateAgainst(config: config)
+
+        // Pin `head.weight` in bounded `headWindowRows` chunks.
+        var headWindows = [MLXArray]()
+        var first = 0
+        while first < config.vocabularySize {
+            try cancellationCheck()
+            let count = Swift.min(headWindowRows, config.vocabularySize - first)
+            headWindows.append(
+                try global.loadRows(
+                    .head, first: first, count: count, cancellationCheck: cancellationCheck))
+            first += count
+        }
+        let pinnedHead = concatenated(headWindows, axis: 0)
+        pinnedHead.eval()
+        headWindows.removeAll(keepingCapacity: false)
+
+        let widestScale = draftBlocks.map(\.widestExpandedScaleGridBytes).max() ?? 0
+        let scaleScratch = ScaleExpansionScratch(retainedLimitBytes: widestScale)
+        let loaded = try loadPinnedDSparkBundle(
+            config: config, draftBlocks: draftBlocks, global: global,
+            pinnedHead: pinnedHead, fileAccess: fileAccess,
+            verifiesTileDigests: verifiesTileDigests,
+            mapsCleanDenseWeights: mapsCleanDenseWeights,
+            expertQueueDepth: expertQueueDepth,
+            slotBacking: .perArrayAnonymous,
+            readAccounting: DeepSeekV4ReadAccounting(),
+            phaseAccounting: DeepSeekV4PhaseAccounting(),
+            scaleScratch: scaleScratch,
+            cancellationCheck: cancellationCheck)
+        let headBytes = UInt64(config.vocabularySize * config.hiddenSize * 2)
+        return StandaloneDSparkBundle(
+            config: config, weights: loaded.weights,
+            chargedBytes: loaded.chargedBytes + headBytes,
+            grossBytes: loaded.grossBytes + headBytes,
+            mappedDenseBytes: loaded.mappedBytes,
+            pool: loaded.pool, regions: loaded.regions, scaleScratch: scaleScratch)
+    }
+
+    private static func openDraftBlockArtifacts(
+        config: DeepSeekV41Config,
+        index: DeepSeekV41ArtifactIndex,
+        fileAccess: ModelFileAccess,
+        loadManifest: ManifestLoader,
+        cancellationCheck: () throws -> Void
+    ) throws -> [DeepSeekV41BlockArtifact] {
+        guard index.draftUnits.count == config.numberOfDraftLayers else {
+            throw DeepSeekV41Error.artifact(
+                "index.json publishes \(index.draftUnits.count) DSpark units; the "
+                    + "configuration says \(config.numberOfDraftLayers)")
+        }
+        var result = [DeepSeekV41BlockArtifact]()
+        result.reserveCapacity(index.draftUnits.count)
+        for (stage, unit) in index.draftUnits.enumerated() {
+            try cancellationCheck()
+            let artifact = try DeepSeekV41BlockArtifact(
+                manifestData: try loadManifest(unit.id),
+                unitReference: unit.id,
+                fileAccess: fileAccess,
+                expectedSourceRepository: index.sourceRepository,
+                expectedSourceRevision: index.sourceRevision)
+            guard artifact.family == .draft, artifact.block == stage else {
+                throw DeepSeekV41Error.artifact(
+                    "\(unit.id) is \(artifact.family.rawValue) block \(artifact.block); "
+                        + "index.json places it at draft stage \(stage)")
+            }
+            guard artifact.manifestFileCount == unit.fileCount,
+                artifact.manifestBytes == unit.bytes
+            else {
+                throw DeepSeekV41Error.artifact(
+                    "\(unit.id)'s manifest and index.json disagree about its files or bytes")
+            }
+            try artifact.validateAgainst(config: config)
+            result.append(artifact)
+        }
+        return result
+    }
+
+    private static func loadPinnedDSparkBundle(
+        config: DeepSeekV41Config,
+        draftBlocks: [DeepSeekV41BlockArtifact],
+        global: DeepSeekV41GlobalArtifact,
+        pinnedHead: MLXArray,
+        fileAccess: ModelFileAccess,
+        verifiesTileDigests: Bool,
+        mapsCleanDenseWeights: Bool,
+        expertQueueDepth: Int,
+        slotBacking: ExpertSlotBacking,
+        readAccounting: DeepSeekV4ReadAccounting,
+        phaseAccounting: DeepSeekV4PhaseAccounting,
+        scaleScratch: ScaleExpansionScratch,
+        cancellationCheck: @escaping () throws -> Void
+    ) throws -> (
+        weights: DeepSeekV41DSparkWeights, pool: ExpertSlabPool, regions: RegionCollector,
+        mappedBytes: Int, chargedBytes: UInt64, grossBytes: UInt64
+    ) {
+        let draftExperts = config.draftRoutedExpertCount
+        let draftPerToken = config.draftExpertsPerToken
+        var layouts = [ExpertLayerLayout]()
+        layouts.reserveCapacity(draftBlocks.count)
+        for (stageIdx, block) in draftBlocks.enumerated() {
+            layouts.append(try block.expertLayerLayout(layer: stageIdx))
+        }
+        let pool = try ExpertSlabPool(
+            layers: layouts,
+            width: draftExperts,
+            minimumWidth: Swift.max(1, draftPerToken),
+            maximumWidth: draftExperts,
+            eagerLockLayerCount: draftBlocks.count,
+            queueDepth: expertQueueDepth,
+            fileAccess: fileAccess,
+            verifiesTileDigests: verifiesTileDigests,
+            readAccounting: readAccounting,
+            phaseAccounting: phaseAccounting,
+            bypassesFileCache: false,
+            usesUBCVictimCache: false,
+            cachePolicy: .slru,
+            slotBacking: slotBacking)
+        let regions = RegionCollector(kind: "dsparkDense")
+        var totalMapped = 0
+        var totalChargedDense: UInt64 = 0
+        var totalGrossDense: UInt64 = 0
+        var stages = [DeepSeekV41BlockWeights]()
+        stages.reserveCapacity(draftBlocks.count)
+        var mainProjection: BlockFP8Weights?
+        var mainNorm: MLXArray?
+        var finalNorm: MLXArray?
+        var markovEmbed: MLXArray?
+        var markovHead: MLXArray?
+        var confidenceProj: MLXArray?
+        let lastStage = draftBlocks.count - 1
+
+        do {
+            try BlockFP8ScaleExpansion.$scratch.withValue(scaleScratch) {
+                try BlockFP8ScaleExpansion.$observer.withValue(phaseAccounting) {
+                    for (stageIdx, artifact) in draftBlocks.enumerated() {
+                        try cancellationCheck()
+                        var stageMapped = 0
+                        func matrix(_ name: DeepSeekV41BlockMatrix) throws -> BlockFP8Weights {
+                            try withUnsafeMutablePointer(to: &stageMapped) { mappedPtr in
+                                try artifact.loadBlockFP8(
+                                    name, verifyDigest: verifiesTileDigests,
+                                    phaseAccounting: phaseAccounting,
+                                    mapsCleanFiles: mapsCleanDenseWeights,
+                                    regions: mapsCleanDenseWeights ? regions : nil,
+                                    mappedBytes: mapsCleanDenseWeights ? mappedPtr : nil,
+                                    cancellationCheck: cancellationCheck)
+                            }
+                        }
+                        func vector(_ name: DeepSeekV41BlockVector) throws -> MLXArray {
+                            try artifact.loadVector(name, cancellationCheck: cancellationCheck)
+                        }
+                        readAccounting.recordDeterministic(artifact.denseReadBytesPerPass)
+                        let hyper = try DeepSeekV41DenseBlock.HyperWeights(
+                            artifact: artifact, cancellationCheck: cancellationCheck)
+                        let attention = DeepSeekV41AttentionWeights(
+                            sink: try vector(.attentionSink),
+                            queryDown: try matrix(.attentionQueryDown),
+                            queryNorm: try vector(.attentionQueryNorm),
+                            queryUp: try matrix(.attentionQueryUp),
+                            keyValue: try matrix(.attentionKeyValue),
+                            keyValueNorm: try vector(.attentionKeyValueNorm),
+                            outputDown: nil,
+                            outputUp: try matrix(.attentionOutputUp),
+                            outputDownSource: try matrix(.attentionOutputDown))
+                        let expertSource = DeepSeekV41PerLayerSlabSource(
+                            artifact: artifact, layer: stageIdx, pool: pool,
+                            operandGuard: cancellationCheck)
+                        stages.append(
+                            DeepSeekV41BlockWeights(
+                                hyper: hyper,
+                                attention: attention,
+                                gateWeight: try vector(.gateWeight),
+                                gateBias: try vector(.gateBias),
+                                sharedGate: try matrix(.sharedExpertGate),
+                                sharedDown: try matrix(.sharedExpertDown),
+                                sharedUp: try matrix(.sharedExpertUp),
+                                experts: expertSource,
+                                engram: nil))
+                        if stageIdx == 0 {
+                            mainProjection = try matrix(.draftMainProjection)
+                            mainNorm = try vector(.draftMainNorm)
+                        }
+                        if stageIdx == lastStage {
+                            finalNorm = try vector(.draftNorm)
+                            markovEmbed = try vector(.draftMarkovEmbed)
+                            markovHead = try vector(.draftMarkovHead)
+                            confidenceProj = try vector(.draftConfidence)
+                        }
+                        let gross = artifact.pinnedResidentBytes
+                        let cleanCredit = mapsCleanDenseWeights
+                            ? artifact.cleanMappableResidentBytes() : 0
+                        totalGrossDense &+= gross
+                        totalChargedDense &+= (gross > cleanCredit ? gross - cleanCredit : 0)
+                        totalMapped += stageMapped
+                    }
+                }
+            }
+
+            // Eagerly populate the full-bank 128-expert slabs for all draft stages
+            // so the first draft step runs inside a single CB with zero I/O stalls.
+            for stageIdx in draftBlocks.indices {
+                try cancellationCheck()
+                try pool.acquireFullBank(layer: stageIdx)?.complete()
+            }
+            _ = pool.releaseMLXViews()
+
+            // Load noise token embedding row once (`10 KiB`).
+            let noiseArray = try global.embeddingRow(
+                token: config.draftNoiseTokenID, cancellationCheck: cancellationCheck)
+            let noiseBits: [UInt16] = noiseArray.asType(.bfloat16).asData(access: .copy).data
+                .withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: UInt16.self)
+                    return Array(ptr)
+                }
+
+            guard let mainProjection, let mainNorm, let finalNorm,
+                let markovEmbed, let markovHead, let confidenceProj
+            else {
+                throw DeepSeekV41Error.artifact("DSpark draft units missing required head tensors")
+            }
+
+            let dsparkWeights = DeepSeekV41DSparkWeights(
+                stages: stages,
+                mainProjection: mainProjection,
+                mainNorm: mainNorm,
+                finalNorm: finalNorm,
+                markovEmbed: markovEmbed,
+                markovHead: markovHead,
+                confidenceProj: confidenceProj,
+                pinnedHead: pinnedHead,
+                noiseEmbeddingBF16: noiseBits,
+                embeddingRowBF16: { tokenID in
+                    let row = try global.embeddingRow(
+                        token: tokenID, cancellationCheck: cancellationCheck)
+                    return row.asType(.bfloat16).asData(access: .copy).data.withUnsafeBytes { raw in
+                        Array(raw.bindMemory(to: UInt16.self))
+                    }
+                })
+            let expertBytes = layouts.reduce(UInt64(0)) {
+                $0 &+ $1.reservedBytes(width: draftExperts)
+            }
+            return (
+                weights: dsparkWeights, pool: pool, regions: regions,
+                mappedBytes: totalMapped,
+                chargedBytes: totalChargedDense &+ expertBytes,
+                grossBytes: totalGrossDense &+ expertBytes
+            )
+        } catch {
+            for region in regions.regions { region.unlock() }
+            regions.removeAll()
+            pool.shutdown()
+            throw error
+        }
+    }
+
+    /// Wait for any in-flight async Engram prefetch jobs and drop their state.
+    private func drainEngramPrefetch() {
+        lock.lock()
+        let pending = pendingEngramPrefetches
+        pendingEngramPrefetches = Array(repeating: nil, count: config.engramLayerIDs.count)
+        lock.unlock()
+        for job in pending {
+            job?.done.wait()
+        }
+        engramPrefetchQueue.sync {}
     }
 
     // MARK: - DeepSeekV41WeightSource
@@ -1173,6 +1758,33 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         finalNorm = weight
         lock.unlock()
         return weight
+    }
+
+    public func pinnedHeadWeight() -> MLXArray? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pinnedHead
+    }
+
+    public func recordPinnedHeadServed() {
+        readAccounting.recordPinnedServed(
+            UInt64(config.vocabularySize * config.hiddenSize * 2))
+    }
+
+    public func heldRoutedExperts(block: Int) -> Set<Int>? {
+        perLayerSlabPool?.heldExperts(layer: block)
+    }
+
+    public func pinnedBlockWeights(_ index: Int) -> DeepSeekV41BlockWeights? {
+        lock.lock()
+        defer { lock.unlock() }
+        return pinnedBlocks[index]
+    }
+
+    public func recordPinnedBlockServed(_ index: Int) {
+        guard blocks.indices.contains(index) else { return }
+        phaseAccounting.recordPinnedServed()
+        readAccounting.recordPinnedServed(blocks[index].denseReadBytesPerPass)
     }
 
     /// The logits, in row windows whether the head is resident or not.
@@ -1230,7 +1842,7 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
     public func withBlock<R>(
         _ index: Int, _ body: (DeepSeekV41BlockWeights) throws -> R
     ) throws -> R {
-        try withBlock(index, outputDownSource: false, body)
+        try withBlock(index, stageNext: true, body)
     }
 
     /// Both pinned and streamed blocks carry `attn.wo_a` as `outputDownSource`
@@ -1240,6 +1852,12 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         _ index: Int, outputDownSource: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
     ) throws -> R {
         _ = outputDownSource
+        return try withBlock(index, stageNext: true, body)
+    }
+
+    public func withBlock<R>(
+        _ index: Int, stageNext: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
+    ) throws -> R {
         lock.lock()
         let held = pinnedBlocks[index]
         lock.unlock()
@@ -1273,7 +1891,7 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                 defer { blocks[index].discardStagedTensors() }
                 weights = try loadBlock(index)
             }
-            startStage(after: index)
+            if stageNext { startStage(after: index) }
             defer { DeepSeekV4TransientMemory.reclaim() }
             return try body(weights)
         }
@@ -1327,46 +1945,107 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         }
     }
 
-    /// Issue the token's Engram page reads before block 0.
+    /// Issue the token's Engram page reads asynchronously before block 0.
     ///
     /// One batch per Engram block, one read per *distinct* 4 KiB page — the
     /// `.engrampage` layout co-locates a row's 256 values and its own eight
     /// exponents in one page, so a row is one read and fifteen rows can share
-    /// one. The addresses depend only on token ids, so this is issued before
-    /// any compute starts: block 1's rows have one block to hide behind and
-    /// block 14's have thirteen.
+    /// one. Ordinal 0 (block 1) is dispatched first onto a dedicated serial
+    /// queue behind block 0's compute, followed immediately by ordinal 1
+    /// (block 14) behind blocks 1..13; each ordinal is awaited only when its
+    /// Engram block consumes its rows.
     public func prefetchEngramRows(_ rows: [[[Int]]]) throws {
         guard rows.count == config.engramLayerIDs.count else {
             throw DeepSeekV41Error.engram(
                 "the pass presented rows for \(rows.count) Engram blocks; this "
                     + "checkpoint has \(config.engramLayerIDs.count)")
         }
-        var loaded = [[UInt64: EngramRowPageContainer.Row]]()
-        loaded.reserveCapacity(rows.count)
+        try cancellationCheck()
+        drainEngramPrefetch()
+
+        var nextTables = Array(
+            repeating: [UInt64: EngramRowPageContainer.Row](), count: rows.count)
+        var nextPending = Array<PendingEngramPrefetch?>(repeating: nil, count: rows.count)
+        var jobs: [(block: DeepSeekV41BlockArtifact, wanted: [UInt64], job: PendingEngramPrefetch)] =
+            []
+        jobs.reserveCapacity(rows.count)
+
         for (ordinal, blockID) in config.engramLayerIDs.enumerated() {
-            try cancellationCheck()
-            let wanted = Array(Set(rows[ordinal].flatMap { $0 }.map(UInt64.init))).sorted()
+            let blockArtifact = blocks[blockID]
+            guard let geometry = blockArtifact.engram else {
+                throw DeepSeekV41Error.engram("\(blockArtifact.unitID) publishes no engram table")
+            }
+            var unique = Set<UInt64>()
+            for tokenRows in rows[ordinal] {
+                for row in tokenRows {
+                    guard row >= 0, geometry.part(holding: UInt64(row)) != nil else {
+                        throw DeepSeekV41Error.engram(
+                            "row \(row) is outside the \(geometry.tableRows)-row table of "
+                                + "\(blockArtifact.unitID)")
+                    }
+                    unique.insert(UInt64(row))
+                }
+            }
+            let wanted = unique.sorted()
             guard !wanted.isEmpty else {
-                loaded.append([:])
+                nextTables[ordinal] = [:]
                 continue
             }
-            let started = MonotonicClock.now()
-            let read = try blocks[blockID].engramRows(wanted)
-            phaseAccounting.recordEngramPageRead(
-                nanoseconds: MonotonicClock.nanoseconds(
-                    MonotonicClock.seconds(since: started)),
-                pages: wanted.count)
-            var bytes = UInt64Accounting.SaturatingSum()
-            for row in read { bytes.add(UInt64(row.values.count + row.scales.count)) }
-            readAccounting.recordDeterministic(bytes.value)
-            var table = [UInt64: EngramRowPageContainer.Row]()
-            table.reserveCapacity(read.count)
-            for row in read { table[row.row] = row }
-            loaded.append(table)
+            let job = PendingEngramPrefetch()
+            job.done.enter()
+            nextPending[ordinal] = job
+            jobs.append((blockArtifact, wanted, job))
         }
+
         lock.lock()
-        engramRows = loaded
+        engramRows = nextTables
+        pendingEngramPrefetches = nextPending
         lock.unlock()
+
+        for (blockArtifact, wanted, job) in jobs {
+            engramPrefetchQueue.async {
+                defer { job.done.leave() }
+                job.result = Result {
+                    let read = try blockArtifact.engramRows(wanted)
+                    var bytes = UInt64Accounting.SaturatingSum()
+                    for row in read { bytes.add(UInt64(row.values.count + row.scales.count)) }
+                    var table = [UInt64: EngramRowPageContainer.Row]()
+                    table.reserveCapacity(read.count)
+                    for row in read { table[row.row] = row }
+                    return (table: table, pages: wanted.count, bytes: bytes.value)
+                }
+            }
+        }
+    }
+
+    /// Waits for `ordinal`'s async Engram prefetch if still in flight, records
+    /// the pass thread's wait time and read bytes once, and returns the table.
+    fileprivate func resolveEngramTable(
+        ordinal: Int
+    ) throws -> [UInt64: EngramRowPageContainer.Row] {
+        lock.lock()
+        let pending = pendingEngramPrefetches.indices.contains(ordinal)
+            ? pendingEngramPrefetches[ordinal] : nil
+        if pending != nil {
+            pendingEngramPrefetches[ordinal] = nil
+        }
+        let existing = engramRows.indices.contains(ordinal) ? engramRows[ordinal] : [:]
+        lock.unlock()
+
+        guard let pending else { return existing }
+        let waitStarted = MonotonicClock.now()
+        pending.done.wait()
+        let waitedNanoseconds = MonotonicClock.nanoseconds(MonotonicClock.seconds(since: waitStarted))
+        let outcome = try pending.result!.get()
+        phaseAccounting.recordEngramPageRead(
+            nanoseconds: waitedNanoseconds, pages: outcome.pages)
+        readAccounting.recordDeterministic(outcome.bytes)
+        lock.lock()
+        if engramRows.indices.contains(ordinal) {
+            engramRows[ordinal] = outcome.table
+        }
+        lock.unlock()
+        return outcome.table
     }
 
     // MARK: - Loading one block
@@ -1515,10 +2194,7 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
         let ordinal: Int
 
         func rows(_ indices: [Int]) throws -> (values: MLXArray, scales: MLXArray) {
-            artifact.lock.lock()
-            let table = artifact.engramRows.indices.contains(ordinal)
-                ? artifact.engramRows[ordinal] : [:]
-            artifact.lock.unlock()
+            let table = try artifact.resolveEngramTable(ordinal: ordinal)
             var values = [UInt8]()
             var scales = [UInt8]()
             var valueWidth = 0
@@ -1545,6 +2221,56 @@ public final class DeepSeekV41ModelArtifact: DeepSeekV41WeightSource, @unchecked
                 MLXArray(values, [indices.count, valueWidth]),
                 MLXArray(scales, [indices.count, scaleWidth])
             )
+        }
+
+        func copyRowBytes(
+            _ indices: [Int],
+            valuesInto valuesDestination: UnsafeMutableRawPointer,
+            valuesCapacity: Int,
+            scalesInto scalesDestination: UnsafeMutableRawPointer,
+            scalesCapacity: Int
+        ) throws -> (valueCount: Int, scaleCount: Int)? {
+            let table = try artifact.resolveEngramTable(ordinal: ordinal)
+            var valueOffset = 0
+            var scaleOffset = 0
+            var valueWidth = 0
+            var scaleWidth = 0
+            for index in indices {
+                guard index >= 0, let row = table[UInt64(index)] else {
+                    throw DeepSeekV41Error.engram(
+                        "Engram block \(ordinal) asked for row \(index), which this "
+                            + "token's page reads did not bring in")
+                }
+                if valueWidth == 0 {
+                    valueWidth = row.values.count
+                    scaleWidth = row.scales.count
+                }
+                guard row.values.count == valueWidth, row.scales.count == scaleWidth else {
+                    throw DeepSeekV41Error.engram(
+                        "Engram block \(ordinal) read rows of two different widths")
+                }
+                guard valueOffset + valueWidth <= valuesCapacity,
+                    scaleOffset + scaleWidth <= scalesCapacity
+                else {
+                    throw DeepSeekV41Error.engram(
+                        "Engram block \(ordinal) row bytes exceed native scratch capacity")
+                }
+                row.values.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    if let base = raw.baseAddress, raw.count > 0 {
+                        (valuesDestination + valueOffset).copyMemory(
+                            from: base, byteCount: raw.count)
+                    }
+                }
+                row.scales.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                    if let base = raw.baseAddress, raw.count > 0 {
+                        (scalesDestination + scaleOffset).copyMemory(
+                            from: base, byteCount: raw.count)
+                    }
+                }
+                valueOffset += valueWidth
+                scaleOffset += scaleWidth
+            }
+            return (valueCount: valueOffset, scaleCount: scaleOffset)
         }
     }
 }

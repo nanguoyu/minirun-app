@@ -225,7 +225,7 @@ public struct Qwen4ChatEncoding: Equatable, Sendable {
     }
 
     /// Python's `str.strip()` with no argument.
-    static func pythonStrip(_ text: String) -> String {
+    public static func pythonStrip(_ text: String) -> String {
         let scalars = text.unicodeScalars
         guard let first = scalars.firstIndex(where: { !isPythonSpace($0) }),
             let last = scalars.lastIndex(where: { !isPythonSpace($0) })

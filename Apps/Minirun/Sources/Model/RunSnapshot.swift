@@ -44,6 +44,84 @@ struct RunSnapshot: Equatable, Sendable {
     /// never render replacement characters. Nil means this run supplied no
     /// verified decoder.
     var generatedText: String?
+    /// Maximum log entries retained in memory on a live snapshot so long runs
+    /// cannot accumulate unbounded diagnostic strings.
+    static let maximumLogLines = 256
+
+    /// Incremental fold of decode `phaseSummaries` so Instruments and run-end
+    /// reporting read `decodePhaseAggregate` in O(1) instead of re-folding every pass.
+    /// Purely a memoization cache derived from `phaseSummaries`, so equality is
+    /// transparent and governed by `RunSnapshot.phaseSummaries`.
+    private struct DecodePhaseAccumulator: Equatable, Sendable {
+        var isValid = true
+        var isAppending = false
+        var syncedSummaryCount = 0
+        var passCount = 0
+        var passSeconds = 0.0
+        var order: [String] = []
+        var seconds: [String: Double] = [:]
+        var counts: [String: Int] = [:]
+        var countedIn: [String: Int] = [:]
+        var appearedIn: [String: Int] = [:]
+        var inside: [String: Bool] = [:]
+        var expertReadsCount = 0
+        var expertReads: RunExpertReads?
+        var walkGaps: RunWalkGaps?
+
+        static func == (lhs: Self, rhs: Self) -> Bool { true }
+
+        mutating func invalidate() {
+            isValid = false
+        }
+
+        mutating func record(_ summary: RunPhaseSummary, totalSummaryCount: Int) {
+            syncedSummaryCount = totalSummaryCount
+            guard summary.passKind == .decode else { return }
+            passCount += 1
+            passSeconds += summary.passSeconds
+            for term in summary.terms {
+                if seconds[term.name] == nil {
+                    order.append(term.name)
+                    inside[term.name] = term.isInsidePass
+                }
+                seconds[term.name, default: 0] += term.seconds
+                appearedIn[term.name, default: 0] += 1
+                if let count = term.count {
+                    counts[term.name, default: 0] += count
+                    countedIn[term.name, default: 0] += 1
+                }
+            }
+            if let reads = summary.expertReads {
+                expertReadsCount += 1
+                expertReads = expertReads.map { $0.adding(reads) } ?? reads
+            }
+            if let walk = summary.walkGaps {
+                walkGaps = walkGaps.map { $0.adding(walk) } ?? walk
+            }
+        }
+
+        func buildSummary() -> RunPhaseSummary? {
+            guard passCount > 0 else { return nil }
+            return RunPhaseSummary(
+                passKind: .decode,
+                passIndex: nil,
+                passCount: passCount,
+                passSeconds: passSeconds,
+                terms: order.map { name in
+                    RunPhaseTerm(
+                        name: name,
+                        seconds: seconds[name] ?? 0,
+                        count: countedIn[name] == passCount && appearedIn[name] == passCount
+                            ? counts[name] : nil,
+                        isInsidePass: inside[name] ?? true)
+                },
+                expertReads: expertReadsCount == passCount ? expertReads : nil,
+                walkGaps: walkGaps)
+        }
+    }
+
+    private var decodePhaseAccumulator = DecodePhaseAccumulator()
+
     var log: [String] = []
     var startedAt: Date?
     var elapsed: TimeInterval = 0
@@ -62,7 +140,13 @@ struct RunSnapshot: Equatable, Sendable {
     /// published them. Empty for a runner that publishes no decomposition, and
     /// for a pass whose own attribution failed closed — neither is a pass that
     /// spent no time anywhere.
-    var phaseSummaries: [RunPhaseSummary] = []
+    var phaseSummaries: [RunPhaseSummary] = [] {
+        didSet {
+            if !decodePhaseAccumulator.isAppending {
+                decodePhaseAccumulator.invalidate()
+            }
+        }
+    }
     var fault: RunFault?
     /// The measured ceiling the ribbon draws its reference line at.
     var linkCeilingBytesPerSecond: Double?
@@ -197,7 +281,32 @@ struct RunSnapshot: Equatable, Sendable {
     /// would be a chart of the same shape repeated; the sum keeps the counts
     /// and the seconds honest and states how many passes it covers.
     var decodePhaseAggregate: RunPhaseSummary? {
-        RunPhaseSummary.aggregate(phaseSummaries.filter { $0.passKind == .decode })
+        if decodePhaseAccumulator.isValid
+            && decodePhaseAccumulator.syncedSummaryCount == phaseSummaries.count
+        {
+            return decodePhaseAccumulator.buildSummary()
+        }
+        return RunPhaseSummary.aggregate(phaseSummaries.filter { $0.passKind == .decode })
+    }
+
+    mutating func appendPhaseSummary(_ summary: RunPhaseSummary) {
+        decodePhaseAccumulator.isAppending = true
+        phaseSummaries.append(summary)
+        decodePhaseAccumulator.isAppending = false
+        if decodePhaseAccumulator.isValid
+            && decodePhaseAccumulator.syncedSummaryCount == phaseSummaries.count - 1
+        {
+            decodePhaseAccumulator.record(summary, totalSummaryCount: phaseSummaries.count)
+        } else {
+            decodePhaseAccumulator.invalidate()
+        }
+    }
+
+    mutating func appendLog(_ line: String) {
+        log.append(line)
+        if log.count > Self.maximumLogLines {
+            log.removeFirst(log.count - Self.maximumLogLines)
+        }
     }
 
     /// Both bars the panel draws, in reading order, and nothing when the run

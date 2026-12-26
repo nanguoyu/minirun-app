@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.7.5 (2026122601), 2026-12-26
+
+- Local OpenAI-compatible API server on macOS: Settings -> General -> Local
+  Server starts a loopback-only HTTP server (`/v1/models`,
+  `/v1/chat/completions` with streaming SSE and non-streaming responses),
+  backed by the new `MinirunServer` library and `minirun-serve` CLI. Includes
+  prefix KV cache reuse across turns, a Keychain-stored Bearer API key,
+  single-run arbitration with the chat UI, and App Nap / memory-pressure
+  guards (macOS only; zero iOS footprint).
+- DeepSeek V4.1 Flash streamed decode speedups (0 bit differences, 0 B budget
+  overshoot): slab `queueDepth = 16`, hit-before-miss expert overlap with
+  prefill SLRU seeding, native GPU `lm_head` + argmax, `.reuse` compressed
+  gather skip, GPU radix Top-512 indexer, pre-attention speculative expert
+  staging (`-43.3 ms/tok`), head-tiled matrix-unit decode MLA (`-48.9 ms/pass`),
+  stepped KV cache tiers (`8K -> 1M`, `-931.7 MB` initial KV at 1M) with
+  on-demand slab shedding, capability-scaled UBC victim ghost ring
+  (`32 -> 96`), vectorized MXFP4 and Block-FP8 `wo_a` kernels (`4.6x-4.9x`
+  `wo_a`), incremental streaming miss dispatch with coalesced command buffers,
+  CED prefill layer skip with Engram deduplication, and explicit MLX array
+  finalizer refcount release (`15 GB` M1 Max steady `~0.382-0.395 s/tok`,
+  `32-36 GB` `~0.356-0.358 s/tok`).
+- DeepSeek V4.1 Flash full-residency fast paths (triggered automatically by
+  runtime capacity `perLayerSlab == totalExperts`, `0 B` overhead on streamed
+  budgets): single-CB GPU-indirect MoE (`1` CB and `1` host wait per decode
+  pass), `K = 2..6` single-CB multi-row verify with shared `SAMDrafter` and
+  exact 5-state partial-rejection rollback, and surplus-gated (`>= 10 GB`)
+  single-CB `DSpark` (`mtp00..02`) speculative drafting with hybrid
+  `SAM -> DSpark -> verify` (`0` token ID differences vs `K = 1` greedy).
+- Markdown tables and O(N) streaming replies: added GitHub-Flavored Markdown
+  table rendering and rich reply blocks, replaced per-chunk full-reply
+  re-parsing with incremental `O(N)` streaming Markdown (`64.8x` faster over
+  1,500 tokens, `~520x` lower streaming Markdown footprint delta), and bounded
+  run-trace and telemetry buffering for long replies on iPhone and iPad.
+- Qwen4 opt-in quantized KV cache and polish: added a Chat Settings KV cache
+  precision picker (`BF16` default unchanged, opt-in `Q8` / `Q4` QSA KV cache),
+  `.userInteractive` QoS on the Metal walk thread, and post-prefill SLRU
+  held-slab seeding.
+
 ## 0.7.4 (2026121701), 2026-12-17
 
 - DeepSeek V4.1 Flash native Metal layer chain enabled by default: decode now

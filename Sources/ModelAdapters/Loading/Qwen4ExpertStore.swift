@@ -429,6 +429,14 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         try held.stage(layer: try layer(of: unit), experts: experts)
     }
 
+    /// Orders `unit`'s held slab recency stamps and SLRU protected flags from
+    /// a completed prefill pass's expert ranking without extra I/O or memory.
+    func seedPrefillResidency(unit: String, rankedExperts: [Int], multiHitCount: Int) {
+        guard let held, let layerIndex = layerOfUnit[unit] else { return }
+        held.seedPrefillResidency(
+            layer: layerIndex, rankedExperts: rankedExperts, multiHitCount: multiHitCount)
+    }
+
     /// Queue the reads of `experts`' three projections; returns at once.
     public func prefetch(unit: String, experts: [Int]) throws {
         if let held {
@@ -616,7 +624,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         private let lock = NSLock()
         private var buffer: AlignedBuffer?
         private var holds: Int
-        private let pool: DeepSeekV41ExpertTilePool
+        private weak var pool: DeepSeekV41ExpertTilePool?
 
         init(buffer: AlignedBuffer, holds: Int, pool: DeepSeekV41ExpertTilePool) {
             self.buffer = buffer
@@ -630,7 +638,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             let spare = holds <= 0 ? buffer : nil
             if holds <= 0 { buffer = nil }
             lock.unlock()
-            if let spare { pool.returnOperandBuffer(spare) }
+            if let spare { pool?.returnOperandBuffer(spare) }
         }
     }
 

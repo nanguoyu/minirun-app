@@ -163,7 +163,8 @@ public enum Qwen4SparseAttention {
     public static func prefillOperandBytes(
         geometry g: Qwen4SparseAttentionGeometry, length: Int, tokens: Int,
         elementBytes e: Int = 2,
-        attentionScoreBytes: Int = defaultAttentionScoreBytes
+        attentionScoreBytes: Int = defaultAttentionScoreBytes,
+        quantMode: Qwen4KVQuantMode = .bf16
     ) -> Int {
         let p = prefillPricing(
             geometry: g, length: length, tokens: tokens,
@@ -176,10 +177,20 @@ public enum Qwen4SparseAttention {
                 + p.groupChunk * g.indexerHeadDimension * (e + f32)
                 + p.scorePairs * f32 * (2 * g.indexerHeads + 2)
         let attention: Int
-        if p.selecting == 0 {
-            attention = 2 * length * g.keyValueHeads * g.headDimension * (e + f32)
+        if quantMode == .bf16 {
+            if p.selecting == 0 {
+                attention = 2 * length * g.keyValueHeads * g.headDimension * (e + f32)
+            } else {
+                attention = 2 * p.kvTile * (g.keyValueHeads * g.headDimension * (2 * e + f32) + f32)
+            }
         } else {
-            attention = 2 * p.kvTile * (g.keyValueHeads * g.headDimension * (2 * e + f32) + f32)
+            if p.selecting == 0 {
+                attention = 2 * length * Qwen4KVQuantization.unpackPerPositionBytes(
+                    geometry: g, mode: quantMode, gathered: false)
+            } else {
+                attention = 2 * p.kvTile * (Qwen4KVQuantization.unpackPerPositionBytes(
+                    geometry: g, mode: quantMode, gathered: true) + f32)
+            }
         }
         return Swift.max(indexer, attention)
     }

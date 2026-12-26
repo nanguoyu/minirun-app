@@ -74,6 +74,8 @@ public final class BundledExpertStreamer: @unchecked Sendable {
     public let queueDepth: Int
     public let verifiesTileDigests: Bool
     public let bypassesFileCache: Bool
+    /// QoS class of the streamer's concurrent reader dispatch queue.
+    public let readerQoS: DispatchQoS
     /// Whether misses use the Dual-FD Selective UBC Victim Cache.
     public var usesUBCVictimCache: Bool { victimCache != nil }
 
@@ -123,7 +125,8 @@ public final class BundledExpertStreamer: @unchecked Sendable {
         readTimings: DeepSeekV41ExpertReadTimings? = nil,
         bypassesFileCache: Bool = false,
         usesUBCVictimCache: Bool = false,
-        ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil
+        ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil,
+        readerQoS: DispatchQoS = .userInitiated
     ) {
         var map = [String: BundleUnit]()
         map.reserveCapacity(bundles.count)
@@ -142,8 +145,9 @@ public final class BundledExpertStreamer: @unchecked Sendable {
         }
         self.readAccounting = readAccounting
         self.readTimings = readTimings
+        self.readerQoS = readerQoS
         self.queue = DispatchQueue(
-            label: "minirun.bundled-expert-streamer", qos: .userInitiated, attributes: .concurrent)
+            label: "minirun.bundled-expert-streamer", qos: readerQoS, attributes: .concurrent)
         self.semaphore = DispatchSemaphore(value: max(1, queueDepth))
     }
 

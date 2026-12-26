@@ -30,6 +30,7 @@ final class DeepSeekV41InstrumentGateTests: XCTestCase {
             DeepSeekV41TraceDump.environmentKey: root.appendingPathComponent("trace").path,
             DeepSeekV41TraceDump.passesKey: "1",
             DeepSeekV41LogitsDump.environmentKey: root.appendingPathComponent("logits").path,
+            DeepSeekV41Instruments.dsparkTraceKey: root.appendingPathComponent("dspark.bin").path,
             "MINIRUN_V41_PROFILE": "forced",
         ]
     }

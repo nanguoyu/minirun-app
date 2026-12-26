@@ -7,6 +7,10 @@ import StorageCore
 #if canImport(UIKit)
     import UIKit
 #endif
+#if os(macOS)
+    import AppKit
+    import MinirunServer
+#endif
 
 /// Read-only machine facts plus a closed bookmark surface for ephemeral app
 /// states. It can
@@ -874,7 +878,11 @@ final class AppModel {
         // An app off screen holding a model it is not running is the first
         // the system ends: a Qwen4 conversation's held model and state go,
         // and its next turn prefills the conversation from its text.
-        if !run.isRunning { Qwen4HeldConversations.releaseAll() }
+        #if os(macOS)
+            if !run.isRunning && !isLocalAPIServerGenerating { ActiveHeldModelStore.releaseAll() }
+        #else
+            if !run.isRunning { Qwen4HeldConversations.releaseAll() }
+        #endif
         installed.applicationWillLeaveForeground()
         pauseUpdatesOnLeaving()
         // Downloads the system has agreed to continue keep running, their
@@ -899,7 +907,10 @@ final class AppModel {
     }
 
     var hasActiveProcessWork: Bool {
-        run.isRunning || hasActiveDownload || installed.verificationInFlight != nil
+        #if os(macOS)
+            if localAPIServer.isRunning || isLocalAPIServerGenerating { return true }
+        #endif
+        return run.isRunning || hasActiveDownload || installed.verificationInFlight != nil
     }
 
     func updateProcessLifecycle() {
@@ -927,7 +938,11 @@ final class AppModel {
     /// Releases idle held conversations and clears MLX's buffer cache when the
     /// OS signals memory pressure. Never touches state mid-turn.
     func handleMemoryPressure() {
-        guard !run.isRunning else { return }
+        #if os(macOS)
+            guard !run.isRunning, !isLocalAPIServerGenerating else { return }
+        #else
+            guard !run.isRunning else { return }
+        #endif
         memoryPressureCleanup()
     }
 
@@ -1269,7 +1284,11 @@ final class AppModel {
     private var backgroundDrainEnd: (@MainActor () -> Void)?
     @ObservationIgnored
     var memoryPressureCleanup: () -> Void = {
-        Qwen4HeldConversations.releaseAll()
+        #if os(macOS)
+            ActiveHeldModelStore.releaseAll()
+        #else
+            Qwen4HeldConversations.releaseAll()
+        #endif
         Qwen4HeldConversations.clearAcceleratorCache()
     }
     /// False only for explicit preview/test instances. It is part of the truth
@@ -1308,6 +1327,9 @@ final class AppModel {
         if qwen4HeldExpertsByHand != qwen4.heldExpertsByHand {
             qwen4HeldExpertsByHand = qwen4.heldExpertsByHand
         }
+        #if os(macOS)
+            syncLocalAPIServerModels()
+        #endif
     }
 
     /// Each switch's value: a test instance's own setting, else what
@@ -1443,6 +1465,19 @@ final class AppModel {
     #endif
 
     let run = RunController()
+    #if os(macOS)
+        @ObservationIgnored
+        let singleRunArbiter: SingleRunArbiter
+        @ObservationIgnored
+        private var activeAppRunToken: UUID?
+        @ObservationIgnored
+        private var willTerminateObserver: NotificationObserverToken?
+        private(set) var localAPIServer: LocalAPIServerController
+
+        var isLocalAPIServerGenerating: Bool {
+            localAPIServer.isGenerating || singleRunArbiter.isAPIActive
+        }
+    #endif
     /// Keeps a reply running after the app leaves the screen, where the device
     /// offers background GPU time; declines everywhere else. Replaceable so a
     /// test can stand in for the system.
@@ -1586,6 +1621,14 @@ final class AppModel {
         self.holdsQwen4RoutedExperts = qwen4Memory.holdsRoutedExperts
         self.qwen4HeldExpertsByHand = qwen4Memory.heldExpertsByHand
         self.persistsDefaults = persistsDefaults
+        #if os(macOS)
+            let arbiter = SingleRunArbiter()
+            self.singleRunArbiter = arbiter
+            self.localAPIServer = LocalAPIServerController(
+                userDefaults: userDefaults,
+                persistsDefaults: persistsDefaults,
+                arbiter: arbiter)
+        #endif
         if persistsDefaults {
             userDefaults.removeObject(forKey: Self.retiredAppearanceKey)
         }
@@ -1803,6 +1846,20 @@ final class AppModel {
                 }
             }
         #endif
+        #if os(macOS)
+            wireLocalAPIServer()
+            if persistsDefaults {
+                self.willTerminateObserver = NotificationObserverToken(
+                    name: NSApplication.willTerminateNotification,
+                    object: nil
+                ) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.localAPIServer.stopForTermination()
+                        self?.releaseAppRunArbiterIfNeeded()
+                    }
+                }
+            }
+        #endif
     }
 
     /// The app's own instance, over the real Application Support directory.
@@ -1975,6 +2032,9 @@ final class AppModel {
         if model.conversations.isEmpty { _ = model.newConversation() }
         model.destination = model.conversations.first.map { .conversation($0.id) } ?? .chats
         model.applyStartOverride()
+        #if os(macOS)
+            model.localAPIServer.startIfEnabled()
+        #endif
         DeviceCapabilityProbe.recordAtLaunchIfNeeded()
         return model
     }
@@ -2024,6 +2084,9 @@ final class AppModel {
         // and the dial needs it before any run: the default preset for a new
         // chat is a position on that ladder.
         refreshDeepSeekLadders()
+        #if os(macOS)
+            syncLocalAPIServerModels()
+        #endif
         schedulePublishedResolutionForLocalModels(in: report)
         guard !didRequestPublishedRefreshForLocalDivergence,
             Self.cachedCatalogNeedsRefresh(snapshot: snapshot, report: report)
@@ -2682,6 +2745,9 @@ final class AppModel {
     }
 
     func canStartTurn(in id: UUID) -> Bool {
+        #if os(macOS)
+            guard !isLocalAPIServerGenerating else { return false }
+        #endif
         guard !run.isRunning, let conversation = conversation(id) else { return false }
         return canRun(conversation)
     }
@@ -2695,6 +2761,11 @@ final class AppModel {
 
     /// Above the composer while another chat writes its reply. Show opens it.
     func runBusyNotice(for id: UUID) -> UserNotice? {
+        #if os(macOS)
+            if isLocalAPIServerGenerating {
+                return UserNotice("Local server is busy.", action: .stop)
+            }
+        #endif
         guard run.isRunning, runningConversationID != id else { return nil }
         guard let title = runningConversation?.title else {
             return UserNotice("Another chat is still writing a reply.", action: .show)
@@ -2781,15 +2852,26 @@ final class AppModel {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !run.isRunning else { return }
         guard var prospective = conversation(id), canRun(prospective) else { return }
+        #if os(macOS)
+            guard acquireAppRunArbiter() else { return }
+        #endif
 
         let message = Message(role: .user, text: trimmed)
         prospective.append(message)
         let prepared: PreparedTurn
         runPreparationBudgetTargets.removeValue(forKey: id)
         do {
-            guard let value = try prepareTurn(for: prospective, previousDigest: nil) else { return }
+            guard let value = try prepareTurn(for: prospective, previousDigest: nil) else {
+                #if os(macOS)
+                    releaseAppRunArbiterIfNeeded()
+                #endif
+                return
+            }
             prepared = value
         } catch {
+            #if os(macOS)
+                releaseAppRunArbiterIfNeeded()
+            #endif
             noteRunPreparationFailure(error, in: prospective)
             return
         }
@@ -2814,6 +2896,9 @@ final class AppModel {
         else {
             return
         }
+        #if os(macOS)
+            guard acquireAppRunArbiter() else { return }
+        #endif
 
         let prepared: PreparedTurn
         runPreparationBudgetTargets.removeValue(forKey: id)
@@ -2821,9 +2906,17 @@ final class AppModel {
             guard
                 let value = try prepareTurn(
                     for: prospective, previousDigest: removed.telemetry?.logitsDigest)
-            else { return }
+            else {
+                #if os(macOS)
+                    releaseAppRunArbiterIfNeeded()
+                #endif
+                return
+            }
             prepared = value
         } catch {
+            #if os(macOS)
+                releaseAppRunArbiterIfNeeded()
+            #endif
             noteRunPreparationFailure(error, in: prospective)
             return
         }
@@ -2835,7 +2928,15 @@ final class AppModel {
     }
 
     func stopTurn() {
-        run.stop(clearSnapshot: false)
+        if run.isRunning {
+            run.stop(clearSnapshot: false)
+            return
+        }
+        #if os(macOS)
+            if isLocalAPIServerGenerating {
+                localAPIServer.cancelActiveRequest()
+            }
+        #endif
     }
 
     /// Builds the request from what the CONVERSATION states. Refusals happen in
@@ -2928,14 +3029,11 @@ final class AppModel {
         let id = conversation.settings.model
         let stated = max(1, capabilities(for: id)?.maximumNewTokens ?? 1)
         // Qwen4's reply limit is what the budget leaves after this chat's
-        // prompt so far, as its run prices it.
+        // prompt so far, priced under this chat's KV cache mode, as its run
+        // prices it.
         let prompt = id == .qwen4_35BA3B ? preparedPromptTokenCounts[conversation.id] ?? 1 : 1
-        // Before its first turn is prepared, Qwen4's ceiling comes from the
-        // ladder already read off the verified copy, the one the dial draws:
-        // the runner's own maximum (its whole position limit) is not what a
-        // budget holds.
-        if id == .qwen4_35BA3B, preparedResponseCeilings[id] == nil,
-            let ladder = qwen4DeviceLadder()
+        if id == .qwen4_35BA3B,
+            let ladder = qwen4DeviceLadder(kvQuantMode: conversation.settings.qwen4KVQuantMode)
         {
             let held = ladder.replyCeiling(
                 budgetBytes: conversation.settings.memoryBudgetBytes, promptTokens: prompt)
@@ -3100,6 +3198,10 @@ final class AppModel {
         if run.isRunning {
             beginReplyContinuation(
                 in: id, maximumNewTokens: prepared.request.maximumNewTokens)
+        } else {
+            #if os(macOS)
+                releaseAppRunArbiterIfNeeded()
+            #endif
         }
         updateProcessLifecycle()
     }
@@ -3259,6 +3361,9 @@ final class AppModel {
         endReplyContinuation(success: snapshot.state == .finished)
         endBackgroundStopDrain()
         guard let id = runningConversationID else {
+            #if os(macOS)
+                releaseAppRunArbiterIfNeeded()
+            #endif
             updateProcessLifecycle()
             return
         }
@@ -3269,6 +3374,9 @@ final class AppModel {
                 conversationID: id,
                 ending: InstrumentsAutoOpen.Ending(
                     snapshot.state, wasAccepted: snapshot.acceptance != nil))
+            #if os(macOS)
+                releaseAppRunArbiterIfNeeded()
+            #endif
             updateProcessLifecycle()
         }
         // Deleted while its turn was stopping: the runner wrote its state at
@@ -3539,11 +3647,17 @@ final class AppModel {
                 // A restored job whose model has no catalog entry: no
                 // controller, and nothing of it is moving.
                 guard pendingRestoredDownloads[job] != nil else { return false }
+                #if os(macOS)
+                    if isLocalAPIServerGenerating { return false }
+                #endif
                 return localCopyRemovalInFlight == nil && downloadRemovalInFlight == nil
                     && installed.verificationInFlight == nil && !isRecoveringDownloads
             }
             if localCopyRemovalInFlight != nil || downloadRemovalInFlight != nil { return false }
             if installed.verificationInFlight != nil { return false }
+            #if os(macOS)
+                if isLocalAPIServerGenerating { return false }
+            #endif
             if run.isRunning, runningConversation?.settings.model == controller.model {
                 return false
             }
@@ -3577,7 +3691,16 @@ final class AppModel {
             }
             let id = controller.model
             downloadRemovalInFlight = id
-            defer { downloadRemovalInFlight = nil }
+            defer {
+                downloadRemovalInFlight = nil
+                #if os(macOS)
+                    syncLocalAPIServerModels()
+                #endif
+            }
+            #if os(macOS)
+                ActiveHeldModelStore.releaseAll()
+                syncLocalAPIServerModels()
+            #endif
             guard await controller.removeFiles() else { return false }
             downloadJobs.removeValue(forKey: job)
             pendingRestoredDownloads.removeValue(forKey: job)
@@ -3726,6 +3849,11 @@ final class AppModel {
         if run.isRunning, runningConversation?.settings.model == id {
             return "Stop the reply first."
         }
+        #if os(macOS)
+            if isLocalAPIServerGenerating {
+                return "Stop the reply first."
+            }
+        #endif
         if isRecoveringDownloads {
             return "Restoring downloads…"
         }
@@ -3764,7 +3892,16 @@ final class AppModel {
         }
         localCopyRemovalInFlight = artifact
         localCopyRemovalOutcome[artifact.rootPath] = nil
-        defer { localCopyRemovalInFlight = nil }
+        defer {
+            localCopyRemovalInFlight = nil
+            #if os(macOS)
+                syncLocalAPIServerModels()
+            #endif
+        }
+        #if os(macOS)
+            ActiveHeldModelStore.releaseAll()
+            syncLocalAPIServerModels()
+        #endif
 
         do {
             let receipt = try await installed.remove(artifact)
@@ -4510,6 +4647,30 @@ final class AppModel {
         update(conversationID) { $0.settings.draftsAhead = isOn }
     }
 
+    /// The KV cache precision of `conversation` for a model that supports
+    /// runtime KV cache quantization (`.bf16` when unset).
+    func kvQuantMode(in conversation: Conversation) -> Qwen4KVQuantMode {
+        conversation.settings.qwen4KVQuantMode
+    }
+
+    /// Sets the KV cache precision for one chat; its dial, reply limit and
+    /// next reply take it. `.bf16` is stored as `nil`, the default.
+    func setKVQuantMode(_ mode: Qwen4KVQuantMode, in conversationID: UUID) {
+        guard !isRunning(conversationID) else { return }
+        guard let current = conversation(conversationID),
+            capabilities(for: current.settings.model)?.supportsKVQuantization == true
+        else { return }
+        update(conversationID) {
+            $0.settings.kvQuantMode = mode == .bf16 ? nil : mode.rawValue
+        }
+        if let conversation = conversation(conversationID),
+            budgetPlan(for: conversation)?.refusal == nil
+        {
+            runPreparationBudgetTargets.removeValue(forKey: conversationID)
+            runPreparationErrors.removeValue(forKey: conversationID)
+        }
+    }
+
     /// Change the model for an existing chat as one state transition. Values
     /// the new runner cannot honour are removed in the same persisted edit, so
     /// no render or request can observe a V4-only knob attached to K3 (or the
@@ -4596,6 +4757,9 @@ final class AppModel {
         }
         if !capabilities.supportedKnobs.contains("expertPoolSlots") {
             settings.expertPoolSlots = nil
+        }
+        if !capabilities.supportsKVQuantization {
+            settings.kvQuantMode = nil
         }
     }
 
@@ -4982,6 +5146,9 @@ final class AppModel {
         defaults = updatedDefaults
         installed.updateCatalog(fresh)
         assessments.updateCatalog(fresh)
+        #if os(macOS)
+            syncLocalAPIServerModels()
+        #endif
     }
 
     /// A published listing with each row its owner's: where this launch binds
@@ -5148,7 +5315,8 @@ final class AppModel {
             return qwen4BudgetPlan(
                 budgetBytes: conversation.settings.memoryBudgetBytes,
                 maximumNewTokens: conversation.settings.maximumNewTokens,
-                promptTokens: preparedPromptTokenCounts[conversation.id] ?? 0)
+                promptTokens: preparedPromptTokenCounts[conversation.id] ?? 0,
+                kvQuantMode: conversation.settings.qwen4KVQuantMode)
         }
         guard let entry = entry(conversation.settings.model),
             let memory = profile(
@@ -5308,9 +5476,12 @@ final class AppModel {
     /// the verified container, priced on this device. Nil until a copy is
     /// verified, because there is no ladder to draw before its census is read.
     private func qwen4BudgetPlan(
-        budgetBytes: UInt64, maximumNewTokens: Int, promptTokens: Int
+        budgetBytes: UInt64, maximumNewTokens: Int, promptTokens: Int,
+        kvQuantMode: Qwen4KVQuantMode = .bf16
     ) -> BudgetPlan? {
-        guard let entry = entry(.qwen4_35BA3B), let ladder = qwen4DeviceLadder() else {
+        guard let entry = entry(.qwen4_35BA3B),
+            let ladder = qwen4DeviceLadder(kvQuantMode: kvQuantMode)
+        else {
             return nil
         }
         let profile = MemoryProfile.forQwen4(
@@ -5326,12 +5497,14 @@ final class AppModel {
 
     /// Qwen4's ladder read off the verified copy, priced on this device; nil
     /// until a copy is verified.
-    private func qwen4DeviceLadder() -> Qwen4DialLadder? {
+    private func qwen4DeviceLadder(
+        kvQuantMode: Qwen4KVQuantMode = .bf16
+    ) -> Qwen4DialLadder? {
         guard let read = preparedQwen4Ladders[.qwen4_35BA3B] else { return nil }
         // The run's rule for how much the device may hold, a width set by
         // hand, and the native decode pass where the Development switch asks
         // for it, so the dial shows the plan the run will take.
-        var policy = Self.qwen4Policy(for: device)
+        var policy = Self.qwen4Policy(for: device).withKVQuantMode(kvQuantMode)
         if isDevelopmentSwitchOn(DevelopmentSwitches.nativeQwen4Decode) {
             policy.nativeDecode = true
         }
@@ -5366,9 +5539,103 @@ final class AppModel {
         return policy
     }
 
+    /// The stored default memory limit for `id`, or the current device plan's
+    /// default when no explicit value is stored. Never mutates saved chats.
+    func defaultBudget(for id: ModelID) -> UInt64? {
+        if let stated = defaults.budget(for: id) { return stated }
+        if let planned = defaultBudgetPlan(for: id)?.budgetBytes { return planned }
+        guard let entry = entry(id) else { return nil }
+        return entry.memory.requiredMinimumBudgetBytes
+            ?? entry.memory.onRecordMinimumBudgetBytes
+            ?? entry.memory.arithmeticFloorBytes
+    }
+
     func setDefaultBudget(_ bytes: UInt64, for id: ModelID) {
         defaults.setBudget(bytes, for: id)
+        #if os(macOS)
+            syncLocalAPIServerModels()
+        #endif
     }
+
+    #if os(macOS)
+        private func wireLocalAPIServer() {
+            localAPIServer.modelProvider = { [weak self] in
+                self?.buildRegisteredOpenAIModels() ?? []
+            }
+            localAPIServer.onLifecycleChanged = { [weak self] in
+                self?.updateProcessLifecycle()
+            }
+        }
+
+        /// Replaces the local API server controller with injected test doubles
+        /// while keeping the same `SingleRunArbiter` and `AppModel` wiring.
+        func replaceLocalAPIServerForTesting(
+            keyStore: (any LocalAPIServerKeyStore)? = nil,
+            backend: (any LocalAPIBackend)? = nil
+        ) {
+            localAPIServer = LocalAPIServerController(
+                userDefaults: userDefaults,
+                persistsDefaults: persistsDefaults,
+                arbiter: singleRunArbiter,
+                keyStore: keyStore,
+                backend: backend)
+            wireLocalAPIServer()
+        }
+
+        private func acquireAppRunArbiter() -> Bool {
+            if activeAppRunToken != nil { return true }
+            guard let token = singleRunArbiter.tryAcquireForApp() else { return false }
+            activeAppRunToken = token
+            return true
+        }
+
+        private func releaseAppRunArbiterIfNeeded() {
+            guard let token = activeAppRunToken else { return }
+            activeAppRunToken = nil
+            singleRunArbiter.releaseForApp(token)
+        }
+
+        func syncLocalAPIServerModels() {
+            localAPIServer.syncModels()
+        }
+
+        /// Builds the verified local model registry for `OpenAIRunnerCoordinator`
+        /// using each model's stored default memory budget (`DESIGN.md` §12.1-12.3).
+        /// Refuses models whose stored default budget violates the device ceiling
+        /// or model minimum without silently clamping the stored value.
+        func buildRegisteredOpenAIModels() -> [OpenAIRegisteredModel] {
+            let supported: Set<ModelID> = [.qwen4_35BA3B, .deepseekV41Flash]
+            var registered: [OpenAIRegisteredModel] = []
+            for entry in entries where supported.contains(entry.id) {
+                guard localCopyRemovalInFlight?.model != entry.id,
+                    downloadRemovalInFlight != entry.id,
+                    modelAvailability(for: entry.id).isAvailable,
+                    let runtime = runtimes.runtime(for: entry.id),
+                    let budget = defaultBudget(for: entry.id),
+                    budget <= device.processMemoryBudgetBytes
+                else { continue }
+                if let plan = defaultBudgetPlan(for: entry.id), plan.refusal != nil {
+                    continue
+                }
+                guard let artifact = try? installed.runnableArtifactReference(
+                        for: entry.id, matching: runtime.accepts),
+                    artifact.runtimeAuthority != nil
+                else { continue }
+                let maxTokens = max(1, capabilities(for: entry.id)?.defaultNewTokens ?? 512)
+                registered.append(
+                    OpenAIRegisteredModel(
+                        id: entry.id.rawValue,
+                        modelID: entry.id,
+                        ownedBy: "minirun",
+                        artifact: artifact,
+                        memoryBudgetBytes: budget,
+                        defaultMaxTokens: maxTokens,
+                        qwen4Policy: Self.qwen4Policy(for: device),
+                        residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes))
+            }
+            return registered
+        }
+    #endif
 
     func setBudget(_ bytes: UInt64, in conversationID: UUID) {
         update(conversationID) { $0.settings.memoryBudgetBytes = bytes }
@@ -5708,6 +5975,8 @@ extension AppModel {
             /// stopped before its first sample is kept.
             case chatNoFigures = "chat-no-figures"
             case chatLong = "chat-long"
+            /// A finished reply showcasing GFM tables and rich Markdown for visual review.
+            case chatRichMarkdown = "chat-rich-markdown"
             case chatReading = "chat-reading"
             case chatWriting = "chat-writing"
             /// A chat with one earlier reply whose second reply is written at
@@ -6061,6 +6330,18 @@ extension AppModel {
                             createdAt: Date().addingTimeInterval(-120)),
                         Message(
                             role: .assistant, text: Self.reviewLongReply,
+                            createdAt: Date().addingTimeInterval(-100),
+                            telemetry: reviewTelemetry()),
+                    ])
+            case .chatRichMarkdown:
+                reviewConversation(
+                    title: title ?? PreviewReplies.richMarkdownQuestion, opens: opens,
+                    messages: [
+                        Message(
+                            role: .user, text: PreviewReplies.richMarkdownQuestion,
+                            createdAt: Date().addingTimeInterval(-120)),
+                        Message(
+                            role: .assistant, text: PreviewReplies.richMarkdownReply,
                             createdAt: Date().addingTimeInterval(-100),
                             telemetry: reviewTelemetry()),
                     ])

@@ -1,0 +1,478 @@
+import Foundation
+import MLX
+import MinirunKit
+import MinirunServer
+import ModelAdapters
+import StorageCore
+
+/// 1-slot budget-priced CoW snapshot of a Qwen4 model state right after a leading
+/// system prompt prefix, enabling cross-conversation KV reuse when a new conversation
+/// shares the same system prompt.
+public struct Qwen4SystemCheckpoint {
+    public let artifactKey: String
+    public let kvQuantMode: Qwen4KVQuantMode
+    public let tokenIDs: [Int]
+    public let state: Qwen4ModelState
+
+    public var residentBytes: UInt64 {
+        UInt64(state.residentBytes)
+    }
+
+    public init(
+        artifactKey: String,
+        kvQuantMode: Qwen4KVQuantMode,
+        tokenIDs: [Int],
+        state: Qwen4ModelState
+    ) {
+        self.artifactKey = artifactKey
+        self.kvQuantMode = kvQuantMode
+        self.tokenIDs = tokenIDs
+        self.state = state
+    }
+}
+
+/// In-memory held state for Qwen4 OpenAI API turns.
+final class Qwen4OpenAIHeldState {
+    let artifactKey: String
+    let declaredBudgetBytes: UInt64
+    let kvQuantMode: Qwen4KVQuantMode
+    let container: Qwen4Container
+    var model: Qwen4Model
+    var rung: Qwen4MemoryRung
+    var session: Qwen4ChatSession
+    /// Messages presented on the most recent completed turn (before its assistant reply).
+    var lastRequestMessages: [Qwen4ChatMessage]
+    var lastAssistantContent: String?
+    var lastAssistantReasoning: String?
+    var lastReasoningEffort: Qwen4ReasoningEffort?
+    /// Optional 1-slot system-prompt checkpoint (dropped on pressure or tight budget).
+    var systemCheckpoint: Qwen4SystemCheckpoint?
+    let entryFootprintBytes: UInt64
+    let entryGPUAllocatedBytes: UInt64
+
+    init(
+        artifactKey: String,
+        declaredBudgetBytes: UInt64,
+        kvQuantMode: Qwen4KVQuantMode,
+        container: Qwen4Container,
+        model: Qwen4Model,
+        rung: Qwen4MemoryRung,
+        session: Qwen4ChatSession,
+        lastRequestMessages: [Qwen4ChatMessage] = [],
+        lastAssistantContent: String? = nil,
+        lastAssistantReasoning: String? = nil,
+        lastReasoningEffort: Qwen4ReasoningEffort? = nil,
+        systemCheckpoint: Qwen4SystemCheckpoint? = nil,
+        entryFootprintBytes: UInt64,
+        entryGPUAllocatedBytes: UInt64 = 0
+    ) {
+        self.artifactKey = artifactKey
+        self.declaredBudgetBytes = declaredBudgetBytes
+        self.kvQuantMode = kvQuantMode
+        self.container = container
+        self.model = model
+        self.rung = rung
+        self.session = session
+        self.lastRequestMessages = lastRequestMessages
+        self.lastAssistantContent = lastAssistantContent
+        self.lastAssistantReasoning = lastAssistantReasoning
+        self.lastReasoningEffort = lastReasoningEffort
+        self.systemCheckpoint = systemCheckpoint
+        self.entryFootprintBytes = entryFootprintBytes
+        self.entryGPUAllocatedBytes = entryGPUAllocatedBytes
+    }
+}
+
+/// How an incoming stateless Qwen4 OpenAI chat request reuses (or rebuilds) KV state.
+public enum Qwen4PrefixPlan: Equatable, Sendable {
+    /// `session.consumedTokenIDs` (length `cachedTokens`) is a strict prefix of `promptIDs`.
+    /// Feed ONLY `deltaTokenIDs = promptIDs[cachedTokens...]` directly onto `session.state`.
+    case exactTokenPrefix(cachedTokens: Int, deltaTokenIDs: [Int])
+    /// Incoming messages extend the exact prior turn's messages + whitespace-normalized
+    /// assistant reply with the same reasoning effort. Feed `continuationTokenIDs` via
+    /// `session.respond(to:)` (preserving canonical un-re-encoded assistant tokens).
+    case canonicalMessageContinuation(cachedTokens: Int, continuationTokenIDs: [Int])
+    /// The 1-slot system-prompt CoW checkpoint is a strict prefix of `promptIDs`.
+    /// Restore from the checkpoint and feed ONLY `deltaTokenIDs = promptIDs[cachedTokens...]`.
+    case systemCheckpoint(cachedTokens: Int, deltaTokenIDs: [Int])
+    /// Full prefill from position 0. `systemPrefixLength` is non-nil when the prompt has
+    /// a leading system prefix eligible for 1-slot checkpointing if budget headroom allows.
+    case fullPrefill(systemPrefixLength: Int?)
+}
+
+/// Pure prefix-matching logic for Qwen4 stateless OpenAI requests.
+public enum Qwen4PrefixMatcher {
+    /// Default minimum leading system prefix token count before creating a 1-slot checkpoint.
+    public static let defaultSystemCheckpointMinimumTokens = 256
+    /// Default free headroom required above `plan.requiredBytes + mtp.bytes` before
+    /// retaining a 1-slot system checkpoint (`64.54 MB` Gated DeltaNet + PLE + margin).
+    public static let defaultSystemCheckpointRequiredHeadroomBytes: UInt64 = 80 << 20
+
+    public struct PriorTurnSnapshot: Sendable, Equatable {
+        public let consumedTokenIDs: [Int]
+        public let isUsable: Bool
+        public let requestMessages: [Qwen4ChatMessage]
+        public let assistantContent: String?
+        public let assistantReasoning: String?
+        public let reasoningEffort: Qwen4ReasoningEffort?
+
+        public init(
+            consumedTokenIDs: [Int],
+            isUsable: Bool,
+            requestMessages: [Qwen4ChatMessage],
+            assistantContent: String?,
+            assistantReasoning: String?,
+            reasoningEffort: Qwen4ReasoningEffort?
+        ) {
+            self.consumedTokenIDs = consumedTokenIDs
+            self.isUsable = isUsable
+            self.requestMessages = requestMessages
+            self.assistantContent = assistantContent
+            self.assistantReasoning = assistantReasoning
+            self.reasoningEffort = reasoningEffort
+        }
+    }
+
+    /// Resolve whether `promptIDs` can continue an in-memory session, match via canonical
+    /// whitespace-normalized assistant continuation, restore from a 1-slot system checkpoint,
+    /// or must prefill from position 0.
+    public static func resolve(
+        promptIDs: [Int],
+        messages: [Qwen4ChatMessage],
+        reasoningEffort: Qwen4ReasoningEffort,
+        prior: PriorTurnSnapshot?,
+        systemCheckpointTokenIDs: [Int]?,
+        systemPrefixTokenCount: Int?,
+        encodeContinuationSuffix: ([Qwen4ChatMessage], Qwen4ReasoningEffort) throws -> [Int],
+        systemCheckpointMinimumTokens: Int = defaultSystemCheckpointMinimumTokens
+    ) throws -> Qwen4PrefixPlan {
+        // 1. Strict token-ID prefix match against live session state.
+        if let prior, prior.isUsable, !prior.consumedTokenIDs.isEmpty,
+            promptIDs.count > prior.consumedTokenIDs.count,
+            promptIDs.prefix(prior.consumedTokenIDs.count).elementsEqual(prior.consumedTokenIDs)
+        {
+            let cached = prior.consumedTokenIDs.count
+            return .exactTokenPrefix(
+                cachedTokens: cached,
+                deltaTokenIDs: Array(promptIDs[cached...]))
+        }
+
+        // 2. Canonical message-prefix continuation (handles assistant whitespace normalization).
+        if let prior, prior.isUsable, !prior.consumedTokenIDs.isEmpty,
+            prior.reasoningEffort == reasoningEffort,
+            let priorAssistantContent = prior.assistantContent,
+            messages.count > prior.requestMessages.count + 1,
+            Array(messages.prefix(prior.requestMessages.count)) == prior.requestMessages
+        {
+            let assistantMsg = messages[prior.requestMessages.count]
+            if assistantMsg.role == .assistant,
+                Qwen4ChatEncoding.pythonStrip(assistantMsg.content)
+                    == Qwen4ChatEncoding.pythonStrip(priorAssistantContent),
+                Qwen4ChatEncoding.pythonStrip(assistantMsg.reasoning ?? "")
+                    == Qwen4ChatEncoding.pythonStrip(prior.assistantReasoning ?? "")
+            {
+                let remaining = Array(messages[(prior.requestMessages.count + 1)...])
+                let suffixIDs = try encodeContinuationSuffix(remaining, reasoningEffort)
+                if !suffixIDs.isEmpty {
+                    return .canonicalMessageContinuation(
+                        cachedTokens: prior.consumedTokenIDs.count,
+                        continuationTokenIDs: suffixIDs)
+                }
+            }
+        }
+
+        // 3. 1-slot system-prompt checkpoint match.
+        if let ckptIDs = systemCheckpointTokenIDs, !ckptIDs.isEmpty,
+            promptIDs.count > ckptIDs.count,
+            promptIDs.prefix(ckptIDs.count).elementsEqual(ckptIDs)
+        {
+            return .systemCheckpoint(
+                cachedTokens: ckptIDs.count,
+                deltaTokenIDs: Array(promptIDs[ckptIDs.count...]))
+        }
+
+        // 4. Full prefill from position 0 (optionally snapshotting a qualifying leading system prefix).
+        let eligibleSystemPrefix: Int?
+        if let prefixLen = systemPrefixTokenCount,
+            prefixLen >= systemCheckpointMinimumTokens,
+            prefixLen < promptIDs.count
+        {
+            eligibleSystemPrefix = prefixLen
+        } else {
+            eligibleSystemPrefix = nil
+        }
+        return .fullPrefill(systemPrefixLength: eligibleSystemPrefix)
+    }
+
+    /// Encode the continuation tokens following `<|im_end|>` for one or more trailing
+    /// messages (system/user/assistant) plus the generation prompt.
+    public static func encodeContinuationSuffix(
+        remainingMessages: [Qwen4ChatMessage],
+        reasoningEffort: Qwen4ReasoningEffort,
+        using tokenizer: Qwen4Tokenizer
+    ) throws -> [Int] {
+        guard !remainingMessages.isEmpty else { return [] }
+        if remainingMessages.count == 1, remainingMessages[0].role == .user {
+            return try Qwen4ChatEncoding.continuation(
+                user: remainingMessages[0].content,
+                reasoningEffort: reasoningEffort,
+                using: tokenizer)
+        }
+        var ids = try tokenizer.encode("\n", allowSpecial: true)
+        for message in remainingMessages {
+            switch message.role {
+            case .system:
+                ids += try tokenizer.encode("<|im_start|>system\n", allowSpecial: true)
+                if !message.content.isEmpty {
+                    ids += try tokenizer.encode(message.content, allowSpecial: false)
+                }
+                ids += try tokenizer.encode("<|im_end|>\n", allowSpecial: true)
+            case .user:
+                ids += try tokenizer.encode("<|im_start|>user\n", allowSpecial: true)
+                if !message.content.isEmpty {
+                    ids += try tokenizer.encode(message.content, allowSpecial: false)
+                }
+                ids += try tokenizer.encode("<|im_end|>\n", allowSpecial: true)
+            case .assistant:
+                ids += try tokenizer.encode("<|im_start|>assistant\n<think>", allowSpecial: true)
+                let strippedReasoning = Qwen4ChatEncoding.pythonStrip(message.reasoning ?? "")
+                if !strippedReasoning.isEmpty {
+                    ids += try tokenizer.encode(strippedReasoning, allowSpecial: false)
+                }
+                ids += try tokenizer.encode("</think>", allowSpecial: true)
+                let strippedContent = Qwen4ChatEncoding.pythonStrip(message.content)
+                if !strippedContent.isEmpty {
+                    ids += try tokenizer.encode(strippedContent, allowSpecial: false)
+                }
+                ids += try tokenizer.encode("<|im_end|>\n", allowSpecial: true)
+            }
+        }
+        ids += try tokenizer.encode("<|im_start|>assistant\n<think>", allowSpecial: true)
+        if reasoningEffort == .off {
+            ids += try tokenizer.encode("</think>", allowSpecial: true)
+        }
+        return ids
+    }
+
+    /// Token count of the leading system turns (reasoning-effort turn + consecutive leading
+    /// `.system` messages) if the conversation begins with at least one explicit `.system` message.
+    public static func leadingSystemPrefixTokenCount(
+        messages: [Qwen4ChatMessage],
+        reasoningEffort: Qwen4ReasoningEffort,
+        using tokenizer: Qwen4Tokenizer
+    ) throws -> Int? {
+        let leadingSystems = Array(messages.prefix { $0.role == .system })
+        guard !leadingSystems.isEmpty else { return nil }
+        let encoding = Qwen4ChatEncoding(
+            messages: leadingSystems,
+            reasoningEffort: reasoningEffort,
+            addGenerationPrompt: false)
+        return try encoding.encode(using: tokenizer).count
+    }
+
+    /// Map OpenAI wire `OpenAIReasoningEffort` to Qwen4's native `Qwen4ReasoningEffort`.
+    public static func mapReasoningEffort(
+        _ requested: OpenAIReasoningEffort?,
+        default defaultEffort: Qwen4ReasoningEffort = .off
+    ) -> Qwen4ReasoningEffort {
+        guard let requested else { return defaultEffort }
+        switch requested {
+        case .off, .none: return .off
+        case .low: return .low
+        case .medium, .high: return .high
+        case .xhigh: return .xhigh
+        }
+    }
+
+    /// Convert OpenAI chat messages (mapping `developer` -> `system`) to `Qwen4ChatMessage`.
+    public static func convertMessages(_ messages: [OpenAIChatMessage]) -> [Qwen4ChatMessage] {
+        messages.map { msg in
+            switch msg.role {
+            case .system, .developer:
+                return .system(msg.content)
+            case .user:
+                return .user(msg.content)
+            case .assistant:
+                return .assistant(msg.content, reasoning: msg.reasoningContent)
+            }
+        }
+    }
+}
+
+/// Reusable direct-model Qwen4 OpenAI turn executor (used by both `OpenAIRunnerCoordinator`
+/// and synthetic-fixture unit tests in `MinirunRunnersTests`).
+public struct Qwen4OpenAITurnOutcome: Sendable, Equatable {
+    public let generatedTokenIDs: [Int]
+    public let finishReason: String
+    public let promptTokens: Int
+    public let cachedTokens: Int
+    public let completionTokens: Int
+    public let plan: Qwen4PrefixPlan
+    public let createdSystemCheckpoint: Bool
+
+    public init(
+        generatedTokenIDs: [Int],
+        finishReason: String,
+        promptTokens: Int,
+        cachedTokens: Int,
+        completionTokens: Int,
+        plan: Qwen4PrefixPlan,
+        createdSystemCheckpoint: Bool
+    ) {
+        self.generatedTokenIDs = generatedTokenIDs
+        self.finishReason = finishReason
+        self.promptTokens = promptTokens
+        self.cachedTokens = cachedTokens
+        self.completionTokens = completionTokens
+        self.plan = plan
+        self.createdSystemCheckpoint = createdSystemCheckpoint
+    }
+}
+
+public enum Qwen4OpenAITurnExecutor {
+    /// Execute one stateless Qwen4 turn against `model`, reusing `session` or
+    /// `systemCheckpoint` according to `plan`, and optionally capturing a new 1-slot
+    /// `systemCheckpoint` when `maxSystemCheckpointBytes` is non-nil and covers
+    /// the exact `residentBytes` of the prefilled prefix state.
+    public static func execute(
+        model: Qwen4Model,
+        artifactKey: String,
+        kvQuantMode: Qwen4KVQuantMode,
+        promptIDs: [Int],
+        plan: Qwen4PrefixPlan,
+        session: inout Qwen4ChatSession?,
+        systemCheckpoint: inout Qwen4SystemCheckpoint?,
+        maxSystemCheckpointBytes: UInt64?,
+        maxNewTokens: Int,
+        passTokens: Int?,
+        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs,
+        mtpDepth: Int = 0,
+        mtpGate: Qwen4MTPGate? = nil,
+        sampling: SamplingParameters = .greedy,
+        observer: Qwen4ChatSession.Observer = Qwen4ChatSession.Observer()
+    ) throws -> Qwen4OpenAITurnOutcome {
+        var createdCheckpoint = false
+        let turn: Qwen4ChatSession.Turn
+        let cachedTokens: Int
+
+        switch plan {
+        case .exactTokenPrefix(let cached, let delta):
+            guard let live = session, live.isUsable else {
+                throw Qwen4Error.configuration("exact prefix plan requires a usable held session")
+            }
+            cachedTokens = cached
+            turn = try live.respondDirect(
+                model: model,
+                deltaTokenIDs: delta,
+                maxNewTokens: maxNewTokens,
+                passTokens: passTokens,
+                mtpDepth: mtpDepth,
+                mtpGate: mtpGate,
+                sampling: sampling,
+                observer: observer)
+
+        case .canonicalMessageContinuation(let cached, let continuation):
+            guard let live = session, live.isUsable else {
+                throw Qwen4Error.configuration("canonical continuation requires a usable held session")
+            }
+            cachedTokens = cached
+            turn = try live.respond(
+                model: model,
+                to: continuation,
+                maxNewTokens: maxNewTokens,
+                passTokens: passTokens,
+                mtpDepth: mtpDepth,
+                mtpGate: mtpGate,
+                sampling: sampling,
+                observer: observer)
+
+        case .systemCheckpoint(let cached, let delta):
+            guard let ckpt = systemCheckpoint, ckpt.tokenIDs.count == cached else {
+                throw Qwen4Error.configuration("system checkpoint plan requires a matching checkpoint")
+            }
+            // Drop old session KV before restoring checkpoint so only one live session exists.
+            session = nil
+            let restored = try Qwen4ChatSession(
+                snapshot: ckpt.state,
+                consumedTokenIDs: ckpt.tokenIDs,
+                pendingTokenID: nil,
+                turnCount: 0,
+                stopTokenIDs: stopTokenIDs)
+            session = restored
+            cachedTokens = cached
+            turn = try restored.respondDirect(
+                model: model,
+                deltaTokenIDs: delta,
+                maxNewTokens: maxNewTokens,
+                passTokens: passTokens,
+                mtpDepth: mtpDepth,
+                mtpGate: mtpGate,
+                sampling: sampling,
+                observer: observer)
+
+        case .fullPrefill(let systemPrefixLength):
+            // Drop prior session KV AND any stale system checkpoint BEFORE prefilling
+            // fresh so an old System Prompt A checkpoint never coexists with System Prompt B.
+            session = nil
+            if systemCheckpoint != nil {
+                systemCheckpoint = nil
+                MLX.Memory.clearCache()
+            }
+            let fresh = try Qwen4ChatSession(model: model, stopTokenIDs: stopTokenIDs)
+            session = fresh
+            cachedTokens = 0
+            if let maxCheckpointBytes = maxSystemCheckpointBytes,
+                let prefixLen = systemPrefixLength,
+                prefixLen > 0,
+                prefixLen < promptIDs.count
+            {
+                let prefixIDs = Array(promptIDs[..<prefixLen])
+                let restIDs = Array(promptIDs[prefixLen...])
+                try fresh.prefillPrefix(
+                    model: model,
+                    tokenIDs: prefixIDs,
+                    passTokens: passTokens,
+                    observer: observer)
+                // Price the exact materialized prefix state against free budget headroom
+                // before retaining a 1-slot CoW snapshot (never overshoot declaredBudgetBytes).
+                if UInt64(fresh.state.residentBytes) <= maxCheckpointBytes {
+                    systemCheckpoint = Qwen4SystemCheckpoint(
+                        artifactKey: artifactKey,
+                        kvQuantMode: kvQuantMode,
+                        tokenIDs: prefixIDs,
+                        state: fresh.state)
+                    createdCheckpoint = true
+                }
+                turn = try fresh.respondDirect(
+                    model: model,
+                    deltaTokenIDs: restIDs,
+                    maxNewTokens: maxNewTokens,
+                    passTokens: passTokens,
+                    mtpDepth: mtpDepth,
+                    mtpGate: mtpGate,
+                    sampling: sampling,
+                    observer: observer)
+            } else {
+                turn = try fresh.respond(
+                    model: model,
+                    to: promptIDs,
+                    maxNewTokens: maxNewTokens,
+                    passTokens: passTokens,
+                    mtpDepth: mtpDepth,
+                    mtpGate: mtpGate,
+                    sampling: sampling,
+                    observer: observer)
+            }
+        }
+
+        let finishReason = turn.finishReason == "eos" ? "stop" : turn.finishReason
+        return Qwen4OpenAITurnOutcome(
+            generatedTokenIDs: turn.generatedTokenIDs,
+            finishReason: finishReason,
+            promptTokens: promptIDs.count,
+            cachedTokens: cachedTokens,
+            completionTokens: turn.generatedTokenIDs.count,
+            plan: plan,
+            createdSystemCheckpoint: createdCheckpoint)
+    }
+}

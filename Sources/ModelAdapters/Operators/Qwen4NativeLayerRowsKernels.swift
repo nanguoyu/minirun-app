@@ -1074,6 +1074,161 @@ enum Qwen4NativeLayerRowsKernels {
           for (int i = 0; i < per; ++i) partO[slot * HD + int(lane) * per + i] = o[i];
         }
 
+        // Quantized twin of q4n_qsa_attend_rows: direct-read dequantization for T verify rows,
+        // matching single-row q4n_qsa_attend_q bit for bit.
+        kernel void q4n_qsa_attend_rows_q(
+            device const q4n_act* q [[buffer(0)]],
+            device const uint8_t* keysA [[buffer(1)]],
+            device const uint8_t* valuesA [[buffer(2)]],
+            device float* partM [[buffer(3)]],
+            device float* partL [[buffer(4)]],
+            device float* partO [[buffer(5)]],
+            constant Q4NParams& p [[buffer(6)]],
+            device const uint8_t* keysB [[buffer(7)]],
+            device const uint8_t* valuesB [[buffer(8)]],
+            device const uint8_t* newKeys [[buffer(9)]],
+            device const uint8_t* newValues [[buffer(10)]],
+            uint3 tgp [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          const int HD = p.headDim;
+          const int per = HD / 32;
+          const int packedBytes = q4n_kv_packed_head_bytes(HD);
+          const int row = int(tgp.z);
+          const int position = p.position + row;
+          const int length = position + 1;
+          const int chunkLen = max(4, (length + 64 - 1) / 64);
+          const int chunks = (length + chunkLen - 1) / chunkLen;
+          const int chunk = int(tgp.x);
+          if (chunk >= chunks) return;
+          const int kh = int(tgp.y);
+          const int h = kh * (p.qHeads / p.kvHeads) + int(sg);
+          const long region = long(row) * p.qHeads * 64;
+          float qv[8];
+          float o[8];
+          for (int i = 0; i < per; ++i) {
+            qv[i] = p.scale * float(q[row * p.qHeads * HD + h * HD + int(lane) * per + i]);
+            o[i] = 0.0f;
+          }
+          float maxScore = -FLT_MAX;
+          float sumExp = 0.0f;
+          const int begin = chunk * chunkLen;
+          const int end = min(length, begin + chunkLen);
+          for (int j = begin; j < end; ++j) {
+            const device uint8_t* kHead;
+            const device uint8_t* vHead;
+            if (j < p.segA) {
+              const long byteOff = (long(j) * p.kvHeads + kh) * packedBytes;
+              kHead = keysA + byteOff;
+              vHead = valuesA + byteOff;
+            } else if (j < p.position) {
+              const long byteOff = (long(j - p.segA) * p.kvHeads + kh) * packedBytes;
+              kHead = keysB + byteOff;
+              vHead = valuesB + byteOff;
+            } else {
+              const long byteOff = (long(j - p.position) * p.kvHeads + kh) * packedBytes;
+              kHead = newKeys + byteOff;
+              vHead = newValues + byteOff;
+            }
+            float score = simd_sum(q4n_kv_dequant_dot(kHead, qv, HD, per, lane));
+            const float newMax = metal::max(maxScore, score);
+            const float factor = metal::exp(maxScore - newMax);
+            const float e = metal::exp(score - newMax);
+            maxScore = newMax;
+            sumExp = sumExp * factor + e;
+            q4n_kv_dequant_accum(vHead, factor, e, o, HD, per, lane);
+          }
+          const long slot = region + h * chunks + chunk;
+          if (lane == 0) {
+            partM[slot] = maxScore;
+            partL[slot] = sumExp;
+          }
+          for (int i = 0; i < per; ++i) partO[slot * HD + int(lane) * per + i] = o[i];
+        }
+
+        // Quantized twin of q4n_qsa_attend_sparse_rows: direct-read dequantization for T verify rows
+        // over arbitrary quantized K/V cache blocks, matching single-row q4n_qsa_attend_sparse_q bit for bit.
+        kernel void q4n_qsa_attend_sparse_rows_q(
+            device const q4n_act* q [[buffer(0)]],
+            device const Q4NByteBlockPtr* keyBlocks [[buffer(1)]],
+            device const Q4NByteBlockPtr* valueBlocks [[buffer(2)]],
+            device float* partM [[buffer(3)]],
+            device float* partL [[buffer(4)]],
+            device float* partO [[buffer(5)]],
+            constant Q4NParams& p [[buffer(6)]],
+            device const int* selectedGroups [[buffer(7)]],
+            device const uint8_t* newKeys [[buffer(8)]],
+            device const uint8_t* newValues [[buffer(9)]],
+            uint3 tgp [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          const int HD = p.headDim;
+          const int per = HD / 32;
+          const int packedBytes = q4n_kv_packed_head_bytes(HD);
+          const int row = int(tgp.z);
+          const int rowPos = p.position + row;
+          const int rowGroups = (rowPos + 1) / p.ratio;
+          const bool selecting = rowGroups > p.groupBudget;
+          const int c = p.ratio;
+          const int selectedPosCount = p.groupBudget * c;
+          const int tailStart = rowGroups * c;
+          const int attendedLen = selecting ? (selectedPosCount + (rowPos + 1 - tailStart)) : (rowPos + 1);
+          const int chunkLen = max(4, (attendedLen + 64 - 1) / 64);
+          const int chunks = (attendedLen + chunkLen - 1) / chunkLen;
+          const int chunk = int(tgp.x);
+          if (chunk >= chunks) return;
+          const int kh = int(tgp.y);
+          const int h = kh * (p.qHeads / p.kvHeads) + int(sg);
+          const long region = long(row) * p.qHeads * 64;
+          device const int* rowSelected = selectedGroups + long(row) * p.groupBudget;
+          float qv[8];
+          float o[8];
+          for (int i = 0; i < per; ++i) {
+            qv[i] = p.scale * float(q[long(row) * p.qHeads * HD + h * HD + int(lane) * per + i]);
+            o[i] = 0.0f;
+          }
+          float maxScore = -FLT_MAX;
+          float sumExp = 0.0f;
+          const int begin = chunk * chunkLen;
+          const int end = min(attendedLen, begin + chunkLen);
+          for (int idx = begin; idx < end; ++idx) {
+            int j;
+            if (!selecting) {
+              j = idx;
+            } else if (idx < selectedPosCount) {
+              j = rowSelected[idx / c] * c + (idx % c);
+            } else {
+              j = tailStart + (idx - selectedPosCount);
+            }
+            const device uint8_t* kHead;
+            const device uint8_t* vHead;
+            if (j < p.position) {
+              const int blk = j / p.kvBlockRows;
+              const int loc = j % p.kvBlockRows;
+              const long byteOff = (long(loc) * p.kvHeads + kh) * packedBytes;
+              kHead = keyBlocks[blk].ptr + byteOff;
+              vHead = valueBlocks[blk].ptr + byteOff;
+            } else {
+              const long byteOff = (long(j - p.position) * p.kvHeads + kh) * packedBytes;
+              kHead = newKeys + byteOff;
+              vHead = newValues + byteOff;
+            }
+            float score = simd_sum(q4n_kv_dequant_dot(kHead, qv, HD, per, lane));
+            const float newMax = metal::max(maxScore, score);
+            const float factor = metal::exp(maxScore - newMax);
+            const float e = metal::exp(score - newMax);
+            maxScore = newMax;
+            sumExp = sumExp * factor + e;
+            q4n_kv_dequant_accum(vHead, factor, e, o, HD, per, lane);
+          }
+          const long slot = region + h * chunks + chunk;
+          if (lane == 0) {
+            partM[slot] = maxScore;
+            partL[slot] = sumExp;
+          }
+          for (int i = 0; i < per; ++i) partO[slot * HD + int(lane) * per + i] = o[i];
+        }
+
         template <int T>
         inline void q4n_router_shared_rows_t(
             device const q4n_act* x, device const bfloat* router, device const uint8_t* gw,

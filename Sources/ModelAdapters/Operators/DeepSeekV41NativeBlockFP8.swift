@@ -159,7 +159,24 @@ final class DeepSeekV41NativeBlockFP8: @unchecked Sendable {
         func functionName(input: Element, output: Element, paired: Bool = false) -> String {
             "v41f8_qmv\(paired ? "2" : "")_\(input.code)\(output.code)_\(description)"
         }
+
+        /// Multi-row (`M in 2...4`) verify product function name.
+        func multiRowFunctionName(
+            input: Element, output: Element, rows: Int, paired: Bool = false
+        ) -> String {
+            "v41f8_qmv\(paired ? "2" : "")_m\(rows)_\(input.code)\(output.code)_\(description)"
+        }
     }
+
+    /// Supported multi-row batch counts for single-CB speculative verify and
+    /// `DSpark` (`dspark_block_size = 5` -> `5` drafts + `1` pending = `6` verify rows).
+    static let multiRowCounts = [2, 3, 4, 5, 6]
+
+    /// Element pairs compiled for multi-row verify (`bfloat16` dense/shared
+    /// projections and `float32` Engram projections).
+    static let multiRowElementPairs: [(input: Element, output: Element)] = [
+        (.bfloat16, .bfloat16), (.float32, .float32),
+    ]
 
     /// The element pairs a product is compiled for: bfloat16 in and out (the
     /// decode path), float32 in and out (Engram), and bfloat16 in with the
@@ -227,6 +244,47 @@ final class DeepSeekV41NativeBlockFP8: @unchecked Sendable {
 
     /// The source the decode path compiles.
     static let source = source(variants: defaultVariants)
+
+    /// Separate Metal source for multi-row (`M = 2..4`) verify kernels,
+    /// compiled lazily ONLY when full-residency verify activates (0 overhead
+    /// and 0 verify pipelines compiled on streamed runs).
+    static func multiRowSource(variants: [Variant] = defaultVariants) -> String {
+        var lines = [kernelTemplate, multiRowKernelTemplate]
+        var seen = Set<String>()
+        for variant in variants {
+            for pair in multiRowElementPairs {
+                let pairedModes = pair.input == .bfloat16 ? [false, true] : [false]
+                for paired in pairedModes {
+                    for m in multiRowCounts {
+                        let name = variant.multiRowFunctionName(
+                            input: pair.input, output: pair.output, rows: m, paired: paired)
+                        guard seen.insert(name).inserted else { continue }
+                        let kernel = paired ? "v41f8_qmv2_m" : "v41f8_qmv_m"
+                        let arguments = [
+                            pair.input.metalName, pair.output.metalName,
+                            "\(variant.rowsPerSimdgroup)", "\(variant.simdgroupRows)",
+                            "\(variant.kSlices)", "\(variant.valuesPerLane)", "\(m)",
+                        ].joined(separator: ", ")
+                        lines.append(
+                            "template [[host_name(\"\(name)\")]] [[kernel]] "
+                                + "decltype(\(kernel)<\(arguments)>) \(kernel)<\(arguments)>;")
+                    }
+                }
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    static func makeMultiRowRuntime(
+        label: String = "minirun.v41-block-fp8-verify",
+        variants: [Variant] = defaultVariants,
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        pipelineCacheDirectory: URL? = nil
+    ) -> NativeMetalRuntime? {
+        NativeMetalRuntime(
+            label: label, source: multiRowSource(variants: variants), device: device,
+            pipelineCacheDirectory: pipelineCacheDirectory)
+    }
 
     let runtime: NativeMetalRuntime
 
@@ -394,6 +452,101 @@ final class DeepSeekV41NativeBlockFP8: @unchecked Sendable {
             threadsPerThreadgroup: MTLSize(width: chosen.threadsPerThreadgroup, height: 1, depth: 1))
     }
 
+    /// Encodes `Y[M, N] = X[M, K] @ W[N, K]^T` for `batch = M in 2...4` rows,
+    /// reading each weight tile once while preserving the exact `M = 1`
+    /// left-to-right K-reduction order (`0` bit diffs).
+    func encodeMultiRow(
+        _ encoder: MTLComputeCommandEncoder, variant: Variant? = nil,
+        rows: Int, columns: Int, batch: Int,
+        packed: MTLBuffer, packedOffset: Int,
+        scales: MTLBuffer, scaleOffset: Int, scaleLayout: ScaleLayout,
+        input: MTLBuffer, inputOffset: Int, inputElement: Element,
+        output: MTLBuffer, outputOffset: Int, outputElement: Element
+    ) throws {
+        guard Self.multiRowCounts.contains(batch) else {
+            throw NativeMetalRuntimeError.wrap(
+                "block-FP8 multi-row product supports batch in \(Self.multiRowCounts), got \(batch)")
+        }
+        try Self.validate(
+            rows: rows, columns: columns, scaleLayout: scaleLayout,
+            packedOffset: packedOffset, inputOffset: inputOffset)
+        try Self.validateLengths(
+            rows: rows, columns: columns, scaleLayout: scaleLayout,
+            packed: packed.length - packedOffset, scales: scales.length - scaleOffset,
+            input: (input.length - inputOffset) / batch, inputElement: inputElement,
+            output: (output.length - outputOffset) / batch, outputElement: outputElement)
+        let chosen = variant ?? Self.variant(rows: rows, columns: columns)
+        let pipeline = try runtime.pipeline(
+            chosen.multiRowFunctionName(input: inputElement, output: outputElement, rows: batch))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(packed, offset: packedOffset, index: 0)
+        encoder.setBuffer(scales, offset: scaleOffset, index: 1)
+        encoder.setBuffer(input, offset: inputOffset, index: 2)
+        encoder.setBuffer(output, offset: outputOffset, index: 3)
+        var k = UInt32(columns)
+        var n = UInt32(rows)
+        var shift = scaleLayout.rowShift
+        encoder.setBytes(&k, length: 4, index: 4)
+        encoder.setBytes(&n, length: 4, index: 5)
+        encoder.setBytes(&shift, length: 4, index: 6)
+        let groups = (rows + chosen.rowsPerThreadgroup - 1) / chosen.rowsPerThreadgroup
+        encoder.dispatchThreadgroups(
+            MTLSize(width: groups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: chosen.threadsPerThreadgroup, height: 1, depth: 1))
+    }
+
+    /// Encodes paired `Y1[M, N1] = X[M, K] @ W1^T` and `Y2[M, N2] = X[M, K] @ W2^T`
+    /// in one dispatch for `batch = M in 2...4` (`0` bit diffs vs `encodePair`).
+    func encodePairMultiRow(
+        _ encoder: MTLComputeCommandEncoder, variant: Variant? = nil,
+        columns: Int, batch: Int,
+        first: PairedWeight, second: PairedWeight, scaleLayout: ScaleLayout,
+        input: MTLBuffer, inputOffset: Int, inputElement: Element, outputElement: Element
+    ) throws {
+        guard Self.multiRowCounts.contains(batch) else {
+            throw NativeMetalRuntimeError.wrap(
+                "block-FP8 multi-row pair supports batch in \(Self.multiRowCounts), got \(batch)")
+        }
+        for weight in [first, second] {
+            try Self.validate(
+                rows: weight.rows, columns: columns, scaleLayout: scaleLayout,
+                packedOffset: weight.packedOffset, inputOffset: inputOffset)
+            try Self.validateLengths(
+                rows: weight.rows, columns: columns, scaleLayout: scaleLayout,
+                packed: weight.packed.length - weight.packedOffset,
+                scales: weight.scales.length - weight.scaleOffset,
+                input: (input.length - inputOffset) / batch, inputElement: inputElement,
+                output: (weight.output.length - weight.outputOffset) / batch,
+                outputElement: outputElement)
+        }
+        let chosen = variant ?? Self.variant(rows: max(first.rows, second.rows), columns: columns)
+        let pipeline = try runtime.pipeline(
+            chosen.multiRowFunctionName(
+                input: inputElement, output: outputElement, rows: batch, paired: true))
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(first.packed, offset: first.packedOffset, index: 0)
+        encoder.setBuffer(first.scales, offset: first.scaleOffset, index: 1)
+        encoder.setBuffer(input, offset: inputOffset, index: 2)
+        encoder.setBuffer(first.output, offset: first.outputOffset, index: 3)
+        var k = UInt32(columns)
+        var n = UInt32(first.rows)
+        var shift = scaleLayout.rowShift
+        var n2 = UInt32(second.rows)
+        encoder.setBytes(&k, length: 4, index: 4)
+        encoder.setBytes(&n, length: 4, index: 5)
+        encoder.setBytes(&shift, length: 4, index: 6)
+        encoder.setBuffer(second.packed, offset: second.packedOffset, index: 7)
+        encoder.setBuffer(second.scales, offset: second.scaleOffset, index: 8)
+        encoder.setBuffer(second.output, offset: second.outputOffset, index: 9)
+        encoder.setBytes(&n2, length: 4, index: 10)
+        let perGroup = chosen.rowsPerThreadgroup
+        let groups =
+            (first.rows + perGroup - 1) / perGroup + (second.rows + perGroup - 1) / perGroup
+        encoder.dispatchThreadgroups(
+            MTLSize(width: groups, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: chosen.threadsPerThreadgroup, height: 1, depth: 1))
+    }
+
     /// How long ``commitAndWait(_:)`` sleeps between looks at a buffer's status.
     static let waitTimeoutMilliseconds = 100
 
@@ -544,6 +697,74 @@ final class DeepSeekV41NativeBlockFP8: @unchecked Sendable {
                 }
             }
             return (read(a), read(b))
+        }
+    }
+
+    /// Host-array multi-row product helper for tests (`inputs` has `M in 2...4` rows).
+    func multiRowProduct(
+        packed: [UInt8], scales: [UInt8], scaleLayout: ScaleLayout, rows: Int, columns: Int,
+        inputs: [[Float]], inputElement: Element, outputElement: Element, variant: Variant? = nil
+    ) throws -> [[Float]] {
+        let batch = inputs.count
+        precondition(Self.multiRowCounts.contains(batch))
+        precondition(packed.count == rows * columns)
+        precondition(inputs.allSatisfy { $0.count == columns })
+        return try autoreleasepool {
+            let device = runtime.device
+            guard let weights = device.makeBuffer(length: packed.count, options: .storageModeShared),
+                let grid = device.makeBuffer(length: scales.count, options: .storageModeShared),
+                let x = device.makeBuffer(
+                    length: batch * columns * inputElement.size, options: .storageModeShared),
+                let y = device.makeBuffer(
+                    length: batch * rows * outputElement.size, options: .storageModeShared)
+            else { throw NativeMetalRuntimeError.allocation("a multi-row test product", rows * columns) }
+            packed.withUnsafeBytes {
+                weights.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count)
+            }
+            scales.withUnsafeBytes {
+                grid.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count)
+            }
+            let flatIn = inputs.flatMap { $0 }
+            switch inputElement {
+            case .bfloat16:
+                let bits = flatIn.map(Self.bfloat16Bits)
+                bits.withUnsafeBytes {
+                    x.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count)
+                }
+            case .float32:
+                flatIn.withUnsafeBytes {
+                    x.contents().copyMemory(from: $0.baseAddress!, byteCount: $0.count)
+                }
+            }
+            let buffer = try makeCommandBuffer()
+            guard let encoder = buffer.makeComputeCommandEncoder() else {
+                throw NativeMetalRuntimeError.commandBuffer("no compute encoder")
+            }
+            do {
+                try encodeMultiRow(
+                    encoder, variant: variant, rows: rows, columns: columns, batch: batch,
+                    packed: weights, packedOffset: 0, scales: grid, scaleOffset: 0,
+                    scaleLayout: scaleLayout, input: x, inputOffset: 0,
+                    inputElement: inputElement, output: y, outputOffset: 0,
+                    outputElement: outputElement)
+            } catch {
+                encoder.endEncoding()
+                throw error
+            }
+            encoder.endEncoding()
+            try Self.commitAndWait(buffer)
+            switch outputElement {
+            case .bfloat16:
+                let out = y.contents().bindMemory(to: UInt16.self, capacity: batch * rows)
+                return (0..<batch).map { m in
+                    (0..<rows).map { Float(bitPattern: UInt32(out[m * rows + $0]) << 16) }
+                }
+            case .float32:
+                let out = y.contents().bindMemory(to: Float.self, capacity: batch * rows)
+                return (0..<batch).map { m in
+                    Array(UnsafeBufferPointer(start: out + m * rows, count: rows))
+                }
+            }
         }
     }
 
@@ -741,6 +962,157 @@ final class DeepSeekV41NativeBlockFP8: @unchecked Sendable {
                     w, scales, x, y, K, N, scale_row_shift, tg, sg, lane, partial);
             } else {
                 v41f8_qmv_rows<TX, TY, RPS, SGR, KS, VPL>(
+                    w2, scales2, x, y2, K, N2, scale_row_shift, tg - tg0, sg, lane, partial);
+            }
+        }
+        """
+
+    /// Multi-row (`M in 2...4`) Block-FP8 QMV template: loads each weight tile
+    /// and decodes its E4M3 codes + E8M0 scale ONCE across all `M` rows, while
+    /// maintaining `M` independent float32 accumulators in the EXACT left-to-right
+    /// K-reduction order of `v41f8_qmv_rows` (`0` bit diffs).
+    static let multiRowKernelTemplate = """
+        template <typename TX, typename TY, int RPS, int SGR, int KS, int VPL, int M>
+        inline void v41f8_qmv_rows_m(
+            device const uchar* w, device const uchar* scales, device const TX* x,
+            device TY* y, uint K, uint N, uint scale_row_shift,
+            uint tg, uint sg, uint lane, threadgroup float* partial)
+        {
+            const uint rg = sg % SGR;
+            const uint ks = sg / SGR;
+            const uint row0 = (tg * SGR + rg) * RPS;
+            const uint groups = K >> 5;
+
+            const device uchar* wr[RPS];
+            const device uchar* sr[RPS];
+            for (int r = 0; r < RPS; r++) {
+                const uint row = min(row0 + uint(r), N - 1u);
+                wr[r] = w + row * K;
+                sr[r] = scales + (row >> scale_row_shift) * groups;
+            }
+
+            float acc[M][RPS];
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; m++) {
+                for (int r = 0; r < RPS; r++) {
+                    acc[m][r] = 0.0f;
+                }
+            }
+
+            constexpr uint stride = 32u * VPL * KS;
+            for (uint k = (ks * 32u + lane) * VPL; k < K; k += stride) {
+                float4 xv[M][VPL / 4];
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; m++) {
+                    V41F8Input<TX, VPL>::load(x + ulong(m) * ulong(K), k, xv[m]);
+                }
+                const uint g = k >> 5;
+                for (int r = 0; r < RPS; r++) {
+                    uint wv[VPL / 4];
+                    v41f8_load_w<VPL>(wr[r] + k, wv);
+                    float4 wf[VPL / 4];
+                    for (int j = 0; j < VPL / 4; j++) {
+                        wf[j] = v41f8_e4m3x4(wv[j]);
+                    }
+                    const float sc = v41f8_e8m0(sr[r][g]);
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < M; m++) {
+                        float p = 0.0f;
+                        for (int j = 0; j < VPL / 4; j++) {
+                            p += dot(wf[j], xv[m][j]);
+                        }
+                        acc[m][r] += (p * 256.0f) * sc;
+                    }
+                }
+            }
+
+            #pragma clang loop unroll(full)
+            for (int m = 0; m < M; m++) {
+                for (int r = 0; r < RPS; r++) {
+                    acc[m][r] = simd_sum(acc[m][r]);
+                }
+            }
+            if (KS == 1) {
+                if (lane == 0) {
+                    #pragma clang loop unroll(full)
+                    for (int m = 0; m < M; m++) {
+                        device TY* ym = y + ulong(m) * ulong(N);
+                        for (int r = 0; r < RPS; r++) {
+                            if (row0 + uint(r) < N) {
+                                ym[row0 + uint(r)] = static_cast<TY>(acc[m][r]);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            constexpr uint slice_stride = uint(KS * SGR * RPS);
+            if (lane == 0) {
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; m++) {
+                    for (int r = 0; r < RPS; r++) {
+                        partial[uint(m) * slice_stride + (ks * SGR + rg) * RPS + uint(r)] = acc[m][r];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (ks == 0 && lane < uint(RPS)) {
+                #pragma clang loop unroll(full)
+                for (int m = 0; m < M; m++) {
+                    const uint base = uint(m) * slice_stride;
+                    float total = partial[base + rg * RPS + lane];
+                    for (uint s = 1; s < uint(KS); s++) {
+                        total += partial[base + (s * SGR + rg) * RPS + lane];
+                    }
+                    if (row0 + lane < N) {
+                        y[ulong(m) * ulong(N) + row0 + lane] = static_cast<TY>(total);
+                    }
+                }
+            }
+        }
+
+        template <typename TX, typename TY, int RPS, int SGR, int KS, int VPL, int M>
+        [[kernel]] void v41f8_qmv_m(
+            device const uchar* w [[buffer(0)]],
+            device const uchar* scales [[buffer(1)]],
+            device const TX* x [[buffer(2)]],
+            device TY* y [[buffer(3)]],
+            constant uint& K [[buffer(4)]],
+            constant uint& N [[buffer(5)]],
+            constant uint& scale_row_shift [[buffer(6)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float partial[M * KS * SGR * RPS];
+            v41f8_qmv_rows_m<TX, TY, RPS, SGR, KS, VPL, M>(
+                w, scales, x, y, K, N, scale_row_shift, tg, sg, lane, partial);
+        }
+
+        template <typename TX, typename TY, int RPS, int SGR, int KS, int VPL, int M>
+        [[kernel]] void v41f8_qmv2_m(
+            device const uchar* w [[buffer(0)]],
+            device const uchar* scales [[buffer(1)]],
+            device const TX* x [[buffer(2)]],
+            device TY* y [[buffer(3)]],
+            constant uint& K [[buffer(4)]],
+            constant uint& N [[buffer(5)]],
+            constant uint& scale_row_shift [[buffer(6)]],
+            device const uchar* w2 [[buffer(7)]],
+            device const uchar* scales2 [[buffer(8)]],
+            device TY* y2 [[buffer(9)]],
+            constant uint& N2 [[buffer(10)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            threadgroup float partial[M * KS * SGR * RPS];
+            const uint tg0 = (N + uint(RPS * SGR) - 1u) / uint(RPS * SGR);
+            if (tg < tg0) {
+                v41f8_qmv_rows_m<TX, TY, RPS, SGR, KS, VPL, M>(
+                    w, scales, x, y, K, N, scale_row_shift, tg, sg, lane, partial);
+            } else {
+                v41f8_qmv_rows_m<TX, TY, RPS, SGR, KS, VPL, M>(
                     w2, scales2, x, y2, K, N2, scale_row_shift, tg - tg0, sg, lane, partial);
             }
         }

@@ -1,0 +1,1102 @@
+import Darwin
+import Foundation
+import MLX
+import MinirunKit
+import MinirunServer
+import ModelAdapters
+import StorageCore
+
+/// One verified local model registered with ``OpenAIRunnerCoordinator``.
+public struct OpenAIRegisteredModel: Sendable {
+    /// Model identifier exposed in `/v1/models` and matched against `request.model`.
+    public let id: String
+    /// Internal catalog model identifier (`.qwen4_35BA3B` or `.deepseekV41Flash`).
+    public let modelID: ModelID
+    public let ownedBy: String
+    public let artifact: ArtifactReference
+    /// Declared memory budget enforced before opening weights (`DECISIONS.md` entry 1).
+    public let memoryBudgetBytes: UInt64
+    public let defaultMaxTokens: Int
+    public let qwen4KVQuantMode: Qwen4KVQuantMode
+    public let qwen4DefaultReasoningEffort: Qwen4ReasoningEffort
+    public let qwen4Source: Qwen4ContainerSource
+    public let qwen4Publication: HuggingFaceRepoRef
+    public let qwen4Policy: Qwen4MemoryPolicy
+    public let residencyCeilingBytes: UInt64?
+    public let systemCheckpointMinimumTokens: Int
+    public let systemCheckpointRequiredHeadroomBytes: UInt64
+
+    public init(
+        id: String,
+        modelID: ModelID,
+        ownedBy: String = "minirun",
+        artifact: ArtifactReference,
+        memoryBudgetBytes: UInt64,
+        defaultMaxTokens: Int = 512,
+        qwen4KVQuantMode: Qwen4KVQuantMode = .bf16,
+        qwen4DefaultReasoningEffort: Qwen4ReasoningEffort = .off,
+        qwen4Source: Qwen4ContainerSource = .artifactA,
+        qwen4Publication: HuggingFaceRepoRef = Qwen4ProductArtifact.pinnedPublication,
+        qwen4Policy: Qwen4MemoryPolicy = .current,
+        residencyCeilingBytes: UInt64? = GPUResidencyLimits.current().residencyCeilingBytes,
+        systemCheckpointMinimumTokens: Int = Qwen4PrefixMatcher.defaultSystemCheckpointMinimumTokens,
+        systemCheckpointRequiredHeadroomBytes: UInt64 =
+            Qwen4PrefixMatcher.defaultSystemCheckpointRequiredHeadroomBytes
+    ) {
+        self.id = id
+        self.modelID = modelID
+        self.ownedBy = ownedBy
+        self.artifact = artifact
+        self.memoryBudgetBytes = memoryBudgetBytes
+        self.defaultMaxTokens = max(1, defaultMaxTokens)
+        self.qwen4KVQuantMode = qwen4KVQuantMode
+        self.qwen4DefaultReasoningEffort = qwen4DefaultReasoningEffort
+        self.qwen4Source = qwen4Source
+        self.qwen4Publication = qwen4Publication
+        self.qwen4Policy = qwen4Policy
+        self.residencyCeilingBytes = residencyCeilingBytes
+        self.systemCheckpointMinimumTokens = systemCheckpointMinimumTokens
+        self.systemCheckpointRequiredHeadroomBytes = systemCheckpointRequiredHeadroomBytes
+    }
+}
+
+/// Bridges `MinirunServer.LocalAPIBackend` to Qwen4 and DeepSeek V4.1 MLX runners,
+/// enforcing declared memory budgets, single-active-model residency (`ActiveHeldModelStore`),
+/// strict token-ID prefix KV reuse, and seeded host sampling.
+public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var modelsByID: [String: OpenAIRegisteredModel]
+    private var orderedIDs: [String]
+    private var cachedQwen4Tokenizers: [String: Qwen4Tokenizer] = [:]
+    private let createdTimestamp: Int
+
+    public init(
+        models: [OpenAIRegisteredModel],
+        createdTimestamp: Int = Int(Date().timeIntervalSince1970)
+    ) {
+        var map: [String: OpenAIRegisteredModel] = [:]
+        var order: [String] = []
+        for entry in models {
+            if map[entry.id] == nil {
+                order.append(entry.id)
+            }
+            map[entry.id] = entry
+        }
+        self.modelsByID = map
+        self.orderedIDs = order
+        self.createdTimestamp = createdTimestamp
+    }
+
+    public func updateModels(_ models: [OpenAIRegisteredModel]) {
+        lock.withLock {
+            modelsByID.removeAll()
+            orderedIDs.removeAll()
+            for entry in models {
+                if modelsByID[entry.id] == nil {
+                    orderedIDs.append(entry.id)
+                }
+                modelsByID[entry.id] = entry
+            }
+        }
+    }
+
+    public func listModels() async -> [OpenAIModelObject] {
+        lock.withLock {
+            orderedIDs.compactMap { id in
+                guard let entry = modelsByID[id] else { return nil }
+                return OpenAIModelObject(
+                    id: entry.id, created: createdTimestamp, ownedBy: entry.ownedBy)
+            }
+        }
+    }
+
+    public func startsInsideThinking(for request: ValidatedChatCompletionRequest) async -> Bool {
+        guard let entry = registeredModel(named: request.model) else { return false }
+        switch entry.modelID {
+        case .qwen4_35BA3B:
+            let effort = Qwen4PrefixMatcher.mapReasoningEffort(
+                request.reasoningEffort, default: entry.qwen4DefaultReasoningEffort)
+            return effort != .off
+        default:
+            return false
+        }
+    }
+
+    public func executeChatCompletion(
+        _ request: ValidatedChatCompletionRequest,
+        cancellation: LocalAPICancellationToken,
+        onAccepted: @escaping @Sendable () -> Void,
+        onTextDelta: @escaping @Sendable (String) -> Void
+    ) async throws -> LocalAPIChatCompletionResult {
+        guard let entry = registeredModel(named: request.model) else {
+            throw OpenAIAPIError.modelNotFound(request.model)
+        }
+        if cancellation.isCancelled {
+            throw CancellationError()
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            let thread = Thread {
+                autoreleasepool {
+                    do {
+                        let result: LocalAPIChatCompletionResult
+                        switch entry.modelID {
+                        case .qwen4_35BA3B:
+                            result = try self.runQwen4(
+                                entry: entry,
+                                request: request,
+                                cancellation: cancellation,
+                                onAccepted: onAccepted,
+                                onTextDelta: onTextDelta)
+                        case .deepseekV41Flash:
+                            result = try self.runDeepSeekV41(
+                                entry: entry,
+                                request: request,
+                                cancellation: cancellation,
+                                onAccepted: onAccepted,
+                                onTextDelta: onTextDelta)
+                        default:
+                            throw OpenAIAPIError.invalidRequest(
+                                "Model '\(entry.id)' (\(entry.modelID.rawValue)) is not supported by the OpenAI API server",
+                                param: "model")
+                        }
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: Self.mapError(error))
+                    }
+                }
+            }
+            thread.name = "minirun.openai.\(entry.modelID.rawValue)"
+            thread.qualityOfService = .userInitiated
+            thread.stackSize = 8 << 20
+            thread.start()
+        }
+    }
+
+    // MARK: - Qwen4 Execution
+
+    private func runQwen4(
+        entry: OpenAIRegisteredModel,
+        request: ValidatedChatCompletionRequest,
+        cancellation: LocalAPICancellationToken,
+        onAccepted: @escaping @Sendable () -> Void,
+        onTextDelta: @escaping @Sendable (String) -> Void
+    ) throws -> LocalAPIChatCompletionResult {
+        #if !arch(arm64)
+            throw OpenAIAPIError.serverError("Qwen4 MLX execution requires Apple silicon")
+        #else
+            guard let authority = entry.artifact.runtimeAuthority else {
+                throw RunError.artifactNotReady(
+                    "Qwen4 requires complete verification and a rooted runtime authority")
+            }
+            try Qwen4ProductArtifact.validateExecutionEvidence(
+                authority, source: entry.qwen4Source, publication: entry.qwen4Publication)
+            try authority.validateCurrentBinding()
+
+            let artifactKey = Qwen4ProductArtifact.artifactKey(authority)
+            let tokenizer = try loadQwen4Tokenizer(
+                authority: authority, artifactKey: artifactKey, publication: entry.qwen4Publication)
+
+            let effort = Qwen4PrefixMatcher.mapReasoningEffort(
+                request.reasoningEffort, default: entry.qwen4DefaultReasoningEffort)
+            let qwenMessages = Qwen4PrefixMatcher.convertMessages(request.messages)
+            let promptIDs = try Qwen4ChatEncoding(
+                messages: qwenMessages,
+                reasoningEffort: effort,
+                addGenerationPrompt: true
+            ).encode(using: tokenizer)
+
+            guard !promptIDs.isEmpty else {
+                throw OpenAIAPIError.invalidRequest("Encoded prompt is empty", param: "messages")
+            }
+            let maxNewTokens = request.maxTokens ?? entry.defaultMaxTokens
+            let sampling = SamplingParameters(
+                temperature: request.temperature, topP: request.topP, seed: request.seed)
+            let budget = entry.memoryBudgetBytes
+            var policy = entry.qwen4Policy.withKVQuantMode(entry.qwen4KVQuantMode)
+            policy.nativeDecode = true
+            let kvMode = policy.resolvedKVQuantMode
+
+            _ = ProcessFileLimit.raiseIfNeeded()
+            if cancellation.isCancelled { throw CancellationError() }
+
+            // Strictly one held model across the process: drops App Qwen4 or V4.1 first.
+            var held = ActiveHeldModelStore.takeQwen4OpenAI(
+                artifactKey: artifactKey, declaredBudgetBytes: budget, kvQuantMode: kvMode)
+
+            let atStart: ProcessFootprint?
+            if held == nil, let settled = Qwen4EntryFootprint.settled() {
+                atStart = settled.footprint
+            } else {
+                atStart = ProcessFootprint.current()
+            }
+            let entryFootprint = held?.entryFootprintBytes ?? atStart?.footprintBytes ?? 0
+            let entryGPUAllocated =
+                held?.entryGPUAllocatedBytes ?? Qwen4GPUResidencyAccounting.currentGPUAllocatedBytes()
+
+            let container = try held?.container
+                ?? Qwen4ProductArtifact.openContainer(
+                    authority, source: entry.qwen4Source, publication: entry.qwen4Publication)
+
+            let effectiveResidencyCeiling = Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
+                entry.residencyCeilingBytes,
+                entryFootprintBytes: entryFootprint,
+                entryGPUAllocatedBytes: entryGPUAllocated)
+            let ladder = try Qwen4DialLadder(
+                container: container,
+                policy: policy,
+                residencyCeilingBytes: effectiveResidencyCeiling,
+                mapsCleanFiles: true)
+
+            // Resolve prefix reuse plan (exact token-ID -> canonical message -> 1-slot system ckpt -> full).
+            let priorSnapshot: Qwen4PrefixMatcher.PriorTurnSnapshot? = held.map { h in
+                Qwen4PrefixMatcher.PriorTurnSnapshot(
+                    consumedTokenIDs: h.session.consumedTokenIDs,
+                    isUsable: h.session.isUsable && h.session.matchesKVQuantMode(kvMode),
+                    requestMessages: h.lastRequestMessages,
+                    assistantContent: h.lastAssistantContent,
+                    assistantReasoning: h.lastAssistantReasoning,
+                    reasoningEffort: h.lastReasoningEffort)
+            }
+            let systemPrefixCount = try Qwen4PrefixMatcher.leadingSystemPrefixTokenCount(
+                messages: qwenMessages, reasoningEffort: effort, using: tokenizer)
+            var prefixPlan = try Qwen4PrefixMatcher.resolve(
+                promptIDs: promptIDs,
+                messages: qwenMessages,
+                reasoningEffort: effort,
+                prior: priorSnapshot,
+                systemCheckpointTokenIDs: held?.systemCheckpoint?.tokenIDs,
+                systemPrefixTokenCount: systemPrefixCount,
+                encodeContinuationSuffix: { remaining, reqEffort in
+                    try Qwen4PrefixMatcher.encodeContinuationSuffix(
+                        remainingMessages: remaining, reasoningEffort: reqEffort, using: tokenizer)
+                },
+                systemCheckpointMinimumTokens: entry.systemCheckpointMinimumTokens)
+
+            let positions: Int
+            let blockTokens: Int
+            switch prefixPlan {
+            case .exactTokenPrefix(let cached, let delta):
+                positions = cached + delta.count + max(1, maxNewTokens) - 1
+                blockTokens = delta.count
+            case .canonicalMessageContinuation(_, let continuation):
+                guard let live = held?.session else {
+                    positions = promptIDs.count + max(1, maxNewTokens) - 1
+                    blockTokens = promptIDs.count
+                    break
+                }
+                positions = live.positions(afterTurnOf: continuation, maxNewTokens: maxNewTokens)
+                blockTokens = live.fedTokenIDs(for: continuation).count
+            case .systemCheckpoint(let cached, let delta):
+                positions = cached + delta.count + max(1, maxNewTokens) - 1
+                blockTokens = delta.count
+            case .fullPrefill:
+                positions = promptIDs.count + max(1, maxNewTokens) - 1
+                blockTokens = promptIDs.count
+            }
+
+            if positions > container.config.maximumPositionCount {
+                if let held { ActiveHeldModelStore.holdQwen4OpenAI(held) }
+                throw RunError.promptNotSupported(
+                    reason: "this conversation would reach \(positions) positions; Qwen4 holds "
+                        + "\(container.config.maximumPositionCount)")
+            }
+
+            let previousHeld =
+                held?.rung == .layerDenseAndHead ? (held?.model.experts.held?.width ?? 0) : 0
+            let draftsWithMTP = sampling.isGreedy && !container.mtpExpertUnits.isEmpty
+            guard
+                let chosen = ladder.mtpChoice(
+                    budgetBytes: budget,
+                    positions: positions,
+                    blockTokens: blockTokens,
+                    holdsExperts: true,
+                    previousHeldExpertsPerLayer: previousHeld,
+                    enabled: draftsWithMTP,
+                    evidence: Qwen4MTPEvidence.forHead(
+                        sourceRevision: container.manifest.sourceRevision,
+                        thinking: effort != .off))
+            else {
+                if let held { ActiveHeldModelStore.holdQwen4OpenAI(held) }
+                let floor = ladder.withoutNativePass.plan(.floor, positions: positions)
+                throw RunError.budgetBelowMinimum(
+                    declared: budget, minimum: floor.requiredBytes, model: .qwen4_35BA3B)
+            }
+
+            let plan = chosen.plan
+            let mtp = chosen.mtp
+            let turnIsNative = plan.nativeDecodeBytes != nil
+            let requiredWithMTP = plan.requiredBytes &+ mtp.bytes
+            let freeHeadroom = budget > requiredWithMTP ? budget - requiredWithMTP : 0
+            var maxSystemCheckpointBytes: UInt64? =
+                freeHeadroom >= entry.systemCheckpointRequiredHeadroomBytes ? freeHeadroom : nil
+
+            // Release unbudgeted native decode/verify buffers on a warm model before
+            // checking headroom or executing (matches `Qwen4DecodeRunner`).
+            if !turnIsNative, let warmModel = held?.model, warmModel.nativeDecodeBytes > 0 {
+                warmModel.releaseNativeDecode()
+            }
+            if mtp.depth == 0, let warmModel = held?.model, warmModel.nativeVerifyBytes > 0 {
+                warmModel.releaseNativeVerifyRows()
+            }
+
+            // If we have an existing system checkpoint that no longer fits in free headroom,
+            // drop it before running so we never overshoot the declared budget.
+            if let existingCkpt = held?.systemCheckpoint,
+                existingCkpt.residentBytes > freeHeadroom
+            {
+                held?.systemCheckpoint = nil
+                MLX.Memory.clearCache()
+                if case .systemCheckpoint = prefixPlan {
+                    prefixPlan = .fullPrefill(systemPrefixLength: nil)
+                }
+            }
+
+            let streamingSlots =
+                mtp.expertPoolSlots > 0
+                ? mtp.expertPoolSlots : (plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil)
+            MLX.Memory.cacheLimit = Int(clamping: plan.mlxCacheBytes)
+            if turnIsNative { MLX.Memory.clearCache() }
+
+            let model: Qwen4Model
+            var activeSession: Qwen4ChatSession? = held?.session
+            var activeCheckpoint: Qwen4SystemCheckpoint? = held?.systemCheckpoint
+
+            if let current = held, current.rung == plan.rung {
+                model = current.model
+                if model.streamSchedule != plan.streamSchedule {
+                    try model.setStreamSchedule(plan.streamSchedule)
+                }
+                if (model.mtpHead != nil) != (mtp.depth > 0) {
+                    try model.setLoadsMTPHead(mtp.depth > 0)
+                }
+                let currentHeld = model.experts.held?.width ?? 0
+                let currentSlots = model.experts.streamingPoolSlots
+                if currentHeld != plan.heldExpertsPerLayer
+                    || (plan.heldExpertsPerLayer == 0 && streamingSlots != nil
+                        && currentSlots != streamingSlots)
+                {
+                    MLX.Memory.clearCache()
+                    if currentHeld > 0, plan.heldExpertsPerLayer > 0 {
+                        let liveWithOldAndNewLayer = Qwen4RunEngine.liveBytesDuringHeldResize(
+                            pinnedBytes: plan.pinnedBytes,
+                            mappedResidentBytes: plan.mappedResidentBytes,
+                            sessionStateBytes: UInt64(current.session.state.residentBytes),
+                            currentHeldBytes: ladder.census.heldExpertBytes(width: currentHeld),
+                            heldExpertResizeBytes: plan.heldExpertResizeBytes,
+                            nativeBytes: UInt64(model.nativeDecodeBytes + model.nativeVerifyBytes))
+                        if liveWithOldAndNewLayer > budget {
+                            try model.setHeldExpertsPerLayer(0)
+                        }
+                    }
+                    try model.setHeldExpertsPerLayer(
+                        plan.heldExpertsPerLayer, streamingSlots: streamingSlots)
+                }
+                if model.options.nativeDecode != turnIsNative {
+                    model.setNativeDecode(turnIsNative)
+                }
+            } else {
+                // Switching rungs: drop prior held model + checkpoint before loading new weights.
+                activeSession = nil
+                activeCheckpoint = nil
+                if held != nil {
+                    held = nil
+                    MLX.Memory.clearCache()
+                }
+                let fallbackSystemPrefix: Int? = {
+                    guard let len = systemPrefixCount,
+                        len >= entry.systemCheckpointMinimumTokens,
+                        len < promptIDs.count
+                    else { return nil }
+                    return len
+                }()
+                if case .exactTokenPrefix = prefixPlan {
+                    prefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
+                } else if case .canonicalMessageContinuation = prefixPlan {
+                    prefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
+                } else if case .systemCheckpoint = prefixPlan {
+                    prefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
+                }
+                guard let residency = plan.rung.residency else {
+                    throw RunError.pinPlanUnitUnsupported(plan.rung.rawValue)
+                }
+                var options = Qwen4ModelOptions()
+                options.kvQuantMode = kvMode
+                options.residency = residency
+                options.expertPoolSlots = streamingSlots
+                options.heldExpertsPerLayer = plan.heldExpertsPerLayer
+                options.loadsMTPHead = mtp.depth > 0
+                options.verifyRows = container.mtpExpertUnits.isEmpty ? 0 : Qwen4MTPPlan.verifyRows
+                options.verifiesTileDigests = false
+                options.streamSchedule = plan.streamSchedule
+                options.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache(
+                    routedExpertBytes: ladder.census.routedExpertBytes)
+                options.expertsUseUBCVictimCache = policy.resolvedExpertsUseUBCVictimCache(
+                    routedExpertBytes: ladder.census.routedExpertBytes)
+                options.mapsCleanResidentTensors = container.isOnInternalNonRemovableStorage
+                options.nativeDecode = turnIsNative
+                options.residencyReservedHeadroomBytes =
+                    Qwen4GPUResidencyAccounting.totalReservedHeadroomBytes(
+                        entryFootprintBytes: entryFootprint,
+                        entryGPUAllocatedBytes: entryGPUAllocated)
+                model = try Qwen4Model(container: container, options: options)
+            }
+
+            // Reconcile clean-mmap shortfall against the held-expert pool (or refuse),
+            // matching `Qwen4DecodeRunner`.
+            let plannedMapped =
+                plan.mappedResidentBytes
+                + (mtp.depth > 0 ? ladder.census.cleanMapping.mtpDenseBytes : 0)
+            let actualMapped = UInt64(model.mappedResidentBytes)
+            if actualMapped < plannedMapped {
+                let shortfall = plannedMapped - actualMapped
+                guard
+                    let width = Qwen4RunEngine.heldWidthCoveringMappingShortfall(
+                        plan: plan, mtpBytes: mtp.bytes, census: ladder.census,
+                        budgetBytes: budget, shortfallBytes: shortfall)
+                else {
+                    activeSession = nil
+                    activeCheckpoint = nil
+                    held = nil
+                    MLX.Memory.clearCache()
+                    throw RunError.budgetBelowMinimum(
+                        declared: budget, minimum: plan.requiredBytes + mtp.bytes + shortfall,
+                        model: .qwen4_35BA3B)
+                }
+                if width != (model.experts.held?.width ?? 0) {
+                    MLX.Memory.clearCache()
+                    try model.setHeldExpertsPerLayer(width, streamingSlots: streamingSlots)
+                }
+                let effectiveHeldBytes = ladder.census.heldExpertBytes(width: width)
+                let adjustedRequired =
+                    (plan.requiredBytes - plan.heldExpertBytes)
+                    &+ effectiveHeldBytes &+ mtp.bytes &+ shortfall
+                let adjustedFreeHeadroom =
+                    budget > adjustedRequired ? budget - adjustedRequired : 0
+                maxSystemCheckpointBytes =
+                    adjustedFreeHeadroom >= entry.systemCheckpointRequiredHeadroomBytes
+                    ? adjustedFreeHeadroom : nil
+                if let existingCkpt = activeCheckpoint,
+                    existingCkpt.residentBytes > adjustedFreeHeadroom
+                {
+                    activeCheckpoint = nil
+                    held?.systemCheckpoint = nil
+                    MLX.Memory.clearCache()
+                    if case .systemCheckpoint = prefixPlan {
+                        prefixPlan = .fullPrefill(systemPrefixLength: nil)
+                    }
+                }
+            }
+
+            let wiredLimitTarget = Qwen4WiredMemory.recommendedLimitBytes(
+                pinnedBytes: plan.pinnedBytes + (mtp.depth > 0 ? ladder.census.mtpDenseBytes : 0),
+                heldExpertBytes: plan.heldExpertBytes,
+                mlxCacheBytes: plan.mlxCacheBytes,
+                holdsRoutedExperts: plan.heldExpertsPerLayer > 0,
+                residencyCeilingBytes: effectiveResidencyCeiling,
+                budgetBytes: budget,
+                isGPU: Device.defaultDevice().deviceType == .gpu)
+            let wiredLease = Qwen4WiredMemoryLease.acquire(bytes: wiredLimitTarget)
+            defer { wiredLease?.release() }
+
+            let sentry = Qwen4BudgetSentry(declaredBudgetBytes: budget, floorBytes: entryFootprint)
+            do {
+                try sentry.check()
+            } catch {
+                activeSession = nil
+                activeCheckpoint = nil
+                held = nil
+                MLX.Memory.clearCache()
+                throw error
+            }
+            if cancellation.isCancelled { throw CancellationError() }
+
+            // Request passed admission and budget check: signal server to open SSE stream.
+            onAccepted()
+
+            var streamingDecoder = tokenizer.streamingDecoder()
+            var emittedTokens: [Int] = []
+            let stopSet = Set(Qwen4Conversation.endOfTurnTokenIDs)
+
+            let observer = Qwen4ChatSession.Observer(
+                checkpoint: {
+                    if cancellation.isCancelled { throw CancellationError() }
+                    try sentry.check()
+                },
+                token: { _, tokenID, _ in
+                    emittedTokens.append(tokenID)
+                    guard !stopSet.contains(tokenID) else { return }
+                    let piece = streamingDecoder.append(tokenID)
+                    if !piece.isEmpty {
+                        onTextDelta(piece)
+                    }
+                })
+
+            let outcome: Qwen4OpenAITurnOutcome
+            do {
+                outcome = try Qwen4OpenAITurnExecutor.execute(
+                    model: model,
+                    artifactKey: artifactKey,
+                    kvQuantMode: kvMode,
+                    promptIDs: promptIDs,
+                    plan: prefixPlan,
+                    session: &activeSession,
+                    systemCheckpoint: &activeCheckpoint,
+                    maxSystemCheckpointBytes: maxSystemCheckpointBytes,
+                    maxNewTokens: maxNewTokens,
+                    passTokens: plan.passTokens,
+                    mtpDepth: sampling.isGreedy ? mtp.depth : 0,
+                    mtpGate: sampling.isGreedy ? mtp.gate : nil,
+                    sampling: sampling,
+                    observer: observer)
+            } catch let stopped as Qwen4ChatSession.Stopped
+                where stopped.underlying is CancellationError
+            {
+                let tail = streamingDecoder.finish()
+                if !tail.isEmpty { onTextDelta(tail) }
+                if stopped.prefillCompleted, let live = activeSession, live.isUsable {
+                    let fullRaw = tokenizer.decode(
+                        Array(stopped.generatedTokenIDs.prefix { !stopSet.contains($0) }))
+                    let (assistantContent, assistantReasoning) = Self.splitQwen4Reply(
+                        fullRaw, startsInsideThinking: effort != .off)
+                    ActiveHeldModelStore.holdQwen4OpenAI(
+                        Qwen4OpenAIHeldState(
+                            artifactKey: artifactKey,
+                            declaredBudgetBytes: budget,
+                            kvQuantMode: kvMode,
+                            container: container,
+                            model: model,
+                            rung: plan.rung,
+                            session: live,
+                            lastRequestMessages: qwenMessages,
+                            lastAssistantContent: assistantContent,
+                            lastAssistantReasoning: assistantReasoning,
+                            lastReasoningEffort: effort,
+                            systemCheckpoint: activeCheckpoint,
+                            entryFootprintBytes: entryFootprint,
+                            entryGPUAllocatedBytes: entryGPUAllocated))
+                    let cached: Int
+                    switch prefixPlan {
+                    case .exactTokenPrefix(let c, _),
+                        .canonicalMessageContinuation(let c, _),
+                        .systemCheckpoint(let c, _):
+                        cached = c
+                    case .fullPrefill:
+                        cached = 0
+                    }
+                    return LocalAPIChatCompletionResult(
+                        finishReason: "stop",
+                        promptTokens: promptIDs.count,
+                        cachedTokens: cached,
+                        completionTokens: stopped.generatedTokenIDs.count)
+                }
+                activeSession = nil
+                activeCheckpoint = nil
+                held = nil
+                MLX.Memory.clearCache()
+                throw CancellationError()
+            } catch {
+                // Drop over-budget / failed model state immediately rather than re-holding.
+                activeSession = nil
+                activeCheckpoint = nil
+                held = nil
+                MLX.Memory.clearCache()
+                throw error
+            }
+
+            let tail = streamingDecoder.finish()
+            if !tail.isEmpty {
+                onTextDelta(tail)
+            }
+
+            if let live = activeSession, live.isUsable {
+                let fullRaw = tokenizer.decode(
+                    Array(outcome.generatedTokenIDs.prefix { !stopSet.contains($0) }))
+                let (assistantContent, assistantReasoning) = Self.splitQwen4Reply(
+                    fullRaw, startsInsideThinking: effort != .off)
+                ActiveHeldModelStore.holdQwen4OpenAI(
+                    Qwen4OpenAIHeldState(
+                        artifactKey: artifactKey,
+                        declaredBudgetBytes: budget,
+                        kvQuantMode: kvMode,
+                        container: container,
+                        model: model,
+                        rung: plan.rung,
+                        session: live,
+                        lastRequestMessages: qwenMessages,
+                        lastAssistantContent: assistantContent,
+                        lastAssistantReasoning: assistantReasoning,
+                        lastReasoningEffort: effort,
+                        systemCheckpoint: activeCheckpoint,
+                        entryFootprintBytes: entryFootprint,
+                        entryGPUAllocatedBytes: entryGPUAllocated))
+            }
+
+            return LocalAPIChatCompletionResult(
+                finishReason: outcome.finishReason,
+                promptTokens: outcome.promptTokens,
+                cachedTokens: outcome.cachedTokens,
+                completionTokens: outcome.completionTokens)
+        #endif
+    }
+
+    // MARK: - DeepSeek V4.1 Execution
+
+    private func runDeepSeekV41(
+        entry: OpenAIRegisteredModel,
+        request: ValidatedChatCompletionRequest,
+        cancellation: LocalAPICancellationToken,
+        onAccepted: @escaping @Sendable () -> Void,
+        onTextDelta: @escaping @Sendable (String) -> Void
+    ) throws -> LocalAPIChatCompletionResult {
+        #if !arch(arm64)
+            throw OpenAIAPIError.serverError("DeepSeek V4.1 MLX execution requires Apple silicon")
+        #else
+            guard let authority = entry.artifact.runtimeAuthority else {
+                throw RunError.artifactNotReady(
+                    "DeepSeek V4.1 requires complete verification and a rooted runtime authority")
+            }
+            try DeepSeekV41DecodeRunner.validateExecutionEvidence(authority)
+            try authority.validateCurrentBinding()
+
+            let artifactKey =
+                "\(authority.rootURL.standardizedFileURL.path)\u{0}"
+                + "\(authority.evidence.repository.repoID)@\(authority.evidence.repository.revision)\u{0}"
+                + authority.evidence.treeIdentity
+            let budget = entry.memoryBudgetBytes
+            guard budget >= DeepSeekV41ProductMemoryBudget.minimumBudgetBytes else {
+                throw RunError.budgetBelowMinimum(
+                    declared: budget,
+                    minimum: DeepSeekV41ProductMemoryBudget.minimumBudgetBytes,
+                    model: .deepseekV41Flash)
+            }
+            let maxNewTokens = request.maxTokens ?? entry.defaultMaxTokens
+            let sampling = SamplingParameters(
+                temperature: request.temperature, topP: request.topP, seed: request.seed)
+
+            _ = ProcessFileLimit.raiseIfNeeded()
+            if cancellation.isCancelled { throw CancellationError() }
+
+            // Strictly one held model across the process: drops App/API Qwen4 first.
+            let held: DeepSeekV41HeldSession
+            if let existing = ActiveHeldModelStore.takeDeepSeekV41OpenAI(
+                artifactKey: artifactKey, declaredBudgetBytes: budget)
+            {
+                held = existing
+            } else {
+                held = try openDeepSeekV41HeldSession(
+                    authority: authority,
+                    artifactKey: artifactKey,
+                    declaredBudgetBytes: budget,
+                    cancellation: cancellation)
+            }
+
+            guard let vocabulary = held.vocabulary else {
+                held.release()
+                throw RunError.artifactNotReady("DeepSeek V4.1 held session has no tokenizer")
+            }
+
+            let v41Messages: [DeepSeekV41NoThinkingChatPrompt.Message] = request.messages.map { msg in
+                switch msg.role {
+                case .system, .developer:
+                    return .init(role: .system, content: msg.content)
+                case .user:
+                    return .init(role: .user, content: msg.content)
+                case .assistant:
+                    return .init(role: .assistant, content: msg.content)
+                }
+            }
+            let promptIDs = try DeepSeekV41NoThinkingChatPrompt(
+                messages: v41Messages, addAssistantGenerationPrefix: true
+            ).encode(using: vocabulary)
+            guard !promptIDs.isEmpty else {
+                ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                throw OpenAIAPIError.invalidRequest("Encoded prompt is empty", param: "messages")
+            }
+
+            // Capture prefix-hit token count BEFORE planning/running so both
+            // `laterBlockTokenCount` and cancellation reporting see the exact prefix reused.
+            let preTurnCachedTokens: Int
+            if case .continued(let reused, _) = DeepSeekV41Model.sessionPath(
+                consumed: held.state?.tokenIDs, prompt: promptIDs)
+            {
+                preTurnCachedTokens = reused
+            } else {
+                preTurnCachedTokens = 0
+            }
+            let firstBlockTokenCount =
+                preTurnCachedTokens > 0
+                ? (held.state?.firstBlockTokens ?? preTurnCachedTokens)
+                : promptIDs.count
+            let laterBlockTokenCount =
+                preTurnCachedTokens > 0 ? (promptIDs.count - preTurnCachedTokens) : 0
+
+            // Plan & enforce budget for this turn's total context positions before running.
+            let knobs = try DeepSeekV41EffectiveKnobs.resolve(
+                RunKnobs(), scale: .product, declaredBudgetBytes: budget)
+            guard let cacheBytes = UInt64(exactly: knobs.mlxCacheLimitBytes) else {
+                ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                throw RunError.knobOutOfRange(
+                    name: "mlxCacheLimitBytes", value: "\(knobs.mlxCacheLimitBytes)",
+                    allowed: "a non-negative UInt64 byte count")
+            }
+            let expertPoolBytes = held.artifact?.expertPoolBudgetBytes ?? 0
+            let retainedHostBytes = held.artifact?.hostRetainedMemory.totalBytes ?? 0
+            let pinnedBytes = held.artifact?.pinnedResidentBytes ?? 0
+            let expertTileStrideBytes = UInt64((try? held.artifact?.expertTileStrideBytes()) ?? 0)
+            let plan = try DeepSeekV41ProductMemoryBudget.plan(
+                declaredBudgetBytes: budget,
+                config: held.model.config,
+                promptTokenCount: promptIDs.count,
+                maximumNewTokens: maxNewTokens,
+                expertPoolBytes: expertPoolBytes,
+                mlxCacheBytes: cacheBytes,
+                pinnedDeterministicBytes: pinnedBytes,
+                expertTileStrideBytes: expertTileStrideBytes,
+                retainedHostBytes: retainedHostBytes,
+                gatherStacksOperands: !(held.artifact?.usesExpertSlab ?? false),
+                firstBlockTokenCount: firstBlockTokenCount,
+                laterBlockTokenCount: laterBlockTokenCount)
+            if plan.requiredBudgetBytes > budget {
+                ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                throw RunError.budgetBelowMinimum(
+                    declared: budget, minimum: plan.requiredBudgetBytes, model: .deepseekV41Flash)
+            }
+
+            // Gate `DeepSeekV41NativeChain` installation/retention on `lendsNativePass`
+            // (matching `DeepSeekV41RunEngine`), releasing unbudgeted chain buffers when
+            // this turn's envelope cannot lend them.
+            let totalPositions = promptIDs.count + maxNewTokens - 1
+            let neededAtStart = Swift.min(totalPositions, promptIDs.count + 1)
+            let steppedCap = DeepSeekV41NativeChain.steppedCapacity(
+                forNeededPositions: neededAtStart, positionLimit: totalPositions)
+            let chainHeldBytes = DeepSeekV41NativeChain.heldBytes(
+                config: held.model.config, positions: steppedCap)
+            let canLendNativeChain = Self.canLendV41NativeChain(
+                heldBytes: chainHeldBytes,
+                denseReadAheadBytes: plan.denseReadAheadBytes,
+                pinning: pinnedBytes > 0)
+            if canLendNativeChain {
+                if held.model.nativeChain == nil,
+                    DeepSeekV41NativeChain.isEnabled(stated: nil),
+                    let chain = DeepSeekV41NativeChain(
+                        config: held.model.config,
+                        preAttnStageTopK: held.preAttnStageTopK,
+                        environment: [:])
+                {
+                    held.model.nativeChain = chain
+                }
+            } else if held.model.nativeChain != nil {
+                held.model.nativeChain?.releaseCaches()
+                held.model.nativeChain = nil
+                MLX.Memory.clearCache()
+            }
+
+            let breachBox = V41BudgetBreachBox()
+            let sentry = DeepSeekV41BudgetSentry(
+                declaredBudgetBytes: budget,
+                cancellationCheck: {
+                    if let peak = breachBox.peakBytes {
+                        throw RunError.budgetExceeded(peakBytes: peak, declaredBytes: budget)
+                    }
+                    if cancellation.isCancelled { throw CancellationError() }
+                },
+                exceeded: { added in
+                    breachBox.record(peakBytes: added)
+                    cancellation.cancel()
+                })
+            sentry.setFloor(held.entryFootprintBytes)
+            do {
+                try sentry.check()
+            } catch {
+                if let peak = breachBox.peakBytes {
+                    held.release()
+                    MLX.Memory.clearCache()
+                    throw RunError.budgetExceeded(peakBytes: peak, declaredBytes: budget)
+                }
+                ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                throw error
+            }
+
+            // Request passed admission and budget check.
+            onAccepted()
+
+            var decoder = vocabulary.streamingDecoder()
+            var emittedCount = 0
+            let eosSet = held.eosTokenIDs
+
+            do {
+                let turn = try held.runTurn(
+                    promptIDs: promptIDs,
+                    maxNewTokens: maxNewTokens,
+                    passTokens: plan.prefillPassTokens,
+                    sampling: sampling,
+                    cancellationCheck: {
+                        try sentry.check()
+                    },
+                    onToken: { _, tokenID in
+                        emittedCount += 1
+                        guard !eosSet.contains(tokenID) else { return }
+                        let piece = decoder.append(tokenID)
+                        if !piece.isEmpty {
+                            onTextDelta(piece)
+                        }
+                    })
+                if let peak = breachBox.peakBytes {
+                    held.release()
+                    MLX.Memory.clearCache()
+                    throw RunError.budgetExceeded(peakBytes: peak, declaredBytes: budget)
+                }
+                let tail = decoder.finish()
+                if !tail.isEmpty { onTextDelta(tail) }
+                ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                return LocalAPIChatCompletionResult(
+                    finishReason: turn.finishReason,
+                    promptTokens: turn.promptTokens,
+                    cachedTokens: turn.cachedTokens,
+                    completionTokens: turn.completionTokens)
+            } catch {
+                if let peak = breachBox.peakBytes {
+                    // Budget breach: evict over-budget session immediately and propagate
+                    // `RunError.budgetExceeded` (mapped to 503 insufficient_memory_budget),
+                    // never treating a budget breach as a normal stop or re-holding it.
+                    held.release()
+                    MLX.Memory.clearCache()
+                    throw RunError.budgetExceeded(peakBytes: peak, declaredBytes: budget)
+                }
+                if error is CancellationError {
+                    let tail = decoder.finish()
+                    if !tail.isEmpty { onTextDelta(tail) }
+                    ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                    if emittedCount > 0 {
+                        return LocalAPIChatCompletionResult(
+                            finishReason: "stop",
+                            promptTokens: promptIDs.count,
+                            cachedTokens: preTurnCachedTokens,
+                            completionTokens: emittedCount)
+                    }
+                    throw CancellationError()
+                }
+                ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
+                throw error
+            }
+        #endif
+    }
+
+    private func openDeepSeekV41HeldSession(
+        authority: ArtifactRuntimeAuthority,
+        artifactKey: String,
+        declaredBudgetBytes: UInt64,
+        cancellation: LocalAPICancellationToken
+    ) throws -> DeepSeekV41HeldSession {
+        let identity = authority.evidence.index
+        guard let configurationIdentity = identity.configuration,
+            let tokenizerIdentity = identity.tokenizer
+        else {
+            throw RunError.artifactNotReady("the V4.1 index omits config or tokenizer identity")
+        }
+        let huggingFaceData = try Self.verifiedV41Data(
+            file: configurationIdentity.file, expectedBytes: configurationIdentity.bytes,
+            expectedSHA256: configurationIdentity.sha256, beneath: authority, maximumBytes: 1 << 20)
+        let tokenizerData = try Self.verifiedV41Data(
+            file: tokenizerIdentity.file, expectedBytes: tokenizerIdentity.bytes,
+            expectedSHA256: tokenizerIdentity.sha256, beneath: authority, maximumBytes: 32 << 20)
+        let indexData = try authority.openFile("index.json").readAll(maximumBytes: 8 << 20)
+        let index = try DeepSeekV41ArtifactIndex(json: indexData)
+        let inferenceData = try authority.openFile(index.argumentsFile).readAll(
+            maximumBytes: 1 << 20)
+
+        let config = try DeepSeekV41Config(
+            inferenceJSON: inferenceData, huggingFaceJSON: huggingFaceData)
+        let vocabulary = try autoreleasepool { try DeepSeekV4Vocabulary(data: tokenizerData) }
+        let endOfSentence = try vocabulary.id(
+            for: DeepSeekV41ChatControl.endOfSentence.rawValue)
+
+        let entryFootprint =
+            Qwen4EntryFootprint.settled()?.footprint.footprintBytes
+            ?? ProcessFootprint.current()?.footprintBytes ?? 0
+
+        let knobs = try DeepSeekV41EffectiveKnobs.resolve(
+            RunKnobs(), scale: .product, declaredBudgetBytes: declaredBudgetBytes)
+        let layer12 = try DeepSeekV41Layer12Configuration.resolve(
+            artifactRoot: authority.rootURL,
+            allowsAdaptivePerLayerSlab: false,
+            knobs: knobs,
+            declaredBudgetBytes: declaredBudgetBytes,
+            expertCount: config.routedExpertCount,
+            environment: nil)
+        let access = ModelFileAccess(identityAssurance: .rootedDescriptorIdentity) { path in
+            try authority.openFileDescriptor(path)
+        }
+        // Install a turn-scoped check box so Turn 1's cancellation token is never
+        // retained permanently inside `DeepSeekV41ModelArtifact`.
+        let artifactCheckBox = DeepSeekV41HeldSession.TurnCheckBox()
+        artifactCheckBox.set {
+            if cancellation.isCancelled { throw CancellationError() }
+        }
+        defer { artifactCheckBox.set(nil) }
+
+        let artifact = try DeepSeekV41ModelArtifact(
+            config: config,
+            indexData: indexData,
+            fileAccess: access,
+            expertPoolSlots: knobs.expertPoolSlots,
+            expertQueueDepth: knobs.queueDepth,
+            verifiesTileDigests: false,
+            adoptsExpertOperands: knobs.expertTileAdoption,
+            expertSlabSlotsPerProjection: knobs.expertSlabPool
+                ? knobs.expertSlabSlotsPerProjection : nil,
+            expertSpareEntryBuffers: DeepSeekV41ProductMemoryBudget.currentPolicy
+                .expertSpareEntryBuffers,
+            headWindowRows: knobs.logitChunkRows,
+            boundsLiveOperands: knobs.boundsLiveOperands,
+            readAccounting: DeepSeekV4ReadAccounting(),
+            phaseAccounting: DeepSeekV4PhaseAccounting(),
+            diagnostics: .off,
+            cancellationCheck: {
+                try artifactCheckBox.check()
+            },
+            denseReadDepth: knobs.denseReadDepth,
+            expertCachePolicy: layer12.expertCachePolicy,
+            expertsBypassFileCache: layer12.expertsBypassFileCache,
+            expertsUseUBCVictimCache: layer12.expertsUseUBCVictimCache,
+            ubcVictimCacheConfiguration: layer12.ubcVictimCacheConfiguration,
+            mapsCleanDenseWeights: layer12.mapsCleanDenseWeights,
+            loadManifest: { unitID in
+                try authority.openFile("\(unitID)/manifest.json").readAll(maximumBytes: 8 << 20)
+            })
+
+        let tokenMap = try DeepSeekV41EngramTokenMap.build(vocabulary: vocabulary)
+        // `DeepSeekV41RotaryTable` uses `onDemand: true` (zero eager allocation), so passing
+        // `config.maximumPositionCount` allows the warm model to serve growing multi-turn contexts.
+        let model = try DeepSeekV41Model(
+            config: config,
+            source: artifact,
+            engramIndices: {
+                try DeepSeekV41PublishedEngramIndexSource(map: tokenMap, config: config)
+            },
+            positionCount: config.maximumPositionCount,
+            expertActivation: .referenceFP8,
+            boundsLiveOperands: knobs.boundsLiveOperands,
+            expertSchedule: knobs.expertSchedule,
+            phaseAccounting: artifact.phaseAccounting,
+            diagnostics: .off)
+        model.enablesCEDPrefill = layer12.enablesCEDPrefill
+        model.enablesEngramDeduplication = layer12.enablesEngramDeduplication
+        // `DeepSeekV41NativeChain` is gated per turn by `lendsNativePass` in `runDeepSeekV41`
+        // rather than unconditionally allocated here.
+
+        MLX.Memory.cacheLimit = knobs.mlxCacheLimitBytes
+        return DeepSeekV41HeldSession(
+            artifactKey: artifactKey,
+            declaredBudgetBytes: declaredBudgetBytes,
+            model: model,
+            artifact: artifact,
+            authority: authority,
+            vocabulary: vocabulary,
+            eosTokenIDs: [endOfSentence],
+            entryFootprintBytes: entryFootprint,
+            preAttnStageTopK: layer12.preAttnStageTopK,
+            artifactCheckBox: artifactCheckBox)
+    }
+
+    // MARK: - Helpers
+
+    private func registeredModel(named id: String) -> OpenAIRegisteredModel? {
+        lock.withLock { modelsByID[id] }
+    }
+
+    private func loadQwen4Tokenizer(
+        authority: ArtifactRuntimeAuthority,
+        artifactKey: String,
+        publication: HuggingFaceRepoRef
+    ) throws -> Qwen4Tokenizer {
+        if let cached = lock.withLock({ cachedQwen4Tokenizers[artifactKey] }) {
+            try authority.validateCurrentBinding()
+            return cached
+        }
+        let loaded = try Qwen4ProductArtifact.loadTokenizer(authority, publication: publication)
+        lock.withLock { cachedQwen4Tokenizers[artifactKey] = loaded }
+        return loaded
+    }
+
+    private static func splitQwen4Reply(
+        _ raw: String, startsInsideThinking: Bool
+    ) -> (content: String, reasoning: String?) {
+        var splitter = ThinkingStreamSplitter(startsInsideThinking: startsInsideThinking)
+        var reasoning = ""
+        var content = ""
+        for seg in splitter.push(raw) + splitter.finish() {
+            switch seg.channel {
+            case .reasoning: reasoning.append(seg.text)
+            case .content: content.append(seg.text)
+            }
+        }
+        return (content, reasoning.isEmpty ? nil : reasoning)
+    }
+
+    private static func verifiedV41Data(
+        file: String, expectedBytes: UInt64, expectedSHA256: String,
+        beneath authority: ArtifactRuntimeAuthority, maximumBytes: UInt64
+    ) throws -> Data {
+        let data = try authority.openFile(file).readAll(maximumBytes: maximumBytes)
+        guard UInt64(data.count) == expectedBytes,
+            SHA256.hexString(SHA256.hash(data)) == expectedSHA256.lowercased()
+        else {
+            throw RunError.artifactNotReady(
+                "\(file) does not match the size and SHA-256 recorded by index.json")
+        }
+        return data
+    }
+
+    /// Thread-safe recorder for a `DeepSeekV41BudgetSentry` breach so a budget
+    /// overrun is never mistaken for a client disconnect or stop-sequence cancel.
+    final class V41BudgetBreachBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var peak: UInt64?
+
+        func record(peakBytes: UInt64) {
+            lock.withLock {
+                peak = max(peak ?? 0, peakBytes)
+            }
+        }
+
+        var peakBytes: UInt64? {
+            lock.withLock { peak }
+        }
+    }
+
+    /// Evaluates whether the V4.1 envelope can lend `DeepSeekV41NativeChain`'s
+    /// held bytes beside `denseReadAheadBytes` (matching `DeepSeekV41RunEngine`).
+    static func canLendV41NativeChain(
+        heldBytes: UInt64,
+        denseReadAheadBytes: UInt64,
+        pinning: Bool
+    ) -> Bool {
+        DeepSeekV41ProductMemoryBudget.lendsNativePass(
+            heldBytes: heldBytes,
+            denseReadAheadBytes: denseReadAheadBytes,
+            pinning: pinning)
+    }
+
+    static func mapError(_ error: Error) -> Error {
+        if let stopped = error as? Qwen4ChatSession.Stopped {
+            return mapError(stopped.underlying)
+        }
+        if error is OpenAIAPIError || error is CancellationError {
+            return error
+        }
+        if let runError = error as? RunError {
+            switch runError {
+            case .budgetBelowMinimum, .budgetExceeded:
+                return OpenAIAPIError.insufficientMemory(runError.localizedDescription)
+            case .promptNotSupported:
+                return OpenAIAPIError.invalidRequest(
+                    runError.localizedDescription, param: "messages")
+            default:
+                return OpenAIAPIError.serverError(runError.localizedDescription)
+            }
+        }
+        return OpenAIAPIError.serverError(String(describing: error))
+    }
+}

@@ -58,13 +58,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Minirun-macOS.entitlements",
-      "sha256": "800bc26862a5b2a7d7b1fa2557a614c7dfbe31c3f6eab51d4b425e8da9d1ee77"
+      "sha256": "c6621e9eff4c3933e43e9969244e4b5072a21dea7930092ef0d87f1c73b6257d"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Minirun.xcodeproj/project.pbxproj",
-      "sha256": "e259f5daf6268826d04d841b1aaf02eeb6eb79554a58761e65e7c1ee63c204ac"
+      "sha256": "f575cc819aa8b6daa8b37fd959cea4712bb919e5d50adde14dea18038aef716a"
     },
     {
       "kind": "file",
@@ -280,7 +280,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/DesignSystem/Components/Primitives.swift",
-      "sha256": "faacaa05712f42bfd2475d963a27f88f2afe1c3f1e024138be7443aeb62198e4"
+      "sha256": "eb46fa7ecff12a7f96ef137b489bc37b0777b47f0b211c8c89be2a3a13f915db"
     },
     {
       "kind": "file",
@@ -340,7 +340,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Mocks/PreviewTokenizer.swift",
-      "sha256": "99bdca98085dc1b028ba0c49958eecf4c4051284580de97a659ae2378d882894"
+      "sha256": "acd6b58b8adf1f6d467681d67b553886c515a26fd9f624c508bb2f10eac1fb1d"
     },
     {
       "kind": "file",
@@ -352,7 +352,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/AppModel.swift",
-      "sha256": "36a667f7d8b5de1dde1ddcb757e9f1a1c8da7bef0714dfad6cf87f879adf327e"
+      "sha256": "6121637a7fdef82ed7b0d6a5a07f45da6725ce0401578481eec7578d6ab5a7b2"
     },
     {
       "kind": "file",
@@ -364,7 +364,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/Conversation.swift",
-      "sha256": "b41df8c0dbba5bbf6f64894f3fc69df47fcad1deb2ecd6bc61c351ef1fdb61fa"
+      "sha256": "ccd025df212cdaee94486bc427961481469472ff3f125834dfeb07e4977e20e8"
     },
     {
       "kind": "file",
@@ -441,6 +441,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Apps/Minirun/Sources/Model/LocalAPIServerController.swift",
+      "sha256": "6ab9669453933b11c2447ce49128d165091528d06d7c569400eee1342f387979"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/ModelRuntime.swift",
       "sha256": "1c1d93c4de7eaf4637a68230e10777e23f6c6bbd6615e4fb11f4295e8cc999dc"
     },
@@ -466,7 +472,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/Qwen4ProductRuntime.swift",
-      "sha256": "a94448b6bd5d1170848e62704341b9240550717bc34fbc29dc18c72104fd279a"
+      "sha256": "ddc2e041609950b57955e8248fe552355a380e7479e50bd910665b95be321f86"
     },
     {
       "kind": "file",
@@ -478,25 +484,25 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/ReplyParts.swift",
-      "sha256": "0d6185d831673b61edb875a45eba62cdbd1540a0e9a4195bcc4e11053d3c3f46"
+      "sha256": "cb69494846d4b90ac8a5ff26cd03dc48dcdaca679387b3d50b53d678db30094b"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/RunController.swift",
-      "sha256": "07986934d0aedeaf08f75a6cc73724d94edd3d5391ecba31f16712612cd1f616"
+      "sha256": "9350af2c0a5c565607703d47739890e9d31dfff6fdfdda9a0674dc4351295932"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/RunSnapshot.swift",
-      "sha256": "1db35775670babbc34452799247f0da24a4d349205a1e0a6ddd31beef7528ac7"
+      "sha256": "ab118c966a8c78bb7834c7274cf60dde9d27a97f3751130fdf66e0fd015dbc27"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Model/RunTraceRecorder.swift",
-      "sha256": "c2309f58c046fdd999ed3d6725f9bdb512be2b1c15f67922c5a72ff97728ca05"
+      "sha256": "2302b2d76b04696a4987e5f02c5a3efeb683146f5890d8f911c4b925a0931354"
     },
     {
       "kind": "file",
@@ -562,13 +568,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Screens/ConversationSettingsView.swift",
-      "sha256": "d1097370c2e9179a9add4d58c48a0e99725e67c0ffa98c2a38fd54ed29a4073b"
+      "sha256": "cdb65571c7326a55aec417f7266c89bb0c68a08c6c2436d4bb68573f10d1ece5"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Screens/ConversationView.swift",
-      "sha256": "8783a93db1d267ff3d5263aca6384a7cf5e2d86039e1a7e5a6675aee927345b0"
+      "sha256": "6bb8fdb1c99c5faf79de2df084e06b2cd1993ee1a3229a347ae4f111a62fb499"
     },
     {
       "kind": "file",
@@ -622,7 +628,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Screens/SettingsView.swift",
-      "sha256": "04dcea5cb839f9d6442ad7264f7ab61c3928936d5c655ee58f1947c64b26cbf4"
+      "sha256": "6fec48dc07c033091bf9c6e47a42fd4abc0fab078088bd0e06737f5164ff2e82"
     },
     {
       "kind": "file",
@@ -795,6 +801,18 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Apps/Minirun/Tests/LocalAPIServerControllerTests.swift",
+      "sha256": "b002d7f7e31b2c6bfc0f92bdb3a3d86d8cb26e58103561295fdf1b2a837d8f87"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Apps/Minirun/Tests/MarkdownRenderingTests.swift",
+      "sha256": "8edb12bd32e7186855b55b303290220eec473aec011a50c15697a9499ef09ba9"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Apps/Minirun/Tests/MemoryDialRenderTests.swift",
       "sha256": "4654377d972b8180fa5f05f46f8e257af9cf9f2579fd8994a815e647b6a10e4e"
     },
@@ -820,7 +838,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Tests/Qwen4AppTests.swift",
-      "sha256": "2c951723d5e19036e7ad02e3cf4ebebe5e46cb25935f2b6455fc6b8642583799"
+      "sha256": "973fa3da192624c83e0d5e3df871395b8d60c010726dad10bf2509de79a42877"
     },
     {
       "kind": "file",
@@ -897,6 +915,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Apps/Minirun/Tests/StreamingFootprintTests.swift",
+      "sha256": "afa04b4d3ae37f6144e6c650db10c8e7b6822570364521168257e7e8a7156c7f"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Apps/Minirun/Tests/TextJoinerTests.swift",
       "sha256": "9edfae40ffc04378264561d9b42739bbd80483385d12e8edcf75ef37007e5840"
     },
@@ -946,13 +970,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/project.yml",
-      "sha256": "48d7c4e69f200e80a4efe116ea8879d2943ece973d7f85c660a1422cf8bd50a2"
+      "sha256": "86300a874c41d5e84d97cd986328da535ff6a119d0704342e720eaa05c1a0c6a"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "CHANGELOG.md",
-      "sha256": "6c3907bdd9bcafce64143c9b9b01988d0cfb9d98ec7b986b25d7c24db1eb2346"
+      "sha256": "d6820ff9d04e38a1837a7e270d53f619898dea2b086654fe864a03c19710c883"
     },
     {
       "kind": "file",
@@ -988,7 +1012,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Package.swift",
-      "sha256": "f85386ccd261852fbb8f78fdf4598569c9b3163dec732ff426da54d9155c410b"
+      "sha256": "f50f34811ac35b13b4705dd009059d0978f49c3cd7d9d8c8ffc2417ebeaf3cf2"
     },
     {
       "kind": "file",
@@ -1000,13 +1024,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "README.md",
-      "sha256": "112dd53f9c12d04fb341ea1c844d45ef8c3a2c7f5a536ce9bbd25b27bc5cc56b"
+      "sha256": "9f31225885fc4f8f71b736884e26b907d8b811e293e3b430f56f431208dfb248"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "README.zh-CN.md",
-      "sha256": "e0f5eaa474632c9e501635c634748abace38c2a7ff598693869d70ce07359a24"
+      "sha256": "10ab686349a38423b88d48aa79a358d97ba99cf4b51e39efe4303ca3ebc5cf57"
     },
     {
       "kind": "file",
@@ -1378,7 +1402,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunKit/Runner/RunnerFacade.swift",
-      "sha256": "3ce88087f8c84e38f89e9c6e13ba58cbf5bd5577d8cd85ef02486a6539bbc25d"
+      "sha256": "072e444f1cb039fab3b9690e28297316a425dd60b52836c3da2a03f9f8b570e3"
     },
     {
       "kind": "file",
@@ -1426,7 +1450,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/DeepSeekV41DecodeRunner.swift",
-      "sha256": "11ae6d6acfd975b649c9addc237194b8fabbf27fdb6a7b338bc0b6bdb7dee53f"
+      "sha256": "e3e472349d35b7d092144bb07c8d8493762c143de9b2ab3280c9cdd8e1b6d4a9"
     },
     {
       "kind": "file",
@@ -1438,7 +1462,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/DeepSeekV41Instruments.swift",
-      "sha256": "d4cad2ce0345b42f385e55491bb9469191e25228c2abe026e763c4c7579fbe0d"
+      "sha256": "a29d2a8734dcdf15244eeb1eee367a8b505658284bdcad3dd382530bf5bc9ab8"
     },
     {
       "kind": "file",
@@ -1456,7 +1480,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/DeepSeekV41ProductMemoryBudget.swift",
-      "sha256": "02f32e97532ddbe9d66fad0c2fa95d36a9fdff8d8f0f6fcc9f08018ea467c6ec"
+      "sha256": "a788747679c03aa8f38dfecb22377f57d5fcc33e5cadf76d8c93cedeff19b9ca"
     },
     {
       "kind": "file",
@@ -1468,7 +1492,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/DeepSeekV41RunEngine.swift",
-      "sha256": "6770604b0bb22675eb30537908dafe3daac0100de9ea7b1ee994bae53e0cc263"
+      "sha256": "95087e0737729ec61e43db71e9e2613034dfed6a95d9408e655817abbcfbafa0"
     },
     {
       "kind": "file",
@@ -1575,8 +1599,38 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Sources/MinirunRunners/OpenAI/ActiveHeldModelStore.swift",
+      "sha256": "fc2d9ad6d44cc3a6b5c3b5ea602a45c9dc59b2d2be404f1096f7461199ae67e7"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunRunners/OpenAI/DeepSeekV41HeldSession.swift",
+      "sha256": "4b0deed5879f8a2def969db4b41430ff4b736c438df5c4925c98ad0783807d33"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunRunners/OpenAI/OpenAIRunnerCoordinator.swift",
+      "sha256": "7e1b9764c902b9e02afa047ef38f4520a4d4e55ebbca0472bcd43167bf9dc05d"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunRunners/OpenAI/OpenAISampling.swift",
+      "sha256": "1d421616a6c62fa5b2d2468b5ccb7a6dc74d21d547c4bcea269c4cf8afc9cc80"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunRunners/OpenAI/Qwen4OpenAISession.swift",
+      "sha256": "2aa54cefe10e97897c21fad185c1d0f7b7ca4d9113c37c2c445ff90cf7fbe40b"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4ChatSession.swift",
-      "sha256": "7a7f8f0bd975b7548b7d459bae84585a5ed6da4979906e37d956a4bbaeece127"
+      "sha256": "6849127f9ad6542ef986692274e5a81c1972bd3f1833c9a51f9dded3b4a43caf"
     },
     {
       "kind": "file",
@@ -1588,13 +1642,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4DecodeRunner.swift",
-      "sha256": "10b2c656a850ab729db1fd3f579678a8affaf9e2c2db1cb535cd30521264befa"
+      "sha256": "cf3f87e5bf38fd082636ec0c7c8960f9aa07893e77e42283b471f76b05d0361b"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4DialLadder.swift",
-      "sha256": "a494bd8bd4288c0cc13e91b0050f5f70ac637a4ee2e2a6335a6b764fa2efe965"
+      "sha256": "1876c212bb2914d4573a7c50634b4f85625ba54f91b4a9c9faaf935f95a782bb"
     },
     {
       "kind": "file",
@@ -1612,13 +1666,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4MTPPlan.swift",
-      "sha256": "d6458ca860ed0a0192a79613f93ff862bae2b8716213699284494b1a06b6f8fe"
+      "sha256": "fe6fa721fa2e71ea8f4b6439c6a4b4629c6cfc239133f73e563b47f4b909feb4"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4MemoryPlan.swift",
-      "sha256": "d0754ad7f10a205826af1831793bfc0f5c37934b86bf63f177f5a4246527c704"
+      "sha256": "12dc8dd2f9ab1793d72ddc927848759d787a777a6d83f02baff2ea9da30a4d51"
     },
     {
       "kind": "file",
@@ -1630,13 +1684,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4SAMDrafter.swift",
-      "sha256": "2bdbf8e543c0867c6b47108c303d77f55b44b793e405f86d879af5cba59e6160"
+      "sha256": "e352f7694f27bb9e1994e8731243eb0d0a794ee94a475eb7d7516aef658ce730"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4StatedRun.swift",
-      "sha256": "71e53378984971a7411ca51c1ffb2ec6a82f582686aa4f70c7e0e7387d4aad19"
+      "sha256": "0021afe8988130a7af1f99f226b399047a373991a6bf25567c08387870868c7b"
     },
     {
       "kind": "file",
@@ -1659,8 +1713,56 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Sources/MinirunRunners/SAMDrafter.swift",
+      "sha256": "a7afb2a79f0a6371482747460dffaf2a83870adfbc4f15aed25d8cc78150daa1"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Sources/MinirunRunners/StatedDeviceCeiling.swift",
       "sha256": "a343697e577224ff6d267e483f7b2b1c4ffc1ca354ed6c9d141914aa331a96ad"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/HTTP1Parser.swift",
+      "sha256": "8edddbfa7bbe2f056dea501d1a19190eaae2ebf9176e5f2c8a1dc5cb9666e339"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/LocalAPIBackend.swift",
+      "sha256": "e38a2dcf043fe4040d95a7902412e9ee2c217a2b6350588202d8fb93921e4f18"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/LocalAPIServer.swift",
+      "sha256": "a28064c58696cd911b8367c850b11eacccf215233134c5fcd17c03b6b660e1a4"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/LocalAPIServerConfiguration.swift",
+      "sha256": "05d0596be7c8d540c451dce80f93deb8ba29f4fb7f7c22c53c981cc35fd6d385"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/OpenAIWireTypes.swift",
+      "sha256": "2d5923570b94975216fbed88592db39374865e0159650990a0d436f41269b870"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/ServerExecutionQueue.swift",
+      "sha256": "000759bfd53bd108e0c1a532b78d05422ee990fc27b831aec37f9af1c7154649"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/MinirunServer/StreamingTextFilters.swift",
+      "sha256": "f264df57907db92c7df61f14d36fe985c5eeeaa83e697991613fc914aa7e4866"
     },
     {
       "kind": "file",
@@ -1702,7 +1804,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/ExpertCache/BundledExpertStreamer.swift",
-      "sha256": "5d97a1a09599660170321f5d450f506c3b50ba337c5afa3f8654d4287e5229f3"
+      "sha256": "2ee2e75d4ff52ea7846ac570ce8f2678d62e28f5e94b6fdbfb35d4cfee52814b"
     },
     {
       "kind": "file",
@@ -1714,13 +1816,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/ExpertCache/ExpertSlabPool.swift",
-      "sha256": "3e8b8270a7669f214de444e1122e23fdb42e3e50326ec1c9346c685683779f88"
+      "sha256": "ee70c1af291c15891272e2c5b45da7121b29b999b6247ce7ffed97986d04c4ce"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/DeepSeekV41BlockArtifact.swift",
-      "sha256": "66359673cf65846f83698a086acbd3d00a9e3610c7d2511e6facbccee8df292e"
+      "sha256": "019ab74cf57a25ee97ff6896b99829138aa5d64bae924666fa26a7e37fc4397a"
     },
     {
       "kind": "file",
@@ -1738,7 +1840,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/DeepSeekV41ExpertReader.swift",
-      "sha256": "462b237a9e7c1aa9162bc6fbd5e56221a26a153d24f0164968eef325a88dbfa9"
+      "sha256": "ec13fae1d59aef0e67a20966808c45c88ebfd196acca27228925324a6c438268"
     },
     {
       "kind": "file",
@@ -1756,7 +1858,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/DeepSeekV41ExpertTilePool.swift",
-      "sha256": "f2281d712e58b1226580fb5a74fd8a0972ead1c45d4059ad9b8e7f15077d1a00"
+      "sha256": "ae8287dc57490c0dfa842126c809819c3eb918d5b7866286bdf9cd202e774782"
     },
     {
       "kind": "file",
@@ -1786,7 +1888,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/DeepSeekV41PerLayerSlabSource.swift",
-      "sha256": "ceb54dd50b41e8867e2fdbcbe3277eff9000ed58b55245ca8edafdd809dc9b63"
+      "sha256": "aa83e7503a1f3047e1c8d6970e3d759e54247b711ddd2763ca6db4cc9c33560d"
     },
     {
       "kind": "file",
@@ -1828,7 +1930,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/Qwen4BundledExpertStreamer.swift",
-      "sha256": "ac9243c80f4e39c2f3fbf2c56deaef492c49f0f153ec744c1e5be90132942ca9"
+      "sha256": "77fdd21989fdff8557beb438fb601747c23ad1f6d17963f6a3a3afa2bed83da1"
     },
     {
       "kind": "file",
@@ -1852,13 +1954,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/Qwen4ExpertSlabPool.swift",
-      "sha256": "cf5e5a7a7bc8c47029652a330a441f3f0ae63e13a893f54bfddd63bead298581"
+      "sha256": "16de24a4154a492e7e6f13ccc1311d03f44fbc07625dec3adbf6ff29a6ed250b"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/Qwen4ExpertStore.swift",
-      "sha256": "ddf100401920b43ef9625bb670e8c9dc57b3ad4fb2c8d541f89af902a2622e97"
+      "sha256": "304bf67901d57ba40f590017e54ba2c7e039c379ae4a40449ea164f26fe936b4"
     },
     {
       "kind": "file",
@@ -1935,6 +2037,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Sources/ModelAdapters/Model/DeepSeekV41DSparkTrace.swift",
+      "sha256": "a5046b31ee51653e51f24b77a42267cdbf540950d5733f375631eb931154c94f"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Sources/ModelAdapters/Model/DeepSeekV41DecodeProfile.swift",
       "sha256": "f88c2b2f290522620844f575309ada65c4398200879d99cf1ffc5dcd9fef8bc9"
     },
@@ -1942,7 +2050,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/DeepSeekV41DenseBlock.swift",
-      "sha256": "852b61488a95cf724db6bd6b64573169ebc13c89d060149ca7f89d8fb03e4909"
+      "sha256": "8a1019fb7349ee004599f59169deb96872ab4ea7fa7e84871663adc17003fb7d"
     },
     {
       "kind": "file",
@@ -1966,13 +2074,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/DeepSeekV41Model.swift",
-      "sha256": "4752625ab68c5a3cb6a5932552d24cc186e99f87a4387e61acd2b2e7d9e7f7d7"
+      "sha256": "4b8c51b4ddefb3e6c0d1eda3fee266a07897c6418bab48d4cc1a477853485950"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/DeepSeekV41ModelArtifact.swift",
-      "sha256": "653f28be1f93366a8aa3428dd5e40f6daa99ab929c04875113273e8081784d2b"
+      "sha256": "48dbe69094595fa3653b79cc859fab1af6dc8cecfbcdf94da5ec882f588247ca"
     },
     {
       "kind": "file",
@@ -1990,7 +2098,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/DeepSeekV41SessionState.swift",
-      "sha256": "9f9556a4ef848c22861f0c52c76b9f71814722a1dc14a538fde494ed0249ee83"
+      "sha256": "c6051a99960139041b3d0dc5aa19b79219a0c7e92f634a9bf9b7fa1dd7f18b3b"
     },
     {
       "kind": "file",
@@ -2122,19 +2230,19 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4MTPHead.swift",
-      "sha256": "fcea36848aaecef0a0487af931a0fd3abb51de4eefa4889ca3630e2294f28e82"
+      "sha256": "69a4f4c9db190fa5b9401d779e1e361b77333011fbfc2d7bb628f6359c82122b"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4Model.swift",
-      "sha256": "dbad17e4e976f246242f008c6f3db5ee23a0284de1bf281e3eae22178eb2bec1"
+      "sha256": "610828e2f66e0b01ff2869cc8482dfe3b8e55bac6e5915a9fefd9fd53495ced1"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4ModelState.swift",
-      "sha256": "a3adadaffa949c0a298edac7c1a5c45883732bc6ce5fccd5570faf17ec3451de"
+      "sha256": "ccdadfc7d7cbc2395a34719c9bf20e487f27932654ccb5b1780ddc90c031d981"
     },
     {
       "kind": "file",
@@ -2158,13 +2266,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4NativePass.swift",
-      "sha256": "256a6c0f2bca4d570aa219f2ece1ba505eed784fa2d444c921da572e7f8c7ca9"
+      "sha256": "43027f89950fc55ddf5b92edf31177ac7d537db0865587ad10dd342a18087974"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4NativePassVerify.swift",
-      "sha256": "65d747c84d185a9411d2f681f3f03c2e260a1560d252ed34f2fb7d58da2c1eca"
+      "sha256": "4fdb6d8fe3386ac4d2885685b675549f5c24fec03cb682223c798ce499b08c13"
     },
     {
       "kind": "file",
@@ -2182,19 +2290,19 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4PassTransient.swift",
-      "sha256": "f6064874e13f21c8839c5123b9c623f14cc9b292b5226f6a875607753aabc88c"
+      "sha256": "512a397764d6d849a10df55d9def9997136906bcd1cd3578626282066c87bff5"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4SessionState.swift",
-      "sha256": "e45e361e1dcdd129d0d682b6be06fe9817a947ef3586d5477a561fc8c167be99"
+      "sha256": "14821f84d565b10e565b3b55348a020ad82f8f69e408154cea92552e2460dfda"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4StreamReader.swift",
-      "sha256": "56e333d40267d5101b294ea04e3a981e0c1bbf952d4e84fae62940612db282ca"
+      "sha256": "fe241994e99deb862d0022217f4ca14d5de6a1f8ee7b1c771100aa3f9b0f1019"
     },
     {
       "kind": "file",
@@ -2260,13 +2368,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41Engram.swift",
-      "sha256": "b754f749912cd1b1de329bef6872be2307fa29c25dedf773a93db6f0fad00e64"
+      "sha256": "2ae3b80742290267bc8275dee4afc449fdb8e677bdbaff2e8060542ac1c35695"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41Expert.swift",
-      "sha256": "56c5f565e209fca21e111909f7b9a10ed4b564ceec04a9c5c89cadccf099bb39"
+      "sha256": "ff79170e2ecd0f5e84efb50b2f06039be86f36a6cac362dd2926579c83a0fbdf"
     },
     {
       "kind": "file",
@@ -2308,37 +2416,55 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeBlockFP8.swift",
-      "sha256": "2bfbc0f265f98ed3203d9c3033556d1a34b2f765b0e843ad0f8d389432755a24"
+      "sha256": "094930012187d49560d1cb3dd88aa61d642fd320ef2be307a997196bcd4fbfd6"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeChain.swift",
-      "sha256": "1def65953bc95667ffa1d317b5d46f2c58b14e97a852e439db8b2706b690f551"
+      "sha256": "2a01f06ea0bdef625e30d1c5072dab86b2fb996a6b5530331ac47fc8b18b31ee"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeChainKernels.swift",
-      "sha256": "0329fae76670112972174eccf24df28cc591ec5769ed2285068ee929ee04f84c"
+      "sha256": "7b07f016c192aa3fd172920e50b6aa4fc99224c93d57880859f5d8740b4afa2e"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeChainStorage.swift",
-      "sha256": "a53d7637584eeb8b40b6e2f0d2e4f4fde1ec1b9be15e73d20a89437ed8778cbb"
+      "sha256": "897698bf4bdcf53ac1d77431ce3367d11cbaefdc56ffe48a120c990c6fe3e9c5"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeChainVerify.swift",
+      "sha256": "9fb44790eb752d22273b37cb781ca20415b24544610426a7b1a976794d56dded"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeDSpark.swift",
+      "sha256": "d81c8afe1c93c6cb56957821c55c3a71e641767092dd8139076700d9da6b5368"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeDSparkKernels.swift",
+      "sha256": "f005eeaf6af81a37a84a87cd3f5b840382d8d500f33cdc495efdcbf7b29b309c"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativeKernels.swift",
-      "sha256": "0eae08c6233b87208ad70d6d66393d0aa12746d28a42087d8e62609e75a18ec0"
+      "sha256": "074b246e21ce0c481d613e9d151ba81f8214c7b9c27d5c5faa332df0859c1d24"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/DeepSeekV41NativePass.swift",
-      "sha256": "dca867b2b3eaff12af58bc09fad8e6998278bd5cdc6f69c7062a0bddb8455639"
+      "sha256": "cdbd61d1924dde8831de9833a142fb78bce7b1b80aaa62d561821ffcaedabbfa"
     },
     {
       "kind": "file",
@@ -2475,6 +2601,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Sources/ModelAdapters/Operators/Qwen4KVQuantization.swift",
+      "sha256": "a430dcfa92fb545e0eef0455f01ddab089b46a0331eb7e8b3c70620e3460485f"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4MetalKernels.swift",
       "sha256": "51b0873c88391b296e7c8e2d9088bdb8706cf02c88a242dd4d7a3071f538c7b9"
     },
@@ -2518,7 +2650,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeLayer.swift",
-      "sha256": "a00ddee1d8050f572a5f22f97c6e791effe772aa062e4f92c5cfdaab4d090204"
+      "sha256": "cc482686c72a6fd93d8f629c6ceb0929e9c13e9aaa98d10aac9acc9ed9f0ba95"
     },
     {
       "kind": "file",
@@ -2542,31 +2674,37 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeLayerKernels.swift",
-      "sha256": "b0d0dd5e945a567841d51e8a30718f719110ef05fe72374f1abdfc3a52032db8"
+      "sha256": "d4acb29767998c0bc670c779d85f0a031332f88daaf44570cbba24f10ab4019e"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeLayerRows.swift",
-      "sha256": "f24adab71e9b89e07cecb2772ac03a846d70bc6cf90dac07d50564191c049d10"
+      "sha256": "bb434895d3741d187d9665af72adc7acc16abb57659eda1248c127c13bff5889"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeLayerRowsKernels.swift",
-      "sha256": "3a88fe905b07273e2b2c8824d8da700d9e842b625eff48438fe40b5779d4115b"
+      "sha256": "83ebae4ebc3dd951e162f70262e093864df5474bcef4c6c28cb8dc5835aab127"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeMTP.swift",
-      "sha256": "5ddc52a732c7365e95c094db116e6258682a82fe859bab6c5076077ae4ffdc93"
+      "sha256": "b13afab721195f5f9fad8c5bff9b30f91d85eef011aca0e611e59e933c62a2aa"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeMTPKernels.swift",
       "sha256": "f00b563fb6f527ab5c696f58848ee6d6844ae2ffdac3063fdf742b33156ea259"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Sources/ModelAdapters/Operators/Qwen4NativeQoS.swift",
+      "sha256": "fbeb9b54d4381ba004cb2f1724a26944f5d6c316eaff96adcbda490d6a61a66a"
     },
     {
       "kind": "file",
@@ -2590,13 +2728,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4SparseAttentionCache.swift",
-      "sha256": "98a982c34f8ac93610d7fe8dac40957cbebc56fd75f23177efaefad85fc39491"
+      "sha256": "442f84427ea6ee5866a0e639c3f4e262bf4cf0a1118cbbf7e7b4c864a6692326"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4SparseAttentionForward.swift",
-      "sha256": "dc12e1d91721bab5bdd10624780b009ce710a34f4dd8b1e5194bfa0571c59067"
+      "sha256": "3a0ead5badcde1f3692275ddb07a13130666e3cc6b00029c4df479d2f85b0f5a"
     },
     {
       "kind": "file",
@@ -2704,7 +2842,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Tokenizer/DeepSeekV4Tokenizer.swift",
-      "sha256": "3b27da24ef251df6429c0220417bdba6e9db65775be32b97cb889a55d8ef4e5a"
+      "sha256": "c00bb84a5b30fc071e6f761a5242e3cbc8d66f3004d8b273c674a695b965dba1"
     },
     {
       "kind": "file",
@@ -2716,7 +2854,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Tokenizer/Qwen4ChatEncoding.swift",
-      "sha256": "9f3995725bc9eb60d642de1847582be223e1dd531c355fdeeec705609486fa50"
+      "sha256": "5ff0d8d5e8ea76b4f06601d5f2adf841453fa20da56bfe48a424d632ac96dfb2"
     },
     {
       "kind": "file",
@@ -2872,13 +3010,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/StorageCore/Memory/UBCVictimCache.swift",
-      "sha256": "6328ae3ca7bc1773ab4709cd552747cf9df6b15f38655c8d8e639368ce25a1e7"
+      "sha256": "07368373f022d232d7ed9c155ed5c1139c822a884d1e57e23756582934b2561d"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/StorageCore/Pager/BufferPool.swift",
-      "sha256": "fa934685240106f5ec72fcac9fd1b7ddf7069c34cbf37a23305acb8c65422a70"
+      "sha256": "75414856f9d18a4e8d79ec328f54d0b9ebec1337fbfb35a21469044edec214e1"
     },
     {
       "kind": "file",
@@ -2973,6 +3111,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Sources/StorageCore/Support/ProcessDiskIO.swift",
+      "sha256": "94a6e9f83e0b405b2156be0f13c635dec6735421aadfa29affd8b13ed381e4f2"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Sources/StorageCore/Support/ProcessFileLimit.swift",
       "sha256": "e4c4aa2b2e300e5eab4e58700d98ce5cd8d64890bae68a65530fbb3cd2335066"
     },
@@ -2980,7 +3124,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/StorageCore/Support/ProcessFootprint.swift",
-      "sha256": "1b0b3ea58efba7b4536919283221f57f3516537c0f86a4d93571d5aacd820b5b"
+      "sha256": "fdd17f30d91ddf20ec16861369d947536b3294b1a27c3aebe4aff96bf75b6f78"
     },
     {
       "kind": "file",
@@ -3735,6 +3879,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/DeepSeekV41DSparkReplayArmTests.swift",
+      "sha256": "39381f6c0e4680230450a4b0a50c6fa76c95f81a8ca286113fe69bc6f55ed19b"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Tests/MinirunRunnersTests/DeepSeekV41ExpertResidencyPlanTests.swift",
       "sha256": "3b393d8b34eca4c322105ea65e54b7ecd5433dc97fe84c943039bd0ed511a66e"
     },
@@ -3754,7 +3904,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/DeepSeekV41InstrumentGateTests.swift",
-      "sha256": "a5368dc9958417e3df3398fff285c0686ea65092515dd52d7957262d989a76b7"
+      "sha256": "4c981aff9ece8b87ee7f8821bbac315a96a85009e49fc01237d899236bd65b70"
     },
     {
       "kind": "file",
@@ -3767,6 +3917,12 @@
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/DeepSeekV41LaterTurnPlanTests.swift",
       "sha256": "567dbe4a2279a321477b8e6ee3aea5504a9f2f46c132767535001fd45195fe6b"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/DeepSeekV41LongPrefillPlanTests.swift",
+      "sha256": "9e32f81360c8d21f0b57a902e67674b08c9850c5e96e2d65771f9f955296eb51"
     },
     {
       "kind": "file",
@@ -3838,7 +3994,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/DeepSeekV41SlabWidthTests.swift",
-      "sha256": "ce164273df4b68f86658fe7018694b69ded46c1266f015aa6d6a97c8bf0f2386"
+      "sha256": "736d82d774759e56c44969d91577ac5418844a533b37093f8c3d010ba88e213d"
     },
     {
       "kind": "file",
@@ -3915,6 +4071,18 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/OpenAIPrefixReuseAndCoordinatorTests.swift",
+      "sha256": "2959671ef4a203ac45aa61fb30ecff3c85408638faa846a7fae35404b6b25889"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/OpenAISamplingTests.swift",
+      "sha256": "a26d9f4ef571a5d87fa555894cfc6a7c4201e216155e1afa588411aee9f7151b"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4AuthorityFixture.swift",
       "sha256": "5d673b7ee5e5d64455bfc5771c35dab63ec4d4e51d0e0152f5a21d1738af01b1"
     },
@@ -3940,7 +4108,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4DecodeRunnerTests.swift",
-      "sha256": "07c1efaaf3cfdef6925eb2ba60a18302232e5d68014a8b4f8785c87a9e437167"
+      "sha256": "55d568119adcc76f75d7f05ab657f0301d3afef6cd4b030a163b46b1ad9a50d4"
     },
     {
       "kind": "file",
@@ -4107,6 +4275,12 @@
     {
       "kind": "file",
       "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/Qwen4QuantizedKVPlanTests.swift",
+      "sha256": "2dc4f18171b6f20dec3516c6c8030f5ae999551db80ca9334dc2bd1c8312ee3c"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4ReadProbeRecordTests.swift",
       "sha256": "9b820c266db768312abd5aba57e631ec196f29a752deccc93d4a942edd8ea8c0"
     },
@@ -4175,6 +4349,30 @@
       "mode": "0755",
       "path": "Tests/MinirunRunnersTests/SyntheticArtifact.swift",
       "sha256": "8e5627cdc706bae21665e733db048363af95e6916018b218c5ecab5d56072a50"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/V41DSparkBudgetAndHybridTests.swift",
+      "sha256": "8951c6de358817f493f500352ed57a8b1eaff78781ae7a37e7918ef47a966ec0"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/MinirunRunnersTests/V41SAMVerifyIntegrationTests.swift",
+      "sha256": "a94062f7d299f44de2a5a4a57e4a8ef891f9acf53d8afa2af07c5d29a6015ceb"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/MinirunServerTests/LocalAPIServerIntegrationTests.swift",
+      "sha256": "e6c1e42064e2dd87591ccc823f6863f4efa8a0421f406ec8a8f042883a2a51a2"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/MinirunServerTests/MinirunServerUnitTests.swift",
+      "sha256": "afa3576964793da39bf7c0377e6ed70883fc04d7dc55cc3010a7b4c730bc8313"
     },
     {
       "kind": "file",
@@ -4289,6 +4487,12 @@
       "mode": "0644",
       "path": "Tests/StorageCoreTests/TileReaderTests.swift",
       "sha256": "0e3084e40ebd1b5973ce1a394cff695e58c1ca4bfa08646b2ff7701f7eefe733"
+    },
+    {
+      "kind": "file",
+      "mode": "0644",
+      "path": "Tests/StorageCoreTests/UBCVictimCacheTests.swift",
+      "sha256": "92e55148b304bdcbc0546efe92598d389d795fae94546bb5881792bf0f9b9093"
     },
     {
       "kind": "file",

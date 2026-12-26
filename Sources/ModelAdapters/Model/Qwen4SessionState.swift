@@ -189,12 +189,16 @@ public enum Qwen4SessionState {
         public let qsaTieRule: String
         public let activationDType: String
         public let rowDequantization: String
+        /// Nil for `.bf16` (preserving exact compatibility with existing BF16
+        /// snapshots), or `"q8"` / `"q4"` for quantized KV caches.
+        public let kvQuantMode: String?
 
         public init(
             config: Qwen4Config,
             behaviour: Qwen4ArtifactBehaviour,
             activationDType: DType,
-            rowDequantization: Qwen4RowDequantization
+            rowDequantization: Qwen4RowDequantization,
+            kvQuantMode: Qwen4KVQuantMode = .bf16
         ) throws {
             self.layers = config.numberOfLayers
             self.hiddenSize = config.hiddenSize
@@ -233,6 +237,7 @@ public enum Qwen4SessionState {
             self.qsaTieRule = behaviour.tieRule.rawValue
             self.activationDType = try Qwen4SessionState.name(of: activationDType)
             self.rowDequantization = Qwen4SessionState.rowDequantizationName(rowDequantization)
+            self.kvQuantMode = kvQuantMode == .bf16 ? nil : kvQuantMode.rawValue
         }
     }
 
@@ -316,10 +321,12 @@ public enum Qwen4SessionState {
         let config = model.config
         let activationDType = model.options.activationDType
         let activationDTypeName = try name(of: activationDType)
+        let kvQuantMode = model.options.kvQuantMode
         let geometry = try Geometry(
             config: config, behaviour: model.container.behaviour,
             activationDType: activationDType,
-            rowDequantization: model.options.rowDequantization)
+            rowDequantization: model.options.rowDequantization,
+            kvQuantMode: kvQuantMode)
 
         guard state.layers.count == config.numberOfLayers, state.position > 0 else {
             throw Qwen4SessionRefusal(
@@ -429,6 +436,11 @@ public enum Qwen4SessionState {
                     field: "layer.\(layerIndex).gdn",
                     detail: "GDN state is nil at position \(state.position)")
             case (.sparseAttention, .sparseAttention(let cache)):
+                guard cache.quantMode == kvQuantMode else {
+                    throw Qwen4SessionRefusal(
+                        field: "layer.\(layerIndex).qsa.kvQuantMode",
+                        detail: "cache quantMode \(cache.quantMode.rawValue) disagrees with model \(kvQuantMode.rawValue)")
+                }
                 guard cache.length == state.position else {
                     throw Qwen4SessionRefusal(
                         field: "layer.\(layerIndex).qsa",
@@ -456,10 +468,15 @@ public enum Qwen4SessionState {
                         field: "layer.\(layerIndex).qsa.rawIndexKeys",
                         detail: "rawIndexKeys present when rawIndexKeyStart == length")
                 }
+                let expectedKVDType: DType = kvQuantMode == .bf16 ? activationDType : .uint8
+                let expectedKVLastDim: Int =
+                    kvQuantMode == .bf16
+                    ? qsaGeom.headDimension
+                    : kvQuantMode.packedHeadBytes(headDimension: qsaGeom.headDimension)
                 for block in cache.heldKeys {
-                    guard block.dtype == activationDType, block.ndim == 3,
+                    guard block.dtype == expectedKVDType, block.ndim == 3,
                         block.shape[1] == qsaGeom.keyValueHeads,
-                        block.shape[2] == qsaGeom.headDimension
+                        block.shape[2] == expectedKVLastDim
                     else {
                         throw Qwen4SessionRefusal(
                             field: "layer.\(layerIndex).qsa.keys",
@@ -467,9 +484,9 @@ public enum Qwen4SessionState {
                     }
                 }
                 for block in cache.heldValues {
-                    guard block.dtype == activationDType, block.ndim == 3,
+                    guard block.dtype == expectedKVDType, block.ndim == 3,
                         block.shape[1] == qsaGeom.keyValueHeads,
-                        block.shape[2] == qsaGeom.headDimension
+                        block.shape[2] == expectedKVLastDim
                     else {
                         throw Qwen4SessionRefusal(
                             field: "layer.\(layerIndex).qsa.values",
@@ -573,16 +590,21 @@ public enum Qwen4SessionState {
                 case .gatedDeltaNet(nil):
                     preconditionFailure("validated non-nil above")
                 case .sparseAttention(let cache):
+                    let kvDTypeName = kvQuantMode == .bf16 ? activationDTypeName : "uint8"
+                    let kvLastDim =
+                        kvQuantMode == .bf16
+                        ? qsaGeom.headDimension
+                        : kvQuantMode.packedHeadBytes(headDimension: qsaGeom.headDimension)
                     try emitBlocks(
                         "layer.\(layerIndex).qsa.keys",
                         blocks: cache.heldKeys,
-                        totalShape: [cache.length, qsaGeom.keyValueHeads, qsaGeom.headDimension],
-                        dtypeName: activationDTypeName)
+                        totalShape: [cache.length, qsaGeom.keyValueHeads, kvLastDim],
+                        dtypeName: kvDTypeName)
                     try emitBlocks(
                         "layer.\(layerIndex).qsa.values",
                         blocks: cache.heldValues,
-                        totalShape: [cache.length, qsaGeom.keyValueHeads, qsaGeom.headDimension],
-                        dtypeName: activationDTypeName)
+                        totalShape: [cache.length, qsaGeom.keyValueHeads, kvLastDim],
+                        dtypeName: kvDTypeName)
                     let groups = cache.completeGroups
                     if groups > 0 {
                         try emitBlocks(
@@ -727,7 +749,8 @@ public enum Qwen4SessionState {
             activationDType: model.options.activationDType,
             rowDequantization: model.options.rowDequantization,
             rollbackWindow: model.options.rollbackWindow,
-            attentionRollbackWindow: model.attentionRollbackWindow)
+            attentionRollbackWindow: model.attentionRollbackWindow,
+            kvQuantMode: model.options.kvQuantMode)
     }
 
     /// Rebuild a Qwen4 generation state and chat metadata from `url` against
@@ -740,7 +763,8 @@ public enum Qwen4SessionState {
         rowDequantization: Qwen4RowDequantization = .scaleDType,
         rollbackWindow: Int = 0,
         attentionRollbackWindow: Int = 0,
-        blockPositions: Int = Qwen4SparseAttentionCache.defaultBlockPositions
+        blockPositions: Int = Qwen4SparseAttentionCache.defaultBlockPositions,
+        kvQuantMode: Qwen4KVQuantMode = .bf16
     ) throws -> Qwen4RestoredSession {
         try requireLittleEndian()
         let file: Data
@@ -808,7 +832,8 @@ public enum Qwen4SessionState {
         let config = container.config
         let expectedGeometry = try Geometry(
             config: config, behaviour: container.behaviour,
-            activationDType: activationDType, rowDequantization: rowDequantization)
+            activationDType: activationDType, rowDequantization: rowDequantization,
+            kvQuantMode: kvQuantMode)
         if header.geometry != expectedGeometry {
             throw Qwen4SessionRefusal(
                 field: "geometry." + (try firstDifference(header.geometry, expectedGeometry)),
@@ -924,13 +949,18 @@ public enum Qwen4SessionState {
                         && rawStart.isMultiple(of: qsaGeom.compressRatio),
                     "layer.\(layerIndex).qsa.rawIndexKeyStart",
                     "rawIndexKeyStart \(rawStart) is invalid for position \(header.positions)")
+                let kvDTypeName = kvQuantMode == .bf16 ? activationDTypeName : "uint8"
+                let kvLastDim =
+                    kvQuantMode == .bf16
+                    ? qsaGeom.headDimension
+                    : kvQuantMode.packedHeadBytes(headDimension: qsaGeom.headDimension)
                 let keyBlocks = try reader.chunkedArrays(
-                    "layer.\(layerIndex).qsa.keys", dtype: activationDTypeName,
-                    shape: [header.positions, qsaGeom.keyValueHeads, qsaGeom.headDimension],
+                    "layer.\(layerIndex).qsa.keys", dtype: kvDTypeName,
+                    shape: [header.positions, qsaGeom.keyValueHeads, kvLastDim],
                     blockRows: blockPositions)
                 let valueBlocks = try reader.chunkedArrays(
-                    "layer.\(layerIndex).qsa.values", dtype: activationDTypeName,
-                    shape: [header.positions, qsaGeom.keyValueHeads, qsaGeom.headDimension],
+                    "layer.\(layerIndex).qsa.values", dtype: kvDTypeName,
+                    shape: [header.positions, qsaGeom.keyValueHeads, kvLastDim],
                     blockRows: blockPositions)
                 let groupKeyBlocks: [MLXArray]
                 if completeGroups > 0 {
@@ -957,6 +987,7 @@ public enum Qwen4SessionState {
                         geometry: qsaGeom,
                         rollbackWindow: attentionRollbackWindow,
                         blockPositions: blockPositions,
+                        quantMode: kvQuantMode,
                         length: header.positions,
                         keyBlocks: keyBlocks,
                         valueBlocks: valueBlocks,
@@ -1011,7 +1042,9 @@ public enum Qwen4SessionState {
             as? [String: Any] ?? [:]
         let right = try JSONSerialization.jsonObject(with: encoder.encode(current))
             as? [String: Any] ?? [:]
-        for key in left.keys.sorted() where !(left[key] as AnyObject).isEqual(right[key]) {
+        for key in Set(left.keys).union(right.keys).sorted()
+            where !(left[key] as AnyObject).isEqual(right[key])
+        {
             return "\(key) (stored \(left[key] ?? "none"), model \(right[key] ?? "none"))"
         }
         return "unknown"

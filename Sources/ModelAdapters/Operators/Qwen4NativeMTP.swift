@@ -554,8 +554,9 @@ public final class Qwen4NativeMTP {
             throw Qwen4Error.operatorInput(
                 "native MTP: streams \(inputStreams.shape) for \(n) rows")
         }
-        return try autoreleasepool {
-            try ensureRowCapacity(n)
+        return try Qwen4NativeQoS.withUserInteractive {
+            try autoreleasepool {
+                try ensureRowCapacity(n)
 
             let dtype = kernels.activationDType
             let typedStreams = inputStreams.dtype == dtype ? inputStreams : inputStreams.asType(dtype)
@@ -594,6 +595,7 @@ public final class Qwen4NativeMTP {
                         cache: &cache, experts: experts, heldWidth: heldWidth, unit: unit,
                         drafts: drafts, rowsWorkspace: rowsWorkspace)
                 }
+            }
             }
         }
     }
@@ -645,13 +647,8 @@ public final class Qwen4NativeMTP {
             }
 
             let draftResult = drafts ? try mtpHead.readMarginResult() : nil
-            let g = attention
             var nextCache = cache
-            nextCache.commit(
-                keys: mtpLayer.appendedKey.reshaped([1, g.keyValueHeads, g.headDimension]),
-                values: mtpLayer.appendedValue.reshaped([1, g.keyValueHeads, g.headDimension]),
-                groupKeys: mtpLayer.completedGroupKey.map { $0.reshaped([1, g.indexerHeadDimension]) },
-                rawIndexKeys: mtpLayer.appendedRawKey.reshaped([1, g.indexerHeadDimension]))
+            mtpLayer.commitAppended(to: &nextCache)
             eval(nextCache.arrays)
             cache = nextCache
             return (mtpLayer.outputHidden, draftResult)
@@ -700,13 +697,8 @@ public final class Qwen4NativeMTP {
 
         // QSA prep already finished in CB 1, so we can overlap cache commit + eval
         // on the host/MLX queue while CB 2 runs MoE back + 413 MB lm_head on GPU.
-        let g = attention
         var nextCache = cache
-        nextCache.commit(
-            keys: mtpLayer.appendedKey.reshaped([1, g.keyValueHeads, g.headDimension]),
-            values: mtpLayer.appendedValue.reshaped([1, g.keyValueHeads, g.headDimension]),
-            groupKeys: mtpLayer.completedGroupKey.map { $0.reshaped([1, g.indexerHeadDimension]) },
-            rawIndexKeys: mtpLayer.appendedRawKey.reshaped([1, g.indexerHeadDimension]))
+        mtpLayer.commitAppended(to: &nextCache)
 
         guard let cb2 = kernels.makeCommandBuffer(),
             let enc2 = kernels.makeComputeEncoder(on: cb2)
@@ -846,10 +838,7 @@ public final class Qwen4NativeMTP {
                 experts: union, width: width, placement: { (tile: $0, half: 0) })
 
         var nextCache = cache
-        let cacheEntries = mtpLayer.rowsCacheEntries(n)
-        nextCache.commit(
-            keys: cacheEntries.keys, values: cacheEntries.values,
-            groupKeys: cacheEntries.groupKeys, rawIndexKeys: cacheEntries.rawKeys)
+        mtpLayer.commitRows(count: n, to: &nextCache)
         var cacheEvaluated = false
 
         var first = 0

@@ -85,6 +85,7 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         nativeDecode: Bool = false,
         nativeHitWhileMiss: Bool = false,
         nativePrefetch: Bool = false,
+        kvQuantMode: Qwen4KVQuantMode? = nil,
         forceNativeFallbackForTesting: Bool = false,
         mtpEvidence: @escaping @Sendable (String, Bool) -> Qwen4MTPEvidence = {
             Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
@@ -98,7 +99,8 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             locksResidentWeights: locksResidentWeights, locksHeldExperts: locksHeldExperts,
             heldExpertsByHand: heldExpertsByHand, nativeDecode: nativeDecode,
             nativeHitWhileMiss: nativeHitWhileMiss, nativePrefetch: nativePrefetch,
-            mapsCleanResidentWeights: mapsCleanResidentWeights, heldExpertDevice: heldExpertDevice,
+            mapsCleanResidentWeights: mapsCleanResidentWeights, kvQuantMode: kvQuantMode,
+            heldExpertDevice: heldExpertDevice,
             memoryLockCalls: memoryLockCalls, mtpEvidence: mtpEvidence)
         r.forceNativeFallbackForTesting = forceNativeFallbackForTesting
         return r
@@ -246,6 +248,7 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
         XCTAssertEqual(capabilities.defaultNewTokens, 4_096)
         XCTAssertEqual(capabilities.tokenEventGranularity, .perToken)
         XCTAssertFalse(capabilities.supportsPinPlan)
+        XCTAssertTrue(capabilities.supportsKVQuantization)
     }
 
     // MARK: A turn
@@ -2344,10 +2347,13 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             conversationID: "cancel-chat", historyKeyBeforeUser: start,
             historyKeyThroughUser: through1, continuationTokenIDs: [],
             decodeAnswer: decode, reasoningEffort: .off, sessionFile: file)
+        // The stop is asked for when the second id arrives; the worker thread
+        // may have generated more by the time it sees it, and stops at the next step.
         let cancelled = await collect(
-            try runner(ctx1).start(request(prompt, maxNewTokens: 5)), cancelAfterTokens: 2)
+            try runner(ctx1).start(request(prompt, maxNewTokens: 64)), cancelAfterTokens: 2)
         XCTAssertTrue(cancelled.cancelled)
-        XCTAssertEqual(cancelled.tokens.count, 2)
+        XCTAssertGreaterThanOrEqual(cancelled.tokens.count, 2)
+        XCTAssertLessThan(cancelled.tokens.count, 64)
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
 
         // Cold restore of the cancelled turn's state.
@@ -2513,6 +2519,164 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             optOutTurn4.summary?.lines.contains(where: {
                 $0.contains("prefilled from the conversation")
             }) == true)
+    }
+
+    // MARK: Runtime KV cache quantization
+
+    func testKVQuantModeDefaultAndExplicitWiring() {
+        let defaultRunner = runner()
+        XCTAssertEqual(defaultRunner.kvQuantMode, .bf16)
+        XCTAssertNil(defaultRunner.policy.kvQuantMode)
+        XCTAssertEqual(defaultRunner.policy.resolvedKVQuantMode, .bf16)
+
+        let explicitBF16 = runner(kvQuantMode: .bf16)
+        XCTAssertEqual(explicitBF16.kvQuantMode, .bf16)
+        XCTAssertNil(explicitBF16.policy.kvQuantMode)
+
+        let q8Runner = runner(kvQuantMode: .q8)
+        XCTAssertEqual(q8Runner.kvQuantMode, .q8)
+        XCTAssertEqual(q8Runner.policy.kvQuantMode, .q8)
+        XCTAssertEqual(q8Runner.policy.resolvedKVQuantMode, .q8)
+
+        let q4Runner = runner(kvQuantMode: .q4)
+        XCTAssertEqual(q4Runner.kvQuantMode, .q4)
+        XCTAssertEqual(q4Runner.policy.kvQuantMode, .q4)
+        XCTAssertEqual(q4Runner.policy.resolvedKVQuantMode, .q4)
+
+        let fromPolicy = runner(policy: policy.withKVQuantMode(.q8))
+        XCTAssertEqual(fromPolicy.kvQuantMode, .q8)
+        XCTAssertEqual(fromPolicy.policy.resolvedKVQuantMode, .q8)
+    }
+
+    /// Switching KV cache precision mid-chat cleanly drops an incompatible
+    /// in-memory held `Qwen4ChatSession` (and refuses an incompatible disk
+    /// `.qwen4session`), prefills cleanly in the new mode, and holds the new
+    /// mode's session for subsequent turns.
+    func testMidChatKVQuantModeSwitchDropsIncompatibleHeldSessionAndPrefillsCleanly() async throws {
+        let prompt = try Qwen4ModelFixture.reference("a").prompt
+        let decode: @Sendable ([Int]) -> String = { $0.map(String.init).joined(separator: " ") }
+        let file = location.appendingPathComponent("kv-switch-chat.qwen4session")
+        let start = Qwen4ChatHistory.start(template: "fixture")
+
+        func freshExpected(promptIDs: [Int], maxNewTokens: Int, mode: Qwen4KVQuantMode) throws -> [Int] {
+            var options = Qwen4ModelOptions()
+            options.residency = .everything
+            options.kvQuantMode = mode
+            let model = try Qwen4Model(container: Qwen4Container(directory: container), options: options)
+            let conversation = try Qwen4Conversation(
+                model: model, passTokens: nil, stopTokenIDs: stops)
+            return try conversation.respond(to: promptIDs, maxNewTokens: maxNewTokens).generatedTokenIDs
+        }
+
+        // Turn 1: default .bf16 holds session in RAM and saves .bf16 session file.
+        let through1 = Qwen4ChatHistory.adding(role: "user", text: "q1", to: start)
+        let turn1 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "kv-chat", historyKeyBeforeUser: start,
+                    historyKeyThroughUser: through1, continuationTokenIDs: [],
+                    decodeAnswer: decode, sessionFile: file)
+            ).start(request(prompt, maxNewTokens: 2)))
+        XCTAssertNil(turn1.error)
+        let held1 = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertEqual(held1.model.options.kvQuantMode, .bf16)
+        XCTAssertTrue(held1.session.matchesKVQuantMode(.bf16))
+        XCTAssertFalse(held1.session.matchesKVQuantMode(.q8))
+
+        // Turn 2: switch to .q8 mid-chat with matching history key and same session file.
+        // Must drop the incompatible .bf16 held session, refuse the .bf16 disk session,
+        // and prefill cleanly from scratch in .q8.
+        let before2 = Qwen4ChatHistory.adding(role: "assistant", text: decode(turn1.tokens), to: through1)
+        let through2 = Qwen4ChatHistory.adding(role: "user", text: "q2", to: before2)
+        let prompt2 = prompt + turn1.tokens + [17, 401, 9]
+        let turn2 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "kv-chat", historyKeyBeforeUser: before2,
+                    historyKeyThroughUser: through2, continuationTokenIDs: [17, 401, 9],
+                    decodeAnswer: decode, sessionFile: file),
+                kvQuantMode: .q8
+            ).start(request(prompt2, maxNewTokens: 2)))
+        XCTAssertNil(turn2.error)
+        let lines2 = try XCTUnwrap(turn2.summary?.lines)
+        XCTAssertTrue(
+            lines2.contains { $0.contains("kv cache mode (bf16) differs from q8") }, "\(lines2)")
+        XCTAssertTrue(
+            lines2.contains { $0.contains("prefilled from the conversation") && $0.contains("kv q8") },
+            "\(lines2)")
+        XCTAssertEqual(
+            turn2.tokens, try freshExpected(promptIDs: prompt2, maxNewTokens: 2, mode: .q8))
+        let held2 = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertEqual(held2.model.options.kvQuantMode, .q8)
+        XCTAssertTrue(held2.session.matchesKVQuantMode(.q8))
+
+        // Turn 3: stay in .q8 -> continues the held .q8 session.
+        let before3 = Qwen4ChatHistory.adding(role: "assistant", text: decode(turn2.tokens), to: through2)
+        let through3 = Qwen4ChatHistory.adding(role: "user", text: "q3", to: before3)
+        let prompt3 = prompt2 + turn2.tokens + [23, 55]
+        let turn3 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "kv-chat", historyKeyBeforeUser: before3,
+                    historyKeyThroughUser: through3, continuationTokenIDs: [23, 55],
+                    decodeAnswer: decode, sessionFile: file),
+                kvQuantMode: .q8
+            ).start(request(prompt3, maxNewTokens: 2)))
+        XCTAssertNil(turn3.error)
+        let lines3 = try XCTUnwrap(turn3.summary?.lines)
+        XCTAssertTrue(
+            lines3.contains { $0.contains("continued from the held state") && $0.contains("kv q8") },
+            "\(lines3)")
+
+        // Turn 4: switch .q8 -> .q4 -> drops held .q8 session and prefills cleanly in .q4.
+        let before4 = Qwen4ChatHistory.adding(role: "assistant", text: decode(turn3.tokens), to: through3)
+        let through4 = Qwen4ChatHistory.adding(role: "user", text: "q4", to: before4)
+        let prompt4 = prompt3 + turn3.tokens + [31, 77]
+        let turn4 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "kv-chat", historyKeyBeforeUser: before4,
+                    historyKeyThroughUser: through4, continuationTokenIDs: [31, 77],
+                    decodeAnswer: decode, sessionFile: file),
+                kvQuantMode: .q4
+            ).start(request(prompt4, maxNewTokens: 2)))
+        XCTAssertNil(turn4.error)
+        let lines4 = try XCTUnwrap(turn4.summary?.lines)
+        XCTAssertTrue(
+            lines4.contains { $0.contains("kv cache mode (q8) differs from q4") }, "\(lines4)")
+        XCTAssertTrue(
+            lines4.contains { $0.contains("prefilled from the conversation") && $0.contains("kv q4") },
+            "\(lines4)")
+        XCTAssertEqual(
+            turn4.tokens, try freshExpected(promptIDs: prompt4, maxNewTokens: 2, mode: .q4))
+        let held4 = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertEqual(held4.model.options.kvQuantMode, .q4)
+        XCTAssertTrue(held4.session.matchesKVQuantMode(.q4))
+
+        // Turn 5: switch .q4 -> .bf16 -> drops held .q4 session and prefills cleanly in .bf16.
+        let before5 = Qwen4ChatHistory.adding(role: "assistant", text: decode(turn4.tokens), to: through4)
+        let through5 = Qwen4ChatHistory.adding(role: "user", text: "q5", to: before5)
+        let prompt5 = prompt4 + turn4.tokens + [41, 88]
+        let turn5 = await collect(
+            try runner(
+                Qwen4ChatContext(
+                    conversationID: "kv-chat", historyKeyBeforeUser: before5,
+                    historyKeyThroughUser: through5, continuationTokenIDs: [41, 88],
+                    decodeAnswer: decode, sessionFile: file),
+                kvQuantMode: .bf16
+            ).start(request(prompt5, maxNewTokens: 2)))
+        XCTAssertNil(turn5.error)
+        let lines5 = try XCTUnwrap(turn5.summary?.lines)
+        XCTAssertTrue(
+            lines5.contains { $0.contains("kv cache mode (q4) differs from bf16") }, "\(lines5)")
+        XCTAssertTrue(
+            lines5.contains { $0.contains("prefilled from the conversation") && !$0.contains("kv ") },
+            "\(lines5)")
+        XCTAssertEqual(
+            turn5.tokens, try freshExpected(promptIDs: prompt5, maxNewTokens: 2, mode: .bf16))
+        let held5 = try XCTUnwrap(Qwen4HeldConversations.heldForInspection)
+        XCTAssertEqual(held5.model.options.kvQuantMode, .bf16)
+        XCTAssertTrue(held5.session.matchesKVQuantMode(.bf16))
     }
 }
 

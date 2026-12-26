@@ -171,10 +171,12 @@ extension Qwen4NativePass {
         tokens: [Int], state: Qwen4ModelState, model: Qwen4Model?, clock: Qwen4PassClock,
         profile: Bool = false
     ) throws -> VerifyOutput {
-        try autoreleasepool {
-            try verifyImpl(
-                hidden: hidden, stagedEmbedding: stagedEmbedding, preStagedPLE: preStagedPLE,
-                tokens: tokens, state: state, model: model, clock: clock, profile: profile)
+        try Qwen4NativeQoS.withUserInteractive {
+            try autoreleasepool {
+                try verifyImpl(
+                    hidden: hidden, stagedEmbedding: stagedEmbedding, preStagedPLE: preStagedPLE,
+                    tokens: tokens, state: state, model: model, clock: clock, profile: profile)
+            }
         }
     }
 
@@ -767,9 +769,7 @@ extension Qwen4NativePass {
                         nativeHandle: handle,
                         positions: (previous?.positions ?? 0) + n))
             case .sparseAttention(var cache):
-                let rows = layer.rowsCacheEntries(n)
-                cache.commit(
-                    keys: rows.keys, values: rows.values, groupKeys: rows.groupKeys, rawIndexKeys: rows.rawKeys)
+                layer.commitRows(count: n, to: &cache)
                 pending += cache.arrays
                 nextLayers[index] = .sparseAttention(cache)
             }

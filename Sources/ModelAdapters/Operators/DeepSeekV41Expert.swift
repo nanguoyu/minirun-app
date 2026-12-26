@@ -503,6 +503,7 @@ public enum DeepSeekV41RoutedExperts {
                 }
             }
         }
+        source.didFinishExpertMajorPass(routedSets: expertIDs)
 
         // Back into `[tokens, slots, dim]`: row `r` of the table is the produced
         // row whose flat index is `r`. A gather copies; nothing is summed here.

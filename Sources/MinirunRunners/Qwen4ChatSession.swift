@@ -82,6 +82,72 @@ public final class Qwen4ChatSession {
         self.isUsable = true
     }
 
+    /// Resume a chat session from an in-memory CoW ``Qwen4ModelState`` snapshot
+    /// (e.g. a 1-slot system-prompt checkpoint).
+    public init(
+        snapshot: Qwen4ModelState,
+        consumedTokenIDs: [Int],
+        pendingTokenID: Int? = nil,
+        turnCount: Int = 0,
+        stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs
+    ) throws {
+        guard !stopTokenIDs.isEmpty else {
+            throw Qwen4Error.configuration("a conversation needs an end-of-turn id")
+        }
+        guard snapshot.position == consumedTokenIDs.count else {
+            throw Qwen4Error.configuration(
+                "snapshot state position \(snapshot.position) disagrees with "
+                    + "\(consumedTokenIDs.count) consumed token ids")
+        }
+        self.stopTokenIDs = stopTokenIDs
+        self.state = snapshot
+        self.consumedTokenIDs = consumedTokenIDs
+        self.pendingTokenID = pendingTokenID
+        self.turnCount = turnCount
+        self.isUsable = true
+    }
+
+    /// Prefill `tokenIDs` onto the current state without generating a reply token,
+    /// leaving `state` positioned at `consumedTokenIDs.count` so a CoW snapshot
+    /// can be taken at a prefix boundary (e.g. after a system prompt).
+    public func prefillPrefix(
+        model: Qwen4Model,
+        tokenIDs: [Int],
+        passTokens: Int?,
+        observer: Observer = Observer()
+    ) throws {
+        guard isUsable else {
+            throw Qwen4Error.configuration("this conversation's state was left part way through a prefill")
+        }
+        guard !tokenIDs.isEmpty else { return }
+        if let passTokens, passTokens < 1 {
+            throw Qwen4Error.configuration("a prefill pass of \(passTokens) tokens")
+        }
+        let chunks = Self.passes(
+            of: tokenIDs.count, passTokens: passTokens, lastTokenAlone: false)
+        let total = chunks.count
+        var done = 0
+        do {
+            for range in chunks {
+                try autoreleasepool {
+                    try observer.checkpoint()
+                    let pass = Array(tokenIDs[range])
+                    isUsable = false
+                    _ = try model.prefill(
+                        pass, state: &state, passTokens: nil, onLayerCompleted: observer.layer,
+                        preMixer: nil)
+                    consumedTokenIDs += pass
+                    done += 1
+                    isUsable = done == total
+                    observer.prefillPass(done, total)
+                }
+            }
+        } catch {
+            throw Stopped(underlying: error, generatedTokenIDs: [], prefillCompleted: false)
+        }
+        pendingTokenID = nil
+    }
+
     /// The ids a turn of `inputTokenIDs` feeds: the previous answer's last
     /// id, `<|im_end|>` when that id is not it, then the input.
     public func fedTokenIDs(for inputTokenIDs: [Int]) -> [Int] {
@@ -96,6 +162,14 @@ public final class Qwen4ChatSession {
     /// turn.
     public func positions(afterTurnOf inputTokenIDs: [Int], maxNewTokens: Int) -> Int {
         consumedTokenIDs.count + fedTokenIDs(for: inputTokenIDs).count + max(1, maxNewTokens) - 1
+    }
+
+    /// Whether every QSA attention cache held by this session (including its
+    /// MTP head cache, when present) stores K and V in `mode`.
+    public func matchesKVQuantMode(_ mode: Qwen4KVQuantMode) -> Bool {
+        guard state.matchesKVQuantMode(mode) else { return false }
+        if let mtpState, mtpState.kvQuantMode != mode { return false }
+        return true
     }
 
     /// What a turn sees and may stop.
@@ -216,12 +290,44 @@ public final class Qwen4ChatSession {
     public func respond(
         model: Qwen4Model, to inputTokenIDs: [Int], maxNewTokens: Int, passTokens: Int?,
         heldExpertsPerLayer: Int? = nil, mtpDepth: Int = 0, mtpGate: Qwen4MTPGate? = nil,
-        mtpDraftHeadRows: Int? = nil, observer: Observer = Observer()
+        mtpDraftHeadRows: Int? = nil, sampling: SamplingParameters = .greedy,
+        observer: Observer = Observer()
+    ) throws -> Turn {
+        let fed = fedTokenIDs(for: inputTokenIDs)
+        return try respondFeeding(
+            model: model, fed: fed, maxNewTokens: maxNewTokens, passTokens: passTokens,
+            lastTokenAlone: turnCount > 0, heldExpertsPerLayer: heldExpertsPerLayer,
+            mtpDepth: mtpDepth, mtpGate: mtpGate, mtpDraftHeadRows: mtpDraftHeadRows,
+            sampling: sampling, observer: observer)
+    }
+
+    /// Continue directly from `consumedTokenIDs` by feeding `deltaTokenIDs`
+    /// without prepending `pendingTokenID` or `<|im_end|>` (used by stateless
+    /// OpenAI strict token-ID prefix continuation where `deltaTokenIDs` is
+    /// already `promptIDs[consumedTokenIDs.count...]`).
+    public func respondDirect(
+        model: Qwen4Model, deltaTokenIDs: [Int], maxNewTokens: Int, passTokens: Int?,
+        heldExpertsPerLayer: Int? = nil, mtpDepth: Int = 0, mtpGate: Qwen4MTPGate? = nil,
+        mtpDraftHeadRows: Int? = nil, sampling: SamplingParameters = .greedy,
+        observer: Observer = Observer()
+    ) throws -> Turn {
+        try respondFeeding(
+            model: model, fed: deltaTokenIDs, maxNewTokens: maxNewTokens, passTokens: passTokens,
+            lastTokenAlone: !consumedTokenIDs.isEmpty, heldExpertsPerLayer: heldExpertsPerLayer,
+            mtpDepth: mtpDepth, mtpGate: mtpGate, mtpDraftHeadRows: mtpDraftHeadRows,
+            sampling: sampling, observer: observer)
+    }
+
+    private func respondFeeding(
+        model: Qwen4Model, fed: [Int], maxNewTokens: Int, passTokens: Int?,
+        lastTokenAlone: Bool, heldExpertsPerLayer: Int?, mtpDepth: Int,
+        mtpGate: Qwen4MTPGate?, mtpDraftHeadRows: Int?, sampling: SamplingParameters,
+        observer: Observer
     ) throws -> Turn {
         guard isUsable else {
             throw Qwen4Error.configuration("this conversation's state was left part way through a prefill")
         }
-        guard !inputTokenIDs.isEmpty else {
+        guard !fed.isEmpty else {
             throw Qwen4Error.configuration("a turn needs at least one input id")
         }
         guard maxNewTokens >= 1 else {
@@ -233,9 +339,10 @@ public final class Qwen4ChatSession {
         if let heldExpertsPerLayer, !model.experts.isResident {
             try model.setHeldExpertsPerLayer(heldExpertsPerLayer)
         }
-        let fed = fedTokenIDs(for: inputTokenIDs)
         let startPosition = state.position
-        let depth = Qwen4MTPDecoding.depth(mtpDepth, model: model, state: state)
+        // Greedy-only MTP/SAM speculative verification is disabled when sampling with temperature > 0.
+        let requestedDepth = sampling.isGreedy ? mtpDepth : 0
+        let depth = Qwen4MTPDecoding.depth(requestedDepth, model: model, state: state)
         let hasMTPHead = model.mtpHead != nil
         if depth > 0 && hasMTPHead {
             if mtpState == nil || mtpGiven != state.position || mtpState!.depthCapacity < depth {
@@ -251,7 +358,7 @@ public final class Qwen4ChatSession {
         // plan's passes; a later turn feeds every id but the last in those
         // passes and the last in a pass of its own (`lastTokenAlone`).
         let chunks = Self.passes(
-            of: fed.count, passTokens: passTokens, lastTokenAlone: turnCount > 0)
+            of: fed.count, passTokens: passTokens, lastTokenAlone: lastTokenAlone)
         let total = chunks.count
 
         // With MTP, the head is given each pass's streams and catches up.
@@ -328,10 +435,12 @@ public final class Qwen4ChatSession {
         var decodeSeconds = [Double]()
         var finishReason = "length"
         var seconds = prefillSeconds
+        var sampler = HostTokenSampler(parameters: sampling)
         while true {
             var shouldBreak = false
             try autoreleasepool {
-                let token = current.greedyTokenID
+                let token = sampler.sample(
+                    logits: current.logitsProvider(), greedyTokenID: current.greedyTokenID)
                 generated.append(token)
                 observer.token(generated.count - 1, token, seconds)
                 // The reference's order: a stop id ends the turn as `eos` even when

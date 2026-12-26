@@ -999,6 +999,7 @@ public final class Qwen4NativeLayer {
     /// GPU virtual address tables backed by `indirectResources`. `arrays` keeps
     /// every wrapped MLX array alive while the layer may read them.
     struct CacheBinding {
+        let quantMode: Qwen4KVQuantMode
         let keysA: Ref
         let valuesA: Ref
         let keysB: Ref
@@ -1101,6 +1102,36 @@ public final class Qwen4NativeLayer {
     /// The pipeline of each kernel role of this layer, specialised to its
     /// matrices' widths and groups.
     let pipelines: [String: MTLComputePipelineState]
+    /// Lazily compiled pipelines for quantized QSA KV cache modes (`.q8` / `.q4`).
+    var quantPipelines = [String: MTLComputePipelineState]()
+
+    func quantPipelineKey(_ name: String, mode: Qwen4KVQuantMode, headDimension: Int) -> String {
+        let bits = mode.quantBits!
+        let gs = Qwen4KVQuantMode.groupSize(for: headDimension)
+        return "\(name)/\(bits)/\(gs)"
+    }
+
+    func ensureQuantPipelines(
+        for mode: Qwen4KVQuantMode, geometry g: Qwen4SparseAttentionGeometry
+    ) throws {
+        guard let bits = mode.quantBits else { return }
+        let gs = Qwen4KVQuantMode.groupSize(for: g.headDimension)
+        let perKV = g.heads / g.keyValueHeads
+        for name in ["q4n_qsa_prep_q", "q4n_qsa_attend_q", "q4n_qsa_attend_sparse_q"] {
+            let key = "\(name)/\(bits)/\(gs)"
+            if quantPipelines[key] == nil {
+                let pipe = try kernels.specialized(name, (bits, gs))
+                if name != "q4n_qsa_prep_q" {
+                    guard pipe.maxTotalThreadsPerThreadgroup >= 32 * perKV else {
+                        throw Qwen4Error.unsupportedArchitecture(
+                            "native layer: \(key) takes \(pipe.maxTotalThreadsPerThreadgroup) threads, "
+                                + "fewer than \(32 * perKV)")
+                    }
+                }
+                quantPipelines[key] = pipe
+            }
+        }
+    }
 
     /// Routed-expert row groups a gate and up threadgroup takes (at most four
     /// simdgroup pairs, 16 rows, keeping 256 threads/TG so three threadgroups
@@ -1757,14 +1788,19 @@ public final class Qwen4NativeLayer {
         }
         let needsGroupKeys = requireGroupKeys || selecting
         let useBlockTable = needsGroupKeys || keyPieces.count > 2
+        let quantMode = cache.quantMode
+        if quantMode != .bf16 {
+            try ensureQuantPipelines(for: quantMode, geometry: g)
+        }
+        let convertKV = quantMode == .bf16
         var retained = [MLXArray]()
         let page = Int(getpagesize())
 
         if !useBlockTable {
             /// `pieces` as one or two regions the kernel reads, and the
             /// positions in the first.
-            func regions(_ pieces: [MLXArray], small: Ref) throws -> (Ref, Ref, Int) {
-                var arrays = pieces.map { activation($0) }
+            func regions(_ pieces: [MLXArray], small: Ref, convert: Bool) throws -> (Ref, Ref, Int) {
+                var arrays = convert ? pieces.map { activation($0) } : pieces
                 var bound = arrays.map { kernels.bindCachedKV($0) }
                 if arrays.count == 2 && bound[0] == nil && bound[1] == nil {
                     // Both under a page: one array of them.
@@ -1793,12 +1829,13 @@ public final class Qwen4NativeLayer {
                 default: return (refs[0], refs[1], arrays[0].dim(0))
                 }
             }
-            let keys = try regions(keyPieces, small: part.smallKeys)
-            let values = try regions(valuePieces, small: part.smallValues)
+            let keys = try regions(keyPieces, small: part.smallKeys, convert: convertKV)
+            let values = try regions(valuePieces, small: part.smallValues, convert: convertKV)
             guard keys.2 == values.2 else {
                 throw Qwen4Error.operatorInput("native layer: the cache's keys and values lie in different blocks")
             }
             cacheBinding = CacheBinding(
+                quantMode: quantMode,
                 keysA: keys.0, valuesA: values.0, keysB: keys.1, valuesB: values.1, segA: keys.2,
                 useBlockTable: false,
                 keyBlockAddrs: part.blockAddrs, valueBlockAddrs: part.blockAddrs,
@@ -1812,13 +1849,15 @@ public final class Qwen4NativeLayer {
             func track(_ buffer: MTLBuffer) {
                 indirectByID[ObjectIdentifier(buffer)] = buffer
             }
-            func bindBlocks(_ pieces: [MLXArray], blockRows: Int, small: Ref) throws -> (
+            func bindBlocks(
+                _ pieces: [MLXArray], blockRows: Int, small: Ref, convert: Bool
+            ) throws -> (
                 addrs: [UInt64], effectiveBlockRows: Int
             ) {
                 if pieces.isEmpty {
                     return ([], Swift.max(1, blockRows))
                 }
-                var arrays = pieces.map { activation($0) }
+                var arrays = convert ? pieces.map { activation($0) } : pieces
                 var bound = [Ref?]()
                 bound.reserveCapacity(arrays.count)
                 var smallTotal = 0
@@ -1863,8 +1902,10 @@ public final class Qwen4NativeLayer {
                     return ([ref.buffer.gpuAddress + UInt64(ref.offset)], Swift.max(1, joined.dim(0)))
                 }
             }
-            let keysRes = try bindBlocks(keyPieces, blockRows: cache.blockPositions, small: part.smallKeys)
-            let valuesRes = try bindBlocks(valuePieces, blockRows: cache.blockPositions, small: part.smallValues)
+            let keysRes = try bindBlocks(
+                keyPieces, blockRows: cache.blockPositions, small: part.smallKeys, convert: convertKV)
+            let valuesRes = try bindBlocks(
+                valuePieces, blockRows: cache.blockPositions, small: part.smallValues, convert: convertKV)
             guard keysRes.effectiveBlockRows == valuesRes.effectiveBlockRows,
                 keysRes.addrs.count == valuesRes.addrs.count
             else {
@@ -1873,7 +1914,8 @@ public final class Qwen4NativeLayer {
             let groupRes: (addrs: [UInt64], effectiveBlockRows: Int)
             if needsGroupKeys {
                 groupRes = try bindBlocks(
-                    cache.heldGroupKeys, blockRows: cache.groupBlockRows, small: part.smallGroupKeys)
+                    cache.heldGroupKeys, blockRows: cache.groupBlockRows, small: part.smallGroupKeys,
+                    convert: true)
             } else {
                 groupRes = ([], Swift.max(1, cache.groupBlockRows))
             }
@@ -1917,6 +1959,7 @@ public final class Qwen4NativeLayer {
             writeAddrs(valuesRes.addrs, into: valueAddrsRef)
             writeAddrs(groupRes.addrs, into: groupAddrsRef)
             cacheBinding = CacheBinding(
+                quantMode: quantMode,
                 keysA: part.newKey, valuesA: part.newValue, keysB: part.newKey, valuesB: part.newValue, segA: 0,
                 useBlockTable: true,
                 keyBlockAddrs: keyAddrsRef, valueBlockAddrs: valueAddrsRef, groupKeyBlockAddrs: groupAddrsRef,
@@ -2111,7 +2154,41 @@ public final class Qwen4NativeLayer {
 
     private func cacheRow(_ ref: Ref) -> MLXArray {
         let g = sparseAttentionPart!.geometry
-        return Self.array(ref, [g.keyValueHeads, g.headDimension], kernels.activationDType)
+        let mode = cacheBinding?.quantMode ?? .bf16
+        if mode == .bf16 {
+            return Self.array(ref, [g.keyValueHeads, g.headDimension], kernels.activationDType)
+        }
+        let packedWidth = mode.packedHeadBytes(headDimension: g.headDimension)
+        let packed = Self.array(ref, [1, g.keyValueHeads, packedWidth], .uint8)
+        return Qwen4KVQuantization.unpackToFloat32(
+            packed, headDimension: g.headDimension, mode: mode
+        ).reshaped([g.keyValueHeads, g.headDimension]).asType(kernels.activationDType)
+    }
+
+    /// Commits the single decode step's key, value, group key, and raw indexer
+    /// key directly into `cache` (passing already-packed `.uint8` bytes when
+    /// `cache.quantMode != .bf16`).
+    func commitAppended(to cache: inout Qwen4SparseAttentionCache) {
+        precondition(
+            cache.quantMode == (cacheBinding?.quantMode ?? .bf16),
+            "commitAppended cache quantMode \(cache.quantMode) disagrees with bound \(cacheBinding?.quantMode ?? .bf16)")
+        let part = sparseAttentionPart!
+        let g = part.geometry
+        let groupKey = completedGroupKey.map { $0.reshaped([1, g.indexerHeadDimension]) }
+        let rawKey = appendedRawKey.reshaped([1, g.indexerHeadDimension])
+        if cache.quantMode == .bf16 {
+            cache.commit(
+                keys: appendedKey.reshaped([1, g.keyValueHeads, g.headDimension]),
+                values: appendedValue.reshaped([1, g.keyValueHeads, g.headDimension]),
+                groupKeys: groupKey, rawIndexKeys: rawKey)
+        } else {
+            let packedWidth = cache.quantMode.packedHeadBytes(headDimension: g.headDimension)
+            let packedKey = Self.array(part.newKey, [1, g.keyValueHeads, packedWidth], .uint8)
+            let packedValue = Self.array(part.newValue, [1, g.keyValueHeads, packedWidth], .uint8)
+            cache.commitPacked(
+                packedKeys: packedKey, packedValues: packedValue,
+                groupKeys: groupKey, rawIndexKeys: rawKey)
+        }
     }
 
     /// The raw indexer key the step wrote, `[indexer_head_dim]`.
@@ -2314,7 +2391,12 @@ public final class Qwen4NativeLayer {
             dispatch(groups((part.inProjection.rows + 7) / 8), threads(64))
             if (only == nil || only == index) && included(index) {
                 if emitted { kernels.barrier(encoder) }
-                pipeline("q4n_qsa_prep")
+                if cache.quantMode == .bf16 {
+                    pipeline("q4n_qsa_prep")
+                } else {
+                    encoder.setComputePipelineState(
+                        quantPipelines[quantPipelineKey("q4n_qsa_prep_q", mode: cache.quantMode, headDimension: g.headDimension)]!)
+                }
                 buffers([
                     r(qkvi), part.queryNorm, part.keyNorm, part.indexKeyNorm, part.rope,
                     r(queries), part.newKey, part.newValue, part.rawKeys, part.groupKey,
@@ -2334,7 +2416,12 @@ public final class Qwen4NativeLayer {
             if (only == nil || only == index) && included(index) {
                 if emitted { kernels.barrier(encoder) }
                 if !cache.useBlockTable {
-                    pipeline("q4n_qsa_attend")
+                    if cache.quantMode == .bf16 {
+                        pipeline("q4n_qsa_attend")
+                    } else {
+                        encoder.setComputePipelineState(
+                            quantPipelines[quantPipelineKey("q4n_qsa_attend_q", mode: cache.quantMode, headDimension: g.headDimension)]!)
+                    }
                     buffers([r(queries), cache.keysA, cache.valuesA, r(partM), r(partL), r(partO)])
                     params(attention, at: 6)
                     buffers([cache.keysB, cache.valuesB, part.newKey, part.newValue], from: 7)
@@ -2358,7 +2445,12 @@ public final class Qwen4NativeLayer {
                         encoder.dispatchThreadgroups(groups(1), threadsPerThreadgroup: threads(256))
                         kernels.barrier(encoder)
                     }
-                    pipeline("q4n_qsa_attend_sparse")
+                    if cache.quantMode == .bf16 {
+                        pipeline("q4n_qsa_attend_sparse")
+                    } else {
+                        encoder.setComputePipelineState(
+                            quantPipelines[quantPipelineKey("q4n_qsa_attend_sparse_q", mode: cache.quantMode, headDimension: g.headDimension)]!)
+                    }
                     buffers([
                         r(queries), cache.keyBlockAddrs, cache.valueBlockAddrs, r(partM), r(partL), r(partO),
                     ])
@@ -2545,11 +2637,16 @@ public final class Qwen4NativeLayer {
                 ? e * (g.indexerHeads + g.completeGroups(through: position)) * g.indexerHeadDimension
                     + 4 * g.completeGroups(through: position) + 4 * g.groupBudget
                 : 0
+            let quantMode = cacheBinding?.quantMode ?? .bf16
+            let kvBytesPerPos =
+                quantMode == .bf16
+                ? 2 * e * kv
+                : 2 * g.keyValueHeads * quantMode.packedHeadBytes(headDimension: d)
             bytes += [
                 part.inProjection.bytes + e * s.hidden,
                 e * (queries + 2 * kv + g.indexerHeadDimension) + 2 * (2 * d + g.indexerHeadDimension)
                     + 4 * 4 * (g.rotaryDimension / 2) + groupKeys + idxPrepBytes,
-                e * queries + 2 * e * kv * positions + idxScoreBytes,
+                e * queries + kvBytesPerPos * positions + idxScoreBytes,
                 4 * g.heads * Int(attention.chunks) * (2 + d) + e * queries,
                 outUpdate(part.outProjection, input: queries),
             ]

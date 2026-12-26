@@ -382,6 +382,19 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     /// ``Qwen4MemoryPlan/nativeExpertStagingBytes``. Means nothing without
     /// ``nativeDecode`` and a held pool; nil or false prices none.
     public var nativePrefetch: Bool? = nil
+    /// Runtime quantization mode for Qwen4 Sparse Attention K and V cache
+    /// blocks; nil defaults to `.bf16`.
+    public var kvQuantMode: Qwen4KVQuantMode? = nil
+
+    /// Resolved KV cache quantization mode (`.bf16` when unset).
+    public var resolvedKVQuantMode: Qwen4KVQuantMode { kvQuantMode ?? .bf16 }
+
+    /// The same policy priced with `mode` for QSA KV cache blocks.
+    public func withKVQuantMode(_ mode: Qwen4KVQuantMode) -> Qwen4MemoryPolicy {
+        var policy = self
+        policy.kvQuantMode = mode == .bf16 ? nil : mode
+        return policy
+    }
 
     public init(
         name: String, transientExecutionBytes: UInt64, mlxCacheBytes: UInt64,
@@ -1260,7 +1273,8 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
         let state = stateTerms(config: config, policy: policy, passTokens: pass)
         let transient = Qwen4PassTransient(
             config: config, tokens: pass, context: positions,
-            activationBytes: policy.activationBytes, expertsResident: pinsExperts)
+            activationBytes: policy.activationBytes, expertsResident: pinsExperts,
+            kvQuantMode: policy.resolvedKVQuantMode)
         let k = UInt64(config.expertsPerToken)
         var reads = census.fixedReadBytesPerToken
         if !pinsDense { reads += census.layerDenseBytes + census.finalMixerBytes }
@@ -1447,20 +1461,22 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
             indexerBudget: config.indexerBudget, compressRatio: config.indexerCompressRatio,
             normEpsilon: config.rmsNormEpsilon, normConvention: .offsetOne, tieRule: .lowerGroupIndex)
         {
+            let kvQuantMode = policy.resolvedKVQuantMode
             let one = UInt64(
                 Qwen4SparseAttentionCache.bytes(
                     geometry: geometry, length: positions,
-                    rollbackWindow: policy.rollbackWindow, elementBytes: policy.activationBytes))
+                    rollbackWindow: policy.rollbackWindow, elementBytes: policy.activationBytes,
+                    quantMode: kvQuantMode))
             attention = one * UInt64(plan.sparseAttentionLayerCount)
             let pass = Swift.min(passTokens ?? 1, positions)
             append = UInt64(
                 Qwen4SparseAttentionCache.appendTransientBytes(
                     geometry: geometry, positions: pass, rollbackWindow: policy.rollbackWindow,
-                    elementBytes: policy.activationBytes))
+                    elementBytes: policy.activationBytes, quantMode: kvQuantMode))
             operands = UInt64(
                 Qwen4SparseAttention.prefillOperandBytes(
                     geometry: geometry, length: positions, tokens: pass,
-                    elementBytes: policy.activationBytes))
+                    elementBytes: policy.activationBytes, quantMode: kvQuantMode))
         }
         let rollback = UInt64(policy.rollbackWindow) * (recurrent + ple)
         return (recurrent, ple, attention, append, operands, rollback)

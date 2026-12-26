@@ -396,7 +396,8 @@ final class Qwen4NativePass {
         state: Qwen4ModelState, model: Qwen4Model?, token: Int, clock: Qwen4PassClock,
         profile: Bool = false, recordGapSteps: Bool = false
     ) throws -> Output {
-        try autoreleasepool {
+        try Qwen4NativeQoS.withUserInteractive {
+            try autoreleasepool {
             let start = state.position
             guard state.layers.count == layers.count else {
                 throw Qwen4Error.operatorInput("native decode: a state of \(state.layers.count) layers")
@@ -668,12 +669,7 @@ final class Qwen4NativePass {
                             nativeHandle: handle,
                             positions: (previous?.positions ?? 0) + 1))
                 case .sparseAttention(var cache):
-                    let g = layer.shape.sparseAttention!
-                    cache.commit(
-                        keys: layer.appendedKey.reshaped([1, g.keyValueHeads, g.headDimension]),
-                        values: layer.appendedValue.reshaped([1, g.keyValueHeads, g.headDimension]),
-                        groupKeys: layer.completedGroupKey.map { $0.reshaped([1, g.indexerHeadDimension]) },
-                        rawIndexKeys: layer.appendedRawKey.reshaped([1, g.indexerHeadDimension]))
+                    layer.commitAppended(to: &cache)
                     pending += cache.arrays
                     nextLayers[index] = .sparseAttention(cache)
                     rows[index] = [
@@ -687,6 +683,7 @@ final class Qwen4NativePass {
                 routing: routing, gaps: gaps, attentionRows: rows, pending: pending,
                 overlappedLayers: walk.overlapped, guessedLayers: walk.guessed, ledLayers: walk.led,
                 aheadBuffers: walk.ahead, pleAlreadyEvaluated: pleAlreadyEvaluated)
+            }
         }
     }
 

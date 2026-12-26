@@ -57,16 +57,26 @@ struct ReplyParts: Equatable, Sendable {
     }
 
     private static func removing(_ markers: ThinkingMarkers, from text: String) -> String {
-        text.replacingOccurrences(of: markers.open, with: "")
-            .replacingOccurrences(of: markers.close, with: "")
+        var result = text
+        if result.contains(markers.open) {
+            result = result.replacingOccurrences(of: markers.open, with: "")
+        }
+        if result.contains(markers.close) {
+            result = result.replacingOccurrences(of: markers.close, with: "")
+        }
+        return result
     }
 
     private static func trimmed(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = text.first, let last = text.last,
+            first.isWhitespace || first.isNewline || last.isWhitespace || last.isNewline
+        else { return text }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func leadingTrimmed(_ text: String) -> String {
-        String(text.drop { $0.isWhitespace || $0.isNewline })
+        guard let first = text.first, first.isWhitespace || first.isNewline else { return text }
+        return String(text.drop { $0.isWhitespace || $0.isNewline })
     }
 }
 

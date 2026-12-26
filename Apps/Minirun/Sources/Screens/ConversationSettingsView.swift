@@ -3,8 +3,8 @@ import MinirunRunners
 import ModelAdapters
 import SwiftUI
 
-/// Chat Settings: the model, the memory, the reply length and, for a model
-/// with a draft head, Draft ahead of one chat.
+/// Chat Settings: the model, the memory, the reply length and, where the
+/// model supports them, Draft ahead and KV cache of one chat.
 ///
 /// A system form. Changes apply as they are made; there is no primary
 /// action. While a reply is written every control is disabled and the form
@@ -152,6 +152,36 @@ struct ConversationSettingsView: View {
                     set: { model.setDraftsAhead($0, in: conversationID) }))
             .accessibilityIdentifier("chat-settings-draft-ahead")
         }
+        if model.capabilities(for: conversation.settings.model)?.supportsKVQuantization == true {
+            kvCacheRow(conversation)
+        }
+    }
+
+    private func kvCacheRow(_ conversation: Conversation) -> some View {
+        let current = model.kvQuantMode(in: conversation)
+        let label = KVCacheOptions.label(current)
+        return LabeledContent(ChatSettingsText.kvCache) {
+            Menu {
+                Picker(
+                    ChatSettingsText.kvCache,
+                    selection: Binding(
+                        get: { current },
+                        set: { model.setKVQuantMode($0, in: conversationID) })
+                ) {
+                    ForEach(KVCacheOptions.options) { option in
+                        Text(option.title).tag(option.mode)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                ChatSettingsMenuLabel(title: label)
+            }
+            .accessibilityLabel(ChatSettingsText.kvCache)
+            .accessibilityValue(label)
+            .accessibilityIdentifier("chat-settings-kv-cache")
+        }
+        .disabled(isRunning)
     }
 
     // MARK: Advanced
@@ -209,6 +239,7 @@ enum ChatSettingsText {
     static let chooseModel = "Choose a Model"
     static let replyLength = "Reply length"
     static let draftAhead = "Draft ahead"
+    static let kvCache = "KV cache"
     static let custom = "Custom"
     static let customMenuItem = "Custom…"
     static let advanced = "Advanced"
@@ -287,6 +318,31 @@ private struct ChatSettingsMenuLabel: View {
                     .imageScale(.small)
                     .accessibilityHidden(true)
             #endif
+        }
+    }
+}
+
+/// The choices of the KV cache precision menu for models that support runtime
+/// KV cache quantization.
+enum KVCacheOptions {
+    struct Option: Equatable, Identifiable {
+        let title: String
+        let mode: Qwen4KVQuantMode
+
+        var id: Qwen4KVQuantMode { mode }
+    }
+
+    static let options: [Option] = [
+        Option(title: "Full", mode: .bf16),
+        Option(title: "8-bit", mode: .q8),
+        Option(title: "4-bit", mode: .q4),
+    ]
+
+    static func label(_ mode: Qwen4KVQuantMode) -> String {
+        switch mode {
+        case .bf16: return "Full"
+        case .q8: return "8-bit"
+        case .q4: return "4-bit"
         }
     }
 }

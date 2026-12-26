@@ -205,6 +205,7 @@ public enum Qwen4StatedRun {
         /// | `MINIRUN_QWEN4_PROFILE` | `off` (default), `timed` or `forced`: profile each decode token (``Qwen4DecodeProfile``) |
         /// | `MINIRUN_QWEN4_ROUTING` | `1` keeps every pass's routed experts in the record (`routing`); `0` or unset does not |
         /// | `MINIRUN_QWEN4_ACTIVATION` | `bf16` (default, the references') or `f32` |
+        /// | `MINIRUN_QWEN4_KV_QUANT` | `bf16` (default), `q8`, or `q4`: runtime quantization for QSA K and V cache blocks |
         /// | `MINIRUN_QWEN4_MTP` | must be `0` or unset: this runner has no drafter (ADR 0026 decision 6) |
         /// | `MINIRUN_QWEN4_NATIVE` | `1` decodes through the native layers (``Qwen4ModelOptions/nativeDecode``), priced in the plan; `0` or unset through MLX's pass |
         /// | `MINIRUN_QWEN4_NATIVE_HIT_WHILE_MISS` | `1` has the native layers run a layer's held experts while its missed ones are read, over a held pool (``Qwen4ModelOptions/nativeHitWhileMiss``); `0` or unset waits for every expert first. Means nothing without `MINIRUN_QWEN4_NATIVE=1` |
@@ -465,6 +466,11 @@ public enum Qwen4StatedRun {
                 options.activationDType = .float32
                 options.rowDequantization = .float32
             case let other: throw Qwen4Error.configuration("MINIRUN_QWEN4_ACTIVATION '\(other)'")
+            }
+            let kvQuantMode = try Qwen4KVQuantMode.fromEnvironment(environment)
+            options.kvQuantMode = kvQuantMode
+            if kvQuantMode != .bf16 {
+                policy.kvQuantMode = kvQuantMode
             }
             switch environment["MINIRUN_QWEN4_NATIVE"] {
             case nil, "", "0": break
@@ -731,6 +737,8 @@ public enum Qwen4StatedRun {
         public var nativeDecode: NativeDecode? = nil
         /// How the held width was chosen when sized by budget/rule; nil otherwise.
         public var heldWidthChoice: Qwen4HeldWidthChoice? = nil
+        /// Runtime QSA KV cache quantization mode when non-default (`q8` or `q4`); nil for default `bf16`.
+        public var kvQuantMode: String? = nil
     }
 
     /// The native decode pass in a run (``Qwen4ModelOptions/nativeDecode``).
@@ -802,7 +810,7 @@ public enum Qwen4StatedRun {
     ) throws -> Qwen4MemoryPlan {
         let census = try Qwen4ByteCensus(
             container: container, mapsCleanFiles: configuration.options.mapsCleanResidentTensors)
-        var policy = configuration.policy
+        var policy = configuration.policy.withKVQuantMode(configuration.options.kvQuantMode)
         policy.activationBytes = configuration.options.activationDType == .float32 ? 4 : 2
         // The plan for this run: the whole conversation's length when no
         // context is stated, so that the record's peak is held to what this
@@ -1055,7 +1063,8 @@ public enum Qwen4StatedRun {
                 ?? (model.experts.isResident ? "resident" : "no-cache"),
             interLayerAsyncEval: options.interLayerAsyncEval,
             hitWhileMiss: model.decodeSplitsHeldGathers,
-            heldWidthChoice: plan.heldWidthChoice)
+            heldWidthChoice: plan.heldWidthChoice,
+            kvQuantMode: options.kvQuantMode == .bf16 ? nil : options.kvQuantMode.rawValue)
         if options.nativeDecode {
             record.nativeDecode = NativeDecode(
                 steps: model.nativeDecodeSteps, mlxSteps: model.nativeDecodeFallbackSteps,
@@ -1097,6 +1106,7 @@ public enum Qwen4StatedRun {
         if record.heldExpertsPerLayer > 0 { name += "-held\(record.heldExpertsPerLayer)" }
         if let profile = record.decodeProfile { name += "-profile-\(profile.mode.rawValue)" }
         if record.nativeDecode != nil { name += "-native" }
+        if let kvQuant = record.kvQuantMode { name += "-\(kvQuant)" }
         let counts = record.turns.isEmpty
             ? [record.generatedTokenIDs.count] : record.turns.map(\.generatedTokenIDs.count)
         return name + counts.map { "-\($0)tok" }.joined() + ".json"

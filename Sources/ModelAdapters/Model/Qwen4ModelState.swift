@@ -61,6 +61,16 @@ public struct Qwen4ModelState {
         return window == Int.max ? 0 : window
     }
 
+    /// Whether every QSA attention cache in this state stores K and V in `mode`.
+    public func matchesKVQuantMode(_ mode: Qwen4KVQuantMode) -> Bool {
+        for layer in layers {
+            if case .sparseAttention(let cache) = layer, cache.quantMode != mode {
+                return false
+            }
+        }
+        return true
+    }
+
     /// The earliest position ``truncated(to:)`` accepts.
     public var earliestTruncation: Int {
         checkpoints.first?.position ?? position

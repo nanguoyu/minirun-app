@@ -59,12 +59,76 @@ final class DeepSeekV41NativeExpertBytes: @unchecked Sendable {
     deinit { release() }
 }
 
+/// Direct-mapped full-bank GPU buffers and strides for one projection
+/// (`.gate`, `.up`, or `.down`) across all `0..<expertCount` experts of a layer.
+struct DeepSeekV41NativeBankProjection: @unchecked Sendable {
+    let packed: MTLBuffer
+    let packedBaseOffset: Int
+    let packedSlotStride: Int
+    let scales: MTLBuffer
+    let scaleBaseOffset: Int
+    let scaleSlotStride: Int
+    let layout: DeepSeekV41NativeExpertLayout
+}
+
+/// Pinned full-bank direct-mapped expert weights for one layer (`slot == expert`
+/// for all `0..<expertCount`). Keeps the underlying `ExpertSlabPool.LayerSlab`
+/// alive and blocks `resize` until ``release()`` or `deinit`.
+final class DeepSeekV41NativeFullBank: @unchecked Sendable {
+    let expertCount: Int
+    let gate: DeepSeekV41NativeBankProjection
+    let up: DeepSeekV41NativeBankProjection
+    let down: DeepSeekV41NativeBankProjection
+    private let lock = NSLock()
+    private var onRelease: (() -> Void)?
+    private let onRecordHits: ((Int) -> Void)?
+
+    init(
+        expertCount: Int,
+        gate: DeepSeekV41NativeBankProjection,
+        up: DeepSeekV41NativeBankProjection,
+        down: DeepSeekV41NativeBankProjection,
+        recordHits: ((Int) -> Void)? = nil,
+        release: @escaping () -> Void
+    ) {
+        self.expertCount = expertCount
+        self.gate = gate
+        self.up = up
+        self.down = down
+        self.onRecordHits = recordHits
+        self.onRelease = release
+    }
+
+    func recordRoutedPass(expertsPerToken: Int) {
+        onRecordHits?(expertsPerToken)
+    }
+
+    func release() {
+        lock.lock()
+        let pending = onRelease
+        onRelease = nil
+        lock.unlock()
+        pending?()
+    }
+
+    deinit { release() }
+}
+
 /// A routed-expert source whose entries the native pass can read where they
 /// lie, without stacking them into an MLX operand.
 protocol DeepSeekV41NativeExpertSource: AnyObject {
     /// Entries the source can keep pinned at once and still serve a read:
     /// the native pass never holds more.
     var nativePinCapacity: Int { get }
+
+    /// Whether this source's primary storage reads bypass the OS file cache
+    /// (`F_NOCACHE`), where partial-hit compute can overlap NVMe miss waits.
+    var nativeBypassesFileCache: Bool { get }
+
+    /// Whether every expert `0..<expertCount` of this layer is configured
+    /// full-bank resident (`width == expertCount`) and eligible for GPU-indirect
+    /// single-CB dispatch.
+    var isFullBankResident: Bool { get }
 
     /// The projection's geometry. Reads nothing.
     func nativeLayout(
@@ -85,6 +149,39 @@ protocol DeepSeekV41NativeExpertSource: AnyObject {
     func nativeTake(
         _ entries: [DeepSeekV41NativeEntry], waiting: Bool, wrap: DeepSeekV41NativeWrap
     ) throws -> [DeepSeekV41NativeExpertBytes?]
+
+    /// Ensures every expert `0..<expertCount` of this layer is populated at
+    /// direct-mapped slot `slot == expert` and returns pinned GPU bank
+    /// descriptors, or `nil` when not full-bank resident.
+    func nativeFullBank(wrap: DeepSeekV41NativeWrap) throws -> DeepSeekV41NativeFullBank?
+
+    /// Whether this source supports incremental streaming miss acquisition via
+    /// ``nativeTakeNextReady(_:keepExperts:wrap:)``.
+    var supportsStreamingMissTake: Bool { get }
+
+    /// Waits until at least one pending expert in `entries` is ready and
+    /// returns its pinned bytes (`nil` for still-pending entries).
+    /// `keepExperts` lists all experts in the current routed set so demand
+    /// reads never evict already-leased or still-pending experts.
+    func nativeTakeNextReady(
+        _ entries: [DeepSeekV41NativeEntry],
+        keepExperts: [Int],
+        wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?]
+}
+
+extension DeepSeekV41NativeExpertSource {
+    var nativeBypassesFileCache: Bool { false }
+    var isFullBankResident: Bool { false }
+    var supportsStreamingMissTake: Bool { false }
+    func nativeFullBank(wrap: DeepSeekV41NativeWrap) throws -> DeepSeekV41NativeFullBank? { nil }
+    func nativeTakeNextReady(
+        _ entries: [DeepSeekV41NativeEntry],
+        keepExperts: [Int],
+        wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?] {
+        try nativeTake(entries, waiting: true, wrap: wrap)
+    }
 }
 
 /// A Metal view of a slab array, kept with the slab it views
@@ -233,6 +330,8 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
         public var commandBuffers = 0
         /// The most entries the pass held pinned at once.
         public var mostPinned = 0
+        /// Multi-unit encodes that used batched `grid.z` MXFP4 dispatches.
+        public var batchedEncodes = 0
     }
 
     /// When the routed products run against the block's reads.
@@ -277,6 +376,21 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
         $0 ? .withReads : .afterReads
     }
 
+    /// `MINIRUN_V41_BATCHED_ROUTED`: `1` batched multi-expert MXFP4 dispatch,
+    /// `0` or unset unbatched per-slot loop (default OFF because M1 Max 15 GB
+    /// steady-state was neutral and eager pipeline compilation added ~64 ms to
+    /// pass 1; batched pipelines are compiled lazily on first use when enabled).
+    public static func batchedRoutedSetting(
+        _ environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool? {
+        guard let raw = environment["MINIRUN_V41_BATCHED_ROUTED"] else { return nil }
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes", "on": return true
+        case "0", "false", "no", "off": return false
+        default: return nil
+        }
+    }
+
     private static func flag(_ name: String) -> Bool? {
         guard let raw = getenv(name) else { return nil }
         switch String(cString: raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -293,6 +407,43 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
     static let waitTimeoutMilliseconds = 100
 
     public var schedule: Schedule
+    /// Whether multi-unit routed blocks over shared slab buffers use batched
+    /// `grid.z` dispatches (0 bit diffs). Default OFF; set
+    /// `MINIRUN_V41_BATCHED_ROUTED=1` to enable batched dispatches (compiled
+    /// lazily on first use).
+    public var batchedRoutedEnabled: Bool
+
+    private struct BatchedPipelines {
+        let qmvFast: MTLComputePipelineState
+        let qmvGeneral: MTLComputePipelineState
+        let swiGLU: MTLComputePipelineState
+    }
+
+    private struct IndirectPipelines {
+        let qmvFast: MTLComputePipelineState
+        let qmvGeneral: MTLComputePipelineState
+        let swiGLU: MTLComputePipelineState
+    }
+
+    /// Lazily allocated pipelines and scratch buffers used ONLY by full-residency
+    /// multi-row (`K in 2...maxRows`) single-CB verify (`0 B` and `0` verify
+    /// pipelines compiled on `K = 1` or streamed `width < expertCount` runs).
+    private struct VerifyState {
+        let maxRows: Int
+        let runtime: NativeMetalRuntime
+        let actQuant: MTLComputePipelineState
+        let qmvFastRows: MTLComputePipelineState
+        let qmvGeneralRows: MTLComputePipelineState
+        let swiGLUIndirect: MTLComputePipelineState
+        let sumSlotsRows: MTLComputePipelineState
+        let hiddenBuffer: MTLBuffer
+        let roundedBuffer: MTLBuffer
+        let gateBuffer: MTLBuffer
+        let upBuffer: MTLBuffer
+        let activationBuffer: MTLBuffer
+        let downBuffer: MTLBuffer
+        let outputBuffer: MTLBuffer
+    }
 
     let runtime: NativeMetalRuntime
     let hiddenSize: Int
@@ -303,6 +454,14 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
     private let qmvGeneral: MTLComputePipelineState
     private let swiGLU: MTLComputePipelineState
     private let sumSlots: MTLComputePipelineState
+    private let batchedPipelineLock = NSLock()
+    private var batchedPipelinesResolved = false
+    private var batchedPipelinesCache: BatchedPipelines?
+    private let indirectPipelineLock = NSLock()
+    private var indirectPipelinesResolved = false
+    private var indirectPipelinesCache: IndirectPipelines?
+    private let verifyLock = NSLock()
+    private var verifyState: VerifyState?
     private let hiddenBuffer: MTLBuffer
     private let roundedBuffer: MTLBuffer
     private let gateBuffer: MTLBuffer
@@ -318,6 +477,55 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
         statsLock.lock()
         defer { statsLock.unlock() }
         return counters
+    }
+
+    internal var hasResolvedBatchedPipelines: Bool {
+        batchedPipelineLock.lock()
+        defer { batchedPipelineLock.unlock() }
+        return batchedPipelinesResolved
+    }
+
+    internal var hasResolvedIndirectPipelines: Bool {
+        indirectPipelineLock.lock()
+        defer { indirectPipelineLock.unlock() }
+        return indirectPipelinesResolved
+    }
+
+    internal var hasAllocatedVerifyScratch: Bool {
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+        return verifyState != nil
+    }
+
+    internal var verifyScratchAllocatedBytes: Int {
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+        return verifyState?.runtime.residentBufferBytes ?? 0
+    }
+
+    /// Bytes held by the lazily-allocated multi-row verify scratch for
+    /// `maxRows` token rows (`0 B` allocated unless full-residency verify runs).
+    public static func verifyScratchBytes(config: DeepSeekV41Config, maxRows: Int) -> UInt64 {
+        verifyScratchBytes(
+            hidden: config.hiddenSize, intermediate: config.expertIntermediateSize,
+            slotsPerRow: config.expertsPerToken, maxRows: maxRows)
+    }
+
+    static func verifyScratchBytes(
+        hidden: Int, intermediate: Int, slotsPerRow: Int, maxRows: Int
+    ) -> UInt64 {
+        let totalSlots = maxRows * slotsPerRow
+        let bf16 = 2
+        let sizes = [
+            maxRows * hidden * bf16,          // hidden
+            maxRows * hidden * bf16,          // rounded
+            totalSlots * intermediate * bf16, // gate
+            totalSlots * intermediate * bf16, // up
+            totalSlots * intermediate * bf16, // activation
+            totalSlots * hidden * bf16,       // down
+            maxRows * hidden * 4,             // output sum
+        ]
+        return UInt64(sizes.reduce(0) { $0 + Swift.max(16, $1) })
     }
 
     /// The pass's own buffers at `config`'s geometry: the activation in and
@@ -359,16 +567,19 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
     /// model then keeps its MLX path everywhere.
     public convenience init?(
         config: DeepSeekV41Config, schedule: Schedule = DeepSeekV41NativePass.defaultSchedule,
-        device: MTLDevice? = MTLCreateSystemDefaultDevice()
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.init(
             hidden: config.hiddenSize, intermediate: config.expertIntermediateSize,
-            slots: config.expertsPerToken, schedule: schedule, device: device)
+            slots: config.expertsPerToken, schedule: schedule, device: device,
+            environment: environment)
     }
 
     init?(
         hidden: Int, intermediate: Int, slots: Int, schedule: Schedule = .afterReads,
-        device: MTLDevice?
+        device: MTLDevice?,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         let footprintBefore = ProcessFootprint.current()?.footprintBytes
         guard hidden > 0, intermediate > 0, hidden.isMultiple(of: 32),
@@ -379,6 +590,7 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
         else { return nil }
         do {
             self.schedule = schedule
+            self.batchedRoutedEnabled = Self.batchedRoutedSetting(environment) ?? false
             self.runtime = runtime
             self.hiddenSize = hidden
             self.intermediateSize = intermediate
@@ -431,7 +643,8 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
             + "routed blocks native \(stats.nativeBlocks) (\(each(stats.nativeBlocks)) a pass), "
             + "on MLX \(stats.fallbackBlocks) (\(each(stats.fallbackBlocks)) a pass), "
             + "prefill \(stats.prefillBlocks); command buffers \(stats.commandBuffers) "
-            + "(\(each(stats.commandBuffers)) a pass); most entries pinned \(stats.mostPinned); "
+            + "(\(each(stats.commandBuffers)) a pass); batched encodes \(stats.batchedEncodes); "
+            + "most entries pinned \(stats.mostPinned); "
             + "buffers wrapped \(stats.wraps); footprint when made "
             + "\(madeFootprintBytes.map { "+\($0) B" } ?? "n/a") against an allowance of "
             + "\(Self.runtimeAllowanceBytes + scratchBytesHeld) B"
@@ -747,6 +960,7 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
     private struct Run {
         let pass: DeepSeekV41NativePass
         var pinned = [DeepSeekV41NativeExpertBytes]()
+        var detachedPins = 0
         var committed = [(buffer: MTLCommandBuffer, done: DispatchSemaphore)]()
         var commandBuffers = 0
 
@@ -769,7 +983,30 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
             if taken.contains(where: { $0.map { !$0.packedOffset.isMultiple(of: 4) } ?? false }) {
                 throw NativeMetalRuntimeError.wrap("an expert's packed run is not 4-byte aligned")
             }
-            let held = pinned.count
+            let held = pinned.count + detachedPins
+            pass.record { $0.mostPinned = Swift.max($0.mostPinned, held) }
+            return taken
+        }
+
+        mutating func takeNextReady(
+            _ entries: [DeepSeekV41NativeEntry],
+            keepExperts: [Int],
+            from source: DeepSeekV41NativeExpertSource,
+            wrap: DeepSeekV41NativeWrap
+        ) throws -> [DeepSeekV41NativeExpertBytes?] {
+            guard !entries.isEmpty else { return [] }
+            let taken = try source.nativeTakeNextReady(
+                entries, keepExperts: keepExperts, wrap: wrap)
+            guard taken.count == entries.count else {
+                for bytes in taken { bytes?.release() }
+                throw DeepSeekV41Error.experts(
+                    "native pass: a source gave \(taken.count) entries for \(entries.count)")
+            }
+            pinned += taken.compactMap { $0 }
+            if taken.contains(where: { $0.map { !$0.packedOffset.isMultiple(of: 4) } ?? false }) {
+                throw NativeMetalRuntimeError.wrap("an expert's packed run is not 4-byte aligned")
+            }
+            let held = pinned.count + detachedPins
             pass.record { $0.mostPinned = Swift.max($0.mostPinned, held) }
             return taken
         }
@@ -844,9 +1081,90 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
         return encoder
     }
 
+    /// Matches `v41n_qmv_unit` in ``DeepSeekV41NativeKernels``.
+    private struct BatchedQMVUnit {
+        let packedOffset: UInt64
+        let scaleOffset: UInt64
+        let slot: UInt32
+        let pad: UInt32 = 0
+    }
+
+    /// Matches `v41n_swiglu_unit` in ``DeepSeekV41NativeKernels``.
+    private struct BatchedSwiGLUUnit {
+        let slot: UInt32
+        let weight: Float
+    }
+
+    /// Matches `v41n_indirect_qmv_params` in ``DeepSeekV41NativeKernels``.
+    private struct IndirectQMVParams {
+        let packedBaseOffset: UInt64
+        let packedSlotStride: UInt64
+        let scaleBaseOffset: UInt64
+        let scaleSlotStride: UInt64
+        let inVecSize: Int32
+        let outVecSize: Int32
+        let xSlotStride: UInt32
+        let expertCount: UInt32
+    }
+
+    /// Matches `v41n_indirect_qmv_rows_params` in ``DeepSeekV41NativeKernels``.
+    private struct IndirectQMVRowsParams {
+        let packedBaseOffset: UInt64
+        let packedSlotStride: UInt64
+        let scaleBaseOffset: UInt64
+        let scaleSlotStride: UInt64
+        let inVecSize: Int32
+        let outVecSize: Int32
+        let xSlotStride: UInt32
+        let xRowStride: UInt32
+        let slotsPerRow: UInt32
+        let expertCount: UInt32
+    }
+
+    private func resolveIndirectPipelines() -> IndirectPipelines? {
+        indirectPipelineLock.lock()
+        defer { indirectPipelineLock.unlock() }
+        if indirectPipelinesResolved {
+            return indirectPipelinesCache
+        }
+        indirectPipelinesResolved = true
+        if let fast = try? runtime.pipeline("v41n_mxfp4_qmv_fast_indirect"),
+            let general = try? runtime.pipeline("v41n_mxfp4_qmv_indirect"),
+            let swiglu = try? runtime.pipeline("v41n_moe_swiglu_fp8_quant_32_indirect")
+        {
+            indirectPipelinesCache = IndirectPipelines(
+                qmvFast: fast, qmvGeneral: general, swiGLU: swiglu)
+            runtime.pipelineCache.flush()
+        }
+        return indirectPipelinesCache
+    }
+
+    private func resolveBatchedPipelines() -> BatchedPipelines? {
+        batchedPipelineLock.lock()
+        defer { batchedPipelineLock.unlock() }
+        if batchedPipelinesResolved {
+            return batchedPipelinesCache
+        }
+        batchedPipelinesResolved = true
+        if let fast = try? runtime.pipeline("v41n_mxfp4_qmv_fast_batched"),
+            let general = try? runtime.pipeline("v41n_mxfp4_qmv_batched"),
+            let swiglu = try? runtime.pipeline("v41n_moe_swiglu_fp8_quant_32_batched")
+        {
+            batchedPipelinesCache = BatchedPipelines(
+                qmvFast: fast, qmvGeneral: general, swiGLU: swiglu)
+            runtime.pipelineCache.flush()
+        }
+        return batchedPipelinesCache
+    }
+
     /// The round trip if asked, every unit's `w1`, `w3`, SwiGLU and `w2`, and
     /// the sum over `summing` slots if asked: one stage at a time, the
-    /// dispatches of a stage free to overlap.
+    /// dispatches of a stage free to overlap. When `units.count > 1`,
+    /// `batchedRoutedEnabled`, and active units share slab `MTLBuffer`s, uses
+    /// batched `grid.z` dispatches (0 bit diffs, cutting 26 -> 6 dispatches
+    /// per 6-slot block while keeping `gate` and `up` concurrent on the
+    /// `.concurrent` encoder) with per-stage fallback for distinct buffers
+    /// (such as the copying tile pool on the 3.41 GB floor).
     private func encode(
         _ encoder: MTLComputeCommandEncoder, units: [Unit], plan: Plan, rounding: Bool,
         summing: Int?
@@ -856,37 +1174,162 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
             encoder.memoryBarrier(scope: .buffers)
         }
         let rowBytes = intermediateSize * 2
-        for unit in units {
-            encodeProduct(
-                encoder, packed: unit.gate.packed, packedOffset: unit.gate.packedOffset,
-                scales: unit.gate.scales, scaleOffset: unit.gate.scaleOffset,
-                layout: plan.gateUp, input: roundedBuffer, inputOffset: 0, output: gateBuffer,
-                outputOffset: unit.slot * rowBytes)
-            encodeProduct(
-                encoder, packed: unit.up.packed, packedOffset: unit.up.packedOffset,
-                scales: unit.up.scales, scaleOffset: unit.up.scaleOffset,
-                layout: plan.gateUp, input: roundedBuffer, inputOffset: 0, output: upBuffer,
-                outputOffset: unit.slot * rowBytes)
-        }
-        encoder.memoryBarrier(scope: .buffers)
-        for unit in units {
-            encodeSwiGLU(
-                encoder, offset: unit.slot * rowBytes, weight: plan.weights[unit.slot],
-                limit: plan.swiGLULimit)
-        }
-        encoder.memoryBarrier(scope: .buffers)
-        for unit in units {
-            encodeProduct(
-                encoder, packed: unit.down.packed, packedOffset: unit.down.packedOffset,
-                scales: unit.down.scales, scaleOffset: unit.down.scaleOffset,
-                layout: plan.down, input: activationBuffer,
-                inputOffset: unit.slot * intermediateSize * 2, output: downBuffer,
-                outputOffset: unit.slot * hiddenSize * 2)
+        let canBatch = batchedRoutedEnabled && units.count > 1 && units.count <= Self.maximumSlots
+        if canBatch, let first = units.first, let batched = resolveBatchedPipelines() {
+            let gateShared = units.dropFirst().allSatisfy {
+                $0.gate.packed === first.gate.packed && $0.gate.scales === first.gate.scales
+            }
+            let upShared = units.dropFirst().allSatisfy {
+                $0.up.packed === first.up.packed && $0.up.scales === first.up.scales
+            }
+            let downShared = units.dropFirst().allSatisfy {
+                $0.down.packed === first.down.packed && $0.down.scales === first.down.scales
+            }
+
+            if gateShared {
+                encodeBatchedProduct(
+                    encoder, units: units, projection: \.gate, layout: plan.gateUp,
+                    input: roundedBuffer, xSlotStride: 0, output: gateBuffer, pipelines: batched)
+            } else {
+                for unit in units {
+                    encodeProduct(
+                        encoder, packed: unit.gate.packed, packedOffset: unit.gate.packedOffset,
+                        scales: unit.gate.scales, scaleOffset: unit.gate.scaleOffset,
+                        layout: plan.gateUp, input: roundedBuffer, inputOffset: 0,
+                        output: gateBuffer, outputOffset: unit.slot * rowBytes)
+                }
+            }
+            if upShared {
+                encodeBatchedProduct(
+                    encoder, units: units, projection: \.up, layout: plan.gateUp,
+                    input: roundedBuffer, xSlotStride: 0, output: upBuffer, pipelines: batched)
+            } else {
+                for unit in units {
+                    encodeProduct(
+                        encoder, packed: unit.up.packed, packedOffset: unit.up.packedOffset,
+                        scales: unit.up.scales, scaleOffset: unit.up.scaleOffset,
+                        layout: plan.gateUp, input: roundedBuffer, inputOffset: 0,
+                        output: upBuffer, outputOffset: unit.slot * rowBytes)
+                }
+            }
+            encoder.memoryBarrier(scope: .buffers)
+            encodeBatchedSwiGLU(encoder, units: units, plan: plan, pipeline: batched.swiGLU)
+            encoder.memoryBarrier(scope: .buffers)
+            if downShared {
+                encodeBatchedProduct(
+                    encoder, units: units, projection: \.down, layout: plan.down,
+                    input: activationBuffer, xSlotStride: UInt32(intermediateSize),
+                    output: downBuffer, pipelines: batched)
+            } else {
+                for unit in units {
+                    encodeProduct(
+                        encoder, packed: unit.down.packed, packedOffset: unit.down.packedOffset,
+                        scales: unit.down.scales, scaleOffset: unit.down.scaleOffset,
+                        layout: plan.down, input: activationBuffer,
+                        inputOffset: unit.slot * intermediateSize * 2, output: downBuffer,
+                        outputOffset: unit.slot * hiddenSize * 2)
+                }
+            }
+            if gateShared || upShared || downShared {
+                record { $0.batchedEncodes += 1 }
+            }
+        } else {
+            for unit in units {
+                encodeProduct(
+                    encoder, packed: unit.gate.packed, packedOffset: unit.gate.packedOffset,
+                    scales: unit.gate.scales, scaleOffset: unit.gate.scaleOffset,
+                    layout: plan.gateUp, input: roundedBuffer, inputOffset: 0, output: gateBuffer,
+                    outputOffset: unit.slot * rowBytes)
+                encodeProduct(
+                    encoder, packed: unit.up.packed, packedOffset: unit.up.packedOffset,
+                    scales: unit.up.scales, scaleOffset: unit.up.scaleOffset,
+                    layout: plan.gateUp, input: roundedBuffer, inputOffset: 0, output: upBuffer,
+                    outputOffset: unit.slot * rowBytes)
+            }
+            encoder.memoryBarrier(scope: .buffers)
+            for unit in units {
+                encodeSwiGLU(
+                    encoder, offset: unit.slot * rowBytes, weight: plan.weights[unit.slot],
+                    limit: plan.swiGLULimit)
+            }
+            encoder.memoryBarrier(scope: .buffers)
+            for unit in units {
+                encodeProduct(
+                    encoder, packed: unit.down.packed, packedOffset: unit.down.packedOffset,
+                    scales: unit.down.scales, scaleOffset: unit.down.scaleOffset,
+                    layout: plan.down, input: activationBuffer,
+                    inputOffset: unit.slot * intermediateSize * 2, output: downBuffer,
+                    outputOffset: unit.slot * hiddenSize * 2)
+            }
         }
         if let summing {
             encoder.memoryBarrier(scope: .buffers)
             encodeSum(encoder, slots: summing)
         }
+    }
+
+    private func encodeBatchedProduct(
+        _ encoder: MTLComputeCommandEncoder, units: [Unit],
+        projection: KeyPath<Unit, DeepSeekV41NativeExpertBytes>,
+        layout: DeepSeekV41NativeExpertLayout,
+        input: MTLBuffer, xSlotStride: UInt32, output: MTLBuffer,
+        pipelines: BatchedPipelines
+    ) {
+        let first = units[0][keyPath: projection]
+        let pipeline = Self.usesFastProduct(rows: layout.rows, columns: layout.columns)
+            ? pipelines.qmvFast : pipelines.qmvGeneral
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(first.packed, offset: 0, index: 0)
+        encoder.setBuffer(first.scales, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        withUnsafeTemporaryAllocation(of: BatchedQMVUnit.self, capacity: units.count) { table in
+            for (index, unit) in units.enumerated() {
+                let bytes = unit[keyPath: projection]
+                table[index] = BatchedQMVUnit(
+                    packedOffset: UInt64(bytes.packedOffset),
+                    scaleOffset: UInt64(bytes.scaleOffset),
+                    slot: UInt32(unit.slot))
+            }
+            encoder.setBytes(
+                table.baseAddress!, length: units.count * MemoryLayout<BatchedQMVUnit>.stride,
+                index: 4)
+        }
+        var inSize = Int32(layout.columns)
+        var outSize = Int32(layout.rows)
+        var xStride = xSlotStride
+        encoder.setBytes(&inSize, length: 4, index: 5)
+        encoder.setBytes(&outSize, length: 4, index: 6)
+        encoder.setBytes(&xStride, length: 4, index: 7)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (layout.rows + 7) / 8, depth: units.count),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 2, depth: 1))
+    }
+
+    private func encodeBatchedSwiGLU(
+        _ encoder: MTLComputeCommandEncoder, units: [Unit], plan: Plan,
+        pipeline: MTLComputePipelineState
+    ) {
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(gateBuffer, offset: 0, index: 0)
+        encoder.setBuffer(upBuffer, offset: 0, index: 1)
+        encoder.setBuffer(activationBuffer, offset: 0, index: 2)
+        withUnsafeTemporaryAllocation(of: BatchedSwiGLUUnit.self, capacity: units.count) { table in
+            for (index, unit) in units.enumerated() {
+                table[index] = BatchedSwiGLUUnit(
+                    slot: UInt32(unit.slot), weight: plan.weights[unit.slot])
+            }
+            encoder.setBytes(
+                table.baseAddress!, length: units.count * MemoryLayout<BatchedSwiGLUUnit>.stride,
+                index: 3)
+        }
+        var swiGLULimit = plan.swiGLULimit
+        var blocks = UInt32(intermediateSize / 32)
+        encoder.setBytes(&swiGLULimit, length: 4, index: 4)
+        encoder.setBytes(&blocks, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (Int(blocks) + 3) / 4, depth: units.count),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
     }
 
     private func encodeActivationRound(_ encoder: MTLComputeCommandEncoder) {
@@ -964,6 +1407,55 @@ public final class DeepSeekV41NativePass: @unchecked Sendable {
         encoder.dispatchThreads(
             MTLSize(width: hiddenSize, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    /// Benchmark helper: times `iterations` routed block encodes in one
+    /// command buffer over already-taken `source` entries, returning pure GPU
+    /// time (`gpuEndTime - gpuStartTime`) per routed block and the final sum bits.
+    func benchmarkRoutedGPU(
+        _ input: MLXArray, plan: Plan, source: DeepSeekV41NativeExpertSource, iterations: Int
+    ) throws -> (gpuSecondsPerBlock: Double, bits: [UInt32]) {
+        precondition(iterations > 0)
+        try source.willServeNatively(plan.ids, recordsRoutedSet: false)
+        let data = input.asData(access: .noCopyIfContiguous)
+        guard data.data.count == hiddenSize * 2 else {
+            throw DeepSeekV41Error.experts(
+                "native pass: benchmark input holds \(data.data.count) bytes, not \(hiddenSize * 2)")
+        }
+        data.data.withUnsafeBytes { raw in
+            hiddenBuffer.contents().copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+        }
+        let order = plan.ids.indices.sorted { plan.ids[$0] < plan.ids[$1] }
+        let entries = order.flatMap { Self.entries(plan.ids[$0]) }
+        var run = Run(pass: self)
+        defer { run.finish() }
+        let taken = try run.take(entries, from: source, waiting: true, wrap: wrap).compactMap { $0 }
+        var units = [Unit]()
+        units.reserveCapacity(order.count)
+        for (index, slot) in order.enumerated() {
+            units.append(
+                Unit(
+                    slot: slot, gate: taken[3 * index], up: taken[3 * index + 1],
+                    down: taken[3 * index + 2]))
+        }
+        let buffer = try run.makeCommandBuffer()
+        let encoder = try Self.concurrentEncoder(buffer)
+        for i in 0..<iterations {
+            encode(encoder, units: units, plan: plan, rounding: true, summing: plan.ids.count)
+            if i + 1 < iterations {
+                encoder.memoryBarrier(scope: .buffers)
+            }
+        }
+        encoder.endEncoding()
+        let t0 = MonotonicClock.now()
+        run.commit(buffer)
+        try run.waitForLast()
+        let wall = MonotonicClock.seconds(since: t0)
+        let gpu = buffer.gpuEndTime > buffer.gpuStartTime
+            ? (buffer.gpuEndTime - buffer.gpuStartTime) : wall
+        let sum = outputBuffer.contents().bindMemory(to: Float.self, capacity: hiddenSize)
+        let bits = (0..<hiddenSize).map { sum[$0].bitPattern }
+        return (gpu / Double(iterations), bits)
     }
 
     /// The slot sum alone, over bfloat16 bits given slot by slot.
@@ -1060,16 +1552,413 @@ extension DeepSeekV41NativePass {
     /// The routed sum, float32 `[hidden]`, once a chained buffer completes.
     var chainRoutedSum: MTLBuffer { outputBuffer }
 
-    /// Encodes one token's routed sublayer into `buffer` for the layer chain:
-    /// every entry pinned first (waiting for its read), then the products and
-    /// the slot sum, exactly as ``routedSum(_:plan:source:schedule:diagnostics:phaseAccounting:)``
-    /// encodes them after the reads. Returns the pins, which the caller
-    /// releases once `buffer` has completed, or nil when the source cannot
-    /// pin the whole token at once (nothing is then pinned).
+    /// Wrapping callback shared with `DeepSeekV41NativeChain` for mapping
+    /// full-bank slab arrays once onto `runtime.device`.
+    var nativeWrap: DeepSeekV41NativeWrap { wrap }
+
+    /// Lazily resolves GPU-indirect MXFP4 pipelines and returns `true` when
+    /// ready. Never called unless full-bank residency activates.
+    func prepareIndirectRouted() -> Bool {
+        resolveIndirectPipelines() != nil
+    }
+
+    /// Lazily compiles multi-row verify pipelines and allocates multi-row
+    /// routed scratch for `maxRows` rows (`0 B` and `0` pipelines compiled
+    /// when not called).
+    func prepareVerifyRouted(maxRows: Int) throws -> (input: MTLBuffer, output: MTLBuffer) {
+        verifyLock.lock()
+        defer { verifyLock.unlock() }
+        if let existing = verifyState, existing.maxRows >= maxRows {
+            return (existing.hiddenBuffer, existing.outputBuffer)
+        }
+        guard let vRuntime = NativeMetalRuntime(
+            label: "minirun.v41-native-verify",
+            source: DeepSeekV41NativeKernels.verifySource,
+            device: runtime.device)
+        else {
+            throw NativeMetalRuntimeError.commandBuffer("multi-row routed verify runtime unavailable")
+        }
+        let actQ = try vRuntime.pipeline("v41n_fp8_act_quant_32")
+        let fast = try vRuntime.pipeline("v41n_mxfp4_qmv_fast_indirect_rows")
+        let gen = try vRuntime.pipeline("v41n_mxfp4_qmv_indirect_rows")
+        let swi = try vRuntime.pipeline("v41n_moe_swiglu_fp8_quant_32_indirect")
+        let sum = try vRuntime.pipeline("v41n_sum_slots_rows")
+        vRuntime.pipelineCache.flush()
+        let totalSlots = maxRows * slotCapacity
+        let hidden = try vRuntime.makeResidentBuffer(
+            length: maxRows * hiddenSize * 2, label: "v41n.verify.hidden")
+        let rounded = try vRuntime.makeResidentBuffer(
+            length: maxRows * hiddenSize * 2, label: "v41n.verify.rounded")
+        let gate = try vRuntime.makeResidentBuffer(
+            length: totalSlots * intermediateSize * 2, label: "v41n.verify.gate")
+        let up = try vRuntime.makeResidentBuffer(
+            length: totalSlots * intermediateSize * 2, label: "v41n.verify.up")
+        let act = try vRuntime.makeResidentBuffer(
+            length: totalSlots * intermediateSize * 2, label: "v41n.verify.swiglu")
+        let down = try vRuntime.makeResidentBuffer(
+            length: totalSlots * hiddenSize * 2, label: "v41n.verify.down")
+        let output = try vRuntime.makeResidentBuffer(
+            length: maxRows * hiddenSize * 4, label: "v41n.verify.sum")
+        let made = VerifyState(
+            maxRows: maxRows, runtime: vRuntime, actQuant: actQ,
+            qmvFastRows: fast, qmvGeneralRows: gen, swiGLUIndirect: swi, sumSlotsRows: sum,
+            hiddenBuffer: hidden, roundedBuffer: rounded, gateBuffer: gate, upBuffer: up,
+            activationBuffer: act, downBuffer: down, outputBuffer: output)
+        verifyState = made
+        return (made.hiddenBuffer, made.outputBuffer)
+    }
+
+    /// Encodes one full-bank multi-row (`rows in 2...maxRows`) routed MoE
+    /// sublayer directly into `encoder` reading `rows * slotsPerRow` selected
+    /// expert IDs and weights written by `v41v_router_topk_select_rows`
+    /// (`0` host waits, `0` bit diffs vs sequential `K = 1`).
+    func encodeIndirectChainRoutedMultiRow(
+        on encoder: MTLComputeCommandEncoder,
+        bank: DeepSeekV41NativeFullBank,
+        selectedExperts: MTLBuffer,
+        selectedWeights: MTLBuffer,
+        rows: Int,
+        slotsPerRow: Int,
+        swiGLULimit: Float,
+        isConcurrent: Bool
+    ) throws {
+        verifyLock.lock()
+        let state = verifyState
+        verifyLock.unlock()
+        guard let state, rows >= 2, rows <= state.maxRows,
+            slotsPerRow >= 1, slotsPerRow <= slotCapacity
+        else {
+            throw NativeMetalRuntimeError.commandBuffer(
+                "multi-row indirect routed state unavailable for rows=\(rows), slots=\(slotsPerRow)")
+        }
+        let totalSlots = rows * slotsPerRow
+
+        // 1. Block-32 E4M3 activation round-trip over all `rows * hiddenSize` elements.
+        encoder.setComputePipelineState(state.actQuant)
+        encoder.setBuffer(state.hiddenBuffer, offset: 0, index: 0)
+        encoder.setBuffer(state.roundedBuffer, offset: 0, index: 1)
+        var actBlocks = UInt32(rows * (hiddenSize / 32))
+        encoder.setBytes(&actBlocks, length: 4, index: 2)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (Int(actBlocks) + 3) / 4, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+
+        // 2. Gate & Up indirect MXFP4 across all `rows * slotsPerRow` slots.
+        encodeIndirectRowsProduct(
+            encoder, projection: bank.gate, expertCount: bank.expertCount,
+            selectedExperts: selectedExperts, totalSlots: totalSlots, slotsPerRow: slotsPerRow,
+            input: state.roundedBuffer, xSlotStride: 0, xRowStride: UInt32(hiddenSize),
+            output: state.gateBuffer, state: state)
+        encodeIndirectRowsProduct(
+            encoder, projection: bank.up, expertCount: bank.expertCount,
+            selectedExperts: selectedExperts, totalSlots: totalSlots, slotsPerRow: slotsPerRow,
+            input: state.roundedBuffer, xSlotStride: 0, xRowStride: UInt32(hiddenSize),
+            output: state.upBuffer, state: state)
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+
+        // 3. SwiGLU + routing weight + E4M3 round-trip across all `totalSlots`.
+        encoder.setComputePipelineState(state.swiGLUIndirect)
+        encoder.setBuffer(state.gateBuffer, offset: 0, index: 0)
+        encoder.setBuffer(state.upBuffer, offset: 0, index: 1)
+        encoder.setBuffer(state.activationBuffer, offset: 0, index: 2)
+        encoder.setBuffer(selectedWeights, offset: 0, index: 3)
+        var limit = swiGLULimit
+        var swiBlocks = UInt32(intermediateSize / 32)
+        encoder.setBytes(&limit, length: 4, index: 4)
+        encoder.setBytes(&swiBlocks, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (Int(swiBlocks) + 3) / 4, depth: totalSlots),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+
+        // 4. Down indirect MXFP4 across all `totalSlots`.
+        encodeIndirectRowsProduct(
+            encoder, projection: bank.down, expertCount: bank.expertCount,
+            selectedExperts: selectedExperts, totalSlots: totalSlots, slotsPerRow: slotsPerRow,
+            input: state.activationBuffer, xSlotStride: UInt32(intermediateSize), xRowStride: 0,
+            output: state.downBuffer, state: state)
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+
+        // 5. Per-row slot sum in canonical `0..<slotsPerRow` order.
+        encoder.setComputePipelineState(state.sumSlotsRows)
+        encoder.setBuffer(state.downBuffer, offset: 0, index: 0)
+        encoder.setBuffer(state.outputBuffer, offset: 0, index: 1)
+        var width = UInt32(hiddenSize)
+        var perRow = UInt32(slotsPerRow)
+        encoder.setBytes(&width, length: 4, index: 2)
+        encoder.setBytes(&perRow, length: 4, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(width: hiddenSize, height: rows, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: Swift.min(256, hiddenSize), height: 1, depth: 1))
+        record { $0.nativeBlocks += rows }
+    }
+
+    private func encodeIndirectRowsProduct(
+        _ encoder: MTLComputeCommandEncoder,
+        projection: DeepSeekV41NativeBankProjection,
+        expertCount: Int,
+        selectedExperts: MTLBuffer,
+        totalSlots: Int,
+        slotsPerRow: Int,
+        input: MTLBuffer,
+        xSlotStride: UInt32,
+        xRowStride: UInt32,
+        output: MTLBuffer,
+        state: VerifyState
+    ) {
+        let layout = projection.layout
+        let pipeline = Self.usesFastProduct(rows: layout.rows, columns: layout.columns)
+            ? state.qmvFastRows : state.qmvGeneralRows
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(projection.packed, offset: 0, index: 0)
+        encoder.setBuffer(projection.scales, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        encoder.setBuffer(selectedExperts, offset: 0, index: 4)
+        var params = IndirectQMVRowsParams(
+            packedBaseOffset: UInt64(projection.packedBaseOffset),
+            packedSlotStride: UInt64(projection.packedSlotStride),
+            scaleBaseOffset: UInt64(projection.scaleBaseOffset),
+            scaleSlotStride: UInt64(projection.scaleSlotStride),
+            inVecSize: Int32(layout.columns),
+            outVecSize: Int32(layout.rows),
+            xSlotStride: xSlotStride,
+            xRowStride: xRowStride,
+            slotsPerRow: UInt32(slotsPerRow),
+            expertCount: UInt32(expertCount))
+        encoder.setBytes(&params, length: MemoryLayout<IndirectQMVRowsParams>.stride, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (layout.rows + 7) / 8, depth: totalSlots),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 2, depth: 1))
+    }
+
+    /// Validates that `bank`'s three projections match this pass's geometry
+    /// and kernel constraints before opening a single-CB pass.
+    func supportsFullBank(_ bank: DeepSeekV41NativeFullBank) -> Bool {
+        guard bank.expertCount > 0 else { return false }
+        let gate = bank.gate.layout
+        let up = bank.up.layout
+        let down = bank.down.layout
+        guard gate.rows == intermediateSize, gate.columns == hiddenSize,
+            gate.packedBytes == intermediateSize * hiddenSize / 2,
+            gate.scaleBytes == intermediateSize * hiddenSize / 32,
+            up.rows == intermediateSize, up.columns == hiddenSize,
+            up.packedBytes == intermediateSize * hiddenSize / 2,
+            up.scaleBytes == intermediateSize * hiddenSize / 32,
+            down.rows == hiddenSize, down.columns == intermediateSize,
+            down.packedBytes == hiddenSize * intermediateSize / 2,
+            down.scaleBytes == hiddenSize * intermediateSize / 32,
+            Self.kernelTakes(rows: gate.rows, columns: gate.columns),
+            Self.kernelTakes(rows: down.rows, columns: down.columns),
+            bank.gate.packedBaseOffset.isMultiple(of: 4),
+            bank.gate.packedSlotStride.isMultiple(of: 4),
+            bank.up.packedBaseOffset.isMultiple(of: 4),
+            bank.up.packedSlotStride.isMultiple(of: 4),
+            bank.down.packedBaseOffset.isMultiple(of: 4),
+            bank.down.packedSlotStride.isMultiple(of: 4)
+        else { return false }
+        return true
+    }
+
+    /// Encodes one full-bank routed MoE sublayer directly into `encoder`
+    /// reading selected expert IDs and weights from GPU buffers written by
+    /// `v41c_router_topk_select` (0 host waits, 0 bit diffs).
+    func encodeIndirectChainRouted(
+        on encoder: MTLComputeCommandEncoder,
+        bank: DeepSeekV41NativeFullBank,
+        selectedExperts: MTLBuffer,
+        selectedWeights: MTLBuffer,
+        slots: Int,
+        swiGLULimit: Float,
+        isConcurrent: Bool
+    ) throws {
+        guard slots >= 1, slots <= slotCapacity, slots <= Self.maximumSlots,
+            let indirect = resolveIndirectPipelines()
+        else {
+            throw NativeMetalRuntimeError.commandBuffer(
+                "indirect routed pipelines unavailable for \(slots) slots")
+        }
+        encodeActivationRound(encoder)
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+        encodeIndirectProduct(
+            encoder, projection: bank.gate, expertCount: bank.expertCount,
+            selectedExperts: selectedExperts, slots: slots,
+            input: roundedBuffer, xSlotStride: 0, output: gateBuffer, pipelines: indirect)
+        encodeIndirectProduct(
+            encoder, projection: bank.up, expertCount: bank.expertCount,
+            selectedExperts: selectedExperts, slots: slots,
+            input: roundedBuffer, xSlotStride: 0, output: upBuffer, pipelines: indirect)
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+        encodeIndirectSwiGLU(
+            encoder, selectedWeights: selectedWeights, slots: slots,
+            limit: swiGLULimit, pipeline: indirect.swiGLU)
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+        encodeIndirectProduct(
+            encoder, projection: bank.down, expertCount: bank.expertCount,
+            selectedExperts: selectedExperts, slots: slots,
+            input: activationBuffer, xSlotStride: UInt32(intermediateSize),
+            output: downBuffer, pipelines: indirect)
+        if isConcurrent { encoder.memoryBarrier(scope: .buffers) }
+        encodeSum(encoder, slots: slots)
+        record { $0.nativeBlocks += 1 }
+    }
+
+    private func encodeIndirectProduct(
+        _ encoder: MTLComputeCommandEncoder,
+        projection: DeepSeekV41NativeBankProjection,
+        expertCount: Int,
+        selectedExperts: MTLBuffer,
+        slots: Int,
+        input: MTLBuffer,
+        xSlotStride: UInt32,
+        output: MTLBuffer,
+        pipelines: IndirectPipelines
+    ) {
+        let layout = projection.layout
+        let pipeline = Self.usesFastProduct(rows: layout.rows, columns: layout.columns)
+            ? pipelines.qmvFast : pipelines.qmvGeneral
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(projection.packed, offset: 0, index: 0)
+        encoder.setBuffer(projection.scales, offset: 0, index: 1)
+        encoder.setBuffer(input, offset: 0, index: 2)
+        encoder.setBuffer(output, offset: 0, index: 3)
+        encoder.setBuffer(selectedExperts, offset: 0, index: 4)
+        var params = IndirectQMVParams(
+            packedBaseOffset: UInt64(projection.packedBaseOffset),
+            packedSlotStride: UInt64(projection.packedSlotStride),
+            scaleBaseOffset: UInt64(projection.scaleBaseOffset),
+            scaleSlotStride: UInt64(projection.scaleSlotStride),
+            inVecSize: Int32(layout.columns),
+            outVecSize: Int32(layout.rows),
+            xSlotStride: xSlotStride,
+            expertCount: UInt32(expertCount))
+        encoder.setBytes(&params, length: MemoryLayout<IndirectQMVParams>.stride, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (layout.rows + 7) / 8, depth: slots),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 2, depth: 1))
+    }
+
+    private func encodeIndirectSwiGLU(
+        _ encoder: MTLComputeCommandEncoder,
+        selectedWeights: MTLBuffer,
+        slots: Int,
+        limit: Float,
+        pipeline: MTLComputePipelineState
+    ) {
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(gateBuffer, offset: 0, index: 0)
+        encoder.setBuffer(upBuffer, offset: 0, index: 1)
+        encoder.setBuffer(activationBuffer, offset: 0, index: 2)
+        encoder.setBuffer(selectedWeights, offset: 0, index: 3)
+        var swiGLULimit = limit
+        var blocks = UInt32(intermediateSize / 32)
+        encoder.setBytes(&swiGLULimit, length: 4, index: 4)
+        encoder.setBytes(&blocks, length: 4, index: 5)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: (Int(blocks) + 3) / 4, depth: slots),
+            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+    }
+
+    /// Direct test helper: runs the GPU-indirect MXFP4 routed sublayer over a
+    /// full-bank resident source and returns the float32 `[hidden]` routed sum
+    /// plus pure GPU seconds per iteration.
+    func indirectRoutedSum(
+        _ input: MLXArray, ids: [Int], weights: [Float], swiGLULimit: Float,
+        source: DeepSeekV41NativeExpertSource, iterations: Int = 1,
+        concurrent: Bool = true
+    ) throws -> (sum: MLXArray, gpuSecondsPerBlock: Double) {
+        precondition(iterations > 0 && ids.count == weights.count && !ids.isEmpty)
+        guard let bank = try source.nativeFullBank(wrap: wrap) else {
+            throw DeepSeekV41Error.experts("indirect routed sum requires a full-bank source")
+        }
+        defer { bank.release() }
+        guard supportsFullBank(bank) else {
+            throw DeepSeekV41Error.experts("full bank geometry unsupported")
+        }
+        let data = input.asData(access: .noCopyIfContiguous)
+        guard data.data.count == hiddenSize * 2 else {
+            throw DeepSeekV41Error.experts("indirect routed input size mismatch")
+        }
+        data.data.withUnsafeBytes { raw in
+            hiddenBuffer.contents().copyMemory(from: raw.baseAddress!, byteCount: raw.count)
+        }
+        guard let idsBuf = runtime.device.makeBuffer(
+            length: Swift.max(16, ids.count * 4), options: .storageModeShared),
+            let wBuf = runtime.device.makeBuffer(
+                length: Swift.max(16, weights.count * 4), options: .storageModeShared)
+        else { throw NativeMetalRuntimeError.allocation("v41n.indirect.test", ids.count * 4) }
+        let idPtr = idsBuf.contents().bindMemory(to: UInt32.self, capacity: ids.count)
+        let wPtr = wBuf.contents().bindMemory(to: Float.self, capacity: weights.count)
+        for i in ids.indices {
+            idPtr[i] = UInt32(ids[i])
+            wPtr[i] = weights[i]
+        }
+        var run = Run(pass: self)
+        defer { run.finish() }
+        let buffer = try run.makeCommandBuffer()
+        let encoder: MTLComputeCommandEncoder
+        if concurrent {
+            encoder = try Self.concurrentEncoder(buffer)
+        } else {
+            guard let serial = buffer.makeComputeCommandEncoder() else {
+                throw NativeMetalRuntimeError.commandBuffer("no compute encoder")
+            }
+            encoder = serial
+        }
+        for i in 0..<iterations {
+            try encodeIndirectChainRouted(
+                on: encoder, bank: bank, selectedExperts: idsBuf, selectedWeights: wBuf,
+                slots: ids.count, swiGLULimit: swiGLULimit, isConcurrent: concurrent)
+            if concurrent, i + 1 < iterations {
+                encoder.memoryBarrier(scope: .buffers)
+            }
+        }
+        encoder.endEncoding()
+        let t0 = MonotonicClock.now()
+        run.commit(buffer)
+        try run.waitForLast()
+        let wall = MonotonicClock.seconds(since: t0)
+        let gpu = buffer.gpuEndTime > buffer.gpuStartTime
+            ? (buffer.gpuEndTime - buffer.gpuStartTime) : wall
+        let sum = outputBuffer.contents().bindMemory(to: Float.self, capacity: hiddenSize)
+        return (
+            MLXArray(UnsafeBufferPointer(start: sum, count: hiddenSize), [1, hiddenSize]),
+            gpu / Double(iterations)
+        )
+    }
+
+    /// Result of encoding one token's routed sublayer for the native layer chain.
+    struct ChainRoutedEncoding {
+        let tail: MTLCommandBuffer
+        let pins: [DeepSeekV41NativeExpertBytes]
+        let overlappedHits: Bool
+        let streamedMissBatches: Int
+    }
+
+    /// Encodes one token's routed sublayer for the layer chain on `queue`.
+    ///
+    /// When `overlapHits && source.nativeBypassesFileCache`:
+    /// - Resident hit slots (`1 <= hits < ids.count`) are encoded with
+    ///   `actQuant` and committed immediately via `onHitsCommitted`.
+    /// - When `streamMisses && source.supportsStreamingMissTake`, missed slots
+    ///   are acquired incrementally via `nativeTakeNextReady`: each arriving
+    ///   non-final miss batch is encoded and committed immediately via
+    ///   `onMissBatchCommitted` without waiting for stragglers.
+    /// - The final batch encodes the remaining slots, `encodeSum` in canonical
+    ///   `0..<ids.count` order (0 bit diffs regardless of arrival order), and
+    ///   `finalTailOps` inside the same `.concurrent` compute encoder (callers
+    ///   whose `finalTailOps` read `chainRoutedSum` insert a buffer barrier).
     func encodeChainRouted(
         ids: [Int], weights: [Float], swiGLULimit: Float,
-        source: DeepSeekV41NativeExpertSource, into buffer: MTLCommandBuffer
-    ) throws -> [DeepSeekV41NativeExpertBytes]? {
+        source: DeepSeekV41NativeExpertSource,
+        queue: MTLCommandQueue,
+        overlapHits: Bool = true,
+        streamMisses: Bool = true,
+        onHitsCommitted: (MTLCommandBuffer, [DeepSeekV41NativeExpertBytes]) -> Void = { _, _ in },
+        onMissBatchCommitted: (MTLCommandBuffer, [DeepSeekV41NativeExpertBytes]) -> Void = { _, _ in },
+        finalTailOps: (MTLComputeCommandEncoder) throws -> Void = { _ in }
+    ) throws -> ChainRoutedEncoding? {
         guard ids.count <= slotCapacity, weights.count == ids.count,
             let plan = try plan(
                 ids: ids, weights: weights, swiGLULimit: swiGLULimit, source: source),
@@ -1077,24 +1966,199 @@ extension DeepSeekV41NativePass {
         else { return nil }
         try source.willServeNatively(ids, recordsRoutedSet: true)
         let order = ids.indices.sorted { ids[$0] < ids[$1] }
+        let entries = order.flatMap { Self.entries(ids[$0]) }
         var run = Run(pass: self)
         var handedOver = false
         defer { if !handedOver { run.releaseAll() } }
-        let entries = order.flatMap { Self.entries(ids[$0]) }
-        let taken = try run.take(entries, from: source, waiting: true, wrap: wrap)
-            .compactMap { $0 }
-        let encoder = try Self.concurrentEncoder(buffer)
-        var units = [Unit]()
-        for (index, slot) in order.enumerated() {
-            units.append(
-                Unit(
-                    slot: slot, gate: taken[3 * index], up: taken[3 * index + 1],
-                    down: taken[3 * index + 2]))
+
+        func encodeTail(units: [Unit], rounding: Bool) throws -> MTLCommandBuffer {
+            guard let tail = queue.makeCommandBuffer() else {
+                throw NativeMetalRuntimeError.commandBuffer("the chain's queue gave no buffer")
+            }
+            let encoder = try Self.concurrentEncoder(tail)
+            var encoderOpen = true
+            defer { if encoderOpen { encoder.endEncoding() } }
+            encode(encoder, units: units, plan: plan, rounding: rounding, summing: ids.count)
+            try finalTailOps(encoder)
+            encoderOpen = false
+            encoder.endEncoding()
+            return tail
         }
-        encode(encoder, units: units, plan: plan, rounding: true, summing: ids.count)
-        encoder.endEncoding()
+
+        func detachPins(for units: [Unit]) -> [DeepSeekV41NativeExpertBytes] {
+            var batchPins = [DeepSeekV41NativeExpertBytes]()
+            batchPins.reserveCapacity(units.count * 3)
+            var pinIDs = Set<ObjectIdentifier>()
+            pinIDs.reserveCapacity(units.count * 3)
+            for unit in units {
+                for bytes in [unit.gate, unit.up, unit.down] {
+                    if pinIDs.insert(ObjectIdentifier(bytes)).inserted {
+                        batchPins.append(bytes)
+                    }
+                }
+            }
+            run.pinned.removeAll { pinIDs.contains(ObjectIdentifier($0)) }
+            run.detachedPins += batchPins.count
+            return batchPins
+        }
+
+        if !overlapHits || !source.nativeBypassesFileCache {
+            let taken = try run.take(entries, from: source, waiting: true, wrap: wrap)
+                .compactMap { $0 }
+            var units = [Unit]()
+            units.reserveCapacity(order.count)
+            for (index, slot) in order.enumerated() {
+                units.append(
+                    Unit(
+                        slot: slot, gate: taken[3 * index], up: taken[3 * index + 1],
+                        down: taken[3 * index + 2]))
+            }
+            let tail = try encodeTail(units: units, rounding: true)
+            record { $0.nativeBlocks += 1 }
+            handedOver = true
+            return ChainRoutedEncoding(
+                tail: tail, pins: run.pinned, overlappedHits: false, streamedMissBatches: 0)
+        }
+
+        let ready = try run.take(entries, from: source, waiting: false, wrap: wrap)
+        var hitUnits = [Unit]()
+        var rest = [(slot: Int, index: Int)]()
+        for (index, slot) in order.enumerated() {
+            if let gate = ready[3 * index], let up = ready[3 * index + 1],
+                let down = ready[3 * index + 2]
+            {
+                hitUnits.append(Unit(slot: slot, gate: gate, up: up, down: down))
+            } else {
+                rest.append((slot, index))
+            }
+        }
+        if rest.isEmpty {
+            let tail = try encodeTail(units: hitUnits, rounding: true)
+            record { $0.nativeBlocks += 1 }
+            handedOver = true
+            return ChainRoutedEncoding(
+                tail: tail, pins: run.pinned, overlappedHits: false, streamedMissBatches: 0)
+        }
+
+        var hasRounded = false
+        let overlappedHits = !hitUnits.isEmpty
+        if !hitUnits.isEmpty {
+            guard let hitsBuffer = queue.makeCommandBuffer() else {
+                throw NativeMetalRuntimeError.commandBuffer("the chain's queue gave no buffer")
+            }
+            let hitsEncoder = try Self.concurrentEncoder(hitsBuffer)
+            encode(hitsEncoder, units: hitUnits, plan: plan, rounding: true, summing: nil)
+            hitsEncoder.endEncoding()
+            hitsBuffer.commit()
+            let hitPins = detachPins(for: hitUnits)
+            onHitsCommitted(hitsBuffer, hitPins)
+            hasRounded = true
+        }
+
+        if streamMisses && source.supportsStreamingMissTake {
+            let allDistinctExperts = Array(Set(ids)).sorted()
+            var pending: [(slot: Int, partial: [DeepSeekV41NativeExpertBytes?])] = rest.map {
+                item in
+                (
+                    slot: item.slot,
+                    partial: [
+                        ready[3 * item.index],
+                        ready[3 * item.index + 1],
+                        ready[3 * item.index + 2],
+                    ]
+                )
+            }
+            var streamedMissBatches = 0
+            while !pending.isEmpty {
+                var wantedEntries = [DeepSeekV41NativeEntry]()
+                var mapping = [(pendingIndex: Int, offset: Int)]()
+                wantedEntries.reserveCapacity(pending.count * 3)
+                mapping.reserveCapacity(pending.count * 3)
+                for (pIndex, item) in pending.enumerated() {
+                    let slotEntries = Self.entries(ids[item.slot])
+                    for offset in 0..<3 where item.partial[offset] == nil {
+                        wantedEntries.append(slotEntries[offset])
+                        mapping.append((pIndex, offset))
+                    }
+                }
+                let batch = try run.takeNextReady(
+                    wantedEntries, keepExperts: allDistinctExperts, from: source, wrap: wrap)
+                for (pos, target) in mapping.enumerated() {
+                    if let bytes = batch[pos] {
+                        pending[target.pendingIndex].partial[target.offset] = bytes
+                    }
+                }
+                var readyUnits = [Unit]()
+                var stillPending = [(slot: Int, partial: [DeepSeekV41NativeExpertBytes?])]()
+                for item in pending {
+                    if let gate = item.partial[0], let up = item.partial[1],
+                        let down = item.partial[2]
+                    {
+                        readyUnits.append(Unit(slot: item.slot, gate: gate, up: up, down: down))
+                    } else {
+                        stillPending.append(item)
+                    }
+                }
+                guard !readyUnits.isEmpty else {
+                    throw DeepSeekV41Error.experts(
+                        "native pass: streaming expert source returned no ready experts")
+                }
+                if stillPending.isEmpty {
+                    let tail = try encodeTail(units: readyUnits, rounding: !hasRounded)
+                    record { $0.nativeBlocks += 1 }
+                    handedOver = true
+                    return ChainRoutedEncoding(
+                        tail: tail, pins: run.pinned, overlappedHits: overlappedHits,
+                        streamedMissBatches: streamedMissBatches)
+                }
+                guard let batchBuffer = queue.makeCommandBuffer() else {
+                    throw NativeMetalRuntimeError.commandBuffer("the chain's queue gave no buffer")
+                }
+                let batchEncoder = try Self.concurrentEncoder(batchBuffer)
+                encode(
+                    batchEncoder, units: readyUnits, plan: plan, rounding: !hasRounded,
+                    summing: nil)
+                batchEncoder.endEncoding()
+                batchBuffer.commit()
+                let batchPins = detachPins(for: readyUnits)
+                onMissBatchCommitted(batchBuffer, batchPins)
+                hasRounded = true
+                streamedMissBatches += 1
+                pending = stillPending
+            }
+        }
+
+        var missing = [DeepSeekV41NativeEntry]()
+        var reuse = [Int: DeepSeekV41NativeExpertBytes]()
+        for (slot, index) in rest {
+            for (offset, entry) in Self.entries(ids[slot]).enumerated() {
+                if let bytes = ready[3 * index + offset] {
+                    reuse[missing.count] = bytes
+                }
+                missing.append(entry)
+            }
+        }
+        let wanted = missing.indices.filter { reuse[$0] == nil }
+        let read = try run.take(
+            wanted.map { missing[$0] }, from: source, waiting: true, wrap: wrap)
+        var bytes = [DeepSeekV41NativeExpertBytes?](repeating: nil, count: missing.count)
+        for (position, index) in wanted.enumerated() { bytes[index] = read[position] }
+        for (index, kept) in reuse { bytes[index] = kept }
+        var missUnits = [Unit]()
+        missUnits.reserveCapacity(rest.count)
+        for (position, item) in rest.enumerated() {
+            guard let gate = bytes[3 * position], let up = bytes[3 * position + 1],
+                let down = bytes[3 * position + 2]
+            else {
+                throw DeepSeekV41Error.experts(
+                    "native pass: a source left an entry it was asked for")
+            }
+            missUnits.append(Unit(slot: item.slot, gate: gate, up: up, down: down))
+        }
+        let tail = try encodeTail(units: missUnits, rounding: !hasRounded)
         record { $0.nativeBlocks += 1 }
         handedOver = true
-        return run.pinned
+        return ChainRoutedEncoding(
+            tail: tail, pins: run.pinned, overlappedHits: overlappedHits, streamedMissBatches: 0)
     }
 }

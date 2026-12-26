@@ -40,6 +40,9 @@ final class RunController {
     private var instrumentTask: Task<Void, Never>?
     private var payloadFlowTask: Task<Void, Never>?
     private var decodeTokens: (([Int]) -> String)?
+    /// Incremental mirror of `snapshot.tokens.map(\.tokenID)` so multi-token
+    /// streaming avoids allocating a fresh `[Int]` copy on every drain batch.
+    private var decodedTokenIDs: [Int] = []
 
     /// A Stop request has crossed the product boundary, but the blocking model
     /// thread has not yet reached its next safe layer boundary. Keeping this
@@ -71,6 +74,7 @@ final class RunController {
         statedKnobs = RunKnobs()
         self.previousDigest = previousDigest
         self.decodeTokens = decodeTokens
+        self.decodedTokenIDs = []
         // Before `validate`, so a refusal is a trace with a start and an end
         // rather than a file that was never opened.
         self.trace = trace
@@ -102,13 +106,13 @@ final class RunController {
         } catch let error as RunError {
             request.artifact.scope?.release()
             snapshot.state = .refused(error)
-            snapshot.log.append(error.description)
+            snapshot.appendLog(error.description)
             releaseCompletedSessionResources()
             return
         } catch let error as StorageCoreError {
             request.artifact.scope?.release()
             snapshot.state = .refused(.underlying(error.description))
-            snapshot.log.append(error.description)
+            snapshot.appendLog(error.description)
             releaseCompletedSessionResources()
             return
         } catch {
@@ -132,7 +136,7 @@ final class RunController {
         } catch let error as StorageCoreError {
             request.artifact.scope?.release()
             snapshot.state = .refused(.underlying(error.description))
-            snapshot.log.append(error.description)
+            snapshot.appendLog(error.description)
             releaseCompletedSessionResources()
             return
         } catch {
@@ -191,17 +195,25 @@ final class RunController {
     }
 
     /// Applies, in order, everything the runner has delivered since the last
-    /// drain. Nothing of a run that was replaced or torn down is applied.
+    /// drain. Mutations are batched into a single `snapshot` publication per
+    /// drain so multi-event bursts trigger one `@Observable` update.
     private func drain(_ delivered: RunEventInbox) {
+        guard inbox === delivered else { return }
+        let items = delivered.take()
+        guard !items.isEmpty else { return }
+
+        var working = snapshot
         var sawToken = false
+
         func flushPendingText() {
             guard sawToken else { return }
             sawToken = false
-            if snapshot.state.isRunning, let decodeTokens {
-                snapshot.generatedText = decodeTokens(snapshot.tokens.map(\.tokenID))
+            if working.state.isRunning, let decodeTokens {
+                working.generatedText = autoreleasepool { decodeTokens(decodedTokenIDs) }
             }
         }
-        for item in delivered.take() {
+
+        for item in items {
             guard inbox === delivered else { return }
             switch item {
             case .event(let event):
@@ -215,22 +227,32 @@ final class RunController {
                 default:
                     break
                 }
-                apply(event, deferTextDecode: true)
+                if apply(event, to: &working, deferTextDecode: true) {
+                    // Terminal event already published `snapshot` and released session.
+                    return
+                }
             case .failure(let error as StorageCoreError):
                 flushPendingText()
+                snapshot = working
                 halt(with: error)
+                return
             case .failure(let error as RunError):
                 flushPendingText()
+                snapshot = working
                 halt(with: error)
+                return
             case .failure(let error):
                 flushPendingText()
+                snapshot = working
                 halt(with: .underlying("\(error)"))
+                return
             }
         }
         // Coalesce full-history BPE decoding to once per drain batch so multi-token
         // MTP bursts do not redundantly re-decode the entire reply per token.
         if inbox === delivered {
             flushPendingText()
+            snapshot = working
         }
     }
 
@@ -272,6 +294,7 @@ final class RunController {
         payloadFlowTask = nil
         session = nil
         decodeTokens = nil
+        decodedTokenIDs = []
         isStopping = false
     }
 
@@ -290,6 +313,7 @@ final class RunController {
         eventTask = nil
         session = nil
         decodeTokens = nil
+        decodedTokenIDs = []
         isStopping = false
     }
 
@@ -303,29 +327,37 @@ final class RunController {
 
     // MARK: Event application
 
-    private func apply(_ event: RunEvent, deferTextDecode: Bool = false) {
+    /// Applies one event to `working`. Returns `true` when the event is terminal
+    /// and has already published `snapshot`, closed the trace, and notified `onTurnEnded`.
+    @discardableResult
+    private func apply(
+        _ event: RunEvent, to working: inout RunSnapshot, deferTextDecode: Bool = false
+    ) -> Bool {
         switch event {
         case .accepted(let acceptance):
-            snapshot.acceptance = acceptance
+            working.acceptance = acceptance
             trace?.record(
                 RunTraceRecorder.Accepted(
-                    elapsed: snapshot.elapsed,
+                    elapsed: working.elapsed,
                     declaredBudgetBytes: acceptance.declaredBudgetBytes,
                     knobs: acceptance.effectiveKnobs,
                     residency: acceptance.residency))
-            snapshot.log.append(
+            working.appendLog(
                 "accepted, budget \(MRFormat.bytesDecimal(acceptance.declaredBudgetBytes))")
+            return false
 
         case .phase(let phase):
-            snapshot.apply(phase)
+            working.apply(phase)
             traceBlock = RunTraceRecorder.blockProgress(in: phase.detail)
             // A phase arrives before the telemetry that confirms it, so the
             // heartbeat learns the stage from here rather than a sample later.
             trace?.noteStage(
                 phase.generationStage, phase: phase.name, block: traceBlock)
+            return false
 
         case .token(let token):
-            snapshot.tokens.append(token)
+            working.tokens.append(token)
+            decodedTokenIDs.append(token.tokenID)
             if let trace {
                 trace.record(
                     RunTraceRecorder.Token(
@@ -335,39 +367,43 @@ final class RunController {
                         prefill: token.isPrefillToken, reader: token.streamReader))
             }
             if !deferTextDecode, let decodeTokens {
-                snapshot.generatedText = decodeTokens(snapshot.tokens.map(\.tokenID))
+                working.generatedText = autoreleasepool { decodeTokens(decodedTokenIDs) }
             }
+            return false
 
         case .telemetry(let telemetry):
-            snapshot.apply(telemetry)
-            snapshot.elapsed = telemetry.elapsed
+            working.apply(telemetry)
+            working.elapsed = telemetry.elapsed
             // A breach is a permanent fact about a run: once latched, it stays.
-            if !telemetry.budgetRespected { snapshot.budgetBreached = true }
-            recordTrace(telemetry)
+            if !telemetry.budgetRespected { working.budgetBreached = true }
+            recordTrace(telemetry, tokenCount: working.tokens.count)
+            return false
 
         case .phaseSummary(let summary):
             // Appended, never merged: two passes of the same kind are two
             // measurements, and the panel sums them itself so the aggregate
             // can always say how many passes it covers.
-            snapshot.phaseSummaries.append(summary)
+            working.appendPhaseSummary(summary)
             trace?.record(RunTraceRecorder.Pass(summary))
+            return false
 
         case .log(let line):
-            snapshot.log.append(line)
+            working.appendLog(line)
+            return false
 
         case .finished(let summary):
-            snapshot.summary = summary
-            snapshot.apply(summary.finalTelemetry)
+            working.summary = summary
+            working.apply(summary.finalTelemetry)
             // A finished run computed every layer of its last pass, whatever
             // its runner published along the way.
-            snapshot.completeLadder()
-            snapshot.thermalTrail = summary.thermalTrail
-            snapshot.elapsed = summary.wallSeconds
-            snapshot.generatedText = summary.text
-                ?? decodeTokens?(summary.tokenIDs)
+            working.completeLadder()
+            working.thermalTrail = summary.thermalTrail
+            working.elapsed = summary.wallSeconds
+            working.generatedText = summary.text
+                ?? autoreleasepool { decodeTokens?(summary.tokenIDs) }
             if !summary.budgetRespected {
-                snapshot.budgetBreached = true
-                snapshot.fault = RunFault(
+                working.budgetBreached = true
+                working.fault = RunFault(
                     kind: .budgetExceeded(
                         peakBytes: summary.peakFootprintBytes,
                         declaredBytes: summary.finalTelemetry.declaredBudgetBytes),
@@ -376,21 +412,25 @@ final class RunController {
                         ? summary.finalTelemetry.bytes.totalBytesRead : nil,
                     tokensCompleted: summary.tokenIDs.count)
             }
-            applyReproducibility(from: summary, becomesPrevious: true)
-            snapshot.state = .finished
+            applyReproducibility(from: summary, to: &working, becomesPrevious: true)
+            working.state = .finished
+            snapshot = working
             releaseCompletedSessionResources()
             onTurnEnded?(snapshot)
+            return true
 
         case .cancelled(let summary):
-            snapshot.summary = summary
-            snapshot.apply(summary.finalTelemetry)
-            snapshot.elapsed = summary.wallSeconds
-            snapshot.generatedText = summary.text
-                ?? decodeTokens?(summary.tokenIDs)
-            applyReproducibility(from: summary, becomesPrevious: false)
-            snapshot.state = .cancelled
+            working.summary = summary
+            working.apply(summary.finalTelemetry)
+            working.elapsed = summary.wallSeconds
+            working.generatedText = summary.text
+                ?? autoreleasepool { decodeTokens?(summary.tokenIDs) }
+            applyReproducibility(from: summary, to: &working, becomesPrevious: false)
+            working.state = .cancelled
+            snapshot = working
             releaseCompletedSessionResources()
             onTurnEnded?(snapshot)
+            return true
         }
     }
 
@@ -398,15 +438,17 @@ final class RunController {
     /// events do not carry those bytes, so the footer appears only when the
     /// terminal summary supplies the digest; a preview/mock run therefore
     /// cannot accidentally inherit a keeper digest from a fixture.
-    private func applyReproducibility(from summary: RunSummary, becomesPrevious: Bool) {
+    private func applyReproducibility(
+        from summary: RunSummary, to working: inout RunSnapshot, becomesPrevious: Bool
+    ) {
         guard let digest = summary.logitsDigest, digest.isValid,
             summary.tokenIDs.indices.contains(digest.tokenIndex)
         else {
-            snapshot.reproducibility = nil
+            working.reproducibility = nil
             return
         }
-        let observed = snapshot.tokens.first { $0.index == digest.tokenIndex }
-        snapshot.reproducibility = ReproducibilityFooter(
+        let observed = working.tokens.first { $0.index == digest.tokenIndex }
+        working.reproducibility = ReproducibilityFooter(
             samplingMode: "greedy", tokenID: summary.tokenIDs[digest.tokenIndex],
             top1Top2Gap: observed?.top1Top2Gap,
             logitsDigest: digest.hex,
@@ -426,10 +468,10 @@ final class RunController {
     /// enforced against, and `resident_size`, which is roughly the figure a
     /// Jetsam report prints — because the first question a kill raises is which
     /// of them grew, and a trace that carried one of them cannot answer it.
-    private func recordTrace(_ telemetry: RunTelemetry) {
+    private func recordTrace(_ telemetry: RunTelemetry, tokenCount: Int) {
         guard let trace else { return }
         trace.noteRunnerState(
-            telemetry, block: traceBlock, tokens: snapshot.tokens.count)
+            telemetry, block: traceBlock, tokens: tokenCount)
         trace.record(
             RunTraceRecorder.Sample(
                 elapsed: telemetry.elapsed,
@@ -449,7 +491,7 @@ final class RunController {
                 sentryChecks: telemetry.instrumentation?.budgetSentry?.checks,
                 sentryWorstOvershootBytes: telemetry.instrumentation?.budgetSentry?
                     .worstOvershootBytes,
-                tokens: snapshot.tokens.count,
+                tokens: tokenCount,
                 thermalState: telemetry.thermalState.rawValue))
     }
 
@@ -565,8 +607,7 @@ final class RunController {
         end.ubcVictimCache = snapshot.summary?.ubcVictimCache
         end.walkGaps =
             snapshot.summary?.walkGaps
-            ?? RunPhaseSummary.aggregate(snapshot.phaseSummaries.filter { $0.passKind == .decode })?
-            .walkGaps
+            ?? snapshot.decodePhaseAggregate?.walkGaps
         end.gpuCapabilities = snapshot.summary?.gpuCapabilities
         return end
     }
@@ -611,7 +652,7 @@ final class RunController {
             },
             tokensCompleted: snapshot.tokens.count)
         snapshot.fault = fault
-        snapshot.log.append(namedError)
+        snapshot.appendLog(namedError)
         snapshot.state = .halted(fault)
         releaseCompletedSessionResources()
         onTurnEnded?(snapshot)

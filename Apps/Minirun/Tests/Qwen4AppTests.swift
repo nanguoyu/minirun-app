@@ -884,6 +884,197 @@ final class Qwen4AppTests: XCTestCase {
         }
         XCTAssertNotNil(model.defaults.budget(for: .kimiK3))
     }
+
+    // MARK: Per-chat KV cache precision
+
+    func testKVQuantModePersistenceAndBackwardCompatibility() throws {
+        var settings = ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 1)
+        XCTAssertNil(settings.kvQuantMode)
+        XCTAssertEqual(settings.qwen4KVQuantMode, .bf16)
+
+        settings.kvQuantMode = Qwen4KVQuantMode.q8.rawValue
+        XCTAssertEqual(settings.qwen4KVQuantMode, .q8)
+        let encoded = try JSONEncoder().encode(settings)
+        XCTAssertEqual(try JSONDecoder().decode(ConversationSettings.self, from: encoded), settings)
+
+        settings.kvQuantMode = Qwen4KVQuantMode.q4.rawValue
+        XCTAssertEqual(settings.qwen4KVQuantMode, .q4)
+
+        // Unknown raw value falls back safely to .bf16.
+        settings.kvQuantMode = "fp8"
+        XCTAssertEqual(settings.qwen4KVQuantMode, .bf16)
+
+        // A chat stored before `kvQuantMode` existed decodes as nil -> .bf16.
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "kvQuantMode")
+        let older = try JSONDecoder().decode(
+            ConversationSettings.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(older.kvQuantMode)
+        XCTAssertEqual(older.qwen4KVQuantMode, .bf16)
+
+        // Restoring an existing chat from disk keeps kvQuantMode nil without rewriting it.
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MinirunKVCompat-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ConversationStore(directory: root)
+        try store.createDirectoryIfNeeded()
+        let savedChat = Conversation(
+            settings: ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 4 << 30))
+        try store.save(savedChat)
+        let reloaded = try XCTUnwrap(
+            store.load().conversations.first { $0.id == savedChat.id })
+        XCTAssertNil(reloaded.settings.kvQuantMode)
+        XCTAssertEqual(reloaded.settings.qwen4KVQuantMode, .bf16)
+    }
+
+    func testKVQuantModeUpdatesDialLongestChatReplyCeilingAndRunner() throws {
+        // Exact 8 GB iPhone .floor longest-chat capacity across .bf16 / .q8 / .q4:
+        // both at the capacity pass (2,048 tokens) and at the dial's shortest pass.
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
+        phonePolicy.maximumBufferBytes = .max
+        let phoneLadder = Qwen4DialLadder(
+            census: CatalogFixtures.qwen4PreviewCensus, config: config, policy: phonePolicy)
+        let phoneCeiling = phonePolicy.resolvedCeilingBytes
+        XCTAssertEqual(
+            Qwen4MemoryPlan.largestContext(
+                rung: .floor, census: CatalogFixtures.qwen4PreviewCensus, config: config,
+                policy: phonePolicy),
+            128_959)
+        XCTAssertEqual(
+            Qwen4MemoryPlan.largestContext(
+                rung: .floor, census: CatalogFixtures.qwen4PreviewCensus, config: config,
+                policy: phonePolicy.withKVQuantMode(.q8)),
+            233_831)
+        XCTAssertEqual(
+            Qwen4MemoryPlan.largestContext(
+                rung: .floor, census: CatalogFixtures.qwen4PreviewCensus, config: config,
+                policy: phonePolicy.withKVQuantMode(.q4)),
+            421_551)
+        XCTAssertEqual(
+            phoneLadder.largestContext(rung: .floor, budgetBytes: phoneCeiling), 227_246)
+        XCTAssertEqual(
+            phoneLadder.withKVQuantMode(.q8).largestContext(rung: .floor, budgetBytes: phoneCeiling),
+            415_992)
+        XCTAssertEqual(
+            phoneLadder.withKVQuantMode(.q4).largestContext(rung: .floor, budgetBytes: phoneCeiling),
+            744_360)
+
+        // Live wiring through AppModel: dial Longest chat, reply ceiling, and runner policy.
+        let (model, defaults) = try phoneModel(stored: [:])
+        let id = try XCTUnwrap(model.conversations.first?.id)
+        let initial = try XCTUnwrap(model.conversation(id))
+        XCTAssertNil(initial.settings.kvQuantMode)
+        XCTAssertEqual(model.kvQuantMode(in: initial), .bf16)
+
+        // Baseline .bf16 runner policy stays default (kvQuantMode == nil).
+        let bf16Runner = Qwen4ProductRuntimeProvider.runner(
+            for: initial, chat: nil, defaults: defaults)
+        XCTAssertEqual(bf16Runner.kvQuantMode, .bf16)
+        XCTAssertNil(bf16Runner.policy.kvQuantMode)
+        XCTAssertEqual(bf16Runner.policy.resolvedKVQuantMode, .bf16)
+
+        // Evaluate at a floor-rung budget and at Balanced so both rungs exercise the ladder.
+        let bf16Plan = try XCTUnwrap(model.budgetPlan(for: initial))
+        let floorBudget = bf16Plan.budget(for: .floor)
+        model.setBudget(floorBudget, in: id)
+
+        let chatBF16 = try XCTUnwrap(model.conversation(id))
+        let planBF16 = try XCTUnwrap(model.budgetPlan(for: chatBF16))
+        let longestBF16 = try XCTUnwrap(planBF16.conversationTokenCeiling)
+        let replyBF16 = model.responseTokenCeiling(for: chatBF16)
+
+        model.setKVQuantMode(.q8, in: id)
+        let chatQ8 = try XCTUnwrap(model.conversation(id))
+        XCTAssertEqual(chatQ8.settings.kvQuantMode, "q8")
+        XCTAssertEqual(model.kvQuantMode(in: chatQ8), .q8)
+        let planQ8 = try XCTUnwrap(model.budgetPlan(for: chatQ8))
+        let longestQ8 = try XCTUnwrap(planQ8.conversationTokenCeiling)
+        let replyQ8 = model.responseTokenCeiling(for: chatQ8)
+        let q8Runner = Qwen4ProductRuntimeProvider.runner(
+            for: chatQ8, chat: nil, defaults: defaults)
+        XCTAssertEqual(q8Runner.kvQuantMode, .q8)
+        XCTAssertEqual(q8Runner.policy.kvQuantMode, .q8)
+
+        model.setKVQuantMode(.q4, in: id)
+        let chatQ4 = try XCTUnwrap(model.conversation(id))
+        XCTAssertEqual(chatQ4.settings.kvQuantMode, "q4")
+        XCTAssertEqual(model.kvQuantMode(in: chatQ4), .q4)
+        let planQ4 = try XCTUnwrap(model.budgetPlan(for: chatQ4))
+        let longestQ4 = try XCTUnwrap(planQ4.conversationTokenCeiling)
+        let replyQ4 = model.responseTokenCeiling(for: chatQ4)
+        let q4Runner = Qwen4ProductRuntimeProvider.runner(
+            for: chatQ4, chat: nil, defaults: defaults)
+        XCTAssertEqual(q4Runner.kvQuantMode, .q4)
+        XCTAssertEqual(q4Runner.policy.kvQuantMode, .q4)
+
+        XCTAssertLessThan(longestBF16, longestQ8)
+        XCTAssertLessThan(longestQ8, longestQ4)
+        XCTAssertLessThan(replyBF16, replyQ8)
+        XCTAssertLessThan(replyQ8, replyQ4)
+
+        // Switching back to .bf16 stores nil and restores exact baseline dial & reply ceiling.
+        model.setKVQuantMode(.bf16, in: id)
+        let chatBack = try XCTUnwrap(model.conversation(id))
+        XCTAssertNil(chatBack.settings.kvQuantMode)
+        XCTAssertEqual(model.budgetPlan(for: chatBack), planBF16)
+        XCTAssertEqual(model.responseTokenCeiling(for: chatBack), replyBF16)
+        let backRunner = Qwen4ProductRuntimeProvider.runner(
+            for: chatBack, chat: nil, defaults: defaults)
+        XCTAssertEqual(backRunner.kvQuantMode, .bf16)
+        XCTAssertNil(backRunner.policy.kvQuantMode)
+    }
+
+    func testKVQuantModeOnlyOfferedForSupportingModelsAndClearedOnModelSwitch() throws {
+        XCTAssertEqual(ChatSettingsText.kvCache, "KV cache")
+        XCTAssertEqual(KVCacheOptions.options.map(\.title), ["Full", "8-bit", "4-bit"])
+        XCTAssertEqual(
+            KVCacheOptions.options.map(\.mode), [Qwen4KVQuantMode.bf16, .q8, .q4])
+        XCTAssertEqual(KVCacheOptions.label(.bf16), "Full")
+        XCTAssertEqual(KVCacheOptions.label(.q8), "8-bit")
+        XCTAssertEqual(KVCacheOptions.label(.q4), "4-bit")
+
+        let entries = CatalogFixtures.productPreview
+        let snapshot = CatalogFixtures.productPreviewSnapshot
+        let storage = StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
+        let installed = AppModel.previewInstalledModels(
+            models: [.qwen4_35BA3B, .deepseekV41Flash], snapshot: snapshot, storage: storage)
+        let suite = "minirun-qwen4-kv-switch-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let model = AppModel(
+            entries: entries, catalogSnapshot: snapshot,
+            runtimes: .preview(entries: entries), store: .ephemeral(),
+            userDefaults: defaults, persistsDefaults: false,
+            storage: storage,
+            downloadServices: .preview(entries: entries),
+            installed: installed,
+            seedRecordedRuns: false,
+            startDiscovery: false)
+        model.previewQwen4Ladder(try CatalogFixtures.qwen4PreviewLadder())
+        XCTAssertEqual(model.capabilities(for: .qwen4_35BA3B)?.supportsKVQuantization, true)
+        XCTAssertEqual(model.capabilities(for: .deepseekV41Flash)?.supportsKVQuantization, false)
+        XCTAssertEqual(model.capabilities(for: .deepseekV4Flash)?.supportsKVQuantization, false)
+        XCTAssertEqual(model.capabilities(for: .kimiK3)?.supportsKVQuantization, false)
+
+        let id = try XCTUnwrap(model.newConversation(modelID: .deepseekV41Flash))
+        // On DeepSeek V4.1 Flash: setting KV cache mode is a no-op.
+        XCTAssertEqual(model.conversation(id)?.settings.model, .deepseekV41Flash)
+        model.setKVQuantMode(.q4, in: id)
+        XCTAssertNil(model.conversation(id)?.settings.kvQuantMode)
+
+        // Switch to Qwen4: setting KV cache mode works.
+        model.selectModel(.qwen4_35BA3B, in: id)
+        XCTAssertEqual(model.conversation(id)?.settings.model, .qwen4_35BA3B)
+        model.setKVQuantMode(.q8, in: id)
+        XCTAssertEqual(model.conversation(id)?.settings.kvQuantMode, "q8")
+
+        // Switching back to a model without KV cache quantization clears the stored mode.
+        model.selectModel(.deepseekV41Flash, in: id)
+        XCTAssertEqual(model.conversation(id)?.settings.model, .deepseekV41Flash)
+        XCTAssertNil(model.conversation(id)?.settings.kvQuantMode)
+    }
 }
 
 /// Refuses every request: the Hub cannot be reached.

@@ -23,6 +23,30 @@ import MLXBridge
 /// shape this operator flattens.
 public protocol DeepSeekV41EngramRowProvider {
     func rows(_ indices: [Int]) throws -> (values: MLXArray, scales: MLXArray)
+
+    /// Copies the checkpoint's raw value and scale bytes for `indices` directly
+    /// into caller-provided buffers, avoiding intermediate `MLXArray` allocations
+    /// on the native chain path. Returns `nil` when the provider only serves
+    /// through ``rows(_:)``.
+    func copyRowBytes(
+        _ indices: [Int],
+        valuesInto valuesDestination: UnsafeMutableRawPointer,
+        valuesCapacity: Int,
+        scalesInto scalesDestination: UnsafeMutableRawPointer,
+        scalesCapacity: Int
+    ) throws -> (valueCount: Int, scaleCount: Int)?
+}
+
+extension DeepSeekV41EngramRowProvider {
+    public func copyRowBytes(
+        _ indices: [Int],
+        valuesInto valuesDestination: UnsafeMutableRawPointer,
+        valuesCapacity: Int,
+        scalesInto scalesDestination: UnsafeMutableRawPointer,
+        scalesCapacity: Int
+    ) throws -> (valueCount: Int, scaleCount: Int)? {
+        nil
+    }
 }
 
 /// DeepSeek V4.1 Flash's Engram: an n-gram lookup written into the residual
@@ -69,6 +93,24 @@ public enum DeepSeekV41Engram {
     /// because it moves the value.
     public static let clampValue: Float = 1e-6
 
+    /// Exact deduplication telemetry for one Engram forward call.
+    public struct DeduplicationStats: Equatable, Sendable {
+        public let totalTokens: Int
+        public let projectedTuples: Int
+        public let totalRowLookups: Int
+        public let uniqueRowLookups: Int
+
+        public init(
+            totalTokens: Int, projectedTuples: Int,
+            totalRowLookups: Int, uniqueRowLookups: Int
+        ) {
+            self.totalTokens = totalTokens
+            self.projectedTuples = projectedTuples
+            self.totalRowLookups = totalRowLookups
+            self.uniqueRowLookups = uniqueRowLookups
+        }
+    }
+
     /// Apply one Engram block to a residual stream.
     ///
     /// - Parameters:
@@ -88,6 +130,10 @@ public enum DeepSeekV41Engram {
     ///   - alive: false for positions that take no part in Engram (an image
     ///     span), whose gate is forced to zero and which therefore pass
     ///     through untouched. Text-only callers pass nil.
+    ///   - deduplicate: when true on multi-token passes (`tokens > 1`),
+    ///     deduplicates identical 24-id tuples before `wkv` projection and
+    ///     deduplicates individual row IDs before `rowProvider.rows(_:)` and
+    ///     FP8 dequantization, scattering outputs back with inverse indices.
     public static func apply(
         _ h: MLXArray,
         rowIndices: [[Int]],
@@ -103,7 +149,9 @@ public enum DeepSeekV41Engram {
         projectionDType: DType = .bfloat16,
         stream: StreamOrDevice = .default,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
-        diagnostics: DeepSeekV4Diagnostics = .validating
+        diagnostics: DeepSeekV4Diagnostics = .validating,
+        deduplicate: Bool = true,
+        onDeduplication: ((DeduplicationStats) -> Void)? = nil
     ) throws -> MLXArray {
         let tokens = try validate(
             h, rowIndices: rowIndices, wkv: wkv, queryWeight: queryWeight,
@@ -111,15 +159,94 @@ public enum DeepSeekV41Engram {
             multiplicity: multiplicity, epsilon: epsilon, alive: alive,
             headDimension: headDimension)
         let columns = rowIndices.first?.count ?? 0
+        let totalRows = tokens * columns
 
-        let lookup = try lookupRows(
-            rowIndices: rowIndices, rowProvider: rowProvider, tokens: tokens,
-            columns: columns, headDimension: headDimension,
-            diagnostics: diagnostics)
-        let kv = try project(
-            lookup.reshaped([tokens, columns * headDimension]),
-            wkv: wkv, projectionDType: projectionDType, stream: stream,
-            phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+        let kv: MLXArray
+        if deduplicate, tokens > 1 {
+            // 1. Deduplicate 24-id tuples across tokens before `wkv` projection.
+            var tupleToUnique = [[Int]: Int32]()
+            tupleToUnique.reserveCapacity(tokens)
+            var uniqueTuples = [[Int]]()
+            uniqueTuples.reserveCapacity(tokens)
+            var tupleInverse = [Int32]()
+            tupleInverse.reserveCapacity(tokens)
+            for tuple in rowIndices {
+                if let existing = tupleToUnique[tuple] {
+                    tupleInverse.append(existing)
+                } else {
+                    let index = Int32(uniqueTuples.count)
+                    tupleToUnique[tuple] = index
+                    uniqueTuples.append(tuple)
+                    tupleInverse.append(index)
+                }
+            }
+            let uniqueTupleCount = uniqueTuples.count
+
+            // 2. Deduplicate individual row IDs across the unique tuples before
+            //    `rowProvider.rows(_:)` and FP8 dequantization.
+            let tupleRowCount = uniqueTupleCount * columns
+            var rowToUnique = [Int: Int32]()
+            rowToUnique.reserveCapacity(tupleRowCount)
+            var uniqueRowIDs = [Int]()
+            uniqueRowIDs.reserveCapacity(tupleRowCount)
+            var rowInverse = [Int32]()
+            rowInverse.reserveCapacity(tupleRowCount)
+            for tuple in uniqueTuples {
+                for rowID in tuple {
+                    if let existing = rowToUnique[rowID] {
+                        rowInverse.append(existing)
+                    } else {
+                        let index = Int32(uniqueRowIDs.count)
+                        rowToUnique[rowID] = index
+                        uniqueRowIDs.append(rowID)
+                        rowInverse.append(index)
+                    }
+                }
+            }
+
+            let uniqueDeq = try fetchAndDequantizeRows(
+                flattened: uniqueRowIDs, rowProvider: rowProvider,
+                headDimension: headDimension, diagnostics: diagnostics, stream: stream)
+            let tupleLookup: MLXArray
+            if uniqueRowIDs.count == tupleRowCount {
+                tupleLookup = uniqueDeq.reshaped([uniqueTupleCount, columns * headDimension])
+            } else {
+                tupleLookup = take(uniqueDeq, MLXArray(rowInverse), axis: 0, stream: stream)
+                    .reshaped([uniqueTupleCount, columns * headDimension])
+            }
+
+            if uniqueTupleCount < tokens {
+                let uniqueKV = try project(
+                    tupleLookup, wkv: wkv, projectionDType: projectionDType, stream: stream,
+                    phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+                kv = take(uniqueKV, MLXArray(tupleInverse), axis: 0, stream: stream)
+            } else {
+                kv = try project(
+                    tupleLookup, wkv: wkv, projectionDType: projectionDType, stream: stream,
+                    phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+            }
+            onDeduplication?(
+                DeduplicationStats(
+                    totalTokens: tokens,
+                    projectedTuples: uniqueTupleCount,
+                    totalRowLookups: totalRows,
+                    uniqueRowLookups: uniqueRowIDs.count))
+        } else {
+            let lookup = try lookupRows(
+                rowIndices: rowIndices, rowProvider: rowProvider, tokens: tokens,
+                columns: columns, headDimension: headDimension,
+                diagnostics: diagnostics, stream: stream)
+            kv = try project(
+                lookup.reshaped([tokens, columns * headDimension]),
+                wkv: wkv, projectionDType: projectionDType, stream: stream,
+                phaseAccounting: phaseAccounting, diagnostics: diagnostics)
+            onDeduplication?(
+                DeduplicationStats(
+                    totalTokens: tokens,
+                    projectedTuples: tokens,
+                    totalRowLookups: totalRows,
+                    uniqueRowLookups: totalRows))
+        }
 
         return gated(
             h, kv: kv, queryWeight: queryWeight, keyWeight: keyWeight,
@@ -234,12 +361,25 @@ public enum DeepSeekV41Engram {
         tokens: Int,
         columns: Int,
         headDimension: Int,
-        diagnostics: DeepSeekV4Diagnostics
+        diagnostics: DeepSeekV4Diagnostics,
+        stream: StreamOrDevice = .default
     ) throws -> MLXArray {
         var flattened = [Int]()
         flattened.reserveCapacity(tokens * columns)
         for token in rowIndices { flattened.append(contentsOf: token) }
 
+        return try fetchAndDequantizeRows(
+            flattened: flattened, rowProvider: rowProvider,
+            headDimension: headDimension, diagnostics: diagnostics, stream: stream)
+    }
+
+    private static func fetchAndDequantizeRows(
+        flattened: [Int],
+        rowProvider: DeepSeekV41EngramRowProvider,
+        headDimension: Int,
+        diagnostics: DeepSeekV4Diagnostics,
+        stream: StreamOrDevice = .default
+    ) throws -> MLXArray {
         let fetched = try rowProvider.rows(flattened)
         guard fetched.values.dtype == .uint8, fetched.scales.dtype == .uint8 else {
             throw DeepSeekV4Error.configuration(
@@ -276,7 +416,8 @@ public enum DeepSeekV41Engram {
             groupSize: DeepSeekV41EngramConstants.scaleGroupSize,
             bits: 8,
             mode: .mxfp8,
-            dtype: .bfloat16)
+            dtype: .bfloat16,
+            stream: stream)
     }
 
     private static func validate(

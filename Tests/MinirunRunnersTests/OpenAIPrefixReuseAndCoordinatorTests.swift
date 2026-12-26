@@ -1,0 +1,1051 @@
+import Foundation
+import MLX
+import MLXBridge
+import MinirunKit
+import MinirunServer
+@testable import ModelAdapters
+import StorageCore
+import XCTest
+
+@testable import MinirunRunners
+
+/// Self-contained synthetic DeepSeek V4.1 weight source for fast, public-export-safe
+/// end-to-end verification of `DeepSeekV41HeldSession` (prefix reuse, prefix-miss warm-model
+/// fallback, greedy 0-bit-diff parity, and seeded sampling).
+private final class SyntheticV41OpenAISource: DeepSeekV41WeightSource {
+    final class SyntheticEngramIndices: DeepSeekV41EngramIndexSource {
+        private let columns: Int
+        private let tableRows: Int
+        private var lastToken: Int = 2
+
+        init(columns: Int, tableRows: Int) {
+            self.columns = columns
+            self.tableRows = tableRows
+        }
+
+        func rows(forTokens tokenIDs: [Int]) throws -> [[[Int]]] {
+            var out: [[[Int]]] = []
+            for tok in tokenIDs {
+                let cols = (0..<columns).map { c in
+                    abs((tok &* 31 &+ lastToken &* 17 &+ c &* 13)) % tableRows
+                }
+                out.append([cols])
+                lastToken = tok
+            }
+            return out
+        }
+    }
+
+    final class SyntheticEngramRows: DeepSeekV41EngramRowProvider {
+        private let headDim: Int
+        private let valuesTable: MLXArray
+        private let scalesTable: MLXArray
+
+        init(rows: Int, headDim: Int) {
+            self.headDim = headDim
+            let palette: [UInt8] = [0x30, 0x38, 0xB0, 0xB8]
+            let rawVals = (0..<(rows * headDim)).map { palette[$0 % palette.count] }
+            let rawScales = [UInt8](repeating: 127, count: rows * max(1, headDim / 32))
+            self.valuesTable = MLXArray(rawVals, [rows, headDim])
+            self.scalesTable = MLXArray(rawScales, [rows, max(1, headDim / 32)])
+            MLX.eval(valuesTable, scalesTable)
+        }
+
+        func rows(_ indices: [Int]) throws -> (values: MLXArray, scales: MLXArray) {
+            let idx = MLXArray(indices.map(Int32.init))
+            return (valuesTable[idx], scalesTable[idx])
+        }
+    }
+
+    final class SyntheticExperts: DeepSeekV41RoutedExpertSource {
+        private let w1: MXFP4Weights
+        private let w2: MXFP4Weights
+        private let w3: MXFP4Weights
+
+        init(hidden: Int, inter: Int, experts: Int) throws {
+            func make(_ rows: Int, _ cols: Int, seed: Int) throws -> MXFP4Weights {
+                let raw = MLXArray(
+                    (0..<(experts * rows * cols)).map { i in
+                        Float(((i * 13 + seed * 7) % 17) - 8) * 0.02
+                    }, [experts, rows, cols]
+                ).asType(.bfloat16)
+                let (packed, scales, _) = MLX.quantized(raw, groupSize: 32, bits: 4, mode: .mxfp4)
+                MLX.eval(packed, scales)
+                return try MXFP4Weights(packed: packed, scales: scales)
+            }
+            self.w1 = try make(inter, hidden, seed: 1)
+            self.w2 = try make(hidden, inter, seed: 2)
+            self.w3 = try make(inter, hidden, seed: 3)
+        }
+
+        func stack(
+            _ experts: [Int], projection: DeepSeekV41ExpertProjection
+        ) throws -> MXFP4Weights {
+            let source: MXFP4Weights
+            switch projection {
+            case .gate: source = w1
+            case .down: source = w2
+            case .up: source = w3
+            }
+            let idx = MLXArray(experts.map(Int32.init))
+            if experts.count == 1 {
+                let p = source.packed[experts[0]]
+                let s = source.scales[experts[0]]
+                return try MXFP4Weights(packed: p, scales: s)
+            }
+            return try MXFP4Weights(packed: source.packed[idx], scales: source.scales[idx])
+        }
+
+        func prefetch(_ experts: [Int]) throws {}
+    }
+
+    let config: DeepSeekV41Config
+    private let embeddings: MLXArray
+    private let finalNorm: MLXArray
+    private let headWeight: MLXArray
+    private let blocks: [DeepSeekV41BlockWeights]
+    var blockCheck: (() throws -> Void)?
+
+    static func makeTinyConfig() throws -> DeepSeekV41Config {
+        let inferenceJSON = """
+        {
+          "vocab_size": 64,
+          "dim": 64,
+          "moe_inter_dim": 64,
+          "n_layers": 3,
+          "n_mtp_layers": 0,
+          "dspark_block_size": 5,
+          "dspark_noise_token_id": 63,
+          "dspark_target_layer_ids": [],
+          "dspark_markov_rank": 32,
+          "dspark_n_routed_experts": 4,
+          "dspark_n_activated_experts": 2,
+          "n_heads": 2,
+          "n_routed_experts": 4,
+          "n_shared_experts": 1,
+          "n_activated_experts": 2,
+          "score_func": "sqrtsoftplus",
+          "route_scale": 1.0,
+          "swiglu_limit": 10.0,
+          "q_lora_rank": 32,
+          "head_dim": 32,
+          "rope_head_dim": 16,
+          "norm_eps": 1e-6,
+          "o_groups": 1,
+          "o_lora_rank": 32,
+          "window_size": 8,
+          "kv_source_layers": [1, 2],
+          "index_source_layers": [1, 2],
+          "original_seq_len": 128,
+          "rope_theta": 10000,
+          "rope_factor": 1,
+          "beta_fast": 32,
+          "beta_slow": 1,
+          "index_n_heads": 2,
+          "index_head_dim": 32,
+          "index_topk": 4,
+          "candidate_source_layer": 2,
+          "candidate_topk_blocks": 4,
+          "candidate_block_size": 4,
+          "hc_mult": 4,
+          "hc_sinkhorn_iters": 4,
+          "hc_eps": 1e-6,
+          "engram_layer_ids": [1],
+          "engram_vocab_size": 1024,
+          "engram_num_embeddings": [64],
+          "engram_max_ngram_size": 2,
+          "engram_pad_id": 2,
+          "engram_compressed_vocab_size": 32,
+          "dtype": "fp8",
+          "expert_dtype": "fp4",
+          "compress_rope_theta": 10000,
+          "compress_ratios": [0, 2, 1],
+          "vision_n_layers": 1,
+          "vision_dim": 32,
+          "vision_n_heads": 2,
+          "vision_inter_dim": 64,
+          "vision_patch_size": 14,
+          "vision_downsample_ratio": 2,
+          "vision_max_n_token": 64,
+          "vision_min_pixels": 196,
+          "vision_max_wh_ratio": null,
+          "image_token_id": 62,
+          "engram_n_heads": 2,
+          "engram_head_dim": 32,
+          "vision_rope_theta": 10000
+        }
+        """
+        let hfJSON = """
+        {
+          "architectures": ["DeepseekV41ForCausalLM"],
+          "model_type": "deepseek_v41",
+          "dtype": "bfloat16",
+          "transformers_version": "5.6.0",
+          "bos_token_id": 0,
+          "eos_token_id": 1,
+          "pad_token_id": 2,
+          "image_token_id": 62,
+          "quantization_config": {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [32, 32],
+            "scale_fmt": "ue8m0",
+            "expert_dtype": "fp4"
+          },
+          "text_config": {
+            "model_type": "deepseek_v41_text",
+            "vocab_size": 64,
+            "hidden_size": 64,
+            "moe_intermediate_size": 64,
+            "num_hidden_layers": 3,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "qk_rope_head_dim": 16,
+            "q_lora_rank": 32,
+            "o_lora_rank": 32,
+            "o_groups": 1,
+            "hidden_act": "silu",
+            "swiglu_limit": 10.0,
+            "rms_norm_eps": 1e-6,
+            "attention_bias": false,
+            "attention_dropout": 0.0,
+            "initializer_range": 0.02,
+            "use_cache": true,
+            "tie_word_embeddings": false,
+            "max_position_embeddings": 128,
+            "rope_theta": 10000,
+            "rope_scaling": {
+              "rope_type": "yarn",
+              "factor": 1,
+              "beta_fast": 32,
+              "beta_slow": 1,
+              "original_max_position_embeddings": 128
+            },
+            "n_routed_experts": 4,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "scoring_func": "sqrtsoftplus",
+            "topk_method": "noaux_tc",
+            "norm_topk_prob": true,
+            "routed_scaling_factor": 1.0,
+            "sliding_window": 8,
+            "compress_ratios": [0, 2, 1],
+            "compress_rope_theta": 10000,
+            "kv_source_layer_ids": [1, 2],
+            "index_source_layer_ids": [1, 2],
+            "index_n_heads": 2,
+            "index_head_dim": 32,
+            "index_topk": 4,
+            "candidate_source_layer_id": 2,
+            "candidate_topk_blocks": 4,
+            "candidate_block_size": 4,
+            "hc_mult": 4,
+            "hc_sinkhorn_iters": 4,
+            "hc_eps": 1e-6,
+            "engram_layer_ids": [1],
+            "engram_num_embeddings": [64],
+            "engram_max_ngram_size": 2,
+            "engram_vocab_size": 1024,
+            "engram_n_heads": 2,
+            "engram_head_dim": 32,
+            "engram_pad_token_id": 2,
+            "engram_compressed_vocab_size": 32,
+            "num_nextn_predict_layers": 0,
+            "dspark_block_size": 5,
+            "dspark_noise_token_id": 63,
+            "dspark_target_layer_ids": [],
+            "dspark_markov_rank": 32,
+            "dspark_n_routed_experts": 4,
+            "dspark_num_experts_per_tok": 2
+          },
+          "vision_config": {
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 1,
+            "hidden_size": 32,
+            "num_attention_heads": 2,
+            "intermediate_size": 64,
+            "patch_size": 14,
+            "rope_theta": 10000,
+            "downsample_ratio": 2,
+            "max_image_tokens": 64,
+            "min_pixels": 196,
+            "max_wh_ratio": null
+          }
+        }
+        """
+        return try DeepSeekV41Config(
+            inferenceJSON: Data(inferenceJSON.utf8),
+            huggingFaceJSON: Data(hfJSON.utf8))
+    }
+
+    init(config: DeepSeekV41Config) throws {
+        self.config = config
+        let d = config.hiddenSize
+        let v = config.vocabularySize
+
+        func arr(_ shape: [Int], scale: Float = 0.03, seed: Int, dtype: DType = .bfloat16) -> MLXArray {
+            let count = shape.reduce(1, *)
+            let data = (0..<count).map { i -> Float in
+                Float(((i * 31 + seed * 17) % 23) - 11) * scale
+            }
+            let a = MLXArray(data, shape).asType(dtype)
+            MLX.eval(a)
+            return a
+        }
+
+        func fp8(_ outDim: Int, _ inDim: Int, seed: Int) throws -> BlockFP8Weights {
+            // Finite E4M3FN byte values in [-1.0, 1.0]: 0x38 (+1.0), 0x30 (+0.5), 0xB0 (-0.5), 0xB8 (-1.0)
+            let palette: [UInt8] = [0x30, 0x38, 0xB0, 0xB8, 0x28, 0xA8]
+            let packed = (0..<(outDim * inDim)).map { i in
+                palette[(i * 7 + seed * 13) % palette.count]
+            }
+            let blockRows = 32
+            let blockCols = 32
+            let scaleCount = ((outDim + blockRows - 1) / blockRows)
+                * ((inDim + blockCols - 1) / blockCols)
+            let scales = [UInt8](repeating: 122, count: scaleCount)
+            return try packed.withUnsafeBytes { packedRaw in
+                try scales.withUnsafeBytes { scaleRaw in
+                    try BlockFP8Weights(
+                        packedBytes: packedRaw,
+                        compactScaleBytes: scaleRaw,
+                        outFeatures: outDim,
+                        inFeatures: inDim,
+                        scaleBlockRows: blockRows,
+                        scaleBlockColumns: blockCols)
+                }
+            }
+        }
+
+        self.embeddings = arr([v, d], scale: 0.05, seed: 101)
+        self.finalNorm = MLXArray.ones([d], dtype: .float32)
+        self.headWeight = arr([v, d], scale: 0.05, seed: 202, dtype: .float32)
+
+        var built: [DeepSeekV41BlockWeights] = []
+        let m = config.hyperConnectionMultiplicity
+        for block in 0..<config.numberOfLayers {
+            let mode = try config.attentionMode(block: block)
+            let ratio = try config.compressionRatio(block: block)
+
+            let hyper = DeepSeekV41DenseBlock.HyperWeights(
+                attentionFunction: arr([m * (m + 2), m * d], scale: 0.01, seed: block * 10 + 1, dtype: .float32),
+                attentionBase: arr([m * (m + 2)], scale: 0.01, seed: block * 10 + 2, dtype: .float32),
+                attentionScale: MLXArray([Float](repeating: 0.1, count: 3), [3]),
+                feedForwardFunction: arr([m * (m + 2), m * d], scale: 0.01, seed: block * 10 + 3, dtype: .float32),
+                feedForwardBase: arr([m * (m + 2)], scale: 0.01, seed: block * 10 + 4, dtype: .float32),
+                feedForwardScale: MLXArray([Float](repeating: 0.1, count: 3), [3]),
+                attentionNorm: MLXArray.ones([d], dtype: .float32),
+                feedForwardNorm: MLXArray.ones([d], dtype: .float32))
+
+            let nHeads = config.numberOfAttentionHeads
+            let hd = config.attentionHeadDimension
+            let qRank = config.queryLowRank
+            let oRank = config.outputLowRank
+            let idxHeads = config.indexHeadCount
+            let idxDim = config.indexHeadDimension
+
+            let hasCompKV = (mode == .full)
+            let hasCompGate = (mode == .full && ratio > 1)
+            let hasIdx = (mode == .full || mode == .reindex)
+
+            let attention = DeepSeekV41AttentionWeights(
+                sink: MLXArray.zeros([nHeads], dtype: .float32),
+                queryDown: try fp8(qRank, d, seed: block * 20 + 1),
+                queryNorm: MLXArray.ones([qRank], dtype: .float32),
+                queryUp: try fp8(nHeads * hd, qRank, seed: block * 20 + 2),
+                keyValue: try fp8(hd, d, seed: block * 20 + 3),
+                keyValueNorm: MLXArray.ones([hd], dtype: .float32),
+                outputDown: arr([config.outputGroups * oRank, nHeads * hd / config.outputGroups], scale: 0.02, seed: block * 20 + 4, dtype: .bfloat16),
+                outputUp: try fp8(d, oRank, seed: block * 20 + 5),
+                compressorKeyValue: hasCompKV ? arr([hd, d], scale: 0.02, seed: block * 20 + 6, dtype: .bfloat16) : nil,
+                compressorGate: hasCompGate ? arr([hd, d], scale: 0.02, seed: block * 20 + 7, dtype: .bfloat16) : nil,
+                compressorNorm: hasCompKV ? MLXArray.ones([hd], dtype: .float32) : nil,
+                indexerKey: hasIdx ? arr([idxDim, hd], scale: 0.02, seed: block * 20 + 8, dtype: .bfloat16) : nil,
+                indexerKeyNorm: hasIdx ? MLXArray.ones([idxDim], dtype: .float32) : nil,
+                indexerQueryUp: hasIdx ? try fp8(idxHeads * idxDim, qRank, seed: block * 20 + 9) : nil,
+                indexerWeights: hasIdx ? arr([idxHeads, d], scale: 0.02, seed: block * 20 + 10, dtype: .float32) : nil)
+
+            let engram: DeepSeekV41BlockWeights.Engram?
+            if config.hasEngram(block: block) {
+                let columns = (config.engramMaximumNGramSize - 1) * config.engramHeadCount
+                let rowDim = columns * config.engramHeadDimension
+                engram = DeepSeekV41BlockWeights.Engram(
+                    keyValue: try fp8(d * (m + 1), rowDim, seed: block * 40 + 1),
+                    queryWeight: MLXArray.ones([m, d], dtype: .float32),
+                    keyWeight: MLXArray.ones([m, d], dtype: .float32),
+                    rowProvider: SyntheticEngramRows(rows: 64, headDim: config.engramHeadDimension))
+            } else {
+                engram = nil
+            }
+
+            let blockWeights = DeepSeekV41BlockWeights(
+                hyper: hyper,
+                attention: attention,
+                gateWeight: arr([config.routedExpertCount, d], scale: 0.05, seed: block * 30 + 1, dtype: .float32),
+                gateBias: MLXArray.zeros([config.routedExpertCount], dtype: .float32),
+                sharedGate: try fp8(config.expertIntermediateSize, d, seed: block * 30 + 2),
+                sharedDown: try fp8(d, config.expertIntermediateSize, seed: block * 30 + 3),
+                sharedUp: try fp8(config.expertIntermediateSize, d, seed: block * 30 + 4),
+                experts: try SyntheticExperts(
+                    hidden: d, inter: config.expertIntermediateSize, experts: config.routedExpertCount),
+                engram: engram)
+            built.append(blockWeights)
+        }
+        self.blocks = built
+    }
+
+    func embeddingRows(_ tokens: [Int]) throws -> MLXArray {
+        embeddings[MLXArray(tokens.map(Int32.init))]
+    }
+
+    func finalNormWeight() throws -> MLXArray { finalNorm }
+
+    func logits(normalized: MLXArray) throws -> MLXArray {
+        MLX.matmul(normalized.asType(.float32), headWeight.transposed())
+    }
+
+    func withBlock<R>(_ index: Int, _ body: (DeepSeekV41BlockWeights) throws -> R) throws -> R {
+        try blockCheck?()
+        return try body(blocks[index])
+    }
+}
+
+final class OpenAIPrefixReuseAndCoordinatorTests: XCTestCase {
+    private let stops = [1_023, 1_022]
+
+    private static var scratch: URL?
+    private static var qwenContainerURL: URL?
+
+    override class func setUp() {
+        super.setUp()
+        do {
+            let root = try Qwen4ModelFixture.makeScratch("openai-prefix-reuse")
+            scratch = root
+            qwenContainerURL = try Qwen4ModelFixture.unpack("a", into: root)
+        } catch {
+            XCTFail("the fixture did not unpack: \(error)")
+        }
+    }
+
+    override class func tearDown() {
+        ActiveHeldModelStore.releaseAll()
+        Qwen4ModelFixture.removeScratch(scratch)
+        scratch = nil
+        qwenContainerURL = nil
+        super.tearDown()
+    }
+
+    override func tearDown() {
+        ActiveHeldModelStore.releaseAll()
+        super.tearDown()
+    }
+
+    private func makeQwen4Model() throws -> Qwen4Model {
+        var options = Qwen4ModelOptions()
+        options.activationDType = .float32
+        options.rowDequantization = .float32
+        return try Qwen4Model(
+            container: Qwen4Container(directory: try XCTUnwrap(Self.qwenContainerURL)),
+            options: options)
+    }
+
+    // MARK: - Qwen4 Prefix Reuse + 1-Slot System Checkpoint
+
+    func testQwen4StrictTokenIDPrefixContinuationMatchesContinuedConversationBitForBit() throws {
+        let model = try makeQwen4Model()
+        let reference = try Qwen4ModelFixture.reference("a")
+
+        // Reference two-turn continued conversation.
+        let conv = try Qwen4Conversation(model: model, passTokens: 4, stopTokenIDs: stops)
+        let refTurn1 = try conv.respond(to: reference.prompt, maxNewTokens: 3)
+        let userTurn2Suffix = [19, 204, 88, 12]
+        let refTurn2 = try conv.respond(to: userTurn2Suffix, maxNewTokens: 3)
+
+        // Stateless OpenAI executor turn 1.
+        var session: Qwen4ChatSession? = nil
+        var checkpoint: Qwen4SystemCheckpoint? = nil
+        let out1 = try Qwen4OpenAITurnExecutor.execute(
+            model: model,
+            artifactKey: "fixture-a",
+            kvQuantMode: .bf16,
+            promptIDs: reference.prompt,
+            plan: .fullPrefill(systemPrefixLength: nil),
+            session: &session,
+            systemCheckpoint: &checkpoint,
+            maxSystemCheckpointBytes: nil,
+            maxNewTokens: 3,
+            passTokens: 4,
+            stopTokenIDs: stops)
+        XCTAssertEqual(out1.cachedTokens, 0)
+        XCTAssertEqual(out1.generatedTokenIDs, refTurn1.generatedTokenIDs)
+
+        // Stateless turn 2 sends the FULL prompt IDs up through userTurn2Suffix.
+        let fullTurn2Prompt =
+            try XCTUnwrap(session?.consumedTokenIDs)
+            + refTurn2.fedTokenIDs
+        let prior = Qwen4PrefixMatcher.PriorTurnSnapshot(
+            consumedTokenIDs: try XCTUnwrap(session?.consumedTokenIDs),
+            isUsable: true,
+            requestMessages: [.user("hi")],
+            assistantContent: "reply",
+            assistantReasoning: nil,
+            reasoningEffort: .off)
+        let plan2 = try Qwen4PrefixMatcher.resolve(
+            promptIDs: fullTurn2Prompt,
+            messages: [.user("hi"), .assistant("reply"), .user("next")],
+            reasoningEffort: .off,
+            prior: prior,
+            systemCheckpointTokenIDs: nil,
+            systemPrefixTokenCount: nil,
+            encodeContinuationSuffix: { _, _ in [] })
+
+        guard case .exactTokenPrefix(let cached, let delta) = plan2 else {
+            return XCTFail("Expected exactTokenPrefix, got \(plan2)")
+        }
+        XCTAssertEqual(cached, session?.consumedTokenIDs.count)
+        XCTAssertEqual(delta, refTurn2.fedTokenIDs)
+
+        let out2 = try Qwen4OpenAITurnExecutor.execute(
+            model: model,
+            artifactKey: "fixture-a",
+            kvQuantMode: .bf16,
+            promptIDs: fullTurn2Prompt,
+            plan: plan2,
+            session: &session,
+            systemCheckpoint: &checkpoint,
+            maxSystemCheckpointBytes: nil,
+            maxNewTokens: 3,
+            passTokens: 4,
+            stopTokenIDs: stops)
+        XCTAssertGreaterThan(out2.cachedTokens, 0)
+        XCTAssertEqual(out2.cachedTokens, cached)
+        XCTAssertEqual(out2.generatedTokenIDs, refTurn2.generatedTokenIDs)
+    }
+
+    func testQwen4CanonicalMessageContinuationHandlesAssistantWhitespaceNormalization() throws {
+        let prior = Qwen4PrefixMatcher.PriorTurnSnapshot(
+            consumedTokenIDs: [1, 2, 3, 4, 5],
+            isUsable: true,
+            requestMessages: [.system("Be helpful."), .user("Hello")],
+            assistantContent: "Hi there!\n  ",
+            assistantReasoning: "  thought  \n",
+            reasoningEffort: .high)
+
+        // Stateless request #2 has stripped whitespace -> raw token IDs diverge at index 4.
+        let plan = try Qwen4PrefixMatcher.resolve(
+            promptIDs: [1, 2, 3, 4, 99, 100, 101],
+            messages: [
+                .system("Be helpful."),
+                .user("Hello"),
+                .assistant("Hi there!", reasoning: "thought"),
+                .user("Follow up"),
+            ],
+            reasoningEffort: .high,
+            prior: prior,
+            systemCheckpointTokenIDs: nil,
+            systemPrefixTokenCount: nil,
+            encodeContinuationSuffix: { remaining, _ in
+                XCTAssertEqual(remaining, [.user("Follow up")])
+                return [77, 78, 79]
+            })
+        XCTAssertEqual(
+            plan,
+            .canonicalMessageContinuation(cachedTokens: 5, continuationTokenIDs: [77, 78, 79]))
+    }
+
+    func testQwen4OneSlotSystemPromptCheckpointReusesAcrossUnrelatedConversations() throws {
+        let model = try makeQwen4Model()
+        let systemPrefix = [10, 20, 30, 40]
+        let convAPrompt = systemPrefix + [101, 102, 103]
+        let convBPrompt = systemPrefix + [201, 202, 203, 204]
+
+        var session: Qwen4ChatSession? = nil
+        var checkpoint: Qwen4SystemCheckpoint? = nil
+
+        // 1. Conversation A with headroom allows 1-slot system checkpoint creation.
+        let planA = try Qwen4PrefixMatcher.resolve(
+            promptIDs: convAPrompt,
+            messages: [.system("sys"), .user("A")],
+            reasoningEffort: .off,
+            prior: nil,
+            systemCheckpointTokenIDs: nil,
+            systemPrefixTokenCount: systemPrefix.count,
+            encodeContinuationSuffix: { _, _ in [] },
+            systemCheckpointMinimumTokens: 4)
+        XCTAssertEqual(planA, .fullPrefill(systemPrefixLength: 4))
+
+        let outA = try Qwen4OpenAITurnExecutor.execute(
+            model: model,
+            artifactKey: "fixture-a",
+            kvQuantMode: .bf16,
+            promptIDs: convAPrompt,
+            plan: planA,
+            session: &session,
+            systemCheckpoint: &checkpoint,
+            maxSystemCheckpointBytes: 128 << 20,
+            maxNewTokens: 3,
+            passTokens: 4,
+            stopTokenIDs: stops)
+        XCTAssertEqual(outA.cachedTokens, 0)
+        XCTAssertTrue(outA.createdSystemCheckpoint)
+        XCTAssertEqual(checkpoint?.tokenIDs, systemPrefix)
+        let actualPrefixBytes = try XCTUnwrap(checkpoint?.residentBytes)
+        XCTAssertGreaterThan(actualPrefixBytes, 0)
+
+        // 2. Unrelated Conversation B sharing the same system prefix hits the 1-slot checkpoint!
+        let priorA = Qwen4PrefixMatcher.PriorTurnSnapshot(
+            consumedTokenIDs: try XCTUnwrap(session?.consumedTokenIDs),
+            isUsable: true,
+            requestMessages: [.system("sys"), .user("A")],
+            assistantContent: "replyA",
+            assistantReasoning: nil,
+            reasoningEffort: .off)
+        let planB = try Qwen4PrefixMatcher.resolve(
+            promptIDs: convBPrompt,
+            messages: [.system("sys"), .user("B")],
+            reasoningEffort: .off,
+            prior: priorA,
+            systemCheckpointTokenIDs: checkpoint?.tokenIDs,
+            systemPrefixTokenCount: systemPrefix.count,
+            encodeContinuationSuffix: { _, _ in [] },
+            systemCheckpointMinimumTokens: 4)
+        XCTAssertEqual(
+            planB,
+            .systemCheckpoint(cachedTokens: 4, deltaTokenIDs: [201, 202, 203, 204]))
+
+        let outB = try Qwen4OpenAITurnExecutor.execute(
+            model: model,
+            artifactKey: "fixture-a",
+            kvQuantMode: .bf16,
+            promptIDs: convBPrompt,
+            plan: planB,
+            session: &session,
+            systemCheckpoint: &checkpoint,
+            maxSystemCheckpointBytes: 128 << 20,
+            maxNewTokens: 3,
+            passTokens: 4,
+            stopTokenIDs: stops)
+        XCTAssertEqual(outB.cachedTokens, 4)
+
+        // Compare against a fresh session that prefilled the same systemPrefix + user B!
+        let referenceFresh = try Qwen4ChatSession(model: model, stopTokenIDs: stops)
+        try referenceFresh.prefillPrefix(model: model, tokenIDs: systemPrefix, passTokens: 4)
+        let refB = try referenceFresh.respondDirect(
+            model: model, deltaTokenIDs: [201, 202, 203, 204], maxNewTokens: 3, passTokens: 4)
+        XCTAssertEqual(outB.generatedTokenIDs, refB.generatedTokenIDs)
+
+        // 3. A5(a): When `maxSystemCheckpointBytes` is smaller than the actual materialized
+        // prefix state's `residentBytes`, no checkpoint is retained (never exceeds budget).
+        var tightSession: Qwen4ChatSession? = nil
+        var tightCkpt: Qwen4SystemCheckpoint? = nil
+        let outTight = try Qwen4OpenAITurnExecutor.execute(
+            model: model,
+            artifactKey: "fixture-a",
+            kvQuantMode: .bf16,
+            promptIDs: convAPrompt,
+            plan: .fullPrefill(systemPrefixLength: 4),
+            session: &tightSession,
+            systemCheckpoint: &tightCkpt,
+            maxSystemCheckpointBytes: actualPrefixBytes - 1,
+            maxNewTokens: 2,
+            passTokens: 4,
+            stopTokenIDs: stops)
+        XCTAssertFalse(outTight.createdSystemCheckpoint)
+        XCTAssertNil(tightCkpt)
+
+        // 4. A5(b): On `.fullPrefill` for an unrelated System Prompt B, any stale System Prompt A
+        // checkpoint is cleared BEFORE prefill executes (zero coexistence).
+        let staleCkpt = try XCTUnwrap(checkpoint)
+        var clearedCkpt: Qwen4SystemCheckpoint? = staleCkpt
+        var freshSession: Qwen4ChatSession? = session
+        let outMiss = try Qwen4OpenAITurnExecutor.execute(
+            model: model,
+            artifactKey: "fixture-a",
+            kvQuantMode: .bf16,
+            promptIDs: [99, 98, 97, 96, 95],
+            plan: .fullPrefill(systemPrefixLength: nil),
+            session: &freshSession,
+            systemCheckpoint: &clearedCkpt,
+            maxSystemCheckpointBytes: nil,
+            maxNewTokens: 2,
+            passTokens: 4,
+            stopTokenIDs: stops)
+        XCTAssertFalse(outMiss.createdSystemCheckpoint)
+        XCTAssertNil(clearedCkpt, "Stale system checkpoint must be cleared on fullPrefill miss")
+    }
+
+    // MARK: - DeepSeek V4.1 Held Session Prefix Reuse & Warm-Model Prefix-Miss Fallback
+
+    func testDeepSeekV41HeldSessionStrictPrefixReuseWarmMissAndSeededSampling() throws {
+        let config = try SyntheticV41OpenAISource.makeTinyConfig()
+        let source = try SyntheticV41OpenAISource(config: config)
+        let makeIndices: () -> any DeepSeekV41EngramIndexSource = {
+            SyntheticV41OpenAISource.SyntheticEngramIndices(
+                columns: (config.engramMaximumNGramSize - 1) * config.engramHeadCount,
+                tableRows: 64)
+        }
+        let model = try DeepSeekV41Model(
+            config: config, source: source, engramIndices: makeIndices,
+            positionCount: config.maximumPositionCount, diagnostics: .validating)
+
+        let held = DeepSeekV41HeldSession(
+            artifactKey: "synthetic-v41",
+            declaredBudgetBytes: 4 << 30,
+            model: model,
+            eosTokenIDs: [1])
+
+        // Turn 1: full prefill from position 0.
+        let prompt1 = [0, 5, 12, 18, 22]
+        let turn1 = try held.runTurn(promptIDs: prompt1, maxNewTokens: 3, sampling: .greedy)
+        XCTAssertEqual(turn1.cachedTokens, 0)
+        XCTAssertFalse(turn1.reusedWarmModel)
+        XCTAssertEqual(turn1.generatedTokenIDs.count, 3)
+
+        // Verify 0-bit-diff greedy parity against direct DeepSeekV41Model.prefill + decode.
+        let refModel = try DeepSeekV41Model(
+            config: config, source: source, engramIndices: makeIndices,
+            positionCount: config.maximumPositionCount, diagnostics: .validating)
+        let refPre1 = try refModel.prefill(tokenIDs: prompt1, decodePositionLimit: 12)
+        var refState = refPre1.state
+        var refIDs1 = [refPre1.step.greedyTokenID]
+        for _ in 1..<3 {
+            let step = try refModel.decode(tokenID: refIDs1.last!, state: &refState)
+            refIDs1.append(step.greedyTokenID)
+        }
+        XCTAssertEqual(turn1.generatedTokenIDs, refIDs1)
+
+        // Turn 2: strict token-ID prefix continuation -> cachedTokens == state.tokenIDs.count > 0!
+        let consumedAfterTurn1 = try XCTUnwrap(held.state?.tokenIDs)
+        XCTAssertEqual(consumedAfterTurn1.count, prompt1.count + 2)
+        let deltaTokens = [try XCTUnwrap(held.pendingTokenID), 30, 31, 32]
+        let prompt2 = consumedAfterTurn1 + deltaTokens
+
+        let turn2 = try held.runTurn(promptIDs: prompt2, maxNewTokens: 3, sampling: .greedy)
+        XCTAssertEqual(turn2.cachedTokens, consumedAfterTurn1.count)
+        XCTAssertGreaterThan(turn2.cachedTokens, 0)
+        XCTAssertTrue(turn2.reusedWarmModel)
+        if case .continued(let reused, let added) = turn2.sessionPath {
+            XCTAssertEqual(reused, consumedAfterTurn1.count)
+            XCTAssertEqual(added, deltaTokens.count)
+        } else {
+            XCTFail("Expected .continued session path, got \(turn2.sessionPath)")
+        }
+
+        // Verify bit-for-bit parity against direct DeepSeekV41Model.prefill(continuing:).
+        let refCont = try refModel.prefill(
+            tokenIDs: prompt2,
+            firstBlockTokens: prompt1.count,
+            continuing: refState,
+            decodePositionLimit: prompt2.count + 2,
+            laterTurns: .block,
+            laterTurnBlocks: [consumedAfterTurn1.count..<prompt2.count])
+        var refState2 = refCont.state
+        var refIDs2 = [refCont.step.greedyTokenID]
+        for _ in 1..<3 {
+            let step = try refModel.decode(tokenID: refIDs2.last!, state: &refState2)
+            refIDs2.append(step.greedyTokenID)
+        }
+        XCTAssertEqual(turn2.generatedTokenIDs, refIDs2)
+
+        // Turn 3: unrelated prompt (prefix miss) -> releases old state, keeps warm model, prefills fresh!
+        let prompt3 = [0, 41, 42, 43]
+        let turn3 = try held.runTurn(promptIDs: prompt3, maxNewTokens: 3, sampling: .greedy)
+        XCTAssertEqual(turn3.cachedTokens, 0)
+        XCTAssertTrue(turn3.reusedWarmModel)
+
+        let freshRef = try refModel.prefill(tokenIDs: prompt3, decodePositionLimit: 10)
+        var freshState = freshRef.state
+        var freshIDs = [freshRef.step.greedyTokenID]
+        for _ in 1..<3 {
+            let step = try refModel.decode(tokenID: freshIDs.last!, state: &freshState)
+            freshIDs.append(step.greedyTokenID)
+        }
+        XCTAssertEqual(turn3.generatedTokenIDs, freshIDs)
+
+        // Turn 4: deterministic seeded sampling on DeepSeekV41HeldSession.
+        let sampling = SamplingParameters(temperature: 1.0, topP: 0.9, seed: 777)
+        let sampled1 = try held.runTurn(promptIDs: [0, 9, 10], maxNewTokens: 4, sampling: sampling)
+        let sampled2 = try held.runTurn(promptIDs: [0, 9, 10], maxNewTokens: 4, sampling: sampling)
+        XCTAssertEqual(sampled1.generatedTokenIDs, sampled2.generatedTokenIDs)
+    }
+
+    // MARK: - ActiveHeldModelStore Single-Model Exclusivity
+
+    func testActiveHeldModelStoreEnforcesSingleHeldModelAcrossOpenAIAndApp() throws {
+        ActiveHeldModelStore.releaseAll()
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .none)
+
+        // 1. Hold Qwen4 OpenAI state.
+        let qwenContainer = try Qwen4Container(directory: try XCTUnwrap(Self.qwenContainerURL))
+        var qwenOpts = Qwen4ModelOptions()
+        qwenOpts.activationDType = .float32
+        qwenOpts.rowDequantization = .float32
+        let qwenModel = try Qwen4Model(container: qwenContainer, options: qwenOpts)
+        let qwenSession = try Qwen4ChatSession(model: qwenModel, stopTokenIDs: stops)
+        let qwenHeld = Qwen4OpenAIHeldState(
+            artifactKey: "qwen-key",
+            declaredBudgetBytes: 8 << 30,
+            kvQuantMode: .bf16,
+            container: qwenContainer,
+            model: qwenModel,
+            rung: .floor,
+            session: qwenSession,
+            entryFootprintBytes: 0)
+        ActiveHeldModelStore.holdQwen4OpenAI(qwenHeld)
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .qwen4OpenAI)
+
+        // 2. Switching to DeepSeek V4.1 OpenAI releases Qwen4 OpenAI first.
+        let v41Config = try SyntheticV41OpenAISource.makeTinyConfig()
+        let v41Source = try SyntheticV41OpenAISource(config: v41Config)
+        let v41Model = try DeepSeekV41Model(
+            config: v41Config, source: v41Source,
+            engramIndices: {
+                SyntheticV41OpenAISource.SyntheticEngramIndices(
+                    columns: (v41Config.engramMaximumNGramSize - 1) * v41Config.engramHeadCount,
+                    tableRows: 64)
+            },
+            positionCount: v41Config.maximumPositionCount, diagnostics: .validating)
+        let v41Held = DeepSeekV41HeldSession(
+            artifactKey: "v41-key",
+            declaredBudgetBytes: 8 << 30,
+            model: v41Model,
+            eosTokenIDs: [1])
+        ActiveHeldModelStore.holdDeepSeekV41OpenAI(v41Held)
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .deepseekV41OpenAI)
+        XCTAssertFalse(v41Held.isReleased)
+
+        // 3. App chat taking/holding a conversation releases the OpenAI V4.1 model!
+        let appHeld = Qwen4HeldConversations.Held(
+            conversationID: "app-conv-1",
+            artifactKey: "qwen-key",
+            container: qwenContainer,
+            model: qwenModel,
+            rung: .floor,
+            session: qwenSession,
+            historyKey: "h1",
+            entryFootprintBytes: 0)
+        Qwen4HeldConversations.hold(appHeld)
+        XCTAssertTrue(v41Held.isReleased, "App chat hold must release OpenAI held V4.1 model")
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .qwen4App)
+
+        // 4. releaseAll drops everything.
+        ActiveHeldModelStore.releaseAll()
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .none)
+        XCTAssertNil(Qwen4HeldConversations.heldConversationID)
+
+        // 5. A7: `Qwen4HeldConversations.releaseAll()` and `release(except:)` also evict OpenAI models.
+        let v41Held2 = DeepSeekV41HeldSession(
+            artifactKey: "v41-key-2",
+            declaredBudgetBytes: 8 << 30,
+            model: v41Model,
+            eosTokenIDs: [1])
+        ActiveHeldModelStore.holdDeepSeekV41OpenAI(v41Held2)
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .deepseekV41OpenAI)
+        Qwen4HeldConversations.release(except: "some-app-conv")
+        XCTAssertTrue(v41Held2.isReleased)
+        XCTAssertEqual(ActiveHeldModelStore.activeKind, .none)
+    }
+
+    // MARK: - Rework Round 1 Regression Tests (A1, A2, A3, A4, A6, A7)
+
+    func testDeepSeekV41ArtifactCheckBoxRebindsPerTurnAndNeverPoisonsTurn2() throws {
+        let config = try SyntheticV41OpenAISource.makeTinyConfig()
+        let source = try SyntheticV41OpenAISource(config: config)
+        let checkBox = DeepSeekV41HeldSession.TurnCheckBox()
+        var blockCheckInvocations = 0
+        source.blockCheck = {
+            blockCheckInvocations += 1
+            try checkBox.check()
+        }
+        let makeIndices: () -> any DeepSeekV41EngramIndexSource = {
+            SyntheticV41OpenAISource.SyntheticEngramIndices(
+                columns: (config.engramMaximumNGramSize - 1) * config.engramHeadCount,
+                tableRows: 64)
+        }
+        let model = try DeepSeekV41Model(
+            config: config, source: source, engramIndices: makeIndices,
+            positionCount: config.maximumPositionCount, diagnostics: .validating)
+        let held = DeepSeekV41HeldSession(
+            artifactKey: "v41-checkbox",
+            declaredBudgetBytes: 4 << 30,
+            model: model,
+            eosTokenIDs: [1],
+            artifactCheckBox: checkBox)
+
+        // Turn 1 cancels cleanly after token 0 (simulating stop-sequence or client cancel).
+        let token1 = LocalAPICancellationToken()
+        XCTAssertThrowsError(
+            try held.runTurn(
+                promptIDs: [0, 5, 6, 7],
+                maxNewTokens: 4,
+                cancellationCheck: {
+                    if token1.isCancelled { throw CancellationError() }
+                },
+                onToken: { _, _ in token1.cancel() })
+        ) { err in
+            XCTAssertTrue(err is CancellationError)
+        }
+        XCTAssertTrue(token1.isCancelled)
+        XCTAssertGreaterThan(blockCheckInvocations, 0)
+
+        // Turn 2 uses a fresh uncancelled latch -> must succeed (Turn 1 cancel NEVER poisons Turn 2).
+        let token2 = LocalAPICancellationToken()
+        let turn2 = try held.runTurn(
+            promptIDs: [0, 8, 9, 10],
+            maxNewTokens: 2,
+            cancellationCheck: {
+                if token2.isCancelled { throw CancellationError() }
+            })
+        XCTAssertEqual(turn2.generatedTokenIDs.count, 2)
+
+        // Turn 3 cancels inside block read via its own check -> must abort promptly!
+        let countBeforeTurn3 = blockCheckInvocations
+        let token3 = LocalAPICancellationToken()
+        token3.cancel()
+        XCTAssertThrowsError(
+            try held.runTurn(
+                promptIDs: [0, 11, 12, 13],
+                maxNewTokens: 2,
+                cancellationCheck: {
+                    if token3.isCancelled { throw CancellationError() }
+                })
+        ) { err in
+            XCTAssertTrue(err is CancellationError)
+        }
+        XCTAssertEqual(blockCheckInvocations, countBeforeTurn3, "Cancelled before block execution")
+    }
+
+    func testMapErrorUnwrapsQwen4ChatSessionStoppedAndMapsBudgetErrorsTo503() {
+        let budgetErr = RunError.budgetExceeded(peakBytes: 20 << 30, declaredBytes: 12 << 30)
+        let stopped = Qwen4ChatSession.Stopped(
+            underlying: budgetErr, generatedTokenIDs: [1, 2], prefillCompleted: true)
+        let mapped = OpenAIRunnerCoordinator.mapError(stopped)
+        guard let apiErr = mapped as? OpenAIAPIError else {
+            return XCTFail("Expected OpenAIAPIError, got \(mapped)")
+        }
+        XCTAssertEqual(apiErr.statusCode, 503)
+        XCTAssertEqual(apiErr.code, "insufficient_memory_budget")
+
+        let stoppedCancel = Qwen4ChatSession.Stopped(
+            underlying: CancellationError(), generatedTokenIDs: [], prefillCompleted: false)
+        XCTAssertTrue(OpenAIRunnerCoordinator.mapError(stoppedCancel) is CancellationError)
+
+        // A2: V41BudgetBreachBox records peak and maps to 503 insufficient_memory_budget.
+        let breach = OpenAIRunnerCoordinator.V41BudgetBreachBox()
+        XCTAssertNil(breach.peakBytes)
+        breach.record(peakBytes: 15 << 30)
+        breach.record(peakBytes: 18 << 30)
+        XCTAssertEqual(breach.peakBytes, 18 << 30)
+        let v41Err = OpenAIRunnerCoordinator.mapError(
+            RunError.budgetExceeded(peakBytes: breach.peakBytes!, declaredBytes: 12 << 30))
+        XCTAssertEqual((v41Err as? OpenAIAPIError)?.statusCode, 503)
+        XCTAssertEqual((v41Err as? OpenAIAPIError)?.code, "insufficient_memory_budget")
+    }
+
+    func testV41NativeChainLendingGateAndPlanPricingTerms() throws {
+        // A6: Excessive native chain bytes are refused by `canLendV41NativeChain`.
+        XCTAssertFalse(
+            OpenAIRunnerCoordinator.canLendV41NativeChain(
+                heldBytes: 8 << 30, denseReadAheadBytes: 0, pinning: false))
+        XCTAssertTrue(
+            OpenAIRunnerCoordinator.canLendV41NativeChain(
+                heldBytes: 1 << 20, denseReadAheadBytes: 0, pinning: false))
+
+        let config = try SyntheticV41OpenAISource.makeTinyConfig()
+        let planFull = try DeepSeekV41ProductMemoryBudget.plan(
+            declaredBudgetBytes: 16 << 30,
+            config: config,
+            promptTokenCount: 32,
+            maximumNewTokens: 16,
+            expertPoolBytes: 64 << 20,
+            mlxCacheBytes: 64 << 20,
+            expertTileStrideBytes: 1 << 20,
+            firstBlockTokenCount: 32,
+            laterBlockTokenCount: 0)
+        let planContinued = try DeepSeekV41ProductMemoryBudget.plan(
+            declaredBudgetBytes: 16 << 30,
+            config: config,
+            promptTokenCount: 32,
+            maximumNewTokens: 16,
+            expertPoolBytes: 64 << 20,
+            mlxCacheBytes: 64 << 20,
+            expertTileStrideBytes: 1 << 20,
+            firstBlockTokenCount: 16,
+            laterBlockTokenCount: 16)
+        XCTAssertGreaterThan(planFull.requiredBudgetBytes, 0)
+        XCTAssertGreaterThan(planContinued.requiredBudgetBytes, 0)
+    }
+
+    // MARK: - OpenAIRunnerCoordinator Contract & Budget Refusal
+
+    func testCoordinatorModelListingThinkingModeAndRefusals() async throws {
+        let containerURL = try XCTUnwrap(Self.qwenContainerURL)
+        let source = try Qwen4AuthorityFixture.source(of: containerURL)
+        let index = try Qwen4AuthorityFixture.identity(of: containerURL, source: source)
+        let sealed = try Qwen4AuthorityFixture.sealedDigests(of: containerURL)
+        let authority = try Qwen4AuthorityFixture.authority(
+            for: containerURL, beneath: try XCTUnwrap(Self.scratch), index: index, sealed: sealed)
+
+        let qwenEntry = OpenAIRegisteredModel(
+            id: "qwen4-35b-a3b",
+            modelID: .qwen4_35BA3B,
+            artifact: ArtifactReference(root: containerURL, runtimeAuthority: authority),
+            memoryBudgetBytes: 1024, // deliberately tiny to verify budget refusal
+            qwen4DefaultReasoningEffort: .off,
+            qwen4Source: source,
+            qwen4Publication: Qwen4AuthorityFixture.publication(of: authority))
+        let v41Entry = OpenAIRegisteredModel(
+            id: "deepseek-v41-flash",
+            modelID: .deepseekV41Flash,
+            artifact: ArtifactReference(root: containerURL),
+            memoryBudgetBytes: 8 << 30)
+
+        let coordinator = OpenAIRunnerCoordinator(models: [qwenEntry, v41Entry])
+
+        let listed = await coordinator.listModels()
+        XCTAssertEqual(listed.map(\.id), ["qwen4-35b-a3b", "deepseek-v41-flash"])
+
+        let reqOff = ValidatedChatCompletionRequest(
+            model: "qwen4-35b-a3b", messages: [.init(role: .user, content: "hi")],
+            reasoningEffort: .off)
+        let reqHigh = ValidatedChatCompletionRequest(
+            model: "qwen4-35b-a3b", messages: [.init(role: .user, content: "hi")],
+            reasoningEffort: .high)
+        let reqV41 = ValidatedChatCompletionRequest(
+            model: "deepseek-v41-flash", messages: [.init(role: .user, content: "hi")],
+            reasoningEffort: .high)
+        let startsOff = await coordinator.startsInsideThinking(for: reqOff)
+        let startsHigh = await coordinator.startsInsideThinking(for: reqHigh)
+        let startsV41 = await coordinator.startsInsideThinking(for: reqV41)
+        XCTAssertFalse(startsOff)
+        XCTAssertTrue(startsHigh)
+        XCTAssertFalse(startsV41)
+
+        // Unknown model -> 404 model_not_found.
+        do {
+            _ = try await coordinator.executeChatCompletion(
+                ValidatedChatCompletionRequest(
+                    model: "missing-model", messages: [.init(role: .user, content: "hi")]),
+                cancellation: LocalAPICancellationToken(),
+                onAccepted: {},
+                onTextDelta: { _ in })
+            XCTFail("Expected 404 model_not_found")
+        } catch let err as OpenAIAPIError {
+            XCTAssertEqual(err.statusCode, 404)
+            XCTAssertEqual(err.code, "model_not_found")
+        }
+    }
+
+    func testDeepSeekV4StreamingDecoderCompletePrefixLengthUTF8Safety() {
+        // 4-byte emoji 🚀 = [0xF0, 0x9F, 0x9A, 0x80]
+        XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0x41, 0xF0]), 1)
+        XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0x41, 0xF0, 0x9F]), 1)
+        XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0x41, 0xF0, 0x9F, 0x9A]), 1)
+        XCTAssertEqual(
+            DeepSeekV4StreamingDecoder.completePrefixLength([0x41, 0xF0, 0x9F, 0x9A, 0x80]), 5)
+        // 3-byte CJK 中 = [0xE4, 0xB8, 0xAD]
+        XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0xE4, 0xB8]), 0)
+        XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0xE4, 0xB8, 0xAD]), 3)
+    }
+}

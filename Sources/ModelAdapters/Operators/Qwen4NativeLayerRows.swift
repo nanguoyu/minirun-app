@@ -421,6 +421,22 @@ extension Qwen4NativeLayer {
         let lastPosition = length + count - 1
         let anySelecting = g.selects(at: lastPosition)
         try setCache(cache, requireGroupKeys: anySelecting)
+        if let bits = cache.quantMode.quantBits {
+            let gs = Qwen4KVQuantMode.groupSize(for: g.headDimension)
+            let perKV = g.heads / g.keyValueHeads
+            for name in ["q4n_qsa_attend_rows_q", "q4n_qsa_attend_sparse_rows_q"] {
+                let key = "\(name)/\(bits)/\(gs)"
+                if rows.pipelines[key] == nil {
+                    let pipe = try kernels.specializedRows(name, (bits, gs), (8, 64), rows: 1)
+                    guard pipe.maxTotalThreadsPerThreadgroup >= 32 * perKV else {
+                        throw Qwen4Error.unsupportedArchitecture(
+                            "native rows: \(key) takes \(pipe.maxTotalThreadsPerThreadgroup) threads, "
+                                + "fewer than \(32 * perKV)")
+                    }
+                    rows.pipelines[key] = pipe
+                }
+            }
+        }
         let maxGroups = g.completeGroups(through: lastPosition)
         if anySelecting {
             guard maxGroups <= Int(attention.scoreStride) else {
@@ -687,7 +703,17 @@ extension Qwen4NativeLayer {
             let c = g.compressRatio
             let first0 = (self.position / c) * c
             let rawKeyRowBytes = e * g.indexerHeadDimension
-            one("q4n_qsa_prep")
+            let kvRowBytes =
+                cache.quantMode == .bf16
+                ? e * kv
+                : g.keyValueHeads * cache.quantMode.packedHeadBytes(headDimension: g.headDimension)
+            if cache.quantMode == .bf16 {
+                one("q4n_qsa_prep")
+            } else {
+                current += 1
+                encoder.setComputePipelineState(
+                    quantPipelines[quantPipelineKey("q4n_qsa_prep_q", mode: cache.quantMode, headDimension: g.headDimension)]!)
+            }
             for row in 0..<n {
                 let rowPos = self.position + row
                 let groupFirst = (rowPos / c) * c
@@ -695,8 +721,8 @@ extension Qwen4NativeLayer {
                     r(qkvi, row: row, rowBytes: e * inRows), part.queryNorm, part.keyNorm, part.indexKeyNorm,
                     rows.ref(layout.rope, row: row, rowBytes: layout.ropeBytes),
                     r(queries, row: row, rowBytes: e * queryWidth),
-                    rows.ref(layout.newKeys, row: row, rowBytes: e * kv),
-                    rows.ref(layout.newValues, row: row, rowBytes: e * kv),
+                    rows.ref(layout.newKeys, row: row, rowBytes: kvRowBytes),
+                    rows.ref(layout.newValues, row: row, rowBytes: kvRowBytes),
                     rows.ref(layout.rawKeys, row: groupFirst - first0, rowBytes: rawKeyRowBytes),
                     rows.ref(layout.groupKeys, row: row, rowBytes: rawKeyRowBytes),
                 ])
@@ -718,7 +744,13 @@ extension Qwen4NativeLayer {
             }
             let chunks = rows.rowParameters[0..<n].map { Int($0.chunks) }.max()!
             if !rows.anySelecting && !cache.useBlockTable {
-                pipeline("q4n_qsa_attend_rows")
+                if cache.quantMode == .bf16 {
+                    pipeline("q4n_qsa_attend_rows")
+                } else {
+                    current += 1
+                    encoder.setComputePipelineState(
+                        rows.pipelines[quantPipelineKey("q4n_qsa_attend_rows_q", mode: cache.quantMode, headDimension: g.headDimension)]!)
+                }
                 buffers([r(queries), cache.keysA, cache.valuesA, r(partM), r(partL), r(partO)])
                 params(attention, at: 6)
                 buffers(
@@ -752,7 +784,12 @@ extension Qwen4NativeLayer {
                         encoder.dispatchThreadgroups(size(1, n), threadsPerThreadgroup: size(256))
                         kernels.barrier(encoder)
                     }
-                    encoder.setComputePipelineState(rows.pipelines["q4n_qsa_attend_sparse_rows"]!)
+                    if cache.quantMode == .bf16 {
+                        encoder.setComputePipelineState(rows.pipelines["q4n_qsa_attend_sparse_rows"]!)
+                    } else {
+                        encoder.setComputePipelineState(
+                            rows.pipelines[quantPipelineKey("q4n_qsa_attend_sparse_rows_q", mode: cache.quantMode, headDimension: g.headDimension)]!)
+                    }
                     buffers([
                         r(queries), cache.keyBlockAddrs, cache.valueBlockAddrs, r(partM), r(partL), r(partO),
                     ])
@@ -926,8 +963,24 @@ extension Qwen4NativeLayer {
         let e = kernels.activationBytes
         let dtype = kernels.activationDType
         let shape3 = [count, g.keyValueHeads, g.headDimension]
-        let keys = Self.array(rows.ref(rows.layout.newKeys), shape3, dtype)
-        let values = Self.array(rows.ref(rows.layout.newValues), shape3, dtype)
+        let mode = cacheBinding?.quantMode ?? .bf16
+        let keys: MLXArray
+        let values: MLXArray
+        if mode == .bf16 {
+            keys = Self.array(rows.ref(rows.layout.newKeys), shape3, dtype)
+            values = Self.array(rows.ref(rows.layout.newValues), shape3, dtype)
+        } else {
+            let packedWidth = mode.packedHeadBytes(headDimension: g.headDimension)
+            let packedShape = [count, g.keyValueHeads, packedWidth]
+            keys = Qwen4KVQuantization.unpackToFloat32(
+                Self.array(rows.ref(rows.layout.newKeys), packedShape, .uint8),
+                headDimension: g.headDimension, mode: mode
+            ).asType(dtype)
+            values = Qwen4KVQuantization.unpackToFloat32(
+                Self.array(rows.ref(rows.layout.newValues), packedShape, .uint8),
+                headDimension: g.headDimension, mode: mode
+            ).asType(dtype)
+        }
         let rowBytes = e * g.indexerHeadDimension
         let c = g.compressRatio
         let first0 = (self.position / c) * c
@@ -946,6 +999,49 @@ extension Qwen4NativeLayer {
             keys, values, raw,
             groups.isEmpty ? nil : (groups.count == 1 ? groups[0] : concatenated(groups, axis: 0))
         )
+    }
+
+    /// Commits the `count` verify rows' keys, values, group keys, and raw indexer
+    /// keys directly into `cache` (passing already-packed `.uint8` bytes when
+    /// `cache.quantMode != .bf16`).
+    func commitRows(count: Int, to cache: inout Qwen4SparseAttentionCache) {
+        precondition(
+            cache.quantMode == (cacheBinding?.quantMode ?? .bf16),
+            "commitRows cache quantMode \(cache.quantMode) disagrees with bound \(cacheBinding?.quantMode ?? .bf16)")
+        let rows = rows!
+        let part = sparseAttentionPart!
+        let g = part.geometry
+        let e = kernels.activationBytes
+        let dtype = kernels.activationDType
+        let rowBytes = e * g.indexerHeadDimension
+        let c = g.compressRatio
+        let first0 = (self.position / c) * c
+        let raw = Self.array(
+            rows.ref(rows.layout.rawKeys, row: self.position - first0, rowBytes: rowBytes),
+            [count, g.indexerHeadDimension], dtype)
+        var groups = [MLXArray]()
+        for row in 0..<count {
+            let position = self.position + row
+            if (position + 1) % c == 0 {
+                groups.append(
+                    Self.array(rows.ref(rows.layout.groupKeys, row: row, rowBytes: rowBytes), [1, g.indexerHeadDimension], dtype))
+            }
+        }
+        let groupKeys = groups.isEmpty ? nil : (groups.count == 1 ? groups[0] : concatenated(groups, axis: 0))
+        if cache.quantMode == .bf16 {
+            let shape3 = [count, g.keyValueHeads, g.headDimension]
+            let keys = Self.array(rows.ref(rows.layout.newKeys), shape3, dtype)
+            let values = Self.array(rows.ref(rows.layout.newValues), shape3, dtype)
+            cache.commit(keys: keys, values: values, groupKeys: groupKeys, rawIndexKeys: raw)
+        } else {
+            let packedWidth = cache.quantMode.packedHeadBytes(headDimension: g.headDimension)
+            let shape3 = [count, g.keyValueHeads, packedWidth]
+            let packedKeys = Self.array(rows.ref(rows.layout.newKeys), shape3, .uint8)
+            let packedValues = Self.array(rows.ref(rows.layout.newValues), shape3, .uint8)
+            cache.commitPacked(
+                packedKeys: packedKeys, packedValues: packedValues,
+                groupKeys: groupKeys, rawIndexKeys: raw)
+        }
     }
 
     /// Copies `hidden` (`[count, S*D]` BF16) into the rows' input streams.

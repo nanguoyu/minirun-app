@@ -21,6 +21,12 @@ extension ConversationSettings {
         reasoningEffort.flatMap(Qwen4ReasoningEffort.init(rawValue:))
             ?? Qwen4ThinkingDefault.reasoningEffort
     }
+
+    /// This conversation's Qwen4 KV cache precision: the one it stated, or
+    /// `.bf16` (the default for every new and existing chat).
+    var qwen4KVQuantMode: Qwen4KVQuantMode {
+        kvQuantMode.flatMap(Qwen4KVQuantMode.init(rawValue:)) ?? .bf16
+    }
 }
 
 /// The Qwen4 tokenizer loaded from the same fully verified container the
@@ -188,7 +194,8 @@ enum Qwen4ProductRuntimeProvider {
             heldExpertsByHand: memory.heldExpertsByHand,
             nativeDecode: Qwen4NativeDecodeSetting.isEnabled(in: defaults),
             nativeHitWhileMiss: Qwen4NativeHitWhileMissSetting.isEnabled(in: defaults),
-            nativePrefetch: false)
+            nativePrefetch: false,
+            kvQuantMode: conversation.settings.qwen4KVQuantMode)
     }
 
     /// What a turn tells the runner about its conversation (``Qwen4ChatContext``):

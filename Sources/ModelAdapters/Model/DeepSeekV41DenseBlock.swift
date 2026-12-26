@@ -149,6 +149,7 @@ public enum DeepSeekV41DenseBlock {
         attention: (MLXArray) throws -> MLXArray,
         moe: (MLXArray) throws -> MLXArray,
         engram: ((MLXArray) throws -> MLXArray)? = nil,
+        observePostEngramStream: ((MLXArray) throws -> Void)? = nil,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
         diagnostics: DeepSeekV4Diagnostics = .validating,
         profile: DeepSeekV41DecodeProfile? = nil
@@ -172,6 +173,9 @@ public enum DeepSeekV41DenseBlock {
             if evaluatesParts { MLX.eval(current) }
             profile?.charge(.engram, forcing: [current])
         }
+        // Upstream `inference/model.py@314113f8` captures `h.mean(dim=2)` for
+        // `dspark_target_layer_ids` after Engram and BEFORE `layer(h, ...)`.
+        try observePostEngramStream?(current)
 
         var residual = current
         let attentionCoefficients = try DeepSeekV41HyperConnections.mixes(
@@ -240,6 +244,7 @@ public enum DeepSeekV41DenseBlock {
         table: DeepSeekV41RotaryTable,
         startPosition: Int,
         observeAttention: ((MLXArray) -> Void)? = nil,
+        observePostEngramStream: ((MLXArray) throws -> Void)? = nil,
         moe: (MLXArray) throws -> MLXArray,
         engram: ((MLXArray) throws -> MLXArray)? = nil,
         phaseAccounting: DeepSeekV4PhaseAccounting? = nil,
@@ -269,6 +274,7 @@ public enum DeepSeekV41DenseBlock {
             },
             moe: moe,
             engram: engram,
+            observePostEngramStream: observePostEngramStream,
             phaseAccounting: phaseAccounting,
             diagnostics: diagnostics,
             profile: profile)

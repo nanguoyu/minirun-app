@@ -1619,7 +1619,7 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
         private let lock = NSLock()
         private var buffer: AlignedBuffer?
         private var holds: Int
-        private let pool: DeepSeekV41ExpertTilePool
+        private weak var pool: DeepSeekV41ExpertTilePool?
 
         init(buffer: AlignedBuffer, holds: Int, pool: DeepSeekV41ExpertTilePool) {
             self.buffer = buffer
@@ -1635,7 +1635,7 @@ public final class DeepSeekV41PooledExpertSource: DeepSeekV41RoutedExpertSource 
             lock.unlock()
             // Outside the lock: the pool takes its own, and a finalizer can be
             // on a Metal completion thread that must not wait on this one.
-            if let spare { pool.returnOperandBuffer(spare) }
+            if let spare { pool?.returnOperandBuffer(spare) }
         }
     }
 }

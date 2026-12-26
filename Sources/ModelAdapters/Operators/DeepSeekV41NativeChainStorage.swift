@@ -9,10 +9,78 @@ import Metal
 /// a later block or a pass left to MLX reads what the chain wrote without a
 /// copy, and the chain sees whether the state still holds its views.
 final class DeepSeekV41NativeChainStorage: @unchecked Sendable {
+    /// Explicitly reference-counted owner of the `posix_memalign` allocation
+    /// shared by this storage and every zero-copy `MLXArray` created by
+    /// ``view(_:dtype:)``.
+    ///
+    /// Uses an explicit thread-safe refcount rather than relying on Swift
+    /// closure-capture `deinit`, because `mlx-swift 0.31.4`'s `MLXArray(rawPointer:)`
+    /// finalizer trampoline runs the closure body without releasing the closure
+    /// box. Calling ``release()`` inside each `finalizer` closure and in
+    /// ``DeepSeekV41NativeChainStorage/deinit`` (strictly after destroying
+    /// `_buffer`) guarantees `MTLBuffer(bytesNoCopy: deallocator: nil)` never
+    /// outlives `pointer` and `free(pointer)` runs promptly once both storage
+    /// and every view are gone.
+    private final class Backing: @unchecked Sendable {
+        let pointer: UnsafeMutableRawPointer
+        private let lock = NSLock()
+        private var holds: Int
+        private var freed = false
+
+        init(pointer: UnsafeMutableRawPointer) {
+            self.pointer = pointer
+            self.holds = 1
+        }
+
+        var isFreed: Bool { lock.withLock { freed } }
+
+        func retain() {
+            lock.lock()
+            precondition(holds > 0 && !freed, "DeepSeekV41NativeChainStorage.Backing retained after free")
+            holds += 1
+            lock.unlock()
+        }
+
+        func release() {
+            let shouldFree: Bool = lock.withLock {
+                guard holds > 0 else { return false }
+                holds -= 1
+                guard holds == 0, !freed else { return false }
+                freed = true
+                return true
+            }
+            if shouldFree {
+                free(pointer)
+            }
+        }
+
+        deinit {
+            let shouldFree: Bool = lock.withLock {
+                guard !freed else { return false }
+                freed = true
+                return true
+            }
+            if shouldFree {
+                free(pointer)
+            }
+        }
+    }
+
     let pointer: UnsafeMutableRawPointer
     /// Bytes held, a whole number of pages.
     let length: Int
-    let buffer: MTLBuffer
+    private let backing: Backing
+    /// Owned `bytesNoCopy` Metal buffer; cleared in `deinit` strictly before
+    /// `backing.release()` so the Metal buffer never outlives `pointer`.
+    private var _buffer: MTLBuffer?
+
+    var buffer: MTLBuffer { _buffer! }
+
+    /// Whether the underlying `posix_memalign` allocation has been freed (for tests).
+    internal var backingIsFreed: () -> Bool {
+        let backing = self.backing
+        return { backing.isFreed }
+    }
 
     /// Page-aligned allocation size matching ``init(device:bytes:label:)``.
     static func allocatedBytes(for bytes: Int) -> Int {
@@ -38,18 +106,26 @@ final class DeepSeekV41NativeChainStorage: @unchecked Sendable {
         buffer.label = label
         self.pointer = raw
         self.length = length
-        self.buffer = buffer
+        self.backing = Backing(pointer: raw)
+        self._buffer = buffer
     }
 
-    deinit { free(pointer) }
+    deinit {
+        // Destroy the `bytesNoCopy` Metal buffer strictly before releasing our
+        // hold on `backing` so `MTLBuffer` never outlives `free(pointer)`.
+        _buffer = nil
+        backing.release()
+    }
 
     /// The leading `shape` of the storage as an MLX array, without a copy:
     /// MLX adopts the whole page run and the view is a slice of it. The array
-    /// keeps the storage alive.
+    /// retains the backing allocation until its finalizer runs.
     func view(_ shape: [Int], dtype: DType) -> MLXArray {
+        let backing = self.backing
+        backing.retain()
         let whole = MLXArray(
             rawPointer: pointer, [length / dtype.size], dtype: dtype,
-            finalizer: { withExtendedLifetime(self) {} })
+            finalizer: { backing.release() })
         let count = shape.reduce(1, *)
         return whole[0..<count].reshaped(shape)
     }

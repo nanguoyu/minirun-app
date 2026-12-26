@@ -1,4 +1,5 @@
 import Charts
+import Darwin
 import SwiftUI
 
 #if canImport(AppKit)
@@ -108,14 +109,29 @@ struct FlowRow: Layout {
 ///   on screen when it lands; treating it as text would redraw the block.
 enum MRAnswerMarkdown {
 
-    struct Block: Equatable {
-        enum Kind: Equatable {
+    enum TableAlignment: Equatable, Sendable {
+        case leading
+        case center
+        case trailing
+    }
+
+    struct Table: Equatable, Sendable {
+        var headers: [String]
+        var alignments: [TableAlignment]
+        var rows: [[String]]
+    }
+
+    struct Block: Equatable, Sendable {
+        enum Kind: Equatable, Sendable {
             case paragraph
             case heading(level: Int)
             case bullet
             case ordered(number: Int)
-            case quote
+            case task(checked: Bool)
+            case quote(depth: Int)
             case code(language: String?)
+            case thematicBreak
+            case table(Table)
         }
 
         var kind: Kind
@@ -125,172 +141,992 @@ enum MRAnswerMarkdown {
         var indent: Int = 0
     }
 
-    static func blocks(in source: String) -> [Block] {
-        var blocks: [Block] = []
-        var paragraph: [String] = []
-        var code: [String]?
-        var codeLanguage: String?
+    /// One pre-styled table cell. Styling happens once inside `RenderedBlock`
+    /// or `StreamingDocument`, never inside SwiftUI `body`.
+    struct RenderedCell: Equatable {
+        let raw: String
+        let styled: AttributedString
+        let drawn: String
 
-        func flushParagraph() {
-            guard !paragraph.isEmpty else { return }
-            blocks.append(Block(kind: .paragraph, text: paragraph.joined(separator: "\n")))
-            paragraph = []
+        init(raw: String) {
+            self.raw = raw
+            if raw.isEmpty {
+                self.styled = AttributedString()
+                self.drawn = ""
+            } else {
+                let (styled, drawn) = autoreleasepool { () -> (AttributedString, String) in
+                    let styled = MRAnswerMarkdown.inline(
+                        raw,
+                        codeFont: MRTextStyle.monospacedFootnote.font,
+                        codeBackground: MRColor.track)
+                    return (styled, String(styled.characters))
+                }
+                self.styled = styled
+                self.drawn = drawn
+            }
+        }
+    }
+
+    /// Pre-styled GFM table payload cached inside a `RenderedBlock`.
+    struct RenderedTable: Equatable {
+        let headers: [RenderedCell]
+        let alignments: [TableAlignment]
+        let rows: [[RenderedCell]]
+    }
+
+    /// A parsed block paired with its pre-styled reply text, drawn character text,
+    /// and accessibility spoken line. Settled blocks compute these once and reuse
+    /// them across all subsequent streamed tokens, with an O(1) pointer fast-path
+    /// for `Equatable` diffing.
+    struct RenderedBlock: Equatable {
+        private final class Storage {
+            let block: Block
+            let styled: AttributedString
+            let drawn: String
+            let spoken: String
+            let table: RenderedTable?
+
+            init(
+                block: Block, styled: AttributedString, drawn: String, spoken: String,
+                table: RenderedTable?
+            ) {
+                self.block = block
+                self.styled = styled
+                self.drawn = drawn
+                self.spoken = spoken
+                self.table = table
+            }
         }
 
-        for line in source.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        private let storage: Storage
 
-            if code != nil {
-                if trimmed.hasPrefix("```") {
-                    blocks.append(
-                        Block(
-                            kind: .code(language: codeLanguage),
-                            text: code?.joined(separator: "\n") ?? ""))
-                    code = nil
-                    codeLanguage = nil
-                } else {
-                    code?.append(line)
+        var block: Block { storage.block }
+        var styled: AttributedString { storage.styled }
+        var drawn: String { storage.drawn }
+        var spoken: String { storage.spoken }
+        var table: RenderedTable? { storage.table }
+
+        static func == (lhs: RenderedBlock, rhs: RenderedBlock) -> Bool {
+            if lhs.storage === rhs.storage { return true }
+            return lhs.storage.block == rhs.storage.block
+                && lhs.storage.styled == rhs.storage.styled
+                && lhs.storage.drawn == rhs.storage.drawn
+                && lhs.storage.spoken == rhs.storage.spoken
+                && lhs.storage.table == rhs.storage.table
+        }
+
+        init(block: Block) {
+            switch block.kind {
+            case .code(let language):
+                let spoken =
+                    language.map { "\($0) code: \(block.text)" } ?? "code: \(block.text)"
+                self.storage = Storage(
+                    block: block, styled: AttributedString(block.text), drawn: block.text,
+                    spoken: spoken, table: nil)
+            case .thematicBreak:
+                self.storage = Storage(
+                    block: block, styled: AttributedString(), drawn: "", spoken: "", table: nil)
+            case .table(let table):
+                let renderedHeaders = table.headers.map(RenderedCell.init(raw:))
+                let renderedRows = table.rows.map { $0.map(RenderedCell.init(raw:)) }
+                let renderedTable = RenderedTable(
+                    headers: renderedHeaders, alignments: table.alignments, rows: renderedRows)
+                let drawn = MRAnswerMarkdown.drawnTable(
+                    headers: renderedHeaders, rows: renderedRows)
+                let spoken = MRAnswerMarkdown.spokenTable(
+                    headers: renderedHeaders, rows: renderedRows)
+                self.storage = Storage(
+                    block: block, styled: AttributedString(), drawn: drawn, spoken: spoken,
+                    table: renderedTable)
+            case .paragraph, .heading, .bullet, .ordered, .task, .quote:
+                let (styled, drawn) = autoreleasepool { () -> (AttributedString, String) in
+                    let styled = MRAnswerMarkdown.inline(
+                        block.text,
+                        codeFont: MRTextStyle.monospacedBody.font,
+                        codeBackground: MRColor.bubble)
+                    return (styled, String(styled.characters))
                 }
-                continue
+                let spoken: String
+                switch block.kind {
+                case .bullet:
+                    spoken = "\u{2022} \(drawn)"
+                case .ordered(let number):
+                    spoken = "\(number). \(drawn)"
+                case .task(let checked):
+                    spoken = checked ? "Checked: \(drawn)" : "Unchecked: \(drawn)"
+                case .paragraph, .heading, .quote, .code, .thematicBreak, .table:
+                    spoken = drawn
+                }
+                self.storage = Storage(
+                    block: block, styled: styled, drawn: drawn, spoken: spoken, table: nil)
+            }
+        }
+
+        fileprivate init(
+            block: Block, table: RenderedTable, drawn: String, spoken: String
+        ) {
+            self.storage = Storage(
+                block: block, styled: AttributedString(), drawn: drawn, spoken: spoken,
+                table: table)
+        }
+    }
+
+    /// Single shared block-level Markdown line state machine used by both batch
+    /// `MRAnswerMarkdown.blocks(in:)` and incremental `StreamingDocument`, guaranteeing
+    /// exact batch-vs-streaming parity on every prefix.
+    private struct ParserState {
+        struct OpenCode {
+            var language: String?
+            var fenceChar: Character
+            var fenceLength: Int
+            var lines: [String]
+        }
+
+        struct OpenQuote {
+            var depth: Int
+            var lines: [String]
+        }
+
+        struct OpenTable {
+            var headers: [String]
+            var alignments: [TableAlignment]
+            var rows: [[String]]
+        }
+
+        var paragraph: [String] = []
+        var quote: OpenQuote?
+        var code: OpenCode?
+        var table: OpenTable?
+
+        mutating func consumeLine(_ line: Substring, emit: (Block) -> Void) {
+            let lineWithoutCR = MRAnswerMarkdown.stripTrailingCR(line)
+            let trimmed = MRAnswerMarkdown.trimHorizontalWhitespace(lineWithoutCR)
+
+            if var activeCode = code {
+                if MRAnswerMarkdown.isClosingFence(
+                    trimmed, char: activeCode.fenceChar, minLength: activeCode.fenceLength)
+                {
+                    emit(
+                        Block(
+                            kind: .code(language: activeCode.language),
+                            text: activeCode.lines.joined(separator: "\n")))
+                    code = nil
+                } else {
+                    activeCode.lines.append(String(lineWithoutCR))
+                    code = activeCode
+                }
+                return
             }
 
-            if trimmed.hasPrefix("```") {
-                flushParagraph()
-                let language = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
-                codeLanguage = language.isEmpty ? nil : language
-                code = []
-                continue
+            if let fence = MRAnswerMarkdown.openingFence(trimmed) {
+                flushOpenBlocks(emit: emit)
+                code = OpenCode(
+                    language: fence.language, fenceChar: fence.char, fenceLength: fence.length,
+                    lines: [])
+                return
             }
 
             if trimmed.isEmpty {
-                flushParagraph()
-                continue
+                flushOpenBlocks(emit: emit)
+                return
             }
 
-            if let item = listItem(line) {
-                flushParagraph()
-                blocks.append(item)
-                continue
+            // A GFM table starts when the immediately preceding paragraph line is a
+            // pipe-containing header row and the current line is a matching delimiter row.
+            if let lastParagraphLine = paragraph.last,
+                let (headers, alignments) = MRAnswerMarkdown.tableHeaderAndAlignments(
+                    headerLine: lastParagraphLine, delimiterLine: trimmed)
+            {
+                paragraph.removeLast()
+                flushParagraph(emit: emit)
+                flushQuote(emit: emit)
+                flushTable(emit: emit)
+                table = OpenTable(headers: headers, alignments: alignments, rows: [])
+                return
             }
 
-            if let heading = heading(trimmed) {
-                flushParagraph()
-                blocks.append(heading)
-                continue
+            if var activeTable = table {
+                let terminatesTable =
+                    MRAnswerMarkdown.isThematicBreak(trimmed)
+                    || MRAnswerMarkdown.heading(trimmed) != nil
+                    || MRAnswerMarkdown.quote(trimmed) != nil
+                    || MRAnswerMarkdown.listItem(lineWithoutCR) != nil
+                    || !MRAnswerMarkdown.containsUnescapedPipe(trimmed)
+                if !terminatesTable {
+                    let row = MRAnswerMarkdown.normalizeTableRow(
+                        MRAnswerMarkdown.splitTableRow(trimmed),
+                        columnCount: activeTable.headers.count)
+                    activeTable.rows.append(row)
+                    table = activeTable
+                    return
+                }
+                flushTable(emit: emit)
             }
 
-            if trimmed == ">" || trimmed.hasPrefix("> ") {
-                flushParagraph()
-                blocks.append(
+            if MRAnswerMarkdown.isThematicBreak(trimmed) {
+                flushParagraph(emit: emit)
+                flushQuote(emit: emit)
+                emit(Block(kind: .thematicBreak, text: ""))
+                return
+            }
+
+            if let item = MRAnswerMarkdown.listItem(lineWithoutCR) {
+                flushParagraph(emit: emit)
+                flushQuote(emit: emit)
+                emit(item)
+                return
+            }
+
+            if let heading = MRAnswerMarkdown.heading(trimmed) {
+                flushParagraph(emit: emit)
+                flushQuote(emit: emit)
+                emit(heading)
+                return
+            }
+
+            if let parsedQuote = MRAnswerMarkdown.quote(trimmed) {
+                flushParagraph(emit: emit)
+                if var activeQuote = quote, activeQuote.depth == parsedQuote.depth {
+                    activeQuote.lines.append(parsedQuote.text)
+                    quote = activeQuote
+                } else {
+                    flushQuote(emit: emit)
+                    quote = OpenQuote(depth: parsedQuote.depth, lines: [parsedQuote.text])
+                }
+                return
+            }
+
+            flushQuote(emit: emit)
+            paragraph.append(String(line))
+        }
+
+        mutating func finish(emit: (Block) -> Void) {
+            // An unterminated fence belongs to the code block being written.
+            if let activeCode = code {
+                emit(
                     Block(
-                        kind: .quote,
-                        text: String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)))
-                continue
+                        kind: .code(language: activeCode.language),
+                        text: activeCode.lines.joined(separator: "\n")))
+                code = nil
+            }
+            flushTable(emit: emit)
+            flushQuote(emit: emit)
+            flushParagraph(emit: emit)
+        }
+
+        private mutating func flushOpenBlocks(emit: (Block) -> Void) {
+            flushTable(emit: emit)
+            flushQuote(emit: emit)
+            flushParagraph(emit: emit)
+        }
+
+        private mutating func flushParagraph(emit: (Block) -> Void) {
+            guard !paragraph.isEmpty else { return }
+            emit(Block(kind: .paragraph, text: paragraph.joined(separator: "\n")))
+            paragraph.removeAll(keepingCapacity: true)
+        }
+
+        private mutating func flushQuote(emit: (Block) -> Void) {
+            guard let activeQuote = quote else { return }
+            emit(
+                Block(
+                    kind: .quote(depth: activeQuote.depth),
+                    text: activeQuote.lines.joined(separator: "\n")))
+            quote = nil
+        }
+
+        private mutating func flushTable(emit: (Block) -> Void) {
+            guard let activeTable = table else { return }
+            emit(
+                Block(
+                    kind: .table(
+                        Table(
+                            headers: activeTable.headers,
+                            alignments: activeTable.alignments,
+                            rows: activeTable.rows)),
+                    text: ""))
+            table = nil
+        }
+    }
+
+    /// Incremental Markdown parser and style cache for streaming replies.
+    ///
+    /// Lines terminated by `"\n"` advance the committed parser state once and
+    /// cache each finalized block's styled `AttributedString`, drawn text, and
+    /// spoken line. For an open GFM table, committed rows are also styled once
+    /// and reused incrementally so streaming a wide multi-row table stays `O(N)`.
+    struct StreamingDocument {
+        /// Incremental style cache for an in-progress committed table so each
+        /// completed row is styled once instead of re-styling all earlier rows.
+        private struct CommittedTableCache {
+            var headers: [String]
+            var alignments: [TableAlignment]
+            var renderedHeaders: [RenderedCell]
+            var renderedRows: [[RenderedCell]]
+            var drawnPrefix: String
+            var spokenPrefix: String
+
+            init(headers: [String], alignments: [TableAlignment], reuse previousTable: RenderedTable?)
+            {
+                self.headers = headers
+                self.alignments = alignments
+                if let previousTable,
+                    previousTable.headers.count == headers.count,
+                    zip(previousTable.headers, headers).allSatisfy({ $0.raw == $1 })
+                {
+                    self.renderedHeaders = previousTable.headers
+                } else {
+                    self.renderedHeaders = headers.map(RenderedCell.init(raw:))
+                }
+                self.renderedRows = []
+                self.drawnPrefix = MRAnswerMarkdown.drawnRow(self.renderedHeaders)
+                self.spokenPrefix = MRAnswerMarkdown.spokenTableHeader(self.renderedHeaders)
             }
 
-            paragraph.append(line)
+            mutating func appendRow(_ rawRow: [String], reuse previousRow: [RenderedCell]?) {
+                let cells = Self.renderRow(rawRow, reusing: previousRow)
+                renderedRows.append(cells)
+                drawnPrefix.append("\n")
+                drawnPrefix.append(MRAnswerMarkdown.drawnRow(cells))
+                MRAnswerMarkdown.appendSpokenLine(
+                    MRAnswerMarkdown.spokenTableRow(cells, headers: renderedHeaders),
+                    to: &spokenPrefix)
+            }
+
+            func renderedBlock(for table: Table, extraTailRows: [[String]], reuse previousTable: RenderedTable?)
+                -> RenderedBlock
+            {
+                if extraTailRows.isEmpty {
+                    let rendered = RenderedTable(
+                        headers: renderedHeaders, alignments: alignments, rows: renderedRows)
+                    return RenderedBlock(
+                        block: Block(kind: .table(table), text: ""),
+                        table: rendered,
+                        drawn: drawnPrefix,
+                        spoken: spokenPrefix)
+                }
+
+                var rows = renderedRows
+                rows.reserveCapacity(renderedRows.count + extraTailRows.count)
+                var drawn = drawnPrefix
+                var spoken = spokenPrefix
+                for (offset, rawRow) in extraTailRows.enumerated() {
+                    let rowIndex = renderedRows.count + offset
+                    let prevRow =
+                        previousTable.flatMap { rowIndex < $0.rows.count ? $0.rows[rowIndex] : nil }
+                    let renderedRow = Self.renderRow(rawRow, reusing: prevRow)
+                    rows.append(renderedRow)
+                    drawn.append("\n")
+                    drawn.append(MRAnswerMarkdown.drawnRow(renderedRow))
+                    MRAnswerMarkdown.appendSpokenLine(
+                        MRAnswerMarkdown.spokenTableRow(renderedRow, headers: renderedHeaders),
+                        to: &spoken)
+                }
+                let rendered = RenderedTable(
+                    headers: renderedHeaders, alignments: alignments, rows: rows)
+                return RenderedBlock(
+                    block: Block(kind: .table(table), text: ""),
+                    table: rendered,
+                    drawn: drawn,
+                    spoken: spoken)
+            }
+
+            static func renderRow(_ rawRow: [String], reusing previousRow: [RenderedCell]?)
+                -> [RenderedCell]
+            {
+                guard let previousRow, previousRow.count == rawRow.count else {
+                    return rawRow.map(RenderedCell.init(raw:))
+                }
+                var cells: [RenderedCell] = []
+                cells.reserveCapacity(rawRow.count)
+                for index in rawRow.indices {
+                    if previousRow[index].raw == rawRow[index] {
+                        cells.append(previousRow[index])
+                    } else {
+                        cells.append(RenderedCell(raw: rawRow[index]))
+                    }
+                }
+                return cells
+            }
         }
 
-        // The fence that has not closed yet belongs to the block it opened.
-        if let code {
-            blocks.append(
-                Block(kind: .code(language: codeLanguage), text: code.joined(separator: "\n")))
+        private(set) var source: String = ""
+        private var committedUTF8Count: Int = 0
+        private var committedBlocks: [RenderedBlock] = []
+        private var committedState = ParserState()
+        private var committedTableCache: CommittedTableCache?
+        private var committedSpokenText: String = ""
+
+        private var tailBlocks: [RenderedBlock] = []
+        private(set) var spokenText: String = ""
+
+        init(source: String = "") {
+            if !source.isEmpty {
+                _ = update(to: source)
+            }
         }
-        flushParagraph()
+
+        var blockCount: Int { committedBlocks.count + tailBlocks.count }
+
+        var allBlocks: [RenderedBlock] {
+            if tailBlocks.isEmpty { return committedBlocks }
+            if committedBlocks.isEmpty { return tailBlocks }
+            var result: [RenderedBlock] = []
+            result.reserveCapacity(committedBlocks.count + tailBlocks.count)
+            result.append(contentsOf: committedBlocks)
+            result.append(contentsOf: tailBlocks)
+            return result
+        }
+
+        /// Every block before the final active block. Never contains a fresh-chunk
+        /// fade range, so SwiftUI can render these statically outside any text renderer.
+        var settledPrefixCount: Int { max(0, blockCount - 1) }
+
+        func block(at index: Int) -> RenderedBlock {
+            if index < committedBlocks.count {
+                return committedBlocks[index]
+            }
+            return tailBlocks[index - committedBlocks.count]
+        }
+
+        var lastBlock: RenderedBlock? {
+            tailBlocks.last ?? committedBlocks.last
+        }
+
+        /// Result of advancing the document to a new source string, including the
+        /// exact fresh-chunk range for fade-in when `newSource` strictly appended.
+        struct UpdateResult: Equatable {
+            let changed: Bool
+            let freshBlock: Int?
+            let freshOffset: Int?
+        }
+
+        @discardableResult
+        mutating func update(to newSource: String) -> UpdateResult {
+            if newSource == source {
+                return UpdateResult(changed: false, freshBlock: nil, freshOffset: nil)
+            }
+
+            let isStrictAppend =
+                newSource.utf8.count > source.utf8.count
+                && MRAnswerMarkdown.hasRawUTF8Prefix(newSource, prefix: source)
+            let oldBlockCount = blockCount
+            let oldCommittedCount = committedBlocks.count
+
+            if !isStrictAppend {
+                committedUTF8Count = 0
+                committedBlocks.removeAll(keepingCapacity: true)
+                committedState = ParserState()
+                committedTableCache = nil
+                committedSpokenText = ""
+                tailBlocks.removeAll(keepingCapacity: true)
+            }
+
+            let previousTail = tailBlocks
+            let reusableTailTable = isStrictAppend ? previousTail.last?.table : nil
+            advanceCommittedLines(in: newSource, reusableTailTable: reusableTailTable)
+            rebuildTailBlocks(in: newSource, reusing: isStrictAppend ? previousTail : [])
+            source = newSource
+
+            guard isStrictAppend, let newLast = lastBlock else {
+                return UpdateResult(changed: true, freshBlock: nil, freshOffset: nil)
+            }
+
+            let lastIndex = blockCount - 1
+            let oldBlockAtLast: RenderedBlock?
+            if lastIndex < oldBlockCount {
+                oldBlockAtLast =
+                    lastIndex < oldCommittedCount
+                    ? committedBlocks[lastIndex]
+                    : previousTail[lastIndex - oldCommittedCount]
+            } else {
+                oldBlockAtLast = nil
+            }
+
+            guard let oldBlock = oldBlockAtLast,
+                Self.sameFreshKind(oldBlock.block, newLast.block)
+            else {
+                return UpdateResult(changed: true, freshBlock: lastIndex, freshOffset: 0)
+            }
+
+            let before = oldBlock.drawn
+            let after = newLast.drawn
+            guard after.count > before.count, after.hasPrefix(before) else {
+                return UpdateResult(changed: true, freshBlock: nil, freshOffset: nil)
+            }
+            return UpdateResult(changed: true, freshBlock: lastIndex, freshOffset: before.count)
+        }
+
+        private mutating func appendCommittedRendered(_ rendered: RenderedBlock) {
+            if !committedBlocks.isEmpty {
+                committedSpokenText.append("\n")
+            }
+            committedBlocks.append(rendered)
+            committedSpokenText.append(rendered.spoken)
+        }
+
+        private mutating func appendCommitted(_ block: Block) {
+            if case .table(let table) = block.kind,
+                let cache = committedTableCache,
+                cache.headers == table.headers,
+                cache.alignments == table.alignments,
+                cache.renderedRows.count == table.rows.count
+            {
+                let rendered = cache.renderedBlock(
+                    for: table, extraTailRows: [], reuse: nil)
+                committedTableCache = nil
+                appendCommittedRendered(rendered)
+                return
+            }
+            appendCommittedRendered(RenderedBlock(block: block))
+        }
+
+        private mutating func advanceCommittedLines(
+            in newSource: String, reusableTailTable: RenderedTable?
+        ) {
+            let utf8 = newSource.utf8
+            var lineStart = utf8.index(utf8.startIndex, offsetBy: committedUTF8Count)
+            var cursor = lineStart
+
+            while cursor < utf8.endIndex {
+                if utf8[cursor] == UInt8(ascii: "\n") {
+                    let line = newSource[lineStart..<cursor]
+                    var emitted: [Block] = []
+                    let hadTableRows = committedState.table?.rows.count
+                    committedState.consumeLine(line) { emitted.append($0) }
+                    for block in emitted {
+                        appendCommitted(block)
+                    }
+                    syncCommittedTableCache(
+                        previousRowCount: hadTableRows, reusableTailTable: reusableTailTable)
+                    cursor = utf8.index(after: cursor)
+                    lineStart = cursor
+                    committedUTF8Count = utf8.distance(from: utf8.startIndex, to: lineStart)
+                } else {
+                    cursor = utf8.index(after: cursor)
+                }
+            }
+        }
+
+        private mutating func syncCommittedTableCache(
+            previousRowCount: Int?, reusableTailTable: RenderedTable?
+        ) {
+            guard let activeTable = committedState.table else {
+                committedTableCache = nil
+                return
+            }
+            if committedTableCache == nil
+                || committedTableCache?.headers != activeTable.headers
+                || committedTableCache?.alignments != activeTable.alignments
+            {
+                var cache = CommittedTableCache(
+                    headers: activeTable.headers, alignments: activeTable.alignments,
+                    reuse: reusableTailTable)
+                for (index, row) in activeTable.rows.enumerated() {
+                    let prevRow =
+                        reusableTailTable.flatMap {
+                            index < $0.rows.count ? $0.rows[index] : nil
+                        }
+                    cache.appendRow(row, reuse: prevRow)
+                }
+                committedTableCache = cache
+                return
+            }
+            let cachedCount = committedTableCache?.renderedRows.count ?? 0
+            if activeTable.rows.count > cachedCount {
+                for index in cachedCount..<activeTable.rows.count {
+                    let prevRow =
+                        (previousRowCount != nil && reusableTailTable != nil
+                            && index < reusableTailTable!.rows.count)
+                        ? reusableTailTable!.rows[index] : nil
+                    committedTableCache?.appendRow(activeTable.rows[index], reuse: prevRow)
+                }
+            }
+        }
+
+        private mutating func rebuildTailBlocks(
+            in newSource: String, reusing previousTail: [RenderedBlock]
+        ) {
+            let utf8 = newSource.utf8
+            let tailStart = utf8.index(utf8.startIndex, offsetBy: committedUTF8Count)
+            let tailLine = newSource[tailStart..<utf8.endIndex]
+
+            var tailState = committedState
+            var pending: [Block] = []
+            tailState.consumeLine(tailLine) { pending.append($0) }
+            tailState.finish { pending.append($0) }
+
+            var renderedTail: [RenderedBlock] = []
+            renderedTail.reserveCapacity(pending.count)
+            for (index, block) in pending.enumerated() {
+                let previousBlock = index < previousTail.count ? previousTail[index] : nil
+                if case .table(let table) = block.kind,
+                    let cache = committedTableCache,
+                    cache.headers == table.headers,
+                    cache.alignments == table.alignments,
+                    table.rows.count >= cache.renderedRows.count
+                {
+                    let extraRows = Array(table.rows[cache.renderedRows.count...])
+                    renderedTail.append(
+                        cache.renderedBlock(
+                            for: table, extraTailRows: extraRows, reuse: previousBlock?.table))
+                } else if let previousBlock, previousBlock.block == block {
+                    renderedTail.append(previousBlock)
+                } else {
+                    renderedTail.append(RenderedBlock(block: block))
+                }
+            }
+            tailBlocks = renderedTail
+
+            if tailBlocks.isEmpty {
+                spokenText = committedSpokenText
+            } else if committedBlocks.isEmpty {
+                spokenText =
+                    tailBlocks.count == 1
+                    ? tailBlocks[0].spoken
+                    : tailBlocks.map(\.spoken).joined(separator: "\n")
+            } else {
+                var combined = committedSpokenText
+                for block in tailBlocks {
+                    combined.append("\n")
+                    combined.append(block.spoken)
+                }
+                spokenText = combined
+            }
+        }
+
+        private static func sameFreshKind(_ a: Block, _ b: Block) -> Bool {
+            switch (a.kind, b.kind) {
+            case (.code, .code): return true
+            case (.table(let ta), .table(let tb)):
+                return ta.headers == tb.headers && ta.alignments == tb.alignments
+            default: return a.kind == b.kind
+            }
+        }
+    }
+
+    static func blocks(in source: String) -> [Block] {
+        var state = ParserState()
+        var blocks: [Block] = []
+
+        let utf8 = source.utf8
+        var lineStart = utf8.startIndex
+        var cursor = lineStart
+        while cursor < utf8.endIndex {
+            if utf8[cursor] == UInt8(ascii: "\n") {
+                state.consumeLine(source[lineStart..<cursor]) { blocks.append($0) }
+                cursor = utf8.index(after: cursor)
+                lineStart = cursor
+            } else {
+                cursor = utf8.index(after: cursor)
+            }
+        }
+        state.consumeLine(source[lineStart..<utf8.endIndex]) { blocks.append($0) }
+        state.finish { blocks.append($0) }
         return blocks
     }
 
     /// Inline Markdown only, with the whitespace kept: a single newline inside
     /// a paragraph is a line break in an answer, not the joinable soft break
     /// that document Markdown makes of it.
-    static func inline(_ source: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(
-            allowsExtendedAttributes: true,
-            interpretedSyntax: .inlineOnlyPreservingWhitespace,
-            failurePolicy: .returnPartiallyParsedIfPossible)
-        guard var attributed = try? AttributedString(markdown: source, options: options) else {
-            return AttributedString(source)
-        }
-
-        // Nothing in an answer navigates. Foundation turns `[text](url)` into a
-        // link attribute and `Text` draws that tappable, which would let a
-        // generated string open a browser from inside a transcript, and would
-        // also hide the destination behind whatever the model chose to call it.
-        // So the link goes and the destination is printed instead: the reader
-        // sees where it points and decides for themselves. Rewritten back to
-        // front, because replacing a run's characters moves every index after
-        // it.
-        let links = attributed.runs
-            .compactMap { run -> (Range<AttributedString.Index>, URL)? in
-                run.link.map { (run.range, $0) }
+    static func inline(
+        _ source: String,
+        // copy-scan: allow monospace (code in a reply, DESIGN.md section 3)
+        codeFont: Font = Font.system(.subheadline, design: .monospaced),
+        codeBackground: Color = MRColor.track
+    ) -> AttributedString {
+        autoreleasepool {
+            let options = AttributedString.MarkdownParsingOptions(
+                allowsExtendedAttributes: true,
+                interpretedSyntax: .inlineOnlyPreservingWhitespace,
+                failurePolicy: .returnPartiallyParsedIfPossible)
+            guard var attributed = try? AttributedString(markdown: source, options: options) else {
+                return AttributedString(source)
             }
-            .reversed()
-        for (range, url) in links {
-            let shown = String(attributed[range].characters)
-            var replacement = AttributedString(
-                shown.contains(url.absoluteString) ? shown : "\(shown) (\(url.absoluteString))")
-            replacement.inlinePresentationIntent = attributed[range].inlinePresentationIntent
-            attributed.replaceSubrange(range, with: replacement)
-        }
 
-        // `Text` resolves bold and italic from the intent on its own. Inline
-        // code needs a font, and a font set on a run has to stay relative to
-        // the body style or it stops answering Dynamic Type. The ranges are
-        // collected before anything is written, and the writes set attributes
-        // only, so no index moves under the loop. The scope is named because
-        // this file also imports AppKit and UIKit, which both spell `font`.
-        let codeRanges = attributed.runs
-            .filter { $0.inlinePresentationIntent?.contains(.code) == true }
-            .map(\.range)
-        for range in codeRanges {
-            // copy-scan: allow monospace (code in a reply, DESIGN.md section 3)
-            attributed[range].swiftUI.font = Font.system(.subheadline, design: .monospaced)
-            attributed[range].swiftUI.backgroundColor = MRColor.track
+            // Nothing in an answer navigates. Foundation turns `[text](url)` into a
+            // link attribute and `Text` draws that tappable, which would let a
+            // generated string open a browser from inside a transcript, and would
+            // also hide the destination behind whatever the model chose to call it.
+            // So the link goes and the destination is printed instead: the reader
+            // sees where it points and decides for themselves. Rewritten back to
+            // front, because replacing a run's characters moves every index after
+            // it.
+            let links = attributed.runs
+                .compactMap { run -> (Range<AttributedString.Index>, URL)? in
+                    run.link.map { (run.range, $0) }
+                }
+                .reversed()
+            for (range, url) in links {
+                let shown = String(attributed[range].characters)
+                var replacement = AttributedString(
+                    shown.contains(url.absoluteString) ? shown : "\(shown) (\(url.absoluteString))")
+                replacement.inlinePresentationIntent = attributed[range].inlinePresentationIntent
+                attributed.replaceSubrange(range, with: replacement)
+            }
+
+            // `Text` resolves bold and italic from the intent on its own. Inline
+            // code needs a font, and a font set on a run has to stay relative to
+            // the body style or it stops answering Dynamic Type. Strikethrough is
+            // also set explicitly so `~~text~~` draws reliably across platforms.
+            // Ranges are collected before writing attributes, so indices never shift.
+            let codeRanges = attributed.runs
+                .filter { $0.inlinePresentationIntent?.contains(.code) == true }
+                .map(\.range)
+            for range in codeRanges {
+                attributed[range].swiftUI.font = codeFont
+                attributed[range].swiftUI.backgroundColor = codeBackground
+            }
+
+            let strikethroughRanges = attributed.runs
+                .filter { $0.inlinePresentationIntent?.contains(.strikethrough) == true }
+                .map(\.range)
+            for range in strikethroughRanges {
+                attributed[range].swiftUI.strikethroughStyle = .single
+            }
+            return attributed
         }
-        return attributed
     }
 
     /// The answer as the bubble shows it, for the accessibility value. The
-    /// markers a sighted reader sees — the bullet, the number — are spoken too;
-    /// the delimiters that became bold or code are not, because they are not on
-    /// screen either.
+    /// markers a sighted reader sees — the bullet, the number, the checkbox —
+    /// are spoken too; the delimiters that became bold or code are not, because
+    /// they are not on screen either.
     static func spokenText(_ source: String) -> String {
         blocks(in: source)
-            .map { block in
-                let text = String(inline(block.text).characters)
-                switch block.kind {
-                case .bullet: return "• \(text)"
-                case .ordered(let number): return "\(number). \(text)"
-                case .code(let language):
-                    return language.map { "\($0) code: \(block.text)" } ?? "code: \(block.text)"
-                case .paragraph, .heading, .quote: return text
-                }
-            }
+            .map { RenderedBlock(block: $0).spoken }
             .joined(separator: "\n")
     }
 
-    private static func heading(_ trimmed: String) -> Block? {
+    /// Drawn character text of a single table row (dropping trailing empty cells
+    /// so partial rows preserve strict prefix growth while streaming).
+    static func drawnRow(_ cells: [RenderedCell]) -> String {
+        var lastNonEmpty = cells.count - 1
+        while lastNonEmpty >= 0 && cells[lastNonEmpty].drawn.isEmpty {
+            lastNonEmpty -= 1
+        }
+        guard lastNonEmpty >= 0 else { return "" }
+        if lastNonEmpty == 0 { return cells[0].drawn }
+        var out = cells[0].drawn
+        for index in 1...lastNonEmpty {
+            out.append("\t")
+            out.append(cells[index].drawn)
+        }
+        return out
+    }
+
+    static func drawnTable(headers: [RenderedCell], rows: [[RenderedCell]]) -> String {
+        var out = drawnRow(headers)
+        for row in rows {
+            out.append("\n")
+            out.append(drawnRow(row))
+        }
+        return out
+    }
+
+    static func spokenTableHeader(_ headers: [RenderedCell]) -> String {
+        headers.map(\.drawn).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
+    static func spokenTableRow(_ row: [RenderedCell], headers: [RenderedCell]) -> String {
+        var parts: [String] = []
+        parts.reserveCapacity(row.count)
+        for (index, cell) in row.enumerated() {
+            guard !cell.drawn.isEmpty else { continue }
+            let header = index < headers.count ? headers[index].drawn : ""
+            if !header.isEmpty {
+                parts.append("\(header): \(cell.drawn)")
+            } else {
+                parts.append(cell.drawn)
+            }
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    static func appendSpokenLine(_ line: String, to buffer: inout String) {
+        guard !line.isEmpty else { return }
+        if !buffer.isEmpty { buffer.append("\n") }
+        buffer.append(line)
+    }
+
+    static func spokenTable(headers: [RenderedCell], rows: [[RenderedCell]]) -> String {
+        var out = spokenTableHeader(headers)
+        for row in rows {
+            appendSpokenLine(spokenTableRow(row, headers: headers), to: &out)
+        }
+        return out
+    }
+
+    /// Raw UTF-8 byte prefix check using contiguous `memcmp` when available, avoiding
+    /// both Unicode canonical normalization drift (NFD vs NFC) and byte-by-byte debug loops.
+    static func hasRawUTF8Prefix(_ string: String, prefix: String) -> Bool {
+        let prefixCount = prefix.utf8.count
+        guard string.utf8.count >= prefixCount else { return false }
+        if prefixCount == 0 { return true }
+        if let matched = string.utf8.withContiguousStorageIfAvailable({ lhsBuf -> Bool? in
+            prefix.utf8.withContiguousStorageIfAvailable { rhsBuf -> Bool in
+                guard let lBase = lhsBuf.baseAddress, let rBase = rhsBuf.baseAddress else {
+                    return true
+                }
+                return Darwin.memcmp(lBase, rBase, prefixCount) == 0
+            }
+        }), let matched {
+            return matched
+        }
+        return string.utf8.starts(with: prefix.utf8)
+    }
+
+    /// Pure-Swift equivalent of `trimmingCharacters(in: .whitespaces)` without
+    /// bridging every line through `NSString`.
+    static func trimHorizontalWhitespace<S: StringProtocol>(_ text: S) -> Substring {
+        let slice = Substring(text)
+        let scalars = slice.unicodeScalars
+        var start = scalars.startIndex
+        while start < scalars.endIndex, isHorizontalWhitespace(scalars[start]) {
+            start = scalars.index(after: start)
+        }
+        var end = scalars.endIndex
+        while end > start {
+            let prev = scalars.index(before: end)
+            if isHorizontalWhitespace(scalars[prev]) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return slice[start..<end]
+    }
+
+    private static func stripTrailingCR(_ slice: Substring) -> Substring {
+        if slice.unicodeScalars.last == "\r" {
+            return slice[slice.startIndex..<slice.unicodeScalars.index(before: slice.endIndex)]
+        }
+        return slice
+    }
+
+    private static func isHorizontalWhitespace(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.value == 0x20 || scalar.value == 0x09 { return true }
+        if scalar.value < 0x80 { return false }
+        return CharacterSet.whitespaces.contains(scalar)
+    }
+
+    private static func openingFence(_ trimmed: Substring)
+        -> (char: Character, length: Int, language: String?)?
+    {
+        guard let marker = trimmed.first, marker == "`" || marker == "~" else { return nil }
+        let fence = trimmed.prefix { $0 == marker }
+        guard fence.count >= 3 else { return nil }
+        let rest = trimmed.dropFirst(fence.count)
+        // Per CommonMark §4.5, a backtick code fence info string cannot contain backticks.
+        if marker == "`", rest.contains("`") { return nil }
+        let language = trimHorizontalWhitespace(rest)
+        return (marker, fence.count, language.isEmpty ? nil : String(language))
+    }
+
+    private static func isClosingFence(_ trimmed: Substring, char: Character, minLength: Int)
+        -> Bool
+    {
+        guard trimmed.count >= minLength else { return false }
+        return trimmed.allSatisfy { $0 == char }
+    }
+
+    private static func isThematicBreak(_ trimmed: Substring) -> Bool {
+        guard let marker = trimmed.first, marker == "-" || marker == "*" || marker == "_" else {
+            return false
+        }
+        var count = 0
+        for ch in trimmed {
+            if ch == marker {
+                count += 1
+            } else if ch == " " || ch == "\t" {
+                continue
+            } else {
+                return false
+            }
+        }
+        return count >= 3
+    }
+
+    private static func heading(_ trimmed: Substring) -> Block? {
         let hashes = trimmed.prefix { $0 == "#" }
         guard !hashes.isEmpty, hashes.count <= 6 else { return nil }
         let rest = trimmed.dropFirst(hashes.count)
-        guard rest.first == " " else { return nil }
-        return Block(
-            kind: .heading(level: hashes.count),
-            text: String(rest).trimmingCharacters(in: .whitespaces))
+        guard rest.first == " " || rest.first == "\t" else { return nil }
+        var content = trimHorizontalWhitespace(rest)
+        if content.last == "#" {
+            var end = content.endIndex
+            while end > content.startIndex {
+                let prev = content.index(before: end)
+                if content[prev] == "#" {
+                    end = prev
+                } else {
+                    break
+                }
+            }
+            let prefix = content[..<end]
+            if prefix.isEmpty {
+                content = prefix
+            } else if let lastBefore = prefix.last, lastBefore == " " || lastBefore == "\t" {
+                content = trimHorizontalWhitespace(prefix)
+            }
+        }
+        return Block(kind: .heading(level: hashes.count), text: String(content))
     }
 
-    private static func listItem(_ line: String) -> Block? {
-        let leading = line.prefix { $0 == " " || $0 == "\t" }
-        let indent = min(3, leading.count / 2)
-        let rest = line.dropFirst(leading.count)
+    private static func quote(_ trimmed: Substring) -> (depth: Int, text: String)? {
+        var cursor = trimmed.startIndex
+        var depth = 0
+        while cursor < trimmed.endIndex, trimmed[cursor] == ">" {
+            depth += 1
+            cursor = trimmed.index(after: cursor)
+            var lookahead = cursor
+            while lookahead < trimmed.endIndex,
+                trimmed[lookahead] == " " || trimmed[lookahead] == "\t"
+            {
+                lookahead = trimmed.index(after: lookahead)
+            }
+            if lookahead < trimmed.endIndex, trimmed[lookahead] == ">" {
+                cursor = lookahead
+            } else {
+                break
+            }
+        }
+        guard depth > 0 else { return nil }
+        if cursor < trimmed.endIndex,
+            trimmed[cursor] != " " && trimmed[cursor] != "\t"
+        {
+            return nil
+        }
+        return (min(4, depth), String(trimHorizontalWhitespace(trimmed[cursor...])))
+    }
+
+    private static func listItem<S: StringProtocol>(_ line: S) -> Block? {
+        let slice = stripTrailingCR(Substring(line))
+        var leadingColumns = 0
+        var cursor = slice.startIndex
+        while cursor < slice.endIndex {
+            if slice[cursor] == " " {
+                leadingColumns += 1
+                cursor = slice.index(after: cursor)
+            } else if slice[cursor] == "\t" {
+                leadingColumns += 2
+                cursor = slice.index(after: cursor)
+            } else {
+                break
+            }
+        }
+        let indent = min(3, leadingColumns / 2)
+        let rest = slice[cursor...]
         guard let first = rest.first else { return nil }
 
         if first == "-" || first == "*" || first == "+" {
             let after = rest.dropFirst()
-            guard after.first == " " else { return nil }
-            return Block(
-                kind: .bullet,
-                text: String(after).trimmingCharacters(in: .whitespaces), indent: indent)
+            guard after.first == " " || after.first == "\t" else { return nil }
+            let content = trimHorizontalWhitespace(after)
+            if let (checked, taskText) = taskMarker(content) {
+                return Block(kind: .task(checked: checked), text: taskText, indent: indent)
+            }
+            return Block(kind: .bullet, text: String(content), indent: indent)
         }
 
         let digits = rest.prefix { $0.isNumber }
@@ -300,10 +1136,250 @@ enum MRAnswerMarkdown {
             return nil
         }
         after = after.dropFirst()
-        guard after.first == " " else { return nil }
+        guard after.first == " " || after.first == "\t" else { return nil }
         return Block(
             kind: .ordered(number: number),
-            text: String(after).trimmingCharacters(in: .whitespaces), indent: indent)
+            text: String(trimHorizontalWhitespace(after)), indent: indent)
+    }
+
+    private static func taskMarker(_ content: Substring) -> (checked: Bool, text: String)? {
+        guard content.count >= 3 else { return nil }
+        let i0 = content.startIndex
+        let i1 = content.index(after: i0)
+        let i2 = content.index(after: i1)
+        guard content[i0] == "[", content[i2] == "]" else { return nil }
+        let mark = content[i1]
+        let checked: Bool
+        if mark == " " {
+            checked = false
+        } else if mark == "x" || mark == "X" {
+            checked = true
+        } else {
+            return nil
+        }
+        let afterBracket = content.index(after: i2)
+        if afterBracket == content.endIndex {
+            return (checked, "")
+        }
+        guard content[afterBracket] == " " || content[afterBracket] == "\t" else {
+            return nil
+        }
+        return (checked, String(trimHorizontalWhitespace(content[afterBracket...])))
+    }
+
+    // MARK: - GFM pipe tables
+
+    private static func tableHeaderAndAlignments(headerLine: String, delimiterLine: Substring)
+        -> (headers: [String], alignments: [TableAlignment])?
+    {
+        guard let alignments = parseTableDelimiter(delimiterLine) else { return nil }
+        let trimmedHeader = trimHorizontalWhitespace(stripTrailingCR(Substring(headerLine)))
+        guard containsUnescapedPipe(trimmedHeader) else { return nil }
+        let headers = splitTableRow(trimmedHeader)
+        guard !headers.isEmpty, headers.count == alignments.count else { return nil }
+        return (headers, alignments)
+    }
+
+    static func parseTableDelimiter(_ trimmed: Substring) -> [TableAlignment]? {
+        guard trimmed.contains("|"), trimmed.contains("-") else { return nil }
+        for ch in trimmed {
+            if ch != "|" && ch != "-" && ch != ":" && ch != " " && ch != "\t" {
+                return nil
+            }
+        }
+        var slice = trimmed
+        if slice.first == "|" { slice = slice.dropFirst() }
+        if slice.last == "|" { slice = slice.dropLast() }
+        guard !slice.isEmpty else { return nil }
+
+        let parts = slice.split(separator: "|", omittingEmptySubsequences: false)
+        var alignments: [TableAlignment] = []
+        alignments.reserveCapacity(parts.count)
+        for part in parts {
+            var cell = trimHorizontalWhitespace(part)
+            guard !cell.isEmpty else { return nil }
+            let leftColon = cell.first == ":"
+            if leftColon { cell = cell.dropFirst() }
+            let rightColon = cell.last == ":"
+            if rightColon { cell = cell.dropLast() }
+            guard !cell.isEmpty, cell.allSatisfy({ $0 == "-" }) else { return nil }
+            if leftColon && rightColon {
+                alignments.append(.center)
+            } else if rightColon {
+                alignments.append(.trailing)
+            } else {
+                alignments.append(.leading)
+            }
+        }
+        return alignments.isEmpty ? nil : alignments
+    }
+
+    /// Returns whether `line` contains at least one unescaped `|` outside backtick code spans.
+    static func containsUnescapedPipe(_ line: Substring) -> Bool {
+        var cursor = line.startIndex
+        while cursor < line.endIndex {
+            let ch = line[cursor]
+            if ch == "\\" {
+                let next = line.index(after: cursor)
+                if next < line.endIndex {
+                    cursor = line.index(after: next)
+                    continue
+                }
+                return false
+            }
+            if ch == "`" {
+                if let afterCode = findClosingBackticks(in: line, from: cursor) {
+                    cursor = afterCode
+                    continue
+                }
+                // Unmatched backtick run: skip it as literal text.
+                while cursor < line.endIndex && line[cursor] == "`" {
+                    cursor = line.index(after: cursor)
+                }
+                continue
+            }
+            if ch == "|" {
+                return true
+            }
+            cursor = line.index(after: cursor)
+        }
+        return false
+    }
+
+    /// Splits a GFM table row into trimmed raw cells, keeping pipes inside inline code
+    /// spans and unescaping `\|` to `|` (both outside and inside inline code spans).
+    static func splitTableRow(_ line: Substring) -> [String] {
+        var slice = trimHorizontalWhitespace(line)
+        guard !slice.isEmpty else { return [] }
+
+        if slice.first == "|" {
+            slice = slice.dropFirst()
+        }
+        if slice.last == "|", !hasTrailingEscapedPipe(slice) {
+            slice = slice.dropLast()
+        }
+        if slice.isEmpty { return [] }
+
+        var cells: [String] = []
+        var current = ""
+        var cursor = slice.startIndex
+
+        while cursor < slice.endIndex {
+            let ch = slice[cursor]
+            if ch == "`" {
+                if let afterCode = findClosingBackticks(in: slice, from: cursor) {
+                    var codeCursor = cursor
+                    while codeCursor < afterCode {
+                        let codeCh = slice[codeCursor]
+                        let next = slice.index(after: codeCursor)
+                        if codeCh == "\\", next < afterCode, slice[next] == "|" {
+                            current.append("|")
+                            codeCursor = slice.index(after: next)
+                        } else {
+                            current.append(codeCh)
+                            codeCursor = next
+                        }
+                    }
+                    cursor = afterCode
+                    continue
+                }
+                // Unmatched backtick run: consume the whole run literally per CommonMark §6.1.
+                while cursor < slice.endIndex && slice[cursor] == "`" {
+                    current.append("`")
+                    cursor = slice.index(after: cursor)
+                }
+                continue
+            }
+
+            if ch == "\\" {
+                let next = slice.index(after: cursor)
+                if next < slice.endIndex {
+                    let escaped = slice[next]
+                    if escaped == "|" {
+                        current.append("|")
+                    } else {
+                        current.append(ch)
+                        current.append(escaped)
+                    }
+                    cursor = slice.index(after: next)
+                    continue
+                }
+                current.append(ch)
+                cursor = next
+                continue
+            }
+
+            if ch == "|" {
+                cells.append(String(trimHorizontalWhitespace(current)))
+                current.removeAll(keepingCapacity: true)
+                cursor = slice.index(after: cursor)
+                continue
+            }
+
+            current.append(ch)
+            cursor = slice.index(after: cursor)
+        }
+        cells.append(String(trimHorizontalWhitespace(current)))
+        return cells
+    }
+
+    static func normalizeTableRow(_ row: [String], columnCount: Int) -> [String] {
+        if row.count == columnCount { return row }
+        if row.count > columnCount { return Array(row.prefix(columnCount)) }
+        var padded = row
+        padded.reserveCapacity(columnCount)
+        while padded.count < columnCount {
+            padded.append("")
+        }
+        return padded
+    }
+
+    private static func hasTrailingEscapedPipe(_ slice: Substring) -> Bool {
+        guard slice.last == "|" else { return false }
+        var backslashes = 0
+        var idx = slice.index(before: slice.endIndex)
+        while idx > slice.startIndex {
+            idx = slice.index(before: idx)
+            if slice[idx] == "\\" {
+                backslashes += 1
+            } else {
+                break
+            }
+        }
+        return backslashes % 2 == 1
+    }
+
+    /// If a backtick run starting at `start` has a matching closing run of the exact
+    /// same length later in `slice`, returns the index immediately after that closing run.
+    private static func findClosingBackticks(in slice: Substring, from start: Substring.Index)
+        -> Substring.Index?
+    {
+        var openEnd = start
+        var tickCount = 0
+        while openEnd < slice.endIndex && slice[openEnd] == "`" {
+            tickCount += 1
+            openEnd = slice.index(after: openEnd)
+        }
+        guard tickCount > 0 else { return nil }
+
+        var scan = openEnd
+        while scan < slice.endIndex {
+            if slice[scan] == "`" {
+                var runEnd = scan
+                var runCount = 0
+                while runEnd < slice.endIndex && slice[runEnd] == "`" {
+                    runCount += 1
+                    runEnd = slice.index(after: runEnd)
+                }
+                if runCount == tickCount {
+                    return runEnd
+                }
+                scan = runEnd
+            } else {
+                scan = slice.index(after: scan)
+            }
+        }
+        return nil
     }
 }
 

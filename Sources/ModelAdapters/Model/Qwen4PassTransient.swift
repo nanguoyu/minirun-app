@@ -64,7 +64,8 @@ public struct Qwen4PassTransient: Codable, Equatable, Sendable {
     public init(
         config: Qwen4Config, tokens: Int, context: Int, activationBytes e: Int,
         expertsResident: Bool,
-        attentionScoreBytes: Int = Qwen4SparseAttention.defaultAttentionScoreBytes
+        attentionScoreBytes: Int = Qwen4SparseAttention.defaultAttentionScoreBytes,
+        kvQuantMode: Qwen4KVQuantMode = .bf16
     ) {
         let f = 4
         let t = tokens
@@ -144,16 +145,26 @@ public struct Qwen4PassTransient: Codable, Equatable, Sendable {
             let indexer =
                 Qwen4SparseAttention.prefillOperandBytes(
                     geometry: geometry, length: n, tokens: t, elementBytes: e,
-                    attentionScoreBytes: attentionScoreBytes)
+                    attentionScoreBytes: attentionScoreBytes, quantMode: kvQuantMode)
                 + indexerHost
             // One K/V tile joined and in float32 (dense prefix or sparse union
             // gather), the float32 queries, one block of scores four times over
             // (scaled, masked, normalised) and its mask, every block's output,
             // joined and cast, the gate and the output projection.
-            let kvBytes =
-                p.selecting == 0
-                ? 2 * n * kvd * (e + f)
-                : 2 * p.kvTile * (kvd * (2 * e + f) + f)
+            let kvBytes: Int
+            if kvQuantMode == .bf16 {
+                kvBytes =
+                    p.selecting == 0
+                    ? 2 * n * kvd * (e + f)
+                    : 2 * p.kvTile * (kvd * (2 * e + f) + f)
+            } else {
+                kvBytes =
+                    p.selecting == 0
+                    ? 2 * n * Qwen4KVQuantization.unpackPerPositionBytes(
+                        geometry: geometry, mode: kvQuantMode, gathered: false)
+                    : 2 * p.kvTile * (Qwen4KVQuantization.unpackPerPositionBytes(
+                        geometry: geometry, mode: kvQuantMode, gathered: true) + f)
+            }
             attention =
                 kvBytes + t * hd * f
                 + 4 * attentionScoreBytes + attentionScoreBytes / 8

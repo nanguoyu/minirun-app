@@ -67,8 +67,8 @@ public struct UBCVictimCacheStats: Codable, Equatable, Sendable {
     }
 }
 
-/// Per-layer 32-slot ARC Ghost list and `compressedBytes` circuit breaker for
-/// Dual-FD Selective UBC caching of routed-expert weight files.
+/// Per-layer ARC Ghost list and `compressedBytes` circuit breaker for Dual-FD
+/// Selective UBC caching of routed-expert weight files.
 ///
 /// ## Design
 ///
@@ -76,7 +76,9 @@ public struct UBCVictimCacheStats: Codable, Equatable, Sendable {
 /// (`F_NOCACHE = 1`) so one-off scans never pollute the OS Unified Buffer
 /// Cache (UBC). Whenever an expert is evicted from a layer's SLRU slab (or
 /// missed in streaming mode), its `UInt16` ID is recorded in that layer's
-/// 32-slot LRU ghost ring (64 bytes per layer, `< 3 KB` total across 40 layers).
+/// fixed-capacity LRU ghost ring (default 32 slots = 64 bytes/layer; scaled
+/// via ``Configuration/forBudget(declaredBudgetBytes:physicalMemoryBytes:hasProcessMemoryLimit:expertCount:ghostCapacity:sampleInterval:compressedBytesProvider:)``
+/// on large-RAM hosts with large expert banks).
 ///
 /// If a later miss hits the layer's ghost list while the circuit breaker is
 /// clear, the read routes through `fd_cached` (`F_NOCACHE = 0`): the first
@@ -94,6 +96,17 @@ public final class UBCVictimCache: @unchecked Sendable {
     public struct Configuration: Sendable {
         /// Default slots per layer (32 × `UInt16` = 64 bytes/layer).
         public static let defaultGhostCapacity = 32
+        /// Maximum capability-scaled ghost slots per layer (96 × `UInt16` = 192 bytes/layer).
+        public static let maximumScaledGhostCapacity = 96
+        /// Reference layer expert count (256 experts/layer) above which large
+        /// expert banks may widen `ghostCapacity` when host RAM headroom is ample.
+        public static let baselineGhostExpertCount = 256
+        /// Host unused RAM headroom floor (`physicalMemoryBytes - declaredBudgetBytes`)
+        /// required before scaling `ghostCapacity` above `defaultGhostCapacity` (12 GiB).
+        public static let ghostScalingHeadroomFloorBytes: UInt64 = 12 << 30
+        /// Unused host RAM headroom above `ghostScalingHeadroomFloorBytes` per
+        /// additional ghost slot (512 MiB/slot, i.e. +2 slots per GiB above 12 GiB).
+        public static let ghostScalingHeadroomBytesPerSlot: UInt64 = 512 << 20
         /// Default `compressedBytes` trip watermark (256 MiB).
         public static let defaultCompressedBytesTripThreshold: UInt64 = 256 << 20
         /// Default `compressedBytes` recovery watermark (192 MiB, 75% of trip).
@@ -134,21 +147,71 @@ public final class UBCVictimCache: @unchecked Sendable {
 
         public static let `default` = Configuration()
 
+        /// Computes a capability- and headroom-scaled ghost-ring width without
+        /// device-model constants (`DECISIONS.md` entry 3).
+        ///
+        /// Keeps `defaultGhostCapacity` (`32`) whenever:
+        /// - the process is subject to a jetsam/per-process memory limit
+        ///   (`hasProcessMemoryLimit == true`),
+        /// - `physicalMemoryBytes <= 16 GiB`,
+        /// - `declaredBudgetBytes <= 8 GB`,
+        /// - unused host RAM headroom (`physicalMemoryBytes - declaredBudgetBytes`)
+        ///   is below `12 GiB`, or
+        /// - `expertCount` is `nil` or at or below `256`.
+        ///
+        /// When headroom is ample and `expertCount > 256`, scales smoothly with
+        /// both unused headroom (`32 + (headroom - 12 GiB) / 512 MiB`) and bank
+        /// size (`32 + (expertCount - 256) / 2`), clamped to
+        /// `maximumScaledGhostCapacity`.
+        public static func scaledGhostCapacity(
+            declaredBudgetBytes: UInt64,
+            physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+            hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
+            expertCount: Int? = nil
+        ) -> Int {
+            guard !hasProcessMemoryLimit,
+                physicalMemoryBytes > scalingPhysicalMemoryFloorBytes,
+                declaredBudgetBytes > scalingBudgetFloorBytes,
+                physicalMemoryBytes > declaredBudgetBytes
+            else {
+                return defaultGhostCapacity
+            }
+            let headroomBytes = physicalMemoryBytes - declaredBudgetBytes
+            guard headroomBytes >= ghostScalingHeadroomFloorBytes else {
+                return defaultGhostCapacity
+            }
+            guard let expertCount, expertCount > baselineGhostExpertCount else {
+                return defaultGhostCapacity
+            }
+            let maxExtra = maximumScaledGhostCapacity - defaultGhostCapacity
+            let headroomExtra = Int(
+                min(
+                    UInt64(maxExtra),
+                    (headroomBytes - ghostScalingHeadroomFloorBytes)
+                        / ghostScalingHeadroomBytesPerSlot))
+            let bankExtra = min(maxExtra, (expertCount - baselineGhostExpertCount) / 2)
+            return defaultGhostCapacity + min(headroomExtra, bankExtra)
+        }
+
         /// Derives capability- and budget-scaled compressed-memory watermarks
-        /// without device-model constants (`DECISIONS.md` entry 3).
+        /// and ghost-ring capacity without device-model constants
+        /// (`DECISIONS.md` entry 3).
         ///
         /// - Tight or jetsam-limited environments (`hasProcessMemoryLimit`,
         ///   `physicalMemoryBytes <= 16 GiB`, or `declaredBudgetBytes <= 8 GB`)
-        ///   keep the strict `256 MiB / 192 MiB` default.
+        ///   keep the strict `256 MiB / 192 MiB` watermark and `32`-slot ghost ring.
         /// - Large-memory systems without a per-process memory limit and with a
         ///   declared budget above `8 GB` scale the trip watermark as
         ///   `clamp(min(declaredBudgetBytes / 4, physicalMemoryBytes / 16), 256 MiB, 4 GiB)`
-        ///   with 75% recovery hysteresis (`trip * 3 / 4`).
+        ///   with 75% recovery hysteresis (`trip * 3 / 4`), and scale `ghostCapacity`
+        ///   via ``scaledGhostCapacity(declaredBudgetBytes:physicalMemoryBytes:hasProcessMemoryLimit:expertCount:)``
+        ///   unless an explicit `ghostCapacity` override is provided.
         public static func forBudget(
             declaredBudgetBytes: UInt64,
             physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
             hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
-            ghostCapacity: Int = defaultGhostCapacity,
+            expertCount: Int? = nil,
+            ghostCapacity: Int? = nil,
             sampleInterval: Int = defaultSampleInterval,
             compressedBytesProvider: (@Sendable () -> UInt64?)? = nil
         ) -> Configuration {
@@ -167,8 +230,15 @@ public final class UBCVictimCache: @unchecked Sendable {
                     max(defaultCompressedBytesTripThreshold, candidate))
                 recover = trip * 3 / 4
             }
+            let resolvedGhostCapacity =
+                ghostCapacity
+                ?? scaledGhostCapacity(
+                    declaredBudgetBytes: declaredBudgetBytes,
+                    physicalMemoryBytes: physicalMemoryBytes,
+                    hasProcessMemoryLimit: hasProcessMemoryLimit,
+                    expertCount: expertCount)
             return Configuration(
-                ghostCapacity: ghostCapacity,
+                ghostCapacity: resolvedGhostCapacity,
                 compressedBytesTripThreshold: trip,
                 compressedBytesRecoverThreshold: recover,
                 sampleInterval: sampleInterval,

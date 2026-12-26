@@ -242,6 +242,10 @@ public struct RunnerCapabilities: Sendable, Equatable {
     /// with and check in one pass (Qwen4's MTP head). A chat of such a model
     /// offers the choice; the runner is told it for each turn.
     public let hasDraftHead: Bool
+    /// Whether the runner supports runtime KV cache quantization (such as
+    /// Qwen4's 8-bit and 4-bit QSA cache modes). A chat of such a model offers
+    /// the KV cache precision control in Chat Settings.
+    public let supportsKVQuantization: Bool
 
     public init(
         model: ModelID, layout: ArtifactLayout, supportedKnobs: Set<String>,
@@ -251,9 +255,11 @@ public struct RunnerCapabilities: Sendable, Equatable {
         tokenEventGranularity: TokenEventGranularity,
         thinkingLevels: [String] = [],
         thinkingMarkers: ThinkingMarkers? = nil,
-        hasDraftHead: Bool = false
+        hasDraftHead: Bool = false,
+        supportsKVQuantization: Bool = false
     ) {
         self.hasDraftHead = hasDraftHead
+        self.supportsKVQuantization = supportsKVQuantization
         self.model = model
         self.layout = layout
         self.supportedKnobs = supportedKnobs

@@ -166,6 +166,43 @@ enum PreviewReplies {
         (thought.firstIndex { $0.text == "</think>" } ?? 0) + 1
     }
 
+    /// Rich Markdown fixture for visual review of GFM tables and complex Markdown
+    /// constructs across light and dark appearances on macOS and iOS.
+    static let richMarkdownQuestion = "Compare local models and summarize the rollout checklist."
+
+    static let richMarkdownReply = #"""
+        # Local Model Comparison
+
+        Here is a summary with **bold**, *italic*, ***bold italic***, ~~deprecated~~, `inline_code`, and a [reference](https://minirun.dev/docs).
+
+        | Model | Active | Memory | Speed | Notes |
+        | :--- | :---: | ---: | ---: | :--- |
+        | **Qwen4 35B-A3B** | `3B` | 3.5 GB | 18.4 tok/s | Fast default, 支持中文 |
+        | DeepSeek V4.1 | `12B` | 6.0 GB | 11.2 tok/s | High reasoning `a | b` |
+        | Kimi K3 | `32B` | 5.8 GB | 0.9 tok/s | External drive \| USB4 |
+
+        ---
+
+        ## Rollout Checklist
+
+        - [x] Parse GFM pipe tables with column alignment
+        - [x] Keep `StreamingDocument` linear across long replies
+          - [ ] Verify iPhone horizontal scroll on wide tables
+        - Standard bullet with *emphasis*
+          1. Ordered step one
+          2. Ordered step two
+
+        > Tables stay readable at any text size.
+        > Consecutive quote lines stay joined under one bar.
+        >> Nested quotes draw a second bar cleanly.
+
+        ````markdown
+        ```swift
+        let table = MRAnswerMarkdown.blocks(in: reply)
+        ```
+        ````
+        """#
+
     /// The text of a sample reply's id.
     static func text(for tokenID: Int) -> String? {
         textByID[tokenID]

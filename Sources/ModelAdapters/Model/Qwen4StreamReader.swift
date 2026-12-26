@@ -172,7 +172,7 @@ final class Qwen4StreamReader: @unchecked Sendable {
             for worker in 0..<readsInFlight {
                 let thread = Thread { [self] in run() }
                 thread.name = "Qwen4 stream reader \(worker)"
-                thread.qualityOfService = .userInitiated
+                thread.qualityOfService = .userInteractive
                 thread.start()
             }
         }

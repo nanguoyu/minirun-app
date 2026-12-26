@@ -167,6 +167,11 @@ public struct Qwen4ModelOptions: Sendable {
     public var residencyReservedHeadroomBytes: UInt64 =
         Qwen4GPUResidencyAccounting.nonWeightWorkingSetReserveBytes
 
+    /// Runtime quantization mode for Qwen4 Sparse Attention K and V cache blocks
+    /// (`.bf16` default; opt-in `.q8` or `.q4`). Group keys and raw indexer keys
+    /// remain in `activationDType`.
+    public var kvQuantMode: Qwen4KVQuantMode = .bf16
+
     public init() {}
 }
 
@@ -864,7 +869,8 @@ public final class Qwen4Model {
             case .sparseAttention:
                 return .sparseAttention(
                     try Qwen4SparseAttentionCache(
-                        geometry: attentionGeometry, rollbackWindow: attentionRollbackWindow))
+                        geometry: attentionGeometry, rollbackWindow: attentionRollbackWindow,
+                        quantMode: options.kvQuantMode))
             }
         }
         return Qwen4ModelState(
@@ -1884,7 +1890,9 @@ public final class Qwen4Model {
                 leased = operand
             }
         } else {
-            outputs = try expertMajorOutputs(x, ids: selection.ids, unit: unit, clock: clock)
+            outputs = try expertMajorOutputs(
+                x, ids: selection.ids, unit: unit, clock: clock,
+                seedsHeldSlab: passPhase == "prefill")
         }
         profile?.charge(.expertProducts, forcing: [outputs])
         let routed = (outputs * expandedDimensions(selection.weights, axis: -1))
@@ -1898,15 +1906,84 @@ public final class Qwen4Model {
     /// long prompt has a bounded intermediate (V4.1's 256).
     static let expertMajorRowsPerProduct = 256
 
+    /// Planned expert-major run schedule for one layer.
+    struct ExpertMajorRunPlan: Equatable {
+        /// Disjoint expert runs covering every distinct routed expert exactly once.
+        let runs: [[Int]]
+        /// Top `min(distinct, heldWidth)` experts ranked hottest to coldest for
+        /// post-prefill slab seeding; empty when not seeding a held slab.
+        let rankedHot: [Int]
+        /// Leading count of `rankedHot` routed by at least two tokens.
+        let multiHitCount: Int
+    }
+
+    /// Plans expert-major runs for `ids` (`[tokens][slots]`).
+    ///
+    /// When `seedsHeldSlab` is true over a held pool of `heldWidth` slots,
+    /// partitions the layer's distinct experts into cold (`distinct - heldWidth`)
+    /// and hot (`min(distinct, heldWidth)`, ranked by prefill frequency then
+    /// latest token recency), scheduling cold chunks first (ascending ID order,
+    /// full `heldWidth` chunks) and the single hot chunk last (ascending ID
+    /// order). Total run count is `ceil(distinct / heldWidth)` (identical to
+    /// ascending-ID staging, zero extra GPU syncs or SSD reads) while leaving
+    /// the hottest prefill experts resident in the slab for Turn 1 decode.
+    static func planExpertMajorRuns(
+        ids: [[Int]],
+        heldWidth: Int?,
+        slots: Int,
+        seedsHeldSlab: Bool
+    ) throws -> ExpertMajorRunPlan {
+        guard seedsHeldSlab, let width = heldWidth, width >= 1 else {
+            let runWidth = heldWidth.map { Swift.max(1, $0) } ?? slots
+            let runs = try DeepSeekV41ExpertStaging.expertMajorRuns(
+                experts: ids.flatMap { $0 }, width: runWidth, placement: { (tile: $0, half: 0) })
+            return ExpertMajorRunPlan(runs: runs, rankedHot: [], multiHitCount: 0)
+        }
+        var freq = [Int: Int]()
+        var lastToken = [Int: Int]()
+        for (token, row) in ids.enumerated() {
+            for expert in row {
+                freq[expert, default: 0] += 1
+                lastToken[expert] = token
+            }
+        }
+        guard !freq.isEmpty else {
+            return ExpertMajorRunPlan(runs: [], rankedHot: [], multiHitCount: 0)
+        }
+        let ranked = freq.keys.sorted { a, b in
+            let fa = freq[a]!, fb = freq[b]!
+            if fa != fb { return fa > fb }
+            let la = lastToken[a]!, lb = lastToken[b]!
+            if la != lb { return la > lb }
+            return a < b
+        }
+        let keepCount = Swift.min(ranked.count, width)
+        let rankedHot = Array(ranked.prefix(keepCount))
+        let multiHitCount = rankedHot.prefix(while: { freq[$0]! >= 2 }).count
+        let cold = Array(ranked.dropFirst(keepCount)).sorted()
+
+        var runs = [[Int]]()
+        if !cold.isEmpty {
+            for start in stride(from: 0, to: cold.count, by: width) {
+                runs.append(Array(cold[start..<Swift.min(start + width, cold.count)]))
+            }
+        }
+        runs.append(rankedHot.sorted())
+
+        return ExpertMajorRunPlan(
+            runs: runs, rankedHot: rankedHot, multiHitCount: multiHitCount)
+    }
+
     /// `[T, k, D]` expert outputs, reading each routed expert of the layer
-    /// once, in file order, in runs of `k` (`DeepSeekV41ExpertStaging`).
+    /// once, in runs of at most the active pool's width.
     ///
     /// Each (token, slot) row is its own vector product with one gather
     /// index, the shape a decode step's down projection has, and the gate
     /// and up products take the token's row once per slot; nothing is summed
     /// here, so the slot sum is the same expression as in a decode step.
     func expertMajorOutputs(
-        _ x: MLXArray, ids: [[Int]], unit: String, clock: Qwen4PassClock? = nil
+        _ x: MLXArray, ids: [[Int]], unit: String, clock: Qwen4PassClock? = nil,
+        seedsHeldSlab: Bool = false
     ) throws -> MLXArray {
         let tokens = x.shape[0]
         let slots = ids.first?.count ?? 0
@@ -1917,9 +1994,9 @@ public final class Qwen4Model {
             }
         }
         let heldWidth = experts.held?.width
-        let runWidth = heldWidth.map { Swift.max(1, $0) } ?? slots
-        let runs = try DeepSeekV41ExpertStaging.expertMajorRuns(
-            experts: ids.flatMap { $0 }, width: runWidth, placement: { (tile: $0, half: 0) })
+        let runPlan = try Self.planExpertMajorRuns(
+            ids: ids, heldWidth: heldWidth, slots: slots, seedsHeldSlab: seedsHeldSlab)
+        let runs = runPlan.runs
         var pieces = [MLXArray]()
         var produced = [Int]()
         produced.reserveCapacity(tokens * slots)
@@ -1965,6 +2042,10 @@ public final class Qwen4Model {
                 pieces.append(piece)
                 produced.append(contentsOf: chunk)
             }
+        }
+        if seedsHeldSlab, !runPlan.rankedHot.isEmpty {
+            experts.seedPrefillResidency(
+                unit: unit, rankedExperts: runPlan.rankedHot, multiHitCount: runPlan.multiHitCount)
         }
         var placement = [Int32](repeating: 0, count: tokens * slots)
         for (position, row) in produced.enumerated() { placement[row] = Int32(position) }

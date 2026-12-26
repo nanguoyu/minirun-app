@@ -110,6 +110,16 @@ public struct Qwen4DialLadder: Sendable, Equatable {
             heldExpertsByHand: heldExpertsByHand)
     }
 
+    /// This ladder priced with `mode` for QSA KV cache blocks.
+    public func withKVQuantMode(_ mode: Qwen4KVQuantMode) -> Qwen4DialLadder {
+        let updated = policy.withKVQuantMode(mode)
+        guard updated != policy else { return self }
+        return Qwen4DialLadder(
+            census: census, config: config, policy: updated,
+            residencyCeilingBytes: residencyCeilingBytes, heldExpertRule: heldExpertRule,
+            heldExpertsByHand: heldExpertsByHand)
+    }
+
     /// Why a run of a conversation reaching `positions` at `budgetBytes`
     /// does not take the native decode pass this ladder prices, as the
     /// run's log says it: the pass cannot run on the plan the budget buys,

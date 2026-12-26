@@ -302,6 +302,26 @@ public final class DeepSeekV4Vocabulary: @unchecked Sendable {
         return output
     }
 
+    /// Raw UTF-8 bytes for one base token ID, or `nil` for added/invalid tokens.
+    public func tokenBytes(for id: Int) -> [UInt8]? {
+        if let added = addedTokensByID[id] {
+            return Array(added.utf8)
+        }
+        guard id >= 0, id < baseTokens.count else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(baseTokens[id].unicodeScalars.count)
+        for scalar in baseTokens[id].unicodeScalars {
+            guard let byte = scalarBytes[scalar] else { return nil }
+            bytes.append(byte)
+        }
+        return bytes
+    }
+
+    /// An incremental UTF-8 safe decoder for tokens arriving one at a time.
+    public func streamingDecoder() -> DeepSeekV4StreamingDecoder {
+        DeepSeekV4StreamingDecoder(vocabulary: self)
+    }
+
     private func bytePairEncode(_ value: String) throws -> [Int] {
         if let id = tokenIDs[value] { return [id] }
         let initial = value.unicodeScalars.map(String.init)
@@ -445,6 +465,74 @@ public final class DeepSeekV4Vocabulary: @unchecked Sendable {
             result[byte] = Unicode.Scalar(codepoint)!
         }
         return result
+    }
+}
+
+/// UTF-8 safe incremental token decoder over `DeepSeekV4Vocabulary` (mirrors
+/// `Qwen4StreamingDecoder` so multi-byte scalars split across token boundaries
+/// never emit U+FFFD).
+public struct DeepSeekV4StreamingDecoder: Sendable {
+    private let vocabulary: DeepSeekV4Vocabulary
+    private var pending: [UInt8] = []
+
+    public init(vocabulary: DeepSeekV4Vocabulary) {
+        self.vocabulary = vocabulary
+    }
+
+    public var pendingByteCount: Int { pending.count }
+
+    public mutating func append(_ id: Int) -> String {
+        guard let bytes = vocabulary.tokenBytes(for: id) else {
+            let flushed = String(decoding: pending, as: UTF8.self)
+            pending.removeAll()
+            return flushed + "<|invalid_token_\(id)|>"
+        }
+        pending.append(contentsOf: bytes)
+        let cut = Self.completePrefixLength(pending)
+        guard cut > 0 else { return "" }
+        let text = String(decoding: pending[0..<cut], as: UTF8.self)
+        pending.removeFirst(cut)
+        return text
+    }
+
+    public mutating func finish() -> String {
+        let text = String(decoding: pending, as: UTF8.self)
+        pending.removeAll()
+        return text
+    }
+
+    static func completePrefixLength(_ bytes: [UInt8]) -> Int {
+        var start = bytes.count
+        while start > 0, bytes.count - start < 3, bytes[start - 1] & 0xC0 == 0x80 {
+            start -= 1
+        }
+        guard start > 0 else { return bytes.count }
+        let lead = bytes[start - 1]
+        let needed: Int
+        var secondLow: UInt8 = 0x80
+        var secondHigh: UInt8 = 0xBF
+        switch lead {
+        case 0xC2...0xDF: needed = 2
+        case 0xE0:
+            needed = 3
+            secondLow = 0xA0
+        case 0xE1...0xEC, 0xEE...0xEF: needed = 3
+        case 0xED:
+            needed = 3
+            secondHigh = 0x9F
+        case 0xF0:
+            needed = 4
+            secondLow = 0x90
+        case 0xF1...0xF3: needed = 4
+        case 0xF4:
+            needed = 4
+            secondHigh = 0x8F
+        default: return bytes.count
+        }
+        let have = bytes.count - (start - 1)
+        guard have < needed else { return bytes.count }
+        if have >= 2, !(secondLow...secondHigh).contains(bytes[start]) { return bytes.count }
+        return start - 1
     }
 }
 

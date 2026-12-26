@@ -92,15 +92,16 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
             indexerBudget: config.indexerBudget, compressRatio: config.indexerCompressRatio,
             normEpsilon: config.rmsNormEpsilon, normConvention: .offsetOne, tieRule: .lowerGroupIndex)
         {
+            let kvQuantMode = plan.policy.resolvedKVQuantMode
             headCache =
                 UInt64(
                     Qwen4SparseAttentionCache.bytes(
                         geometry: geometry, length: positions, rollbackWindow: depth,
-                        elementBytes: Int(e)))
+                        elementBytes: Int(e), quantMode: kvQuantMode))
                 + UInt64(
                     Qwen4SparseAttentionCache.appendTransientBytes(
                         geometry: geometry, positions: plan.passTokens, rollbackWindow: depth,
-                        elementBytes: Int(e)))
+                        elementBytes: Int(e), quantMode: kvQuantMode))
             let qsa = UInt64(config.layerPlan(includingMTP: false).sparseAttentionLayerCount)
             window =
                 qsa * UInt64(Swift.max(0, verifyRows - 1 - plan.policy.rollbackWindow))
@@ -108,7 +109,8 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
         }
         let verify = Qwen4PassTransient(
             config: config, tokens: rows, context: positions, activationBytes: Int(e),
-            expertsResident: plan.pinnedExpertBytes > 0)
+            expertsResident: plan.pinnedExpertBytes > 0,
+            kvQuantMode: plan.policy.resolvedKVQuantMode)
         let vocabulary = UInt64(config.vocabularySize)
         // A plan with the native pass verifies and drafts through it: the
         // pass's verify rows buffers and the native MTP runner's buffers.

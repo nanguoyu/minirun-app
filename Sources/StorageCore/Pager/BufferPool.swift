@@ -46,20 +46,36 @@ public final class BufferSlot: @unchecked Sendable {
 /// A live reference to a filled slot.
 ///
 /// A lease is a *refcount*, not a flag. ``retain()`` adds a holder and
-/// ``release()`` removes one; the slot returns to the pool only at zero. The
-/// lease keeps the pool alive by a strong reference on purpose: releases arrive
-/// from MLX finalizers on arbitrary threads, potentially after every other
-/// reference to the pool has gone, and a dangling `unowned` pool would turn a
-/// late release into a crash.
+/// ``release()`` removes one; the slot returns to the pool only at zero. While
+/// live, the lease keeps the pool and slot alive by strong references so late
+/// releases from MLX finalizers on arbitrary threads never meet a dangling
+/// pool. Once the slot's refcount reaches zero, those strong references are
+/// cleared so a leaked finalizer closure (such as under `mlx-swift 0.31.4`)
+/// cannot pin the ``BufferPool`` or its ``AlignedBuffer``s in memory.
 public final class SlotLease: @unchecked Sendable {
-    public let slot: BufferSlot
     public let region: RegionDescriptor
-    private let pool: BufferPool
+    private let lock = NSLock()
+    private var _slot: BufferSlot?
+    private var _pool: BufferPool?
+    private weak var weakPool: BufferPool?
+    private let slotIndex: Int
+    private var terminalState: SlotState = .free
 
     fileprivate init(slot: BufferSlot, region: RegionDescriptor, pool: BufferPool) {
-        self.slot = slot
+        self._slot = slot
         self.region = region
-        self.pool = pool
+        self._pool = pool
+        self.weakPool = pool
+        self.slotIndex = slot.index
+    }
+
+    /// The leased slot. Must only be accessed while the lease is live (before
+    /// its final release).
+    public var slot: BufferSlot {
+        lock.withLock {
+            precondition(_slot != nil, "SlotLease.slot accessed after final release")
+            return _slot!
+        }
     }
 
     /// The region's bytes, exactly `region.length` of them.
@@ -70,20 +86,45 @@ public final class SlotLease: @unchecked Sendable {
     /// Add a holder. Throws if the slot is no longer leased, which means the
     /// caller retained after the last release — a use-after-free in waiting.
     public func retain() throws {
-        try pool.retain(slot)
+        try lock.withLock {
+            guard let pool = _pool, let slot = _slot else {
+                throw PagerError.illegalTransition(
+                    slot: slotIndex, from: terminalState, to: "retained")
+            }
+            try pool.retain(slot)
+        }
     }
 
     /// Drop a holder. Non-throwing because the intended caller is an MLX
     /// finalizer, which cannot propagate an error; a fault is recorded on the
     /// pool and surfaced in ``BufferPool/statistics`` instead of being lost.
     public func release() {
-        pool.releaseRecordingFaults(slot)
+        do {
+            try releaseChecked()
+        } catch {
+            weakPool?.recordFault("\(error)")
+        }
     }
 
     /// Throwing form, for callers that can handle it and for the tests that
     /// assert the double-release trap.
     public func releaseChecked() throws {
-        try pool.release(slot)
+        // Drop the cleared strong references outside `lock` so `BufferPool` and
+        // `AlignedBuffer` deallocation never runs while holding `lock`.
+        let dropped: (BufferPool, BufferSlot)? = try lock.withLock {
+            guard let pool = _pool, let slot = _slot else {
+                throw PagerError.illegalTransition(
+                    slot: slotIndex, from: terminalState, to: "released")
+            }
+            if let state = try pool.releaseReturningTerminalState(slot) {
+                terminalState = state
+                _pool = nil
+                _slot = nil
+                return (pool, slot)
+            }
+            return nil
+        }
+        _ = dropped
     }
 }
 
@@ -479,6 +520,12 @@ public final class BufferPool: @unchecked Sendable {
 
     /// `leased(n) -> leased(n - 1)`, and at zero to `cached` or `free`.
     public func release(_ slot: BufferSlot) throws {
+        _ = try releaseReturningTerminalState(slot)
+    }
+
+    /// Releases one hold on `slot` and returns its terminal state (`.cached` or
+    /// `.free`) when the refcount reaches zero, or `nil` while still leased.
+    fileprivate func releaseReturningTerminalState(_ slot: BufferSlot) throws -> SlotState? {
         monitor.lock()
         defer { monitor.unlock() }
         guard slot.state == .leased else {
@@ -488,7 +535,7 @@ public final class BufferPool: @unchecked Sendable {
             throw PagerError.refcountUnderflow(slot: slot.index, state: slot.state)
         }
         slot.refcount -= 1
-        guard slot.refcount == 0 else { return }
+        guard slot.refcount == 0 else { return nil }
 
         if let region = slot.region, policy.admits(region.identity) {
             // Two readers can legitimately fill two slots with the same
@@ -510,8 +557,10 @@ public final class BufferPool: @unchecked Sendable {
             if slot.region != nil, policy != .none { cacheRejectedAdmissionCount += 1 }
             returnToFreeLocked(slot)
         }
+        let terminal = slot.state
         updatePeaksLocked()
         monitor.broadcast()
+        return terminal
     }
 
     /// `filling -> free` or `ready -> free`: the read failed, or the run was
@@ -711,6 +760,12 @@ public final class BufferPool: @unchecked Sendable {
         blockedTimeOverflowed = total.didOverflow
     }
 
+    fileprivate func recordFault(_ message: String) {
+        monitor.lock()
+        faults.append(message)
+        monitor.unlock()
+    }
+
     /// Release for callers that cannot throw — an MLX finalizer is the reason
     /// this exists. A fault is recorded and surfaced through ``statistics``
     /// rather than trapping: a `fatalError` here would abort the process from a
@@ -721,9 +776,7 @@ public final class BufferPool: @unchecked Sendable {
         do {
             try release(slot)
         } catch {
-            monitor.lock()
-            faults.append("\(error)")
-            monitor.unlock()
+            recordFault("\(error)")
         }
     }
 }

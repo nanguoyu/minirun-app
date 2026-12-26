@@ -190,6 +190,7 @@ public enum Qwen4HeldConversations {
     /// Take the held conversation for a run, if it is this conversation's over
     /// this artifact; anything else held is released.
     static func take(conversationID: String, artifactKey: String) -> Held? {
+        ActiveHeldModelStore.releaseOpenAIHeldModels()
         lock.lock()
         let current = held
         held = nil
@@ -205,6 +206,7 @@ public enum Qwen4HeldConversations {
     }
 
     static func hold(_ conversation: Held) {
+        ActiveHeldModelStore.releaseOpenAIHeldModels()
         lock.lock()
         held = conversation
         lock.unlock()
@@ -227,12 +229,23 @@ public enum Qwen4HeldConversations {
         lock.withLock { held?.entryFootprintBytes }
     }
 
-    /// Release whatever is held.
+    /// Release whatever is held across both App and OpenAI API surfaces.
     public static func releaseAll() {
         release(except: nil)
     }
 
-    /// Release what is held unless it is `conversationID`'s.
+    /// Release only the App's held Qwen4 conversation (non-recursive counterpart
+    /// called by ``ActiveHeldModelStore``).
+    static func releaseAppOnly() {
+        lock.lock()
+        let dropped = held != nil
+        held = nil
+        lock.unlock()
+        if dropped { MLX.Memory.clearCache() }
+    }
+
+    /// Release what is held unless it is `conversationID`'s, and drop any held
+    /// OpenAI API model so App and API models never coexist.
     public static func release(except conversationID: String?) {
         lock.lock()
         let dropped: Bool
@@ -244,6 +257,7 @@ public enum Qwen4HeldConversations {
         }
         lock.unlock()
         if dropped { MLX.Memory.clearCache() }
+        ActiveHeldModelStore.releaseOpenAIHeldModels()
     }
 
     /// Clears MLX's idle buffer cache directly; invoked alongside
@@ -616,6 +630,9 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     /// (``Qwen4ModelOptions/mapsCleanResidentTensors``,
     /// ``Qwen4ByteCensus/cleanMapping``); on in the product.
     public let mapsCleanResidentWeights: Bool
+    /// Runtime quantization mode for Qwen4 Sparse Attention K and V cache
+    /// blocks (`.bf16` default, `.q8`, `.q4`).
+    public let kvQuantMode: Qwen4KVQuantMode
     /// The device terms of the held-expert rule (``Qwen4HeldExpertRule``),
     /// the running device's in the product; nil sizes the pool by the budget
     /// and the GPU's ceilings alone.
@@ -661,6 +678,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         nativeHitWhileMiss: Bool = false,
         nativePrefetch: Bool = false,
         mapsCleanResidentWeights: Bool = true,
+        kvQuantMode: Qwen4KVQuantMode? = nil,
         heldExpertDevice: Qwen4HeldExpertRule.Device? = .running,
         heldExpertCostProfile: Qwen4HeldCostProfile? = nil,
         memoryLockCalls: Qwen4MemoryLockCalls = .system,
@@ -682,10 +700,11 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         self.memoryLockCalls = memoryLockCalls
         self.chat = chat
         self.residencyCeilingBytes = residencyCeilingBytes
-        var policy = policy
+        var policy = kvQuantMode.map { policy.withKVQuantMode($0) } ?? policy
         if nativeDecode { policy.nativeDecode = true }
         if nativeDecode && nativePrefetch { policy.nativePrefetch = true }
         self.policy = policy
+        self.kvQuantMode = policy.resolvedKVQuantMode
         self.source = source
         self.publication = publication
         self.stopTokenIDs = stopTokenIDs
@@ -709,7 +728,8 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             thinkingMarkers: Self.thinkingMarkers,
             // The MTP head: the published container carries it, and the
             // plan drafts with it only where it holds (``Qwen4MTPPlan``).
-            hasDraftHead: true)
+            hasDraftHead: true,
+            supportsKVQuantization: true)
     }
 
     /// The reasoning efforts a chat may choose, the one that answers at once
@@ -784,7 +804,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             }
         }
         thread.name = "minirun.qwen4-decode"
-        thread.qualityOfService = .userInitiated
+        thread.qualityOfService = .userInteractive
         thread.stackSize = 8 << 20
         thread.start()
         return RunSession(
@@ -1100,13 +1120,27 @@ final class Qwen4RunEngine: @unchecked Sendable {
         try checkCancelled()
 
         // What this conversation left, if it is held: its state continues
-        // when its history is the history this turn follows.
+        // when its KV cache precision and history match this turn.
+        // Even a chatless Qwen4 run must drop any held OpenAI API model first.
+        if chat == nil {
+            ActiveHeldModelStore.releaseOpenAIHeldModels()
+        }
         var held = chat.flatMap {
             Qwen4HeldConversations.take(conversationID: $0.conversationID, artifactKey: artifactKey)
         }
         var continuationMatch: ContinuationMatch?
+        var droppedHeld = false
         if let current = held, let chat {
-            if let match = Self.matchContinuation(
+            let expectedKVMode = policy.resolvedKVQuantMode
+            if current.model.options.kvQuantMode != expectedKVMode
+                || !current.session.matchesKVQuantMode(expectedKVMode)
+            {
+                lines.append(
+                    "the held state's kv cache mode (\(current.model.options.kvQuantMode.rawValue)) "
+                        + "differs from \(expectedKVMode.rawValue); it is prefilled again")
+                held = nil
+                droppedHeld = true
+            } else if let match = Self.matchContinuation(
                 historyKey: current.historyKey,
                 transcriptHistoryKey: current.transcriptHistoryKey,
                 reasoningEffort: current.reasoningEffort,
@@ -1117,8 +1151,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
             } else {
                 lines.append("the held state does not continue this history; it is prefilled again")
                 held = nil
-                MLX.Memory.clearCache()
+                droppedHeld = true
             }
+        }
+        if droppedHeld {
+            MLX.Memory.clearCache()
         }
         // A turn that opens its model is measured once what a release let go
         // has left (``Qwen4EntryFootprint``); a held one keeps its entry.
@@ -1157,7 +1194,8 @@ final class Qwen4RunEngine: @unchecked Sendable {
                     activationDType: .bfloat16,
                     rowDequantization: .scaleDType,
                     rollbackWindow: 0,
-                    attentionRollbackWindow: attentionWindow)
+                    attentionRollbackWindow: attentionWindow,
+                    kvQuantMode: policy.resolvedKVQuantMode)
                 if let match = Self.matchContinuation(
                     historyKey: restored.historyKey,
                     transcriptHistoryKey: restored.transcriptHistoryKey,
@@ -1312,9 +1350,11 @@ final class Qwen4RunEngine: @unchecked Sendable {
             : restoredSession != nil
                 ? "continued from the saved session"
                 : "prefilled from the conversation"
+        let kvNote =
+            policy.resolvedKVQuantMode == .bf16 ? "" : ", kv \(policy.resolvedKVQuantMode.rawValue)"
         lines.append(
             "plan: \(plan.rung.rawValue), \(plan.contextPositions) positions, passes of "
-                + "\(plan.passTokens)\(heldNote), requires \(plan.requiredBytes) B of \(budget) B; "
+                + "\(plan.passTokens)\(heldNote)\(kvNote), requires \(plan.requiredBytes) B of \(budget) B; "
                 + continuationLabel)
         continuation.yield(.log(lines.last!))
         if holdsRoutedExperts, let choice = plan.heldWidthChoice {
@@ -1386,6 +1426,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
                 throw RunError.pinPlanUnitUnsupported(plan.rung.rawValue)
             }
             var options = Qwen4ModelOptions()
+            options.kvQuantMode = policy.resolvedKVQuantMode
             options.residency = residency
             options.expertPoolSlots = streamingSlots
             options.heldExpertsPerLayer = plan.heldExpertsPerLayer

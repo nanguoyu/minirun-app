@@ -12,6 +12,7 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
     public var verifiesTileDigests: Bool { inner.verifiesTileDigests }
     public var bypassesFileCache: Bool { inner.bypassesFileCache }
     public var usesUBCVictimCache: Bool { inner.usesUBCVictimCache }
+    public var readerQoS: DispatchQoS { inner.readerQoS }
     public var fileOpens: Int { inner.fileOpens }
     public var cachedFileOpens: Int { inner.cachedFileOpens }
     public var fileCacheBypassedDescriptors: Int { inner.fileCacheBypassedDescriptors }
@@ -55,7 +56,8 @@ public final class Qwen4BundledExpertStreamer: @unchecked Sendable {
             readTimings: readTimings,
             bypassesFileCache: bypassesFileCache,
             usesUBCVictimCache: usesUBCVictimCache,
-            ubcVictimCacheConfiguration: ubcVictimCacheConfiguration)
+            ubcVictimCacheConfiguration: ubcVictimCacheConfiguration,
+            readerQoS: .userInteractive)
     }
 
     public func tileCounts(_ phase: DeepSeekV41ExpertCountingPhase) -> DeepSeekV41ExpertTileCounts {

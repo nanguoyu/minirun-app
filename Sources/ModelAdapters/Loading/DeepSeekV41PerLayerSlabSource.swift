@@ -21,6 +21,7 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
     private let unitID: String
     private let layer: Int
     private let pool: ExpertSlabPool
+    public let seedsPrefillResidency: Bool
     private let placement: (Int, DeepSeekV41ExpertProjection) throws -> DeepSeekV41ExpertPlacement
     private let operandGuard: (() throws -> Void)?
 
@@ -41,10 +42,12 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
         artifact: DeepSeekV41BlockArtifact,
         layer: Int,
         pool: ExpertSlabPool,
+        seedsPrefillResidency: Bool = true,
         operandGuard: (() throws -> Void)? = nil
     ) {
         self.init(
-            unitID: artifact.unitID, layer: layer, pool: pool, operandGuard: operandGuard
+            unitID: artifact.unitID, layer: layer, pool: pool,
+            seedsPrefillResidency: seedsPrefillResidency, operandGuard: operandGuard
         ) {
             try artifact.expert($0, projection: $1)
         }
@@ -54,6 +57,7 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
         unitID: String,
         layer: Int,
         pool: ExpertSlabPool,
+        seedsPrefillResidency: Bool = true,
         operandGuard: (() throws -> Void)? = nil,
         placement: @escaping (Int, DeepSeekV41ExpertProjection) throws
             -> DeepSeekV41ExpertPlacement
@@ -61,6 +65,7 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
         self.unitID = unitID
         self.layer = layer
         self.pool = pool
+        self.seedsPrefillResidency = seedsPrefillResidency
         self.operandGuard = operandGuard
         self.placement = placement
     }
@@ -71,6 +76,14 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
         case .up: return .up
         case .down: return .down
         }
+    }
+
+    public var supportsSpeculativeStaging: Bool {
+        pool.canStage(layer: layer)
+    }
+
+    public func stage(_ experts: [Int]) throws {
+        try pool.stage(layer: layer, experts: experts)
     }
 
     public func prefetch(_ experts: [Int]) throws {
@@ -86,6 +99,62 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
         }
     }
 
+    /// Ranks a prefill pass's distinct routed experts hottest-to-coldest by
+    /// frequency, then latest token recency, then ascending expert ID, and
+    /// partitions them into the `min(distinct, slabWidth)` hot experts that
+    /// fit in the slab and the remaining cold experts.
+    public static func rankPrefillExperts(
+        routedSets: [[Int]], slabWidth: Int
+    ) -> (rankedHot: [Int], cold: [Int], multiHitCount: Int) {
+        var freq = [Int: Int]()
+        var lastToken = [Int: Int]()
+        for (token, row) in routedSets.enumerated() {
+            for expert in row {
+                freq[expert, default: 0] += 1
+                lastToken[expert] = token
+            }
+        }
+        guard !freq.isEmpty else { return ([], [], 0) }
+        let ranked = freq.keys.sorted { a, b in
+            let fa = freq[a]!, fb = freq[b]!
+            if fa != fb { return fa > fb }
+            let la = lastToken[a]!, lb = lastToken[b]!
+            if la != lb { return la > lb }
+            return a < b
+        }
+        let keepCount = Swift.min(ranked.count, Swift.max(0, slabWidth))
+        let rankedHot = Array(ranked.prefix(keepCount))
+        let multiHitCount = rankedHot.prefix(while: { freq[$0]! >= 2 }).count
+        let cold = Array(ranked.dropFirst(keepCount))
+        return (rankedHot, cold, multiHitCount)
+    }
+
+    /// Plans cold-first, hot-last expert-major runs of at most `runWidth`
+    /// experts each so the `slabWidth` hottest prefill experts land in the
+    /// slab at the end of prefill while preserving file/pair-tile ordering
+    /// within the cold and hot partitions.
+    public static func planExpertMajorRuns(
+        routedSets: [[Int]],
+        runWidth: Int,
+        slabWidth: Int,
+        placement: (Int) throws -> (tile: Int, half: Int)
+    ) throws -> [[Int]] {
+        let (rankedHot, cold, _) = rankPrefillExperts(
+            routedSets: routedSets, slabWidth: slabWidth)
+        var runs = [[Int]]()
+        if !cold.isEmpty {
+            runs.append(
+                contentsOf: try DeepSeekV41ExpertStaging.expertMajorRuns(
+                    experts: cold, width: runWidth, placement: placement))
+        }
+        if !rankedHot.isEmpty {
+            runs.append(
+                contentsOf: try DeepSeekV41ExpertStaging.expertMajorRuns(
+                    experts: rankedHot, width: runWidth, placement: placement))
+        }
+        return runs
+    }
+
     public func expertMajorRuns(routedSets: [[Int]], width: Int) throws -> [[Int]] {
         if let accounting = pool.phaseAccounting {
             for routedSet in routedSets {
@@ -98,12 +167,25 @@ public final class DeepSeekV41PerLayerSlabSource: DeepSeekV41ProjectionScopedSou
                     collisions: members.values.filter { $0 > 1 }.count)
             }
         }
-        return try DeepSeekV41ExpertStaging.expertMajorRuns(
-            experts: routedSets.flatMap { $0 }, width: width
-        ) { expert in
-            let placed = try placement(expert, .gate)
+        let place: (Int) throws -> (tile: Int, half: Int) = { expert in
+            let placed = try self.placement(expert, .gate)
             return (placed.tile, placed.half)
         }
+        if seedsPrefillResidency {
+            return try Self.planExpertMajorRuns(
+                routedSets: routedSets, runWidth: width, slabWidth: pool.width, placement: place)
+        }
+        return try DeepSeekV41ExpertStaging.expertMajorRuns(
+            experts: routedSets.flatMap { $0 }, width: width, placement: place)
+    }
+
+    public func didFinishExpertMajorPass(routedSets: [[Int]]) {
+        guard seedsPrefillResidency else { return }
+        let (rankedHot, _, multiHitCount) = Self.rankPrefillExperts(
+            routedSets: routedSets, slabWidth: pool.width)
+        guard !rankedHot.isEmpty else { return }
+        pool.seedPrefillResidency(
+            layer: layer, rankedExperts: rankedHot, multiHitCount: multiHitCount)
     }
 
     public func gatherOperand(
@@ -206,6 +288,85 @@ extension DeepSeekV41PerLayerSlabSource: DeepSeekV41NativeExpertSource {
     /// and the pool refuses a gather wider than a layer's slots.
     var nativePinCapacity: Int { 3 * pool.width }
 
+    var nativeBypassesFileCache: Bool { pool.bypassesFileCache }
+
+    var isFullBankResident: Bool { pool.isFullBankResident(layer: layer) }
+
+    var supportsStreamingMissTake: Bool { true }
+
+    func nativeFullBank(wrap: DeepSeekV41NativeWrap) throws -> DeepSeekV41NativeFullBank? {
+        guard pool.isFullBankResident(layer: layer) else { return nil }
+        try operandGuard?()
+        lock.lock()
+        activeLease = nil
+        lock.unlock()
+        guard let lease = try pool.acquireFullBank(layer: layer) else { return nil }
+        var handedOver = false
+        defer { if !handedOver { lease.complete() } }
+
+        func bankProjection(
+            _ projection: DeepSeekV41ExpertProjection
+        ) throws -> DeepSeekV41NativeBankProjection {
+            let layout = try nativeLayout(0, projection: projection)
+            guard let desc = lease.descriptor(for: Self.role(for: projection)),
+                !desc.hasBiases,
+                desc.expertCount == lease.expertCount,
+                desc.packedSlotStride == layout.packedBytes,
+                desc.scaleSlotStride == layout.scaleBytes,
+                desc.packedSlotStride > 0,
+                desc.scaleSlotStride > 0,
+                desc.expertCount * desc.packedSlotStride <= desc.packedArrayBytes,
+                desc.expertCount * desc.scaleSlotStride <= desc.scaleArrayBytes
+            else {
+                throw DeepSeekV41Error.experts(
+                    "\(unitID): full-bank \(projection.rawValue) descriptor mismatch")
+            }
+            let views = withoutActuallyEscaping(wrap) { wrap in
+                func view(
+                    _ part: String, _ base: UnsafeRawPointer, _ count: Int
+                ) -> DeepSeekV41NativeSlabView? {
+                    let made = lease.attachment("v41-native.\(projection.rawValue).\(part)") {
+                        wrap(base, count).map {
+                            DeepSeekV41NativeSlabView(buffer: $0.buffer, offset: $0.offset)
+                        }
+                    }
+                    return made as? DeepSeekV41NativeSlabView
+                }
+                return (
+                    view("packed", desc.packedArray, desc.packedArrayBytes),
+                    view("scales", desc.scaleArray, desc.scaleArrayBytes)
+                )
+            }
+            guard let packed = views.0, let scales = views.1 else {
+                throw NativeMetalRuntimeError.wrap(
+                    "\(unitID): full-bank \(projection.rawValue) slab could not be mapped for Metal")
+            }
+            return DeepSeekV41NativeBankProjection(
+                packed: packed.buffer,
+                packedBaseOffset: packed.offset,
+                packedSlotStride: desc.packedSlotStride,
+                scales: scales.buffer,
+                scaleBaseOffset: scales.offset,
+                scaleSlotStride: desc.scaleSlotStride,
+                layout: layout)
+        }
+
+        let gate = try bankProjection(.gate)
+        let up = try bankProjection(.up)
+        let down = try bankProjection(.down)
+        let poolRef = self.pool
+        handedOver = true
+        return DeepSeekV41NativeFullBank(
+            expertCount: lease.expertCount,
+            gate: gate,
+            up: up,
+            down: down,
+            recordHits: { count in
+                poolRef.recordFullBankHits(expertsPerToken: count)
+            },
+            release: { lease.complete() })
+    }
+
     func nativeLayout(
         _ expert: Int, projection: DeepSeekV41ExpertProjection
     ) throws -> DeepSeekV41NativeExpertLayout {
@@ -254,9 +415,56 @@ extension DeepSeekV41PerLayerSlabSource: DeepSeekV41NativeExpertSource {
         } else {
             lease = try pool.acquireHeld(layer: layer, experts: experts).lease
         }
+        guard let lease else {
+            return [DeepSeekV41NativeExpertBytes?](repeating: nil, count: entries.count)
+        }
+        return try wrapLease(lease, for: entries, wrap: wrap)
+    }
+
+    func nativeTakeNextReady(
+        _ entries: [DeepSeekV41NativeEntry],
+        keepExperts: [Int],
+        wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?] {
+        let experts = Array(Set(entries.map(\.expert))).sorted()
+        guard !experts.isEmpty else { return [] }
+        lock.lock()
+        let wanted = Set(experts)
+        let wasPrefetched =
+            lastPrefetchedExperts.map { wanted.isSubset(of: Set($0)) } ?? false
+        activeLease = nil
+        lock.unlock()
+        if !wasPrefetched {
+            try pool.prefetch(layer: layer, experts: experts)
+            lock.lock()
+            lastPrefetchedExperts = experts
+            lock.unlock()
+        }
+        let started = MonotonicClock.now()
+        let acquired = try pool.acquireNextReady(
+            layer: layer, experts: experts, keepExperts: keepExperts)
+        pool.phaseAccounting?.recordExpertIOWait(nanoseconds: MonotonicClock.now() &- started)
+        let readyExperts = Set(acquired.lease.slotOfExpert.keys)
+        lock.lock()
+        if let prev = lastPrefetchedExperts {
+            let left = prev.filter { !readyExperts.contains($0) }
+            lastPrefetchedExperts = (left.isEmpty || acquired.remaining.isEmpty) ? nil : left
+        }
+        lock.unlock()
+        return try wrapLease(acquired.lease, for: entries, wrap: wrap)
+    }
+
+    private func wrapLease(
+        _ lease: ExpertSlabPool.Lease,
+        for entries: [DeepSeekV41NativeEntry],
+        wrap: DeepSeekV41NativeWrap
+    ) throws -> [DeepSeekV41NativeExpertBytes?] {
         var taken = [DeepSeekV41NativeExpertBytes?](repeating: nil, count: entries.count)
-        guard let lease else { return taken }
         let held = entries.indices.filter { lease.slotOfExpert[entries[$0].expert] != nil }
+        guard !held.isEmpty else {
+            lease.complete()
+            return taken
+        }
         let share = DeepSeekV41NativeSharedRelease(count: held.count) { lease.complete() }
         var made = 0
         do {

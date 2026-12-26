@@ -264,6 +264,13 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
     private let stagingLock = NSLock()
     private var stagedTiles: [DeepSeekV41BlockMatrix: UnsafeMutableRawPointer] = [:]
     private var stagedPlain: [DeepSeekV41BlockVector: Data] = [:]
+    /// Cached read-only file descriptors for this block's `.engrampage` parts,
+    /// keyed by `partIndex`. Protected by `engramFDCondition` so reads and
+    /// deterministic close on ``closeEngramDescriptors()`` / `deinit` never race.
+    private let engramFDCondition = NSCondition()
+    private var engramFDs: [Int: Int32] = [:]
+    private var engramActiveReads = 0
+    private var engramClosing = false
 
     /// Filesystem convenience for tests and command-line probes.
     public convenience init(
@@ -999,7 +1006,83 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         return bytes
     }
 
-    deinit { discardStagedTensors() }
+    deinit {
+        discardStagedTensors()
+        closeEngramDescriptors()
+    }
+
+    /// Number of `.engrampage` descriptors currently cached open on this block.
+    internal var openEngramDescriptorCount: Int {
+        engramFDCondition.lock()
+        defer { engramFDCondition.unlock() }
+        return engramFDs.count
+    }
+
+    /// Deterministically close all cached `.engrampage` descriptors, waiting
+    /// for any in-flight `pread` to finish first. Safe to call repeatedly.
+    public func closeEngramDescriptors() {
+        engramFDCondition.lock()
+        engramClosing = true
+        while engramActiveReads > 0 {
+            engramFDCondition.wait()
+        }
+        let fds = Array(engramFDs.values)
+        engramFDs.removeAll(keepingCapacity: false)
+        engramClosing = false
+        engramFDCondition.broadcast()
+        engramFDCondition.unlock()
+        for fd in fds {
+            _ = Darwin.close(fd)
+        }
+    }
+
+    private func withEngramDescriptor<T>(
+        for part: DeepSeekV41EngramGeometry.Part,
+        _ body: (Int32) throws -> T
+    ) throws -> T {
+        engramFDCondition.lock()
+        while engramClosing {
+            engramFDCondition.wait()
+        }
+        if let existing = engramFDs[part.partIndex] {
+            engramActiveReads += 1
+            engramFDCondition.unlock()
+            defer { finishEngramRead() }
+            return try body(existing)
+        }
+        engramFDCondition.unlock()
+
+        let opened = try fileAccess.open(part.fileReference)
+        engramFDCondition.lock()
+        while engramClosing {
+            engramFDCondition.wait()
+        }
+        let descriptor: Int32
+        var duplicateToClose: Int32?
+        if let existing = engramFDs[part.partIndex] {
+            descriptor = existing
+            duplicateToClose = opened
+        } else {
+            engramFDs[part.partIndex] = opened
+            descriptor = opened
+        }
+        engramActiveReads += 1
+        engramFDCondition.unlock()
+        if let duplicateToClose {
+            _ = Darwin.close(duplicateToClose)
+        }
+        defer { finishEngramRead() }
+        return try body(descriptor)
+    }
+
+    private func finishEngramRead() {
+        engramFDCondition.lock()
+        engramActiveReads -= 1
+        if engramActiveReads == 0 {
+            engramFDCondition.broadcast()
+        }
+        engramFDCondition.unlock()
+    }
 
     /// Free whatever a read-ahead staged and no load took.
     public func discardStagedTensors() {
@@ -1120,7 +1203,7 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         results.reserveCapacity(rows.count)
         for (partIndex, partRows) in byPart {
             let part = engram.parts[partIndex]
-            let read = try fileAccess.withDescriptor(part.fileReference) { descriptor in
+            let read = try withEngramDescriptor(for: part) { descriptor in
                 try EngramRowPageContainer.readRows(
                     fileDescriptor: descriptor, path: part.fileReference,
                     layout: part.layout, rows: partRows)
@@ -1277,6 +1360,28 @@ public final class DeepSeekV41BlockArtifact: @unchecked Sendable {
         if contains(.engramQuery) {
             try expectShape(.engramQuery, .bfloat16, [hcMult, dim])
             try expectShape(.engramKey, .bfloat16, [hcMult, dim])
+        }
+        if contains(.draftMainProjection) {
+            try expectGeometry(
+                .draftMainProjection, dim, dim * config.draftTargetLayerIDs.count)
+        }
+        if contains(.draftMainNorm) {
+            try expectShape(.draftMainNorm, .bfloat16, [dim])
+        }
+        if contains(.draftNorm) {
+            try expectShape(.draftNorm, .bfloat16, [dim])
+        }
+        if contains(.draftMarkovEmbed) {
+            try expectShape(
+                .draftMarkovEmbed, .bfloat16, [config.vocabularySize, config.draftMarkovRank])
+        }
+        if contains(.draftMarkovHead) {
+            try expectShape(
+                .draftMarkovHead, .bfloat16, [config.vocabularySize, config.draftMarkovRank])
+        }
+        if contains(.draftConfidence) {
+            try expectShape(
+                .draftConfidence, .bfloat16, [1, dim + config.draftMarkovRank])
         }
 
         // Routed experts: three projections, the same pairing in each.

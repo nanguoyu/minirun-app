@@ -92,4 +92,42 @@ public struct ProcessFootprint: Codable, Equatable, Sendable {
             return nil
         #endif
     }
+
+    /// Live physical memory the host can hand out without compressing or
+    /// swapping active anonymous pages.
+    ///
+    /// On iOS/iPadOS this returns `os_proc_available_memory()` (the remaining
+    /// per-process jetsam headroom). On macOS, where no per-process limit is
+    /// enforced, it reads `host_statistics64(HOST_VM_INFO64)` and subtracts
+    /// wired, compressed, and non-purgeable anonymous pages from `hw.memsize`
+    /// (treating reclaimable clean file-backed pages as available).
+    public static func hostAvailableMemory() -> UInt64? {
+        #if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS)
+            return availableMemory()
+        #else
+            var info = vm_statistics64_data_t()
+            var count = mach_msg_type_number_t(
+                MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+            let status = withUnsafeMutablePointer(to: &info) { pointer in
+                pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
+                    host_statistics64(mach_host_self(), HOST_VM_INFO64, rebound, &count)
+                }
+            }
+            guard status == KERN_SUCCESS else { return nil }
+            var total: UInt64 = 0
+            var size = MemoryLayout<UInt64>.size
+            guard sysctlbyname("hw.memsize", &total, &size, nil, 0) == 0, total > 0 else {
+                return nil
+            }
+            let usedPages =
+                UInt64(info.wire_count) + UInt64(info.compressor_page_count)
+                + UInt64(info.internal_page_count)
+            let purgeablePages = UInt64(info.purgeable_count)
+            let netUsedPages = usedPages > purgeablePages ? usedPages - purgeablePages : 0
+            let usedBytes = netUsedPages.multipliedReportingOverflow(
+                by: UInt64(vm_kernel_page_size))
+            guard !usedBytes.overflow else { return 0 }
+            return total > usedBytes.partialValue ? total - usedBytes.partialValue : 0
+        #endif
+    }
 }

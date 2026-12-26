@@ -2264,5 +2264,443 @@ enum Qwen4NativeLayerKernels {
           }
           for (int i = 0; i < per; ++i) partO[long(slot) * HD + int(lane) * per + i] = o[i];
         }
+
+        // ---- Quantized QSA KV cache kernels (Q8 / Q4, affine FP16 scale+bias) ----
+        //
+        // Layout per [headDim] head vector (bytes):
+        //   [0 ..< numGroups * 4):            half2(scale, bias) per group of FC_A_GS channels
+        //   [numGroups * 4 ..< packedBytes):  uint8 codes (FC_A_BITS == 8) or packed nibbles
+        //                                     (FC_A_BITS == 4: low nibble = 2*k, high = 2*k+1)
+
+        struct Q4NByteBlockPtr {
+          const device uint8_t* ptr;
+        };
+
+        inline int q4n_kv_packed_head_bytes(int HD) {
+          const int numGroups = HD / FC_A_GS;
+          return numGroups * 4 + (FC_A_BITS == 8 ? HD : (HD / 2));
+        }
+
+        // Quantizes one head held across 32 lanes (vals[j] = channel 32 * j + lane)
+        // directly into packed uint8 bytes using affine FP16 (scale, bias) per group.
+        inline void q4n_kv_quantize_head(
+            const thread float* vals, int HD, uint lane, device uint8_t* outHead) {
+          const int numGroups = HD / FC_A_GS;
+          device half2* meta = (device half2*)outHead;
+          device uint8_t* codes = outHead + numGroups * 4;
+          const float qMax = (FC_A_BITS == 8) ? 255.0f : 15.0f;
+          if (FC_A_GS == 64) {
+            for (int g = 0; g < numGroups; ++g) {
+              const float x0 = vals[2 * g];
+              const float x1 = vals[2 * g + 1];
+              const float mn = simd_min(metal::min(x0, x1));
+              const float mx = simd_max(metal::max(x0, x1));
+              const half biasH = half(metal::clamp(mn, -65504.0f, 65504.0f));
+              const float biasF = float(biasH);
+              const float span = metal::max(0.0f, mx - biasF);
+              const half scaleH = half(metal::clamp(span / qMax, 0.0f, 65504.0f));
+              const float scaleF = float(scaleH);
+              if (lane == 0) meta[g] = half2(scaleH, biasH);
+              const uint8_t q0 = (scaleF > 0.0f)
+                  ? uint8_t(metal::clamp(metal::rint((x0 - biasF) / scaleF), 0.0f, qMax)) : 0u;
+              const uint8_t q1 = (scaleF > 0.0f)
+                  ? uint8_t(metal::clamp(metal::rint((x1 - biasF) / scaleF), 0.0f, qMax)) : 0u;
+              if (FC_A_BITS == 8) {
+                codes[64 * g + int(lane)] = q0;
+                codes[64 * g + 32 + int(lane)] = q1;
+              } else {
+                const uint8_t q0Hi = uint8_t(simd_shuffle_xor(uint(q0), 1u));
+                const uint8_t q1Hi = uint8_t(simd_shuffle_xor(uint(q1), 1u));
+                if ((lane & 1u) == 0u) {
+                  codes[32 * g + int(lane >> 1)] = uint8_t(q0 | (q0Hi << 4));
+                  codes[32 * g + 16 + int(lane >> 1)] = uint8_t(q1 | (q1Hi << 4));
+                }
+              }
+            }
+          } else {
+            for (int g = 0; g < numGroups; ++g) {
+              const float x0 = vals[g];
+              const float mn = simd_min(x0);
+              const float mx = simd_max(x0);
+              const half biasH = half(metal::clamp(mn, -65504.0f, 65504.0f));
+              const float biasF = float(biasH);
+              const float span = metal::max(0.0f, mx - biasF);
+              const half scaleH = half(metal::clamp(span / qMax, 0.0f, 65504.0f));
+              const float scaleF = float(scaleH);
+              if (lane == 0) meta[g] = half2(scaleH, biasH);
+              const uint8_t q0 = (scaleF > 0.0f)
+                  ? uint8_t(metal::clamp(metal::rint((x0 - biasF) / scaleF), 0.0f, qMax)) : 0u;
+              if (FC_A_BITS == 8) {
+                codes[32 * g + int(lane)] = q0;
+              } else {
+                const uint8_t q0Hi = uint8_t(simd_shuffle_xor(uint(q0), 1u));
+                if ((lane & 1u) == 0u) {
+                  codes[16 * g + int(lane >> 1)] = uint8_t(q0 | (q0Hi << 4));
+                }
+              }
+            }
+          }
+        }
+
+        // Direct-read dequantization dot product over lane's `per` contiguous channels
+        // [lane * per ..< (lane + 1) * per] of one packed K head.
+        inline float q4n_kv_dequant_dot(
+            const device uint8_t* head, const thread float* qv, int HD, int per, uint lane) {
+          const int numGroups = HD / FC_A_GS;
+          const device half2* meta = (const device half2*)head;
+          const device uint8_t* codes = head + numGroups * 4;
+          float score = 0.0f;
+          if (HD == 256 && FC_A_GS == 64) {
+            const half2 sb = meta[lane >> 3];
+            const float sc = float(sb.x);
+            const float bi = float(sb.y);
+            if (FC_A_BITS == 4) {
+              const uchar4 b = ((const device uchar4*)codes)[lane];
+              score += qv[0] * (bi + sc * float(b.x & 0x0Fu));
+              score += qv[1] * (bi + sc * float(b.x >> 4));
+              score += qv[2] * (bi + sc * float(b.y & 0x0Fu));
+              score += qv[3] * (bi + sc * float(b.y >> 4));
+              score += qv[4] * (bi + sc * float(b.z & 0x0Fu));
+              score += qv[5] * (bi + sc * float(b.z >> 4));
+              score += qv[6] * (bi + sc * float(b.w & 0x0Fu));
+              score += qv[7] * (bi + sc * float(b.w >> 4));
+            } else {
+              const uchar4 b0 = ((const device uchar4*)codes)[lane * 2];
+              const uchar4 b1 = ((const device uchar4*)codes)[lane * 2 + 1];
+              score += qv[0] * (bi + sc * float(b0.x));
+              score += qv[1] * (bi + sc * float(b0.y));
+              score += qv[2] * (bi + sc * float(b0.z));
+              score += qv[3] * (bi + sc * float(b0.w));
+              score += qv[4] * (bi + sc * float(b1.x));
+              score += qv[5] * (bi + sc * float(b1.y));
+              score += qv[6] * (bi + sc * float(b1.z));
+              score += qv[7] * (bi + sc * float(b1.w));
+            }
+          } else if (HD == 128 && FC_A_GS == 64) {
+            const half2 sb = meta[lane >> 4];
+            const float sc = float(sb.x);
+            const float bi = float(sb.y);
+            if (FC_A_BITS == 4) {
+              const uchar2 b = ((const device uchar2*)codes)[lane];
+              score += qv[0] * (bi + sc * float(b.x & 0x0Fu));
+              score += qv[1] * (bi + sc * float(b.x >> 4));
+              score += qv[2] * (bi + sc * float(b.y & 0x0Fu));
+              score += qv[3] * (bi + sc * float(b.y >> 4));
+            } else {
+              const uchar4 b = ((const device uchar4*)codes)[lane];
+              score += qv[0] * (bi + sc * float(b.x));
+              score += qv[1] * (bi + sc * float(b.y));
+              score += qv[2] * (bi + sc * float(b.z));
+              score += qv[3] * (bi + sc * float(b.w));
+            }
+          } else {
+            const int d0 = int(lane) * per;
+            for (int i = 0; i < per; ++i) {
+              const int d = d0 + i;
+              const half2 sb = meta[d / FC_A_GS];
+              const float sc = float(sb.x);
+              const float bi = float(sb.y);
+              uint8_t code;
+              if (FC_A_BITS == 8) {
+                code = codes[d];
+              } else {
+                const uint8_t packed = codes[d >> 1];
+                code = (d & 1) ? (packed >> 4) : (packed & 0x0Fu);
+              }
+              score += qv[i] * (bi + sc * float(code));
+            }
+          }
+          return score;
+        }
+
+        // Direct-read dequantization value accumulation: o[i] = o[i] * factor + e * V[d0 + i].
+        inline void q4n_kv_dequant_accum(
+            const device uint8_t* head, float factor, float e, thread float* o,
+            int HD, int per, uint lane) {
+          const int numGroups = HD / FC_A_GS;
+          const device half2* meta = (const device half2*)head;
+          const device uint8_t* codes = head + numGroups * 4;
+          if (HD == 256 && FC_A_GS == 64) {
+            const half2 sb = meta[lane >> 3];
+            const float sc = float(sb.x);
+            const float bi = float(sb.y);
+            if (FC_A_BITS == 4) {
+              const uchar4 b = ((const device uchar4*)codes)[lane];
+              o[0] = o[0] * factor + e * (bi + sc * float(b.x & 0x0Fu));
+              o[1] = o[1] * factor + e * (bi + sc * float(b.x >> 4));
+              o[2] = o[2] * factor + e * (bi + sc * float(b.y & 0x0Fu));
+              o[3] = o[3] * factor + e * (bi + sc * float(b.y >> 4));
+              o[4] = o[4] * factor + e * (bi + sc * float(b.z & 0x0Fu));
+              o[5] = o[5] * factor + e * (bi + sc * float(b.z >> 4));
+              o[6] = o[6] * factor + e * (bi + sc * float(b.w & 0x0Fu));
+              o[7] = o[7] * factor + e * (bi + sc * float(b.w >> 4));
+            } else {
+              const uchar4 b0 = ((const device uchar4*)codes)[lane * 2];
+              const uchar4 b1 = ((const device uchar4*)codes)[lane * 2 + 1];
+              o[0] = o[0] * factor + e * (bi + sc * float(b0.x));
+              o[1] = o[1] * factor + e * (bi + sc * float(b0.y));
+              o[2] = o[2] * factor + e * (bi + sc * float(b0.z));
+              o[3] = o[3] * factor + e * (bi + sc * float(b0.w));
+              o[4] = o[4] * factor + e * (bi + sc * float(b1.x));
+              o[5] = o[5] * factor + e * (bi + sc * float(b1.y));
+              o[6] = o[6] * factor + e * (bi + sc * float(b1.z));
+              o[7] = o[7] * factor + e * (bi + sc * float(b1.w));
+            }
+          } else if (HD == 128 && FC_A_GS == 64) {
+            const half2 sb = meta[lane >> 4];
+            const float sc = float(sb.x);
+            const float bi = float(sb.y);
+            if (FC_A_BITS == 4) {
+              const uchar2 b = ((const device uchar2*)codes)[lane];
+              o[0] = o[0] * factor + e * (bi + sc * float(b.x & 0x0Fu));
+              o[1] = o[1] * factor + e * (bi + sc * float(b.x >> 4));
+              o[2] = o[2] * factor + e * (bi + sc * float(b.y & 0x0Fu));
+              o[3] = o[3] * factor + e * (bi + sc * float(b.y >> 4));
+            } else {
+              const uchar4 b = ((const device uchar4*)codes)[lane];
+              o[0] = o[0] * factor + e * (bi + sc * float(b.x));
+              o[1] = o[1] * factor + e * (bi + sc * float(b.y));
+              o[2] = o[2] * factor + e * (bi + sc * float(b.z));
+              o[3] = o[3] * factor + e * (bi + sc * float(b.w));
+            }
+          } else {
+            const int d0 = int(lane) * per;
+            for (int i = 0; i < per; ++i) {
+              const int d = d0 + i;
+              const half2 sb = meta[d / FC_A_GS];
+              const float sc = float(sb.x);
+              const float bi = float(sb.y);
+              uint8_t code;
+              if (FC_A_BITS == 8) {
+                code = codes[d];
+              } else {
+                const uint8_t packed = codes[d >> 1];
+                code = (d & 1) ? (packed >> 4) : (packed & 0x0Fu);
+              }
+              o[i] = o[i] * factor + e * (bi + sc * float(code));
+            }
+          }
+        }
+
+        // Quantized twin of q4n_qsa_prep: norms & RoPE of Q, K, and indexer group key,
+        // packing newKey and newValue directly into Q8/Q4 uint8 bytes on the GPU.
+        kernel void q4n_qsa_prep_q(
+            device const q4n_act* qkvi [[buffer(0)]],
+            device const bfloat* qNorm [[buffer(1)]],
+            device const bfloat* kNorm [[buffer(2)]],
+            device const bfloat* idxKNorm [[buffer(3)]],
+            device const float* rope [[buffer(4)]],
+            device q4n_act* qOut [[buffer(5)]],
+            device uint8_t* newKey [[buffer(6)]],
+            device uint8_t* newValue [[buffer(7)]],
+            device q4n_act* rawKeys [[buffer(8)]],
+            device q4n_act* groupKey [[buffer(9)]],
+            constant Q4NParams& p [[buffer(10)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          const int HD = p.headDim;
+          const int rh = p.ropeHalf;
+          device const float* cosP = rope;
+          device const float* sinP = rope + rh;
+          const int qgWidth = p.qHeads * 2 * HD;
+          float v[8];
+          if (int(tg) < p.qHeads) {
+            const int h = int(tg);
+            for (int j = 0; j < HD / 32; ++j) v[j] = float(qkvi[h * 2 * HD + int(lane) + 32 * j]);
+            q4n_qsa_norm_rope(v, HD, qNorm, p.qsaNormMode, p.qsaEps, cosP, sinP, lane, qOut + h * HD);
+          } else if (int(tg) < p.qHeads + p.kvHeads) {
+            const int kh = int(tg) - p.qHeads;
+            const int kBase = qgWidth + kh * HD;
+            const int vBase = qgWidth + p.kvHeads * HD + kh * HD;
+            const int slots = HD / 32;
+            const int packedBytes = q4n_kv_packed_head_bytes(HD);
+            float vVals[8];
+            for (int j = 0; j < slots; ++j) {
+              v[j] = float(qkvi[kBase + int(lane) + 32 * j]);
+              vVals[j] = float(qkvi[vBase + int(lane) + 32 * j]);
+            }
+            float lsq = 0.0f;
+            for (int j = 0; j < slots; ++j) lsq += v[j] * v[j];
+            const float inv = metal::rsqrt(simd_sum(lsq) / float(HD) + p.qsaEps);
+            float n[8];
+            for (int j = 0; j < slots; ++j) {
+              const float wf = float(kNorm[int(lane) + 32 * j]);
+              n[j] = p.qsaNormMode == 0 ? float(q4n_act(v[j] * inv * (wf + 1.0f)))
+                                        : float(q4n_act(v[j] * inv * wf));
+            }
+            const float c = cosP[lane];
+            const float s = sinP[lane];
+            const float x0 = n[0];
+            const float x1 = n[1];
+            float kVals[8];
+            kVals[0] = float(q4n_act(x0 * c - x1 * s));
+            kVals[1] = float(q4n_act(x1 * c + x0 * s));
+            for (int j = 2; j < slots; ++j) kVals[j] = float(q4n_act(n[j]));
+            q4n_kv_quantize_head(kVals, HD, lane, newKey + long(kh) * packedBytes);
+            q4n_kv_quantize_head(vVals, HD, lane, newValue + long(kh) * packedBytes);
+          } else {
+            const int ID = p.idxDim;
+            const int base = qgWidth + 2 * p.kvHeads * HD + p.idxHeads * ID;
+            const int first = p.position / p.ratio * p.ratio;
+            for (int j = 0; j < ID / 32; ++j) {
+              const q4n_act raw = qkvi[base + int(lane) + 32 * j];
+              v[j] = float(raw);
+              rawKeys[(p.position - first) * ID + int(lane) + 32 * j] = raw;
+            }
+            if (p.groupComplete != 0) {
+              float m[8];
+              for (int j = 0; j < ID / 32; ++j) {
+                float acc = 0.0f;
+                for (int r = first; r < p.position; ++r) {
+                  acc += float(rawKeys[(r - first) * ID + int(lane) + 32 * j]);
+                }
+                acc += v[j];
+                m[j] = float(q4n_act(acc / float(p.ratio)));
+              }
+              q4n_qsa_norm_rope(m, ID, idxKNorm, p.qsaNormMode, p.qsaEps, rope + 2 * rh,
+                  rope + 3 * rh, lane, groupKey);
+            }
+          }
+        }
+
+        // Quantized twin of q4n_qsa_attend: direct-read dequantization over 1-2 dense blocks.
+        kernel void q4n_qsa_attend_q(
+            device const q4n_act* q [[buffer(0)]],
+            device const uint8_t* keysA [[buffer(1)]],
+            device const uint8_t* valuesA [[buffer(2)]],
+            device float* partM [[buffer(3)]],
+            device float* partL [[buffer(4)]],
+            device float* partO [[buffer(5)]],
+            constant Q4NParams& p [[buffer(6)]],
+            device const uint8_t* keysB [[buffer(7)]],
+            device const uint8_t* valuesB [[buffer(8)]],
+            device const uint8_t* newKey [[buffer(9)]],
+            device const uint8_t* newValue [[buffer(10)]],
+            uint3 tgp [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          const int HD = p.headDim;
+          const int per = HD / 32;
+          const int packedBytes = q4n_kv_packed_head_bytes(HD);
+          const int chunk = int(tgp.x);
+          const int kh = int(tgp.y);
+          const int h = kh * (p.qHeads / p.kvHeads) + int(sg);
+          float qv[8];
+          float o[8];
+          for (int i = 0; i < per; ++i) {
+            qv[i] = p.scale * float(q[h * HD + int(lane) * per + i]);
+            o[i] = 0.0f;
+          }
+          float maxScore = -FLT_MAX;
+          float sumExp = 0.0f;
+          const int length = p.position + 1;
+          const int begin = chunk * p.chunkLen;
+          const int end = min(length, begin + p.chunkLen);
+          for (int j = begin; j < end; ++j) {
+            const device uint8_t* kHead;
+            const device uint8_t* vHead;
+            if (j < p.segA) {
+              const long byteOff = (long(j) * p.kvHeads + kh) * packedBytes;
+              kHead = keysA + byteOff;
+              vHead = valuesA + byteOff;
+            } else if (j < p.position) {
+              const long byteOff = (long(j - p.segA) * p.kvHeads + kh) * packedBytes;
+              kHead = keysB + byteOff;
+              vHead = valuesB + byteOff;
+            } else {
+              const long byteOff = long(kh) * packedBytes;
+              kHead = newKey + byteOff;
+              vHead = newValue + byteOff;
+            }
+            float score = simd_sum(q4n_kv_dequant_dot(kHead, qv, HD, per, lane));
+            const float newMax = metal::max(maxScore, score);
+            const float factor = metal::exp(maxScore - newMax);
+            const float e = metal::exp(score - newMax);
+            maxScore = newMax;
+            sumExp = sumExp * factor + e;
+            q4n_kv_dequant_accum(vHead, factor, e, o, HD, per, lane);
+          }
+          const int slot = h * p.chunks + chunk;
+          if (lane == 0) {
+            partM[slot] = maxScore;
+            partL[slot] = sumExp;
+          }
+          for (int i = 0; i < per; ++i) partO[long(slot) * HD + int(lane) * per + i] = o[i];
+        }
+
+        // Quantized twin of q4n_qsa_attend_sparse: direct-read dequantization over
+        // arbitrary quantized K/V cache blocks via block pointer tables.
+        kernel void q4n_qsa_attend_sparse_q(
+            device const q4n_act* q [[buffer(0)]],
+            device const Q4NByteBlockPtr* keyBlocks [[buffer(1)]],
+            device const Q4NByteBlockPtr* valueBlocks [[buffer(2)]],
+            device float* partM [[buffer(3)]],
+            device float* partL [[buffer(4)]],
+            device float* partO [[buffer(5)]],
+            constant Q4NParams& p [[buffer(6)]],
+            device const int* selectedGroups [[buffer(7)]],
+            device const uint8_t* newKey [[buffer(8)]],
+            device const uint8_t* newValue [[buffer(9)]],
+            uint3 tgp [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          const int HD = p.headDim;
+          const int per = HD / 32;
+          const int packedBytes = q4n_kv_packed_head_bytes(HD);
+          const int chunk = int(tgp.x);
+          const int kh = int(tgp.y);
+          const int h = kh * (p.qHeads / p.kvHeads) + int(sg);
+          float qv[8];
+          float o[8];
+          for (int i = 0; i < per; ++i) {
+            qv[i] = p.scale * float(q[h * HD + int(lane) * per + i]);
+            o[i] = 0.0f;
+          }
+          float maxScore = -FLT_MAX;
+          float sumExp = 0.0f;
+          const bool selecting = p.totalGroups > p.groupBudget;
+          const int c = p.ratio;
+          const int selectedPosCount = p.groupBudget * c;
+          const int tailStart = p.totalGroups * c;
+          const int attendedLen = selecting ? (selectedPosCount + (p.position + 1 - tailStart)) : (p.position + 1);
+          const int begin = chunk * p.chunkLen;
+          const int end = min(attendedLen, begin + p.chunkLen);
+          for (int idx = begin; idx < end; ++idx) {
+            int j;
+            if (!selecting) {
+              j = idx;
+            } else if (idx < selectedPosCount) {
+              j = selectedGroups[idx / c] * c + (idx % c);
+            } else {
+              j = tailStart + (idx - selectedPosCount);
+            }
+            const device uint8_t* kHead;
+            const device uint8_t* vHead;
+            if (j < p.position) {
+              const int blk = j / p.kvBlockRows;
+              const int loc = j % p.kvBlockRows;
+              const long byteOff = (long(loc) * p.kvHeads + kh) * packedBytes;
+              kHead = keyBlocks[blk].ptr + byteOff;
+              vHead = valueBlocks[blk].ptr + byteOff;
+            } else {
+              const long byteOff = long(kh) * packedBytes;
+              kHead = newKey + byteOff;
+              vHead = newValue + byteOff;
+            }
+            float score = simd_sum(q4n_kv_dequant_dot(kHead, qv, HD, per, lane));
+            const float newMax = metal::max(maxScore, score);
+            const float factor = metal::exp(maxScore - newMax);
+            const float e = metal::exp(score - newMax);
+            maxScore = newMax;
+            sumExp = sumExp * factor + e;
+            q4n_kv_dequant_accum(vHead, factor, e, o, HD, per, lane);
+          }
+          const int slot = h * p.chunks + chunk;
+          if (lane == 0) {
+            partM[slot] = maxScore;
+            partL[slot] = sumExp;
+          }
+          for (int i = 0; i < per; ++i) partO[long(slot) * HD + int(lane) * per + i] = o[i];
+        }
         """
 }

@@ -227,19 +227,27 @@ enum DeepSeekV41RunPositions {
 /// DeepSeek V4.1 run, resolved from storage capability, scale, knobs, and
 /// (only when the run claims environment instruments) `MINIRUN_V41_*` overrides.
 struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
+    static let maximumOverrideUBCGhostCapacity = 4096
+
     let mapsCleanDenseWeights: Bool
     let allowsAdaptivePerLayerSlab: Bool
     let explicitPerLayerSlabWidth: Int?
     let expertCachePolicy: ExpertCachePolicy
     let expertsBypassFileCache: Bool
     let expertsUseUBCVictimCache: Bool
+    let ubcGhostCapacity: Int
     let ubcCompressedBytesTripThreshold: UInt64
     let ubcCompressedBytesRecoverThreshold: UInt64
     let locksResidentWeights: Bool
+    let enablesCEDPrefill: Bool
+    let enablesEngramDeduplication: Bool
+    /// Pre-attention speculative staging top-K (`0` disabled, `1...3` active).
+    let preAttnStageTopK: Int
 
     var ubcVictimCacheConfiguration: UBCVictimCache.Configuration? {
         guard expertsUseUBCVictimCache else { return nil }
         return UBCVictimCache.Configuration(
+            ghostCapacity: ubcGhostCapacity,
             compressedBytesTripThreshold: ubcCompressedBytesTripThreshold,
             compressedBytesRecoverThreshold: ubcCompressedBytesRecoverThreshold)
     }
@@ -251,6 +259,7 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
         declaredBudgetBytes: UInt64 = 0,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
+        expertCount: Int? = nil,
         environment: [String: String]?
     ) throws -> DeepSeekV41Layer12Configuration {
         try resolve(
@@ -261,6 +270,7 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
             declaredBudgetBytes: declaredBudgetBytes,
             physicalMemoryBytes: physicalMemoryBytes,
             hasProcessMemoryLimit: hasProcessMemoryLimit,
+            expertCount: expertCount,
             environment: environment)
     }
 
@@ -271,6 +281,7 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
         declaredBudgetBytes: UInt64 = 0,
         physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
         hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
+        expertCount: Int? = nil,
         environment: [String: String]?
     ) throws -> DeepSeekV41Layer12Configuration {
         var mapsClean = isInternalNonRemovableStorage
@@ -283,10 +294,15 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
         let scaledUBC = UBCVictimCache.Configuration.forBudget(
             declaredBudgetBytes: declaredBudgetBytes,
             physicalMemoryBytes: physicalMemoryBytes,
-            hasProcessMemoryLimit: hasProcessMemoryLimit)
+            hasProcessMemoryLimit: hasProcessMemoryLimit,
+            expertCount: expertCount)
+        var ubcGhostCapacity = scaledUBC.ghostCapacity
         var ubcTripThreshold = scaledUBC.compressedBytesTripThreshold
         var ubcRecoverThreshold = scaledUBC.compressedBytesRecoverThreshold
         var lockWeights = false
+        var cedPrefill = true
+        var engramDedup = true
+        var preAttnStageTopK = DeepSeekV41NativeChain.defaultPreAttnStageTopK
 
         if let env = environment {
             func parseFlag(_ key: String) throws -> Bool? {
@@ -352,6 +368,19 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
                 ubcTripThreshold = mib << 20
                 ubcRecoverThreshold = (ubcTripThreshold / 4) * 3
             }
+            if let raw = env["MINIRUN_V41_UBC_GHOST_CAPACITY"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            {
+                guard let parsed = Int(raw),
+                    (1...Self.maximumOverrideUBCGhostCapacity).contains(parsed)
+                else {
+                    throw RunError.knobOutOfRange(
+                        name: "MINIRUN_V41_UBC_GHOST_CAPACITY", value: raw,
+                        allowed: "an integer in 1...\(Self.maximumOverrideUBCGhostCapacity)")
+                }
+                ubcGhostCapacity = parsed
+            }
             if let value = try parseFlag("MINIRUN_V41_CLEAN_MMAP") {
                 // Strict removable-storage guard: clean `mmap` is never enabled
                 // on external/removable storage even if requested.
@@ -359,6 +388,25 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
             }
             if let value = try parseFlag("MINIRUN_V41_LOCK_WEIGHTS") {
                 lockWeights = value
+            }
+            if let value = try parseFlag("MINIRUN_V41_CED_PREFILL") {
+                cedPrefill = value
+            }
+            if let value = try parseFlag("MINIRUN_V41_ENGRAM_DEDUP") {
+                engramDedup = value
+            }
+            if let raw = env["MINIRUN_V41_PREATTN_STAGE_TOP"]?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !raw.isEmpty
+            {
+                guard let parsed = Int(raw),
+                    (0...DeepSeekV41NativeChain.maximumPreAttnStageTopK).contains(parsed)
+                else {
+                    throw RunError.knobOutOfRange(
+                        name: "MINIRUN_V41_PREATTN_STAGE_TOP", value: raw,
+                        allowed: "0, 1, 2, or 3")
+                }
+                preAttnStageTopK = parsed
             }
         }
 
@@ -369,9 +417,13 @@ struct DeepSeekV41Layer12Configuration: Equatable, Sendable {
             expertCachePolicy: cachePolicy,
             expertsBypassFileCache: bypassFileCache,
             expertsUseUBCVictimCache: useUBCVictimCache,
+            ubcGhostCapacity: ubcGhostCapacity,
             ubcCompressedBytesTripThreshold: ubcTripThreshold,
             ubcCompressedBytesRecoverThreshold: ubcRecoverThreshold,
-            locksResidentWeights: lockWeights)
+            locksResidentWeights: lockWeights,
+            enablesCEDPrefill: cedPrefill,
+            enablesEngramDeduplication: engramDedup,
+            preAttnStageTopK: preAttnStageTopK)
     }
 }
 
@@ -493,6 +545,7 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             allowsAdaptivePerLayerSlab: allowsAdaptivePerLayerSlab,
             knobs: knobs,
             declaredBudgetBytes: declaredBudgetBytes,
+            expertCount: config.routedExpertCount,
             environment: instruments.claimsEnvironment ? ProcessInfo.processInfo.environment : nil)
         let perLayerSlabWidth = layer12.explicitPerLayerSlabWidth
         let expertCachePolicy = layer12.expertCachePolicy
@@ -500,7 +553,40 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
         let expertsUseUBCVictimCache = layer12.expertsUseUBCVictimCache
         let mapsCleanDenseWeights = layer12.mapsCleanDenseWeights
         let locksResidentWeights = layer12.locksResidentWeights
+        let nativeChainEnabled = DeepSeekV41NativeChain.isEnabled(
+            stated: DeepSeekV41ArtifactWorkload.nativeChainSetting(instruments: instruments))
+        let effectivePreAttnStageTopK = nativeChainEnabled ? layer12.preAttnStageTopK : 0
+        let requestedPerLayerStagingSlots =
+            effectivePreAttnStageTopK > 0 ? 2 * effectivePreAttnStageTopK : 0
 
+        let limits = GPUResidencyLimits.current()
+        let prepareEntryFootprint = ProcessFootprint.current()?.footprintBytes ?? 0
+        let prepareEntryGPUAllocated = NativeGPUResidencyAccounting.currentGPUAllocatedBytes()
+        let prepareHostAvailable = ProcessFootprint.hostAvailableMemory()
+        let effectiveResidencyCeiling = DeepSeekV41ProductMemoryBudget
+            .effectiveResidencyCeilingBytes(
+                residencyCeilingBytes: limits.residencyCeilingBytes,
+                entryFootprintBytes: prepareEntryFootprint,
+                entryGPUAllocatedBytes: prepareEntryGPUAllocated,
+                hostAvailableBytes: prepareHostAvailable)
+
+        let positionCount = DeepSeekV41RunPositions.count(
+            for: request, configuredMaximum: config.maximumPositionCount)
+        let promptTokenCount: Int
+        if case .tokenIDs(let promptIDs) = request.prompt {
+            promptTokenCount = promptIDs.count
+        } else {
+            promptTokenCount = 0
+        }
+        let initialKVCapacity: Int
+        if nativeChainEnabled, promptTokenCount > 0 {
+            let neededAtStart = Swift.min(positionCount, promptTokenCount + 1)
+            initialKVCapacity = DeepSeekV41NativeChain.steppedCapacity(
+                forNeededPositions: neededAtStart, positionLimit: positionCount)
+        } else {
+            initialKVCapacity = positionCount
+        }
+        var capturedSheddingContext: DeepSeekV41PerLayerSlabSheddingContext?
         var perLayerSlabSelector: (
             (
                 _ layerLayouts: [ExpertLayerLayout],
@@ -508,7 +594,7 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
                 _ minimumWidth: Int,
                 _ maximumWidth: Int,
                 _ retainedHostBytes: UInt64
-            ) throws -> Int?
+            ) throws -> (width: Int, stagingSlots: Int)?
         )?
         if layer12.allowsAdaptivePerLayerSlab,
             case .tokenIDs(let promptIDs) = request.prompt,
@@ -523,37 +609,49 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
                     promptTokens: promptIDs.count, firstBlockTokens: firstBlock,
                     laterTurns: laterTurns, laterTurnBlocks: laterTurnBlocks)
                 let statedPass = prefillsFirstBlockInOnePass ? firstBlock : nil
-                let limits = GPUResidencyLimits.current()
+                let selectorNewTokens = Swift.max(
+                    1, initialKVCapacity - promptIDs.count + 1)
                 perLayerSlabSelector = {
                     layerLayouts, census, minimumWidth, maximumWidth, retainedHostBytes in
-                    try DeepSeekV41ProductMemoryBudget.budgetPerLayerExpertSlabWidth(
+                    guard let chosen = try DeepSeekV41ProductMemoryBudget
+                        .selectPerLayerExpertSlabAndStaging(
+                            declaredBudgetBytes: declaredBudgetBytes,
+                            config: config,
+                            census: census,
+                            layerLayouts: layerLayouts,
+                            promptTokenCount: promptIDs.count,
+                            maximumNewTokens: selectorNewTokens,
+                            mlxCacheBytes: cacheBytes,
+                            retainedHostBytes: retainedHostBytes,
+                            minimumWidth: minimumWidth,
+                            maximumWidth: maximumWidth,
+                            stageTopK: effectivePreAttnStageTopK,
+                            residencyCeilingBytes: effectiveResidencyCeiling,
+                            maximumBufferBytes: limits.maximumBufferBytes,
+                            firstBlockTokenCount: firstBlock,
+                            prefillPassTokens: statedPass,
+                            laterBlockTokenCount: laterBlock)
+                    else {
+                        return nil
+                    }
+                    capturedSheddingContext = DeepSeekV41PerLayerSlabSheddingContext(
                         declaredBudgetBytes: declaredBudgetBytes,
                         config: config,
                         census: census,
+                        layerLayouts: layerLayouts,
                         promptTokenCount: promptIDs.count,
-                        maximumNewTokens: request.maximumNewTokens,
                         mlxCacheBytes: cacheBytes,
                         retainedHostBytes: retainedHostBytes,
                         minimumWidth: minimumWidth,
                         maximumWidth: maximumWidth,
-                        slabBytes: { width in
-                            var sum: UInt64 = 0
-                            for layout in layerLayouts {
-                                let next = sum.addingReportingOverflow(
-                                    layout.reservedBytes(width: width))
-                                guard !next.overflow else { return nil }
-                                sum = next.partialValue
-                            }
-                            return sum
-                        },
-                        largestArrayBytes: { width in
-                            layerLayouts.map { $0.largestArrayBytes(width: width) }.max()
-                        },
-                        residencyCeilingBytes: limits.residencyCeilingBytes,
+                        stageTopK: effectivePreAttnStageTopK,
+                        policy: DeepSeekV41ProductMemoryBudget.currentPolicy,
+                        residencyCeilingBytes: effectiveResidencyCeiling,
                         maximumBufferBytes: limits.maximumBufferBytes,
                         firstBlockTokenCount: firstBlock,
                         prefillPassTokens: statedPass,
                         laterBlockTokenCount: laterBlock)
+                    return chosen
                 }
             }
         }
@@ -611,6 +709,9 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             perLayerExpertSlabWidthSelector: perLayerSlabSelector,
             expertCachePolicy: expertCachePolicy,
             expertsBypassFileCache: expertsBypassFileCache,
+            perLayerExpertQueueDepth: request.knobs.queueDepth == nil
+                ? DeepSeekV41ModelArtifact.defaultPerLayerExpertQueueDepth : nil,
+            perLayerExpertStagingSlots: requestedPerLayerStagingSlots,
             expertsUseUBCVictimCache: expertsUseUBCVictimCache,
             ubcVictimCacheConfiguration: layer12.ubcVictimCacheConfiguration,
             mapsCleanDenseWeights: mapsCleanDenseWeights,
@@ -644,14 +745,21 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
             artifact: artifact, authority: authority, tokenMap: tokenMap,
             knobs: knobs, cancellation: cancellation, sentry: sentry,
             endOfSentenceIDs: [endOfSentence],
-            positionCount: DeepSeekV41RunPositions.count(
-                for: request, configuredMaximum: config.maximumPositionCount),
+            positionCount: positionCount,
+            initialKVCapacity: initialKVCapacity,
+            slabSheddingContext: capturedSheddingContext,
             session: session,
             sessionBinding: session.map { _ in
                 DeepSeekV41SessionBinding(authority: authority, indexData: indexData)
             },
             instruments: instruments,
-            locksResidentWeights: locksResidentWeights)
+            locksResidentWeights: locksResidentWeights,
+            enablesCEDPrefill: layer12.enablesCEDPrefill,
+            enablesEngramDeduplication: layer12.enablesEngramDeduplication,
+            preAttnStageTopK: effectivePreAttnStageTopK,
+            ubcGhostCapacity: layer12.ubcGhostCapacity,
+            effectiveResidencyCeilingBytes: effectiveResidencyCeiling,
+            hostAvailableAtPrepareBytes: prepareHostAvailable)
         // The step that killed three chats, and the reason it is named: this is
         // where forty blocks of rotary tables are built. See
         // ``DeepSeekV41RunPositions``.
@@ -678,6 +786,27 @@ struct DeepSeekV41ArtifactWorkloadFactory: DeepSeekV41RunWorkloadFactory {
     }
 }
 
+/// Inputs captured at preparation time for re-sizing a per-layer SLRU expert
+/// slab pool strictly before crossing a long-context KV cache tier.
+struct DeepSeekV41PerLayerSlabSheddingContext: Sendable {
+    let declaredBudgetBytes: UInt64
+    let config: DeepSeekV41Config
+    let census: DeepSeekV4MemoryDial.Census
+    let layerLayouts: [ExpertLayerLayout]
+    let promptTokenCount: Int
+    let mlxCacheBytes: UInt64
+    let retainedHostBytes: UInt64
+    let minimumWidth: Int
+    let maximumWidth: Int
+    let stageTopK: Int
+    let policy: DeepSeekV41ProductMemoryBudget.Policy
+    let residencyCeilingBytes: UInt64?
+    let maximumBufferBytes: UInt64?
+    let firstBlockTokenCount: Int
+    let prefillPassTokens: Int?
+    let laterBlockTokenCount: Int
+}
+
 /// The production workload: the admitted artifact, the model over it, and one
 /// bounded generation state. All three are dropped by ``shutdown()`` before the
 /// engine emits a terminal event.
@@ -698,6 +827,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     var profileRecord: DeepSeekV41DecodeProfile.Record? { profile?.record }
     var nativePassRecord: String? { model?.nativePass?.recordLine() }
     var nativeChainRecord: String? { model?.nativeChain?.recordLine() }
+    let effectiveResidencyCeilingBytes: UInt64?
+    let hostAvailableAtPrepareBytes: UInt64?
 
     /// What the run states about the native layer chain
     /// (`MINIRUN_V41_NATIVE_CHAIN`), read only by a run that claims the
@@ -741,7 +872,18 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     let maximumPositionCount: Int
     let sourceRepository: String
     let sourceRevision: String
-    let expertPoolBudgetBytes: UInt64
+    private var releasedExpertPoolBudgetBytes: UInt64
+    var expertPoolBudgetBytes: UInt64 {
+        artifact?.expertPoolBudgetBytes ?? releasedExpertPoolBudgetBytes
+    }
+    /// Context for on-demand per-layer SLRU slab shedding before crossing
+    /// stepped KV capacity tiers; `nil` when adaptive per-layer slab is off.
+    private let slabSheddingContext: DeepSeekV41PerLayerSlabSheddingContext?
+    /// Active stepped KV capacity already priced and funded by the current slab
+    /// width (`initialKVCapacity` at preparation, advancing monotonically as
+    /// tiers are crossed).
+    private let initialKVCapacity: Int
+    private var activeKVCapacity: Int
     /// One expert's half of a pair tile, in bytes: the unit the pool reserves
     /// in and the unit the routed gather's operands are counted in.
     let expertTileStrideBytes: UInt64
@@ -768,12 +910,29 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     private var releasedSlabSlots: Int?
     private var releasedUsesPerLayerSlab = false
     private var releasedPerLayerSlabWidth: Int?
+    private var releasedPerLayerStagingSlots = 0
+    private var releasedPerLayerStagingBytes: UInt64 = 0
+    private var releasedPerLayerStagingCounts: ExpertSlabPool.StagingCounts?
+    private let configuredPreAttnStageTopK: Int
+    private let configuredUBCGhostCapacity: Int
     private var releasedMapsCleanDenseWeights = false
     private var releasedMappedDenseBytes = 0
     private var releasedExpertsBypassFileCache = false
     private var releasedExpertsUseUBCVictimCache = false
     private let locksResidentWeights: Bool
     private var appliedResidentWeightLock = false
+    private let enablesCEDPrefill: Bool
+    private let enablesEngramDeduplication: Bool
+    private var singleCBVerifyLent = false
+    private var lentDenseReadAheadBytes: UInt64 = 0
+    private var lentPinning = false
+    private var lentPolicy: DeepSeekV41ProductMemoryBudget.Policy =
+        DeepSeekV41ProductMemoryBudget.currentPolicy
+    private let dsparkEnabledBySetting: Bool
+    private let dsparkEnvironment: [String: String]
+    private var dspark: DeepSeekV41NativeDSpark?
+    private var releasedDSparkResidentBytes: UInt64 = 0
+    private(set) var dsparkEvictionCount = 0
 
     init(
         artifact: DeepSeekV41ModelArtifact,
@@ -784,13 +943,27 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         sentry: DeepSeekV41BudgetSentry,
         endOfSentenceIDs: Set<Int>,
         positionCount: Int,
+        initialKVCapacity: Int? = nil,
+        slabSheddingContext: DeepSeekV41PerLayerSlabSheddingContext? = nil,
         session: DeepSeekV41SessionOptions? = nil,
         sessionBinding: DeepSeekV41SessionBinding? = nil,
         instruments: DeepSeekV41Instruments = .off,
-        locksResidentWeights: Bool = false
+        locksResidentWeights: Bool = false,
+        enablesCEDPrefill: Bool = true,
+        enablesEngramDeduplication: Bool = true,
+        preAttnStageTopK: Int = DeepSeekV41NativeChain.defaultPreAttnStageTopK,
+        ubcGhostCapacity: Int = UBCVictimCache.Configuration.defaultGhostCapacity,
+        effectiveResidencyCeilingBytes: UInt64? = nil,
+        hostAvailableAtPrepareBytes: UInt64? = nil
     ) throws {
         let config = artifact.config
+        self.effectiveResidencyCeilingBytes = effectiveResidencyCeilingBytes
+        self.hostAvailableAtPrepareBytes = hostAvailableAtPrepareBytes
         self.locksResidentWeights = locksResidentWeights
+        self.enablesCEDPrefill = enablesCEDPrefill
+        self.enablesEngramDeduplication = enablesEngramDeduplication
+        self.configuredPreAttnStageTopK = preAttnStageTopK
+        self.configuredUBCGhostCapacity = ubcGhostCapacity
         self.session = session
         self.sessionBinding = sessionBinding
         self.sessionAccount = session.map { _ in DeepSeekV41SessionRecord() }
@@ -810,7 +983,13 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         self.maximumPositionCount = config.maximumPositionCount
         self.sourceRepository = artifact.sourceRepository
         self.sourceRevision = artifact.sourceRevision
-        self.expertPoolBudgetBytes = artifact.expertPoolBudgetBytes
+        let resolvedInitialKVCapacity = Swift.max(
+            1, Swift.min(initialKVCapacity ?? positionCount, positionCount))
+        self.initialKVCapacity = resolvedInitialKVCapacity
+        self.activeKVCapacity = resolvedInitialKVCapacity
+        self.slabSheddingContext = slabSheddingContext
+        let initialExpertPoolBudget = artifact.expertPoolBudgetBytes
+        self.releasedExpertPoolBudgetBytes = initialExpertPoolBudget
         self.plannedHostRetained = artifact.hostRetainedMemory
         self.usesExpertSlab = artifact.usesExpertSlab
         // `try?`, so that an artifact with no representable stride is refused
@@ -821,7 +1000,7 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         self.config = config
         self.readAccounting = artifact.readAccounting
         self.phaseAccounting = artifact.phaseAccounting
-        guard expertPoolBudgetBytes > 0 else {
+        guard initialExpertPoolBudget > 0 else {
             throw RunError.artifactNotReady(
                 "the V4.1 artifact has no representable routed-expert tile stride")
         }
@@ -847,12 +1026,18 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             // still fails closed: the head refuses a non-finite window and the
             // greedy pick refuses a non-finite vector.
             diagnostics: .off)
+        self.model?.enablesCEDPrefill = enablesCEDPrefill
+        self.model?.enablesEngramDeduplication = enablesEngramDeduplication
         self.model?.profile = artifact.profile
         self.profile = artifact.profile
+        let env = instruments.claimsEnvironment ? ProcessInfo.processInfo.environment : [:]
+        self.dsparkEnvironment = env
+        self.dsparkEnabledBySetting = DeepSeekV41NativeDSpark.statedSetting(env) ?? true
         let native = Self.nativePassSetting(instruments: instruments)
         if DeepSeekV41NativePass.isEnabled(
             stated: native.stated, expertsUseSlab: artifact.usesExpertSlab),
-            let pass = DeepSeekV41NativePass(config: config, schedule: native.schedule)
+            let pass = DeepSeekV41NativePass(
+                config: config, schedule: native.schedule, environment: env)
         {
             self.model?.nativePass = pass
             self.nativePassHeldBytes = DeepSeekV41ProductMemoryBudget.nativePassHeldBytes(
@@ -860,11 +1045,17 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         }
         if DeepSeekV41NativeChain.isEnabled(
             stated: Self.nativeChainSetting(instruments: instruments)),
-            let chain = DeepSeekV41NativeChain(config: config)
+            let chain = DeepSeekV41NativeChain(
+                config: config, preAttnStageTopK: preAttnStageTopK, environment: env)
         {
             self.model?.nativeChain = chain
             self.nativeChainHeldBytes = DeepSeekV41NativeChain.heldBytes(
-                config: config, positions: positionCount)
+                config: config, positions: resolvedInitialKVCapacity)
+            if slabSheddingContext != nil {
+                chain.willGrowKVCache = { [weak self] targetPositions in
+                    try self?.ensureBudgetForKVCapacity(targetPositions: targetPositions)
+                }
+            }
         }
         // Off in every product run; in an arm that allows the instruments, off
         // unless `MINIRUN_V41_DUMP_TRACE` names a directory or
@@ -877,15 +1068,19 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             "position_count": String(positionCount),
         ])
         let probe = try instruments.indexProbe()
+        let dsparkTrace = try instruments.dsparkTrace(config: config)
         self.model?.trace = trace
         self.model?.indexObserver = probe
+        self.model?.dsparkTrace = dsparkTrace
         self.trace = trace
         self.indexProbe = probe
+        self.dsparkTrace = dsparkTrace
         self.profileMode = artifact.profile.map { $0.mode.rawValue }
     }
 
     private var trace: DeepSeekV41TraceWriter?
     private var indexProbe: DeepSeekV41IndexProbe?
+    private var dsparkTrace: DeepSeekV41DSparkTraceWriter?
     private var profileMode: String?
 
     /// What this run claimed, for its record; nil when it claimed nothing.
@@ -907,6 +1102,9 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
                 record.forcedRowsDiffering = probe.forcedRowsDiffering
             }
         }
+        if let dsparkTrace {
+            record.dsparkTrace = dsparkTrace.fileURL.path
+        }
         record.profile = profileMode
         return record.isEmpty ? nil : record
     }
@@ -918,6 +1116,206 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     var phaseMetricsSnapshot: DeepSeekV4PhaseMetrics? { phaseAccounting.snapshot }
 
     var deterministicCensus: DeepSeekV4MemoryDial.Census? { artifact?.census }
+
+    func initialPlanningMaximumNewTokens(
+        promptTokenCount: Int, requestedMaximumNewTokens: Int
+    ) -> Int {
+        guard slabSheddingContext != nil else {
+            return requestedMaximumNewTokens
+        }
+        return Swift.max(1, initialKVCapacity - promptTokenCount + 1)
+    }
+
+    /// Re-evaluates `DSpark` residency and per-layer expert slab width/staging
+    /// for `targetPositions`, evicting `DSpark` FIRST before any Wave 3C-1
+    /// backbone slab shedding, and refusing cleanly when even `minimumWidth`
+    /// cannot fit.
+    func ensureBudgetForKVCapacity(targetPositions: Int) throws {
+        guard targetPositions > activeKVCapacity else { return }
+        guard let ctx = slabSheddingContext, let artifact, let pool = artifact.perLayerSlabPool
+        else {
+            activeKVCapacity = targetPositions
+            refreshSingleCBVerifyBudget(kvCapacity: targetPositions)
+            return
+        }
+        // Evict DSpark FIRST before any Wave 3C-1 backbone slab shedding.
+        if dspark != nil {
+            let effectivePositions = Swift.max(ctx.promptTokenCount, targetPositions)
+            let effectiveNewTokens = Swift.max(1, effectivePositions - ctx.promptTokenCount + 1)
+            let stillFitsDSpark = (try? DeepSeekV41ProductMemoryBudget.shouldPinDSpark(
+                perLayerSlabWidth: pool.width,
+                totalExperts: ctx.maximumWidth,
+                declaredBudgetBytes: ctx.declaredBudgetBytes,
+                config: ctx.config,
+                census: ctx.census,
+                layerLayouts: ctx.layerLayouts,
+                promptTokenCount: ctx.promptTokenCount,
+                maximumNewTokens: effectiveNewTokens,
+                mlxCacheBytes: ctx.mlxCacheBytes,
+                retainedHostBytes: ctx.retainedHostBytes,
+                mapsCleanDenseWeights: artifact.mapsCleanDenseWeights,
+                policy: ctx.policy,
+                residencyCeilingBytes: ctx.residencyCeilingBytes,
+                maximumBufferBytes: ctx.maximumBufferBytes,
+                firstBlockTokenCount: ctx.firstBlockTokenCount,
+                prefillPassTokens: ctx.prefillPassTokens,
+                laterBlockTokenCount: ctx.laterBlockTokenCount,
+                additionalResidentBytes: artifact.residentExpertBytes)) ?? false
+            if !stillFitsDSpark {
+                evictDSpark()
+            }
+        }
+        let additionalResidentBytes = artifact.residentExpertBytes
+        guard
+            let target = try DeepSeekV41ProductMemoryBudget.perLayerSlabTargetForKVCapacity(
+                targetPositions: targetPositions,
+                currentWidth: pool.width,
+                currentStagingSlots: pool.stagingSlots,
+                declaredBudgetBytes: ctx.declaredBudgetBytes,
+                config: ctx.config,
+                census: ctx.census,
+                layerLayouts: ctx.layerLayouts,
+                promptTokenCount: ctx.promptTokenCount,
+                mlxCacheBytes: ctx.mlxCacheBytes,
+                retainedHostBytes: ctx.retainedHostBytes,
+                minimumWidth: ctx.minimumWidth,
+                maximumWidth: ctx.maximumWidth,
+                stageTopK: ctx.stageTopK,
+                policy: ctx.policy,
+                residencyCeilingBytes: ctx.residencyCeilingBytes,
+                maximumBufferBytes: ctx.maximumBufferBytes,
+                firstBlockTokenCount: ctx.firstBlockTokenCount,
+                prefillPassTokens: ctx.prefillPassTokens,
+                laterBlockTokenCount: ctx.laterBlockTokenCount,
+                additionalResidentBytes: additionalResidentBytes)
+        else {
+            throw Self.budgetRefusalError(
+                forTargetPositions: targetPositions,
+                additionalResidentBytes: additionalResidentBytes,
+                context: ctx)
+        }
+        if target.width < ctx.maximumWidth, dspark != nil {
+            evictDSpark()
+        }
+        let shed = try artifact.shedPerLayerExpertSlab(
+            width: target.width, stagingSlots: target.stagingSlots)
+        if shed {
+            model?.nativeChain?.recordSlabWidthShed()
+        }
+        activeKVCapacity = targetPositions
+        refreshSingleCBVerifyBudget(kvCapacity: targetPositions)
+    }
+
+    /// Releases `DeepSeekV41NativeDSpark` and all pinned `mtp00..02` weights
+    /// without disturbing backbone slabs or KV state.
+    func evictDSpark() {
+        model?.onDSparkMainHiddens = nil
+        guard dspark != nil || artifact?.hasPinnedDSpark == true else { return }
+        dspark = nil
+        artifact?.releaseDSpark()
+        dsparkEvictionCount += 1
+        MLX.Memory.clearCache()
+    }
+
+    /// Evaluates whether `DSpark` (`mtp00..02`) qualifies for auto-pinning on
+    /// surplus full residency (`perLayerSlab == totalExperts && surplus >= max(10 GB, dsparkRequiredBytes)`)
+    /// and pins it lazily if so. Invoked strictly *after* `lendNativePass`
+    /// establishes `singleCBVerifyLent` so `0` draft files are opened and `0 B`
+    /// allocated whenever native chain, single-CB MoE, or single-CB verify is
+    /// disabled or cannot be lent by the envelope.
+    func maybePinDSpark() throws {
+        guard dsparkEnabledBySetting,
+            dspark == nil,
+            supportsSingleCBVerify,
+            let artifact,
+            let model,
+            let ctx = slabSheddingContext,
+            let pool = artifact.perLayerSlabPool,
+            pool.isFullBankResident,
+            artifact.pinsOutputHead,
+            config.numberOfDraftLayers > 0,
+            config.draftBlockSize > 0
+        else { return }
+        let effectivePositions = Swift.max(ctx.promptTokenCount, activeKVCapacity)
+        let effectiveNewTokens = Swift.max(1, effectivePositions - ctx.promptTokenCount + 1)
+        let qualifies = try DeepSeekV41ProductMemoryBudget.shouldPinDSpark(
+            perLayerSlabWidth: pool.width,
+            totalExperts: ctx.maximumWidth,
+            declaredBudgetBytes: ctx.declaredBudgetBytes,
+            config: ctx.config,
+            census: ctx.census,
+            layerLayouts: ctx.layerLayouts,
+            promptTokenCount: ctx.promptTokenCount,
+            maximumNewTokens: effectiveNewTokens,
+            mlxCacheBytes: ctx.mlxCacheBytes,
+            retainedHostBytes: ctx.retainedHostBytes,
+            mapsCleanDenseWeights: artifact.mapsCleanDenseWeights,
+            policy: ctx.policy,
+            residencyCeilingBytes: ctx.residencyCeilingBytes,
+            maximumBufferBytes: ctx.maximumBufferBytes,
+            firstBlockTokenCount: ctx.firstBlockTokenCount,
+            prefillPassTokens: ctx.prefillPassTokens,
+            laterBlockTokenCount: ctx.laterBlockTokenCount,
+            additionalResidentBytes: artifact.residentExpertBytes)
+        guard qualifies else { return }
+        let dsparkWeights = try artifact.pinDSpark()
+        let engine = try DeepSeekV41NativeDSpark(
+            config: config, weights: dsparkWeights, environment: dsparkEnvironment)
+        model.onDSparkMainHiddens = { [weak engine] startPosition, mainHiddens in
+            engine?.recordCommittedMainHiddens(
+                startPosition: startPosition, mainHiddensBF16: mainHiddens)
+        }
+        self.dspark = engine
+        if locksResidentWeights {
+            _ = try artifact.setLocksResidentWeights(true)
+            appliedResidentWeightLock = true
+        }
+    }
+
+    static func budgetRefusalError(
+        forTargetPositions targetPositions: Int,
+        additionalResidentBytes: UInt64 = 0,
+        context ctx: DeepSeekV41PerLayerSlabSheddingContext
+    ) -> Error {
+        let minPoolBytes = ctx.layerLayouts.reduce(UInt64(0)) {
+            $0 &+ $1.reservedBytes(width: ctx.minimumWidth)
+        }
+        let effectivePositions = Swift.max(ctx.promptTokenCount, targetPositions)
+        let effectiveNewTokens = Swift.max(1, effectivePositions - ctx.promptTokenCount + 1)
+        if let priced = try? DeepSeekV41ProductMemoryBudget.plan(
+            declaredBudgetBytes: .max,
+            config: ctx.config,
+            promptTokenCount: ctx.promptTokenCount,
+            maximumNewTokens: effectiveNewTokens,
+            expertPoolBytes: minPoolBytes,
+            mlxCacheBytes: ctx.mlxCacheBytes,
+            pinnedDeterministicBytes: 0,
+            retainedHostBytes: ctx.retainedHostBytes,
+            policy: ctx.policy,
+            gatherStacksOperands: false,
+            firstBlockTokenCount: ctx.firstBlockTokenCount,
+            prefillPassTokens: ctx.prefillPassTokens,
+            laterBlockTokenCount: ctx.laterBlockTokenCount),
+            let floor = DeepSeekV41MemoryDialInputs.floor(pricing: priced, policy: ctx.policy),
+            let pricedFloor = floor.pricedForPinnedLayers(ctx.census.layerReadBytes.count)
+        {
+            let dense = ctx.census.chargedDeterministicLayerResidentBytes
+            let head = ctx.census.globals.headResidentBytes
+            let sum = UInt64Accounting.saturatingSum([
+                pricedFloor.totalBytes, dense, head, additionalResidentBytes,
+            ])
+            if !sum.didOverflow, sum.value > ctx.declaredBudgetBytes {
+                return RunError.budgetBelowMinimum(
+                    declared: ctx.declaredBudgetBytes,
+                    minimum: sum.value,
+                    model: .deepseekV41Flash)
+            }
+        }
+        return RunError.runnerUnavailable(
+            .deepseekV41Flash,
+            reason: "growing V4.1 KV cache to \(targetPositions) positions exceeds the device "
+                + "residency ceiling even at minimum per-layer slab width \(ctx.minimumWidth)")
+    }
 
     func productMemoryPlan(
         declaredBudgetBytes: UInt64,
@@ -1000,24 +1398,96 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         )
     }
 
+    /// Whether the transient envelope can lend the lazily-allocated full-
+    /// residency multi-row verify scratch (fixed buffers, `candidateMasks` at
+    /// `kvCapacity`, and 3 lazy Metal runtimes) plus `SAMDrafter` beside the
+    /// native chain, native pass, and dense read-ahead (`DECISIONS.md` entry 1).
+    static func canLendSingleCBVerify(
+        config: DeepSeekV41Config,
+        kvCapacity: Int,
+        nativePassHeldBytes: UInt64,
+        denseReadAheadBytes: UInt64,
+        pinning: Bool,
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget.currentPolicy
+    ) -> Bool {
+        let chainHeld = DeepSeekV41NativeChain.heldBytes(config: config, positions: kvCapacity)
+        let verifyHeld = DeepSeekV41NativeChain.verifyScratchBytes(
+            config: config, maxRows: DeepSeekV41NativeChain.maxVerifyRows, kvCapacity: kvCapacity)
+        let samHeld = SAMDrafter.estimatedMaxMemoryBytes
+        let sum = UInt64Accounting.saturatingSum([
+            chainHeld, nativePassHeldBytes, verifyHeld, samHeld,
+        ])
+        guard !sum.didOverflow else { return false }
+        return DeepSeekV41ProductMemoryBudget.lendsNativePass(
+            heldBytes: sum.value, denseReadAheadBytes: denseReadAheadBytes,
+            policy: policy, pinning: pinning)
+    }
+
+    /// Re-checks envelope headroom for full-residency single-CB verify at
+    /// `kvCapacity` (called from `lendNativePass` and after every stepped KV
+    /// growth in `ensureBudgetForKVCapacity`). Disables verify cleanly when
+    /// headroom shrinks below `verifyScratchBytes + SAMDrafter`.
+    @discardableResult
+    func refreshSingleCBVerifyBudget(kvCapacity: Int) -> Bool {
+        guard let chain = model?.nativeChain else {
+            singleCBVerifyLent = false
+            return false
+        }
+        let fits = Self.canLendSingleCBVerify(
+            config: config, kvCapacity: kvCapacity,
+            nativePassHeldBytes: nativePassHeldBytes,
+            denseReadAheadBytes: lentDenseReadAheadBytes,
+            pinning: lentPinning, policy: lentPolicy)
+        singleCBVerifyLent = fits
+        if !fits {
+            chain.singleCBVerifyEnabled = false
+            evictDSpark()
+        }
+        return fits
+    }
+
     /// Keeps the native pass when the envelope lends it its bytes beside the
     /// dense read-ahead this run holds, and turns it off when it does not;
     /// the line says which. Nil for a run without the pass.
     func lendNativePass(denseReadAheadBytes: UInt64, pinning: Bool) -> String? {
+        lendNativePass(
+            denseReadAheadBytes: denseReadAheadBytes, pinning: pinning,
+            policy: DeepSeekV41ProductMemoryBudget.currentPolicy)
+    }
+
+    func lendNativePass(
+        denseReadAheadBytes: UInt64, pinning: Bool,
+        policy: DeepSeekV41ProductMemoryBudget.Policy
+    ) -> String? {
+        lentDenseReadAheadBytes = denseReadAheadBytes
+        lentPinning = pinning
+        lentPolicy = policy
         var lines = [String]()
         if model?.nativeChain != nil {
             // The chain first, with the pass's bytes beside it: a run that
             // cannot lend both keeps the pass alone when that fits.
             let held = nativeChainHeldBytes + nativePassHeldBytes
             if DeepSeekV41ProductMemoryBudget.lendsNativePass(
-                heldBytes: held, denseReadAheadBytes: denseReadAheadBytes, pinning: pinning)
+                heldBytes: held, denseReadAheadBytes: denseReadAheadBytes,
+                policy: policy, pinning: pinning)
             {
                 lines.append(
                     "V4.1 native chain: on, \(nativeChainHeldBytes) B lent from the envelope "
                         + "beside the pass's \(nativePassHeldBytes) B and a "
                         + "\(denseReadAheadBytes) B read-ahead")
+                let verifyFits = refreshSingleCBVerifyBudget(kvCapacity: activeKVCapacity)
+                if !verifyFits, artifact?.isFullBankResident == true {
+                    let needed = DeepSeekV41NativeChain.verifyScratchBytes(
+                        config: config, maxRows: DeepSeekV41NativeChain.maxVerifyRows,
+                        kvCapacity: activeKVCapacity) + SAMDrafter.estimatedMaxMemoryBytes
+                    lines.append(
+                        "V4.1 single-CB verify: off, the envelope cannot lend its "
+                            + "\(needed) B beside the chain and pass")
+                }
             } else {
                 model?.nativeChain = nil
+                singleCBVerifyLent = false
+                evictDSpark()
                 lines.append(
                     "V4.1 native chain: off, the envelope cannot lend its "
                         + "\(nativeChainHeldBytes) B beside the pass's \(nativePassHeldBytes) B "
@@ -1027,7 +1497,7 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         }
         if let pass = lendNativePassAlone(
             denseReadAheadBytes: denseReadAheadBytes, chainBytes: nativeChainHeldBytes,
-            pinning: pinning)
+            pinning: pinning, policy: policy)
         {
             lines.append(pass)
         }
@@ -1035,7 +1505,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     }
 
     private func lendNativePassAlone(
-        denseReadAheadBytes: UInt64, chainBytes: UInt64, pinning: Bool
+        denseReadAheadBytes: UInt64, chainBytes: UInt64, pinning: Bool,
+        policy: DeepSeekV41ProductMemoryBudget.Policy = DeepSeekV41ProductMemoryBudget.currentPolicy
     ) -> String? {
         guard model?.nativePass != nil else { return nil }
         let held = nativePassHeldBytes
@@ -1044,7 +1515,7 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             + (chainBytes > 0 ? " and the chain's \(chainBytes) B" : "")
         if DeepSeekV41ProductMemoryBudget.lendsNativePass(
             heldBytes: held + chainBytes, denseReadAheadBytes: denseReadAheadBytes,
-            pinning: pinning)
+            policy: policy, pinning: pinning)
         {
             return "V4.1 native pass: on, \(held) B lent from the envelope beside a " + beside
         }
@@ -1125,6 +1596,18 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     var perLayerExpertSlabWidth: Int? {
         artifact?.perLayerSlabPool?.width ?? releasedPerLayerSlabWidth
     }
+    var perLayerStagingSlots: Int {
+        artifact?.perLayerStagingSlots ?? releasedPerLayerStagingSlots
+    }
+    var perLayerStagingBytes: UInt64 {
+        artifact?.perLayerStagingBytes ?? releasedPerLayerStagingBytes
+    }
+    var preAttnStageTopK: Int {
+        perLayerStagingSlots > 0 ? configuredPreAttnStageTopK : 0
+    }
+    var perLayerStagingCounts: ExpertSlabPool.StagingCounts? {
+        artifact?.perLayerStagingCounts ?? releasedPerLayerStagingCounts
+    }
     var mapsCleanDenseWeights: Bool {
         artifact?.mapsCleanDenseWeights ?? releasedMapsCleanDenseWeights
     }
@@ -1156,10 +1639,12 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             cancellationCheck: cancellationCheck,
             onBlockCompleted: onBlockCompleted)
         state = result.state
+        if model.nativeChain != nil {
+            artifact?.perLayerSlabPool?.releaseMLXViews()
+            MLX.Memory.clearCache()
+        }
         checkpointIfAsked()
-        return DeepSeekV41WorkloadStep(
-            tokenID: result.step.greedyTokenID, logits: result.step.logits,
-            completedBlocks: result.step.completedBlocks)
+        return DeepSeekV41WorkloadStep(step: result.step)
     }
 
     func schedulePrompt(
@@ -1204,6 +1689,17 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             throw RunError.promptNotSupported(reason: "\(error)")
         }
         if case .continued = schedule.path {
+            if let restoredState = restored {
+                let target = DeepSeekV41NativeChain.steppedCapacity(
+                    forNeededPositions: restoredState.position + 1,
+                    positionLimit: decodePositionLimit)
+                do {
+                    try ensureBudgetForKVCapacity(targetPositions: target)
+                } catch {
+                    restored?.release()
+                    throw error
+                }
+            }
             state = restored
         } else {
             restored?.release()
@@ -1228,18 +1724,52 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         var advancing = state!
         state = nil
         do {
+            let target = DeepSeekV41NativeChain.steppedCapacity(
+                forNeededPositions: advancing.position + tokenIDs.count,
+                positionLimit: advancing.decodePositionLimit)
+            try ensureBudgetForKVCapacity(targetPositions: target)
             let step = try model.extend(
                 tokenIDs: tokenIDs, state: &advancing, passTokens: passTokens,
                 cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
             state = advancing
             checkpointIfAsked()
-            return DeepSeekV41WorkloadStep(
-                tokenID: step.greedyTokenID, logits: step.logits,
-                completedBlocks: step.completedBlocks)
+            return DeepSeekV41WorkloadStep(step: step)
         } catch {
             advancing.release()
             throw error
         }
+    }
+
+    var supportsSingleCBVerify: Bool {
+        guard singleCBVerifyLent,
+            let artifact, artifact.isFullBankResident,
+            let chain = model?.nativeChain,
+            chain.singleCBMoEEnabled,
+            chain.singleCBVerifyEnabled,
+            model?.trace == nil,
+            model?.dsparkTrace == nil
+        else { return false }
+        return true
+    }
+
+    var supportsDSpark: Bool {
+        supportsSingleCBVerify && dspark != nil
+    }
+
+    var hasDSparkMainHiddensObserver: Bool {
+        model?.onDSparkMainHiddens != nil
+    }
+
+    var dsparkResidentBytes: UInt64 {
+        artifact?.dsparkResidentBytes ?? releasedDSparkResidentBytes
+    }
+
+    func draftDSpark(after tokenID: Int, maxDrafts: Int) throws -> [Int]? {
+        guard supportsDSpark, let dspark, maxDrafts >= 1,
+            dspark.pendingCommittedCount > 0
+        else { return nil }
+        let result = try dspark.draft(inputTokenID: tokenID)
+        return Array(result.drafts.prefix(maxDrafts))
     }
 
     func decode(
@@ -1257,15 +1787,55 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
         var advancing = state!
         state = nil
         do {
+            if let chain = model.nativeChain, chain.serves(model) {
+                // Native chain invokes `willGrowKVCache` strictly before `Caches.grow`.
+            } else {
+                let target = DeepSeekV41NativeChain.steppedCapacity(
+                    forNeededPositions: advancing.position + 1,
+                    positionLimit: advancing.decodePositionLimit)
+                try ensureBudgetForKVCapacity(targetPositions: target)
+            }
             let step = try model.decode(
                 tokenID: tokenID, state: &advancing,
                 cancellationCheck: cancellationCheck,
                 onBlockCompleted: onBlockCompleted)
             state = advancing
             checkpointIfAsked()
-            return DeepSeekV41WorkloadStep(
-                tokenID: step.greedyTokenID, logits: step.logits,
-                completedBlocks: step.completedBlocks)
+            return DeepSeekV41WorkloadStep(step: step)
+        } catch {
+            advancing.release()
+            throw error
+        }
+    }
+
+    func verify(
+        candidateTokens: [Int], maxEmit: Int, eosTokenIDs: Set<Int>,
+        cancellationCheck: () throws -> Void,
+        onBlockCompleted: (Int, Int) -> Void
+    ) throws -> [DeepSeekV41WorkloadStep]? {
+        guard supportsSingleCBVerify else { return nil }
+        try beginIfNeeded(cancellationCheck: cancellationCheck)
+        guard let model, state != nil else {
+            throw RunError.artifactNotReady(
+                "V4.1 verify has no admitted artifact and prefill state")
+        }
+        var advancing = state!
+        state = nil
+        do {
+            guard let steps = try model.verify(
+                candidateTokens: candidateTokens,
+                state: &advancing,
+                maxEmit: maxEmit,
+                eosTokenIDs: eosTokenIDs,
+                cancellationCheck: cancellationCheck,
+                onBlockCompleted: onBlockCompleted)
+            else {
+                state = advancing
+                return nil
+            }
+            state = advancing
+            checkpointIfAsked()
+            return steps.map(DeepSeekV41WorkloadStep.init(step:))
         } catch {
             advancing.release()
             throw error
@@ -1280,6 +1850,8 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
     }
 
     func shutdown() {
+        releasedExpertPoolBudgetBytes =
+            artifact?.expertPoolBudgetBytes ?? releasedExpertPoolBudgetBytes
         releasedPinnedBytes = artifact?.pinnedResidentBytes ?? releasedPinnedBytes
         releasedPinnedBlocks = artifact?.pinnedBlockCount ?? releasedPinnedBlocks
         releasedPinsHead = artifact?.pinsOutputHead ?? releasedPinsHead
@@ -1299,6 +1871,9 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
             releasedSlabSlots = artifact.expertSlabSlotsPerProjection
             releasedUsesPerLayerSlab = artifact.usesPerLayerExpertSlab
             releasedPerLayerSlabWidth = artifact.perLayerSlabPool?.width
+            releasedPerLayerStagingSlots = artifact.perLayerStagingSlots
+            releasedPerLayerStagingBytes = artifact.perLayerStagingBytes
+            releasedPerLayerStagingCounts = artifact.perLayerStagingCounts
             releasedMapsCleanDenseWeights = artifact.mapsCleanDenseWeights
             releasedMappedDenseBytes = artifact.mappedResidentBytes
             releasedExpertsBypassFileCache = artifact.expertsBypassFileCache
@@ -1310,18 +1885,45 @@ final class DeepSeekV41ArtifactWorkload: DeepSeekV41RunWorkload {
                 let lockErr = artifact.weightLockOutcome?.error ?? "none"
                 let ubc = artifact.ubcVictimCacheStats.map {
                     let peakCompressed = $0.peakCompressedBytes.map(String.init) ?? "none"
-                    return "ubcGhostHits=\($0.ghostHits) ubcCachedReads=\($0.cachedReads) "
+                    return "ubcGhostCap=\(configuredUBCGhostCapacity) "
+                        + "ubcGhostHits=\($0.ghostHits) ubcCachedReads=\($0.cachedReads) "
                         + "ubcNocacheReads=\($0.nocacheReads) ubcBreakerTrips=\($0.breakerTrips) "
                         + "ubcPeakCompressedBytes=\(peakCompressed)"
                 } ?? "ubc=off"
+                let stageSummary: String
+                if let pool = artifact.perLayerSlabPool, pool.stagingSlots > 0 {
+                    let sc = pool.stagingCounts
+                    stageSummary =
+                        " stagingSlots=\(pool.stagingSlots) stagingBytes=\(pool.stagingBytes) "
+                        + "stageTopK=\(configuredPreAttnStageTopK) stageReads=\(sc.reads) "
+                        + "stageCovered=\(sc.covered) stageMisses=\(sc.misses) "
+                        + "stageSkipped=\(sc.skipped) stageFailed=\(sc.failed)"
+                } else {
+                    stageSummary = " stagingSlots=0"
+                }
                 print(
                     "[v41-layer12] perLayerSlab=\(artifact.perLayerSlabPool?.width ?? 0) "
                         + "mappedDenseBytes=\(artifact.mappedResidentBytes) "
                         + "lockedBytes=\(lockBytes) lockErr=\(lockErr) "
                         + "tileReads=\(artifact.expertTileReads) tileHits=\(artifact.expertTileHits) "
-                        + ubc)
+                        + ubc + stageSummary)
             }
         }
+        if let stats = model?.prefillAccelerationStats {
+            print(
+                "[v41-prefill-accel] ced=\(enablesCEDPrefill) "
+                    + "cedChunksSkipped=\(stats.cedChunksWithSkippedBlocks)/\(stats.cedChunksEvaluated) "
+                    + "cedSkippedBlockPasses=\(stats.cedSkippedBlockPasses) "
+                    + "cedSkippedTokenBlocks=\(stats.cedSkippedTokenBlocks) "
+                    + "engramDedup=\(enablesEngramDeduplication) "
+                    + "engramTuples=\(stats.engramProjectedTuples)/\(stats.engramTotalTokens) "
+                    + "engramRows=\(stats.engramUniqueRowLookups)/\(stats.engramTotalRowLookups)")
+        }
+        dsparkTrace?.close()
+        dsparkTrace = nil
+        releasedDSparkResidentBytes = artifact?.dsparkResidentBytes ?? releasedDSparkResidentBytes
+        model?.onDSparkMainHiddens = nil
+        dspark = nil
         writeSessionSnapshotIfAsked()
         state?.release()
         state = nil
@@ -1439,7 +2041,8 @@ final class DeepSeekV41RunEngine {
     /// Which prompt id a replay is on; nil outside a replay.
     private var replay: RunReplayProgress?
     private var passSeconds: [Double] = []
-    private var lastLogits: [Float] = []
+    private var lastLogitsProvider: (@Sendable () -> [Float])?
+    private var terminalLogitsDigest: String?
     /// `eos` or `length` once the turn's last pass is in; nil before.
     private var finishReason: String?
     private let logitsDump: DeepSeekV4LogitsDump?
@@ -1464,6 +2067,12 @@ final class DeepSeekV41RunEngine {
     private var entryFootprintBytes: UInt64 = 0
     private var terminalPinnedBlocks = 0
     private var terminalPinsHead = false
+    /// Cumulative `ri_diskio_bytesread` sampled at execution entry, right
+    /// before decode starts, and at teardown (nil on platforms without
+    /// `proc_pid_rusage`).
+    private var diskBytesReadAtEntry: UInt64?
+    private var diskBytesReadAtDecodeStart: UInt64?
+    private var diskBytesReadAtEnd: UInt64?
 
     init(
         request: RunRequest, capabilities: RunnerCapabilities,
@@ -1521,6 +2130,9 @@ final class DeepSeekV41RunEngine {
 
     private func execute() throws {
         try cancellation.check()
+        // Release any held App/OpenAI models before preparing a V4.1 run so
+        // two models never coexist in process memory.
+        ActiveHeldModelStore.releaseAll()
         environment = EnvironmentReport.current(path: request.artifact.root.path)
         let prepared = try factory.prepare(
             request: request, knobs: knobs, cancellation: cancellation, sentry: sentry,
@@ -1644,6 +2256,7 @@ final class DeepSeekV41RunEngine {
         // verifies in-process too, so "peak footprint" is only interpretable
         // beside the number it started from.
         entryFootprintBytes = ProcessFootprint.current()?.footprintBytes ?? 0
+        diskBytesReadAtEntry = ProcessDiskIO.bytesRead()
         sentry.setFloor(entryFootprintBytes)
         continuation.yield(
             .log(
@@ -1694,6 +2307,10 @@ final class DeepSeekV41RunEngine {
         {
             continuation.yield(.log(native))
         }
+        // DSpark auto-pinning runs strictly after `lendNativePass` has
+        // established `singleCBVerifyLent`, so disabled chain/verify or tight
+        // envelopes open 0 draft files and allocate 0 B.
+        try prepared.maybePinDSpark()
 
         // The knobs the run took, with the read-ahead it holds stated in
         // RunKnobs' own two fields: the blocks read ahead and the bytes the
@@ -1742,8 +2359,18 @@ final class DeepSeekV41RunEngine {
                     "V4.1 Layer 1+2: clean mmap \(prepared.mapsCleanDenseWeights) "
                         + "(\(ByteSize.format(UInt64(max(0, prepared.mappedDenseBytes)))) mapped), "
                         + "perLayerSlab=\(prepared.perLayerExpertSlabWidth ?? 0), "
+                        + "stagingSlots=\(prepared.perLayerStagingSlots) "
+                        + "(\(ByteSize.format(prepared.perLayerStagingBytes)), "
+                        + "topK=\(prepared.preAttnStageTopK)), "
                         + "F_NOCACHE=\(prepared.expertsBypassFileCache), "
                         + "UBC=\(prepared.expertsUseUBCVictimCache)"))
+        }
+        if prepared.supportsDSpark {
+            continuation.yield(
+                .log(
+                    "V4.1 DSpark MTP: pinned resident "
+                        + ByteSize.format(prepared.dsparkResidentBytes)
+                        + " (hybrid SAM minMatch=\(SAMDrafter.defaultHybridMinMatchLength) -> DSpark -> K<=6 verify)"))
         }
         if let plan = productMemoryPlan {
             continuation.yield(
@@ -1866,11 +2493,26 @@ final class DeepSeekV41RunEngine {
         try record(
             first, seconds: MonotonicClock.seconds(since: prefillStarted), prefill: true)
         prepared.countExpertTiles(as: .decode)
+        diskBytesReadAtDecodeStart = ProcessDiskIO.bytesRead()
 
         if !prepared.eosTokenIDs.contains(first.tokenID), request.maximumNewTokens > 1 {
-            for index in 1..<request.maximumNewTokens {
+            // Wire lossless SAMDrafter (+ optional DSpark neural drafter on
+            // surplus full residency) strictly when full-residency single-CB
+            // multi-row verify is active (`0 B` allocated on streamed runs).
+            var samDrafter: SAMDrafter? = prepared.supportsSingleCBVerify ? SAMDrafter() : nil
+            samDrafter?.extend(contentsOf: promptTokenIDs)
+            var samVerifyCycles = 0
+            var samVerifyProposed = 0
+            var samVerifyKept = 0
+            var dsparkVerifyCycles = 0
+            var dsparkVerifyProposed = 0
+            var dsparkVerifyKept = 0
+
+            while tokenIDs.count < request.maximumNewTokens {
                 try cancellation.check()
-                phaseName = "decode token \(index + 1)"
+                let pending = tokenIDs.last!
+                let remaining = request.maximumNewTokens - tokenIDs.count
+                phaseName = "decode token \(tokenIDs.count + 1)"
                 generationStage = .decode
                 continuation.yield(
                     .phase(
@@ -1878,21 +2520,118 @@ final class DeepSeekV41RunEngine {
                             name: phaseName, generationStage: generationStage,
                             fraction: 0, detail: "reading blocks")))
                 phaseBoundary = prepared.phaseMetricsSnapshot
+
+                if remaining >= 2, prepared.supportsSingleCBVerify {
+                    let maxDrafts = min(DeepSeekV41NativeChain.maxVerifyRows - 1, remaining - 1)
+                    let dsparkActive = prepared.supportsDSpark
+                    let samMinMatch = dsparkActive
+                        ? SAMDrafter.defaultHybridMinMatchLength
+                        : SAMDrafter.defaultStandaloneMinMatchLength
+                    let passStarted = MonotonicClock.now()
+                    var candidates: [Int]?
+                    var usedDSpark = false
+                    if let sam = samDrafter,
+                        let match = sam.draft(
+                            after: pending,
+                            maxDrafts: maxDrafts,
+                            minMatchLength: samMinMatch,
+                            minDraftLength: 1),
+                        !match.drafts.isEmpty
+                    {
+                        candidates = [pending] + match.drafts
+                    } else if dsparkActive,
+                        let drafts = try prepared.draftDSpark(after: pending, maxDrafts: maxDrafts),
+                        !drafts.isEmpty
+                    {
+                        candidates = [pending] + drafts
+                        usedDSpark = true
+                    }
+                    if let candidates,
+                        let steps = try autoreleasepool(invoking: {
+                            try prepared.verify(
+                                candidateTokens: candidates,
+                                maxEmit: remaining,
+                                eosTokenIDs: prepared.eosTokenIDs,
+                                cancellationCheck: sentry.check,
+                                onBlockCompleted: observeBlock)
+                        })
+                    {
+                        let elapsed = MonotonicClock.seconds(since: passStarted)
+                        let kept = steps.count
+                        samDrafter?.extend(contentsOf: candidates.prefix(kept))
+                        if usedDSpark {
+                            dsparkVerifyCycles += 1
+                            dsparkVerifyProposed += candidates.count
+                            dsparkVerifyKept += kept
+                        } else {
+                            samVerifyCycles += 1
+                            samVerifyProposed += candidates.count
+                            samVerifyKept += kept
+                        }
+                        let perTokenSeconds = elapsed / Double(max(1, kept))
+                        for step in steps {
+                            try record(step, seconds: perTokenSeconds, prefill: false)
+                        }
+                        if prepared.eosTokenIDs.contains(tokenIDs.last!) { break }
+                        continue
+                    }
+                }
+
                 let passStarted = MonotonicClock.now()
                 let next = try autoreleasepool {
                     try prepared.decode(
-                        tokenID: tokenIDs.last!,
+                        tokenID: pending,
                         cancellationCheck: sentry.check,
                         onBlockCompleted: observeBlock)
                 }
+                samDrafter?.extend(pending)
                 try record(
                     next, seconds: MonotonicClock.seconds(since: passStarted),
                     prefill: false)
                 if prepared.eosTokenIDs.contains(next.tokenID) { break }
             }
+            if samVerifyCycles > 0 {
+                let tokPerPass = Double(samVerifyKept) / Double(samVerifyCycles)
+                continuation.yield(
+                    .log(
+                        String(
+                            format: "V4.1 SAM verify: %d cycles, %d/%d kept (%.2f tok/pass)",
+                            samVerifyCycles, samVerifyKept, samVerifyProposed, tokPerPass)))
+            }
+            if dsparkVerifyCycles > 0 {
+                let tokPerPass = Double(dsparkVerifyKept) / Double(dsparkVerifyCycles)
+                continuation.yield(
+                    .log(
+                        String(
+                            format: "V4.1 DSpark verify: %d cycles, %d/%d kept (%.2f tok/pass)",
+                            dsparkVerifyCycles, dsparkVerifyKept, dsparkVerifyProposed, tokPerPass)))
+            }
         }
         finishReason = tokenIDs.last.map { prepared.eosTokenIDs.contains($0) } == true
             ? "eos" : "length"
+        diskBytesReadAtEnd = ProcessDiskIO.bytesRead()
+        if let totalNand = ProcessDiskIO.delta(from: diskBytesReadAtEntry, to: diskBytesReadAtEnd) {
+            let decodeNand = ProcessDiskIO.delta(
+                from: diskBytesReadAtDecodeStart, to: diskBytesReadAtEnd)
+            let decodeTokens = max(0, tokenIDs.count - 1)
+            let perToken = decodeNand.map {
+                decodeTokens > 0 ? " (\($0 / UInt64(decodeTokens)) B/tok)" : ""
+            } ?? ""
+            let decodePart = decodeNand.map { ", decode \($0) B\(perToken)" } ?? ""
+            continuation.yield(
+                .log("V4.1 physical NAND read (ri_diskio_bytesread): total \(totalNand) B\(decodePart)"))
+        }
+        if prepared.perLayerStagingSlots > 0, let sc = prepared.perLayerStagingCounts {
+            let pct = sc.misses > 0
+                ? String(format: "%.1f%%", 100.0 * Double(sc.covered) / Double(sc.misses))
+                : "n/a"
+            continuation.yield(
+                .log(
+                    "V4.1 pre-attn staging: slots=\(prepared.perLayerStagingSlots) "
+                        + "(\(ByteSize.format(prepared.perLayerStagingBytes)), "
+                        + "topK=\(prepared.preAttnStageTopK)), covered=\(sc.covered)/\(sc.misses) "
+                        + "(\(pct)), reads=\(sc.reads), skipped=\(sc.skipped), failed=\(sc.failed)"))
+        }
 
         try cancellation.check()
         try prepared.validateTerminalBinding()
@@ -1951,13 +2690,16 @@ final class DeepSeekV41RunEngine {
         workload: any DeepSeekV41RunWorkload, promptTokenCount: Int, cacheBytes: UInt64
     ) throws -> (PinPlan?, UInt64?) {
         guard let census = workload.deterministicCensus else { return (nil, nil) }
+        let planningNewTokens = workload.initialPlanningMaximumNewTokens(
+            promptTokenCount: promptTokenCount,
+            requestedMaximumNewTokens: request.maximumNewTokens)
         // The pass first, with nothing pinned, so the block's passes are a
         // function of the budget and the block and not of what the dial then
         // pins; the pins take what is left after it.
         prefillPassTokens = try workload.productMemoryPlan(
             declaredBudgetBytes: request.memoryBudgetBytes,
             promptTokenCount: promptTokenCount,
-            maximumNewTokens: request.maximumNewTokens,
+            maximumNewTokens: planningNewTokens,
             mlxCacheBytes: cacheBytes,
             pinnedDeterministicBytes: 0,
             firstBlockTokenCount: firstBlockTokenCount,
@@ -1967,7 +2709,7 @@ final class DeepSeekV41RunEngine {
         let priced = try workload.productMemoryPlan(
             declaredBudgetBytes: .max,
             promptTokenCount: promptTokenCount,
-            maximumNewTokens: request.maximumNewTokens,
+            maximumNewTokens: planningNewTokens,
             mlxCacheBytes: cacheBytes,
             pinnedDeterministicBytes: 0,
             firstBlockTokenCount: firstBlockTokenCount,
@@ -1979,6 +2721,15 @@ final class DeepSeekV41RunEngine {
         }
         guard request.memoryBudgetBytes >= floor.totalBytes else { return (nil, conversation) }
         let limits = GPUResidencyLimits.current()
+        let hostAvailable =
+            workload.hostAvailableAtPrepareBytes ?? ProcessFootprint.hostAvailableMemory()
+        let effectiveCeiling =
+            workload.effectiveResidencyCeilingBytes
+            ?? DeepSeekV41ProductMemoryBudget.effectiveResidencyCeilingBytes(
+                residencyCeilingBytes: limits.residencyCeilingBytes,
+                entryFootprintBytes: ProcessFootprint.current()?.footprintBytes ?? 0,
+                entryGPUAllocatedBytes: NativeGPUResidencyAccounting.currentGPUAllocatedBytes(),
+                hostAvailableBytes: hostAvailable)
         continuation.yield(
             .log(
                 "V4.1 GPU residency: recommended working set "
@@ -1986,14 +2737,18 @@ final class DeepSeekV41RunEngine {
                     + ", MLX memory limit "
                     + (limits.mlxMemoryLimitBytes.map { ByteSize.format($0) } ?? "unknown")
                     + ", largest buffer "
-                    + (limits.maximumBufferBytes.map { ByteSize.format($0) } ?? "unknown")))
+                    + (limits.maximumBufferBytes.map { ByteSize.format($0) } ?? "unknown")
+                    + ", effective ceiling "
+                    + (effectiveCeiling.map { ByteSize.format($0) } ?? "none")
+                    + ", host available "
+                    + (hostAvailable.map { ByteSize.format($0) } ?? "unknown")))
         return (
             try DeepSeekV4MemoryDial.plan(
                 budgetBytes: request.memoryBudgetBytes,
                 census: census,
                 floor: floor,
                 maximumNewTokens: request.maximumNewTokens,
-                residencyCeilingBytes: limits.residencyCeilingBytes),
+                residencyCeilingBytes: effectiveCeiling),
             conversation
         )
     }
@@ -2040,9 +2795,9 @@ final class DeepSeekV41RunEngine {
         guard step.completedBlocks == workload?.blockCount,
             step.tokenID >= 0,
             step.tokenID < (workload?.vocabularySize ?? 0),
-            !step.logits.isEmpty,
-            step.logits.count == workload?.vocabularySize,
-            step.logits.allSatisfy(\.isFinite)
+            step.logitsCount > 0,
+            step.logitsCount == workload?.vocabularySize,
+            step.allLogitsFinite
         else {
             throw RunError.artifactNotReady(
                 "the V4.1 generation step returned incomplete blocks, token, or logits")
@@ -2055,9 +2810,9 @@ final class DeepSeekV41RunEngine {
         guard step.completedBlocks == workload?.blockCount,
             step.tokenID >= 0,
             step.tokenID < (workload?.vocabularySize ?? 0),
-            !step.logits.isEmpty,
-            step.logits.count == workload?.vocabularySize,
-            step.logits.allSatisfy(\.isFinite)
+            step.logitsCount > 0,
+            step.logitsCount == workload?.vocabularySize,
+            step.allLogitsFinite
         else {
             throw RunError.artifactNotReady(
                 "the V4.1 generation step returned incomplete blocks, token, or logits")
@@ -2070,10 +2825,12 @@ final class DeepSeekV41RunEngine {
         // split's lines above are not written for it.
         if let chain = workload?.nativeChainRecord { continuation.yield(.log(chain)) }
         tokenIDs.append(step.tokenID)
-        lastLogits = step.logits
-        logitsDump?.record(
-            position: tokenIDs.count - 1, logits: step.logits, tokenID: step.tokenID,
-            isPrefillToken: prefill)
+        lastLogitsProvider = step.logitsProvider
+        if let logitsDump {
+            logitsDump.record(
+                position: tokenIDs.count - 1, logits: step.logits, tokenID: step.tokenID,
+                isPrefillToken: prefill)
+        }
         continuation.yield(
             .token(
                 TokenEvent(
@@ -2283,6 +3040,11 @@ final class DeepSeekV41RunEngine {
     @discardableResult
     private func tearDown() -> TeardownRecord {
         if let teardownRecord { return teardownRecord }
+        if terminalLogitsDigest == nil, let provider = lastLogitsProvider {
+            let values = provider()
+            terminalLogitsDigest = values.isEmpty ? nil : Self.logitsDigest(values)
+        }
+        lastLogitsProvider = nil
         var record = TeardownRecord()
         record.workloadWasPrepared = workload != nil
         terminalReadAccounting = workload?.readAccountingSnapshot
@@ -2312,7 +3074,7 @@ final class DeepSeekV41RunEngine {
         let decodeTokens = max(0, tokenIDs.count - 1)
         let rate = decodeTokens > 0 && decodeSeconds > 0
             ? Double(decodeTokens) / decodeSeconds : nil
-        let digest = lastLogits.isEmpty ? nil : Self.logitsDigest(lastLogits)
+        let digest = terminalLogitsDigest
         let publication = request.artifact.runtimeAuthority?.evidence.repository
         let tileReads = workload?.expertTileReads ?? 0
         let tileHits = workload?.expertTileHits ?? 0
@@ -2333,6 +3095,8 @@ final class DeepSeekV41RunEngine {
             if workload.usesPerLayerExpertSlab, let width = workload.perLayerExpertSlabWidth {
                 configurationStrings["expertPool"] = "per-layer-slru"
                 configurationStrings["perLayerExpertSlabWidth"] = "\(width)"
+                configurationStrings["perLayerStagingSlots"] = "\(workload.perLayerStagingSlots)"
+                configurationStrings["preAttnStageTopK"] = "\(workload.preAttnStageTopK)"
                 configurationStrings["expertsBypassFileCache"] = "\(workload.expertsBypassFileCache)"
                 configurationStrings["expertsUseUBCVictimCache"] =
                     "\(workload.expertsUseUBCVictimCache)"
@@ -2342,6 +3106,13 @@ final class DeepSeekV41RunEngine {
                 configurationStrings["mappedDenseBytes"] = "\(workload.mappedDenseBytes)"
             }
         }
+        let endDiskBytes = diskBytesReadAtEnd ?? ProcessDiskIO.bytesRead()
+        let nandReadBytesTotal = ProcessDiskIO.delta(from: diskBytesReadAtEntry, to: endDiskBytes)
+        let nandReadBytesDecode = ProcessDiskIO.delta(
+            from: diskBytesReadAtDecodeStart, to: endDiskBytes)
+        let stagingSlots = workload?.perLayerStagingSlots ?? 0
+        let stagingBytes = workload?.perLayerStagingBytes ?? 0
+        let stagingCounts = stagingSlots > 0 ? workload?.perLayerStagingCounts : nil
         let payload = Payload(
             runner: "deepseek-v41-decode",
             handle: handle.rawValue.uuidString,
@@ -2405,6 +3176,15 @@ final class DeepSeekV41RunEngine {
             instruments: instrumentRecord,
             denseReadAheadDepth: denseReadAheadDepth,
             denseReadAheadBytes: denseReadAheadBytes,
+            nandReadBytesTotal: nandReadBytesTotal,
+            nandReadBytesDecode: nandReadBytesDecode,
+            stagingSlots: stagingSlots > 0 ? stagingSlots : nil,
+            stagingBytes: stagingSlots > 0 ? stagingBytes : nil,
+            stagingReads: stagingCounts?.reads,
+            stagingCovered: stagingCounts?.covered,
+            stagingMisses: stagingCounts?.misses,
+            stagingSkipped: stagingCounts?.skipped,
+            stagingFailed: stagingCounts?.failed,
             referenceComparison: DeepSeekV41ReferenceCoverage(
                 promptTokenCount: {
                     if case .tokenIDs(let ids) = request.prompt { return ids.count }
@@ -2481,6 +3261,20 @@ final class DeepSeekV41RunEngine {
         if let last = decodePhaseMetrics.last ?? prefillPhaseMetrics {
             lines.insert(last.summaryLine, at: 1)
             if let gather = last.expertGatherLine { lines.insert(gather, at: 1) }
+        }
+        if let nandTotal = nandReadBytesTotal {
+            let decodePart = nandReadBytesDecode.map {
+                let perTok = decodeTokens > 0 ? " (\($0 / UInt64(decodeTokens)) B/tok)" : ""
+                return ", decode \($0) B\(perTok)"
+            } ?? ""
+            lines.insert("physical NAND read: total \(nandTotal) B\(decodePart)", at: 1)
+        }
+        if stagingSlots > 0, let sc = stagingCounts {
+            lines.insert(
+                "pre-attn staging: slots \(stagingSlots) (\(ByteSize.format(stagingBytes))), "
+                    + "covered \(sc.covered)/\(sc.misses), reads \(sc.reads), "
+                    + "skipped \(sc.skipped), failed \(sc.failed)",
+                at: 1)
         }
         if let digest { lines.insert("logits sha256 \(digest)", at: 1) }
         if let instrumentRecord { lines.insert(instrumentRecord.summaryLine, at: 1) }
@@ -2637,6 +3431,19 @@ final class DeepSeekV41RunEngine {
         /// record written before 2026-12-05.
         let denseReadAheadDepth: Int
         let denseReadAheadBytes: UInt64
+        /// Physical NAND read bytes from `proc_pid_rusage(RUSAGE_INFO_V4)->ri_diskio_bytesread`
+        /// across the run and during decode only; absent when unavailable.
+        let nandReadBytesTotal: UInt64?
+        let nandReadBytesDecode: UInt64?
+        /// Pre-attention speculative staging reservation and counters; absent
+        /// when staging is inactive (`stagingSlots == 0`).
+        let stagingSlots: Int?
+        let stagingBytes: UInt64?
+        let stagingReads: Int?
+        let stagingCovered: Int?
+        let stagingMisses: Int?
+        let stagingSkipped: Int?
+        let stagingFailed: Int?
         /// How far this run went against how far this build has been compared
         /// with DeepSeek's reference.
         let referenceComparison: DeepSeekV41ReferenceCoverage

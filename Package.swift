@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "iOSBench", targets: ["iOSBench"]),
         .library(name: "BenchScenarios", targets: ["BenchScenarios"]),
         .library(name: "MinirunKit", targets: ["MinirunKit"]),
+        .library(name: "MinirunServer", targets: ["MinirunServer"]),
         .library(name: "MinirunRunners", targets: ["MinirunRunners"]),
     ],
     dependencies: [
@@ -39,6 +40,14 @@ let package = Package(
             dependencies: ["MinirunKit", "StorageCore", "SecurityScopedBookmarkProbe"],
             resources: [.copy("Fixtures/hf")]
         ),
+        .target(
+            name: "MinirunServer",
+            dependencies: ["MinirunKit", "StorageCore"]
+        ),
+        .testTarget(
+            name: "MinirunServerTests",
+            dependencies: ["MinirunServer", "MinirunKit", "StorageCore"]
+        ),
         .target(name: "iOSBench", dependencies: ["StorageCore"]),
         .testTarget(
             name: "iOSBenchTests",
@@ -62,6 +71,7 @@ let package = Package(
             name: "MinirunRunners",
             dependencies: [
                 "MinirunKit",
+                "MinirunServer",
                 "BenchScenarios",
                 "ModelAdapters",
                 "StorageCore",
@@ -71,7 +81,7 @@ let package = Package(
         ),
         .testTarget(
             name: "MinirunRunnersTests",
-            dependencies: ["MinirunRunners", "ModelAdapters", "StorageCore", "MLXBridge"]
+            dependencies: ["MinirunRunners", "MinirunServer", "ModelAdapters", "StorageCore", "MLXBridge"]
         ),
         .plugin(name: "EmbedGitRevision", capability: .buildTool()),
     ]

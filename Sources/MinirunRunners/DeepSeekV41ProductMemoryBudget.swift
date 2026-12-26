@@ -1,6 +1,7 @@
 import Foundation
 import MinirunKit
 import ModelAdapters
+import StorageCore
 
 /// A saturating `UInt64` sum, spelled here because the byte arithmetic below
 /// must refuse rather than trap: a nonsensical configuration is a run this
@@ -1392,6 +1393,249 @@ public enum DeepSeekV41ProductMemoryBudget {
         return chosen
     }
 
+    /// Minimum OS physical memory headroom kept unoccupied on macOS systems
+    /// without a per-process limit (4 GiB) when sizing high-memory residency
+    /// against live host available memory.
+    public static let minimumHostAvailableHeadroomBytes: UInt64 = 4 << 30
+
+    /// Fraction denominator of physical RAM reserved as OS headroom on macOS
+    /// systems without a per-process limit (1/16 of physical RAM, at least
+    /// ``minimumHostAvailableHeadroomBytes`` = 4 GiB). Combined with the
+    /// ~3.2 GB of prefill/safety headroom already included inside
+    /// `pricedFloor.totalBytes`, this keeps ~7+ GB of physical RAM free on
+    /// 64 GiB systems so combined dirty slabs, clean-mapped dense weights, and
+    /// Metal GPU page tables do not push macOS into VM compression thrashing.
+    public static let macOSHostHeadroomDivisor: UInt64 = 16
+
+    /// Fraction denominator of available headroom reserved when a per-process
+    /// memory limit is active (1/4, matching ``Qwen4HeldExpertRule``).
+    public static let processLimitedHostHeadroomDivisor: UInt64 = 4
+
+    /// Computes the effective gross physical/GPU residency ceiling for a V4.1
+    /// run from what the device reports, with zero device-model constants
+    /// (`DECISIONS.md` entry 3):
+    ///
+    /// 1. GPU working-set ceiling via
+    ///    ``NativeGPUResidencyAccounting/effectiveResidencyCeilingBytes(_:entryFootprintBytes:entryGPUAllocatedBytes:nonWeightReserveBytes:)``,
+    ///    deducting the live entry baseline and bounded non-weight GPU reserve
+    ///    from `MTLDevice.recommendedMaxWorkingSetSize`.
+    /// 2. Live host available memory headroom (`hostAvailableBytes` less
+    ///    `max(4 GiB, physicalMemoryBytes / 16)` on macOS, or less
+    ///    `hostAvailableBytes / 4` when a per-process limit is enforced),
+    ///    bounding combined dirty slabs and clean-mapped dense weights so OS
+    ///    VM compression does not thrash.
+    ///
+    /// Returns the tighter of the two bounds, or `nil` only when neither is
+    /// provided. Saturates at `0`.
+    public static func effectiveResidencyCeilingBytes(
+        residencyCeilingBytes: UInt64?,
+        entryFootprintBytes: UInt64,
+        entryGPUAllocatedBytes: UInt64 = 0,
+        hostAvailableBytes: UInt64? = nil,
+        physicalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        hasProcessMemoryLimit: Bool = ProcessFootprint.availableMemory() != nil,
+        nonWeightGPUWorkingSetReserveBytes: UInt64 =
+            NativeGPUResidencyAccounting.nonWeightWorkingSetReserveBytes
+    ) -> UInt64? {
+        let gpuCeiling = NativeGPUResidencyAccounting.effectiveResidencyCeilingBytes(
+            residencyCeilingBytes,
+            entryFootprintBytes: entryFootprintBytes,
+            entryGPUAllocatedBytes: entryGPUAllocatedBytes,
+            nonWeightReserveBytes: nonWeightGPUWorkingSetReserveBytes)
+        let hostCeiling: UInt64? = hostAvailableBytes.map { available in
+            let headroom: UInt64
+            if hasProcessMemoryLimit {
+                headroom = available / processLimitedHostHeadroomDivisor
+            } else {
+                headroom = Swift.max(
+                    minimumHostAvailableHeadroomBytes,
+                    physicalMemoryBytes / macOSHostHeadroomDivisor)
+            }
+            return available > headroom ? available - headroom : 0
+        }
+        switch (gpuCeiling, hostCeiling) {
+        case (let gpu?, let host?): return Swift.min(gpu, host)
+        case (let gpu?, nil): return gpu
+        case (nil, let host?): return host
+        case (nil, nil): return nil
+        }
+    }
+
+    /// Staging slot count for pre-attention speculative staging when
+    /// `stageTopK > 0` and the per-layer slab does not already hold every
+    /// expert of a layer: `2 * stageTopK` when `doubleBuffered` is true, or
+    /// `stageTopK` when single-buffered (clamped to `maximumWidth`). Returns
+    /// `0` otherwise.
+    public static func preAttnStagingSlotCount(
+        stageTopK: Int, slabWidth: Int, maximumWidth: Int, doubleBuffered: Bool = true
+    ) -> Int {
+        guard stageTopK > 0, slabWidth > 0, slabWidth < maximumWidth else { return 0 }
+        let requested = doubleBuffered ? 2 * stageTopK : stageTopK
+        return Swift.min(requested, maximumWidth)
+    }
+
+    /// Reserved bytes for one shared per-layer staging slab of `stagingSlots`
+    /// experts across uniform layer layouts (`0` when `stagingSlots <= 0` or
+    /// layer geometries differ).
+    public static func perLayerStagingReservedBytes(
+        layerLayouts: [ExpertLayerLayout], stagingSlots: Int
+    ) -> UInt64 {
+        guard stagingSlots > 0, let first = layerLayouts.first,
+            layerLayouts.allSatisfy({ $0.projections == first.projections })
+        else { return 0 }
+        return first.reservedBytes(width: stagingSlots)
+    }
+
+    /// Chooses the widest per-layer SLRU slab width and matching staging slot
+    /// count that fit in `declaredBudgetBytes` and `residencyCeilingBytes`.
+    ///
+    /// Prefers double-buffered staging (`2 * stageTopK` slots) when it yields
+    /// the same slab width `W` as single-buffered (`stageTopK` slots). When
+    /// double-buffering would cost an entire per-layer slab slot across all
+    /// layers (e.g. `15 GB` Balanced where `W = 11` has `20.43 MB` of unused
+    /// budget that fits `1` staging slot of `18.80 MB` but not `2` slots of
+    /// `37.60 MB`), preserves the wider `W` with single-buffered staging. Falls
+    /// back to `0` staging slots only if even `minimumWidth` cannot fit with
+    /// staging, so staging never disables per-layer SLRU.
+    public static func selectPerLayerExpertSlabAndStaging(
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        census: DeepSeekV4MemoryDial.Census,
+        layerLayouts: [ExpertLayerLayout],
+        promptTokenCount: Int,
+        maximumNewTokens: Int,
+        mlxCacheBytes: UInt64,
+        retainedHostBytes: UInt64,
+        minimumWidth: Int,
+        maximumWidth: Int,
+        stageTopK: Int,
+        policy: Policy = currentPolicy,
+        residencyCeilingBytes: UInt64? = nil,
+        maximumBufferBytes: UInt64? = nil,
+        firstBlockTokenCount: Int? = nil,
+        prefillPassTokens: Int? = nil,
+        laterBlockTokenCount: Int = 0,
+        additionalResidentBytes: UInt64 = 0
+    ) throws -> (width: Int, stagingSlots: Int)? {
+        func solve(stageTopK k: Int, doubleBuffered: Bool) throws -> Int? {
+            try budgetPerLayerExpertSlabWidth(
+                declaredBudgetBytes: declaredBudgetBytes,
+                config: config,
+                census: census,
+                promptTokenCount: promptTokenCount,
+                maximumNewTokens: maximumNewTokens,
+                mlxCacheBytes: mlxCacheBytes,
+                retainedHostBytes: retainedHostBytes,
+                minimumWidth: minimumWidth,
+                maximumWidth: maximumWidth,
+                slabBytes: { width in
+                    var sum: UInt64 = 0
+                    for layout in layerLayouts {
+                        let next = sum.addingReportingOverflow(
+                            layout.reservedBytes(width: width))
+                        guard !next.overflow else { return nil }
+                        sum = next.partialValue
+                    }
+                    let stageSlots = preAttnStagingSlotCount(
+                        stageTopK: k, slabWidth: width, maximumWidth: maximumWidth,
+                        doubleBuffered: doubleBuffered)
+                    let stageBytes = perLayerStagingReservedBytes(
+                        layerLayouts: layerLayouts, stagingSlots: stageSlots)
+                    let withStage = sum.addingReportingOverflow(stageBytes)
+                    guard !withStage.overflow else { return nil }
+                    return withStage.partialValue
+                },
+                largestArrayBytes: { width in
+                    layerLayouts.map { $0.largestArrayBytes(width: width) }.max()
+                },
+                policy: policy,
+                residencyCeilingBytes: residencyCeilingBytes,
+                maximumBufferBytes: maximumBufferBytes,
+                firstBlockTokenCount: firstBlockTokenCount,
+                prefillPassTokens: prefillPassTokens,
+                laterBlockTokenCount: laterBlockTokenCount,
+                additionalResidentBytes: additionalResidentBytes)
+        }
+        guard stageTopK > 0 else {
+            return try solve(stageTopK: 0, doubleBuffered: false).map { ($0, 0) }
+        }
+        let wDouble = try solve(stageTopK: stageTopK, doubleBuffered: true)
+        let wSingle = try solve(stageTopK: stageTopK, doubleBuffered: false)
+        if let wSingle, wDouble == nil || wSingle > wDouble! {
+            let slots = preAttnStagingSlotCount(
+                stageTopK: stageTopK, slabWidth: wSingle, maximumWidth: maximumWidth,
+                doubleBuffered: false)
+            return (wSingle, slots)
+        }
+        if let wDouble {
+            let slots = preAttnStagingSlotCount(
+                stageTopK: stageTopK, slabWidth: wDouble, maximumWidth: maximumWidth,
+                doubleBuffered: true)
+            return (wDouble, slots)
+        }
+        return try solve(stageTopK: 0, doubleBuffered: false).map { ($0, 0) }
+    }
+
+    /// Computes the monotone non-increasing `(width, stagingSlots)` target for
+    /// a per-layer SLRU expert slab pool strictly before growing long-context
+    /// KV buffers to `targetPositions`.
+    ///
+    /// Returns `nil` when even `minimumWidth` (with `0` staging slots) cannot
+    /// fit alongside all pinned deterministic blocks, the output head, and the
+    /// full memory plan at `targetPositions`, signalling a clean budget refusal
+    /// before any larger KV tier is allocated.
+    public static func perLayerSlabTargetForKVCapacity(
+        targetPositions: Int,
+        currentWidth: Int,
+        currentStagingSlots: Int,
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        census: DeepSeekV4MemoryDial.Census,
+        layerLayouts: [ExpertLayerLayout],
+        promptTokenCount: Int,
+        mlxCacheBytes: UInt64,
+        retainedHostBytes: UInt64,
+        minimumWidth: Int,
+        maximumWidth: Int,
+        stageTopK: Int,
+        policy: Policy = currentPolicy,
+        residencyCeilingBytes: UInt64? = nil,
+        maximumBufferBytes: UInt64? = nil,
+        firstBlockTokenCount: Int? = nil,
+        prefillPassTokens: Int? = nil,
+        laterBlockTokenCount: Int = 0,
+        additionalResidentBytes: UInt64 = 0
+    ) throws -> (width: Int, stagingSlots: Int)? {
+        let effectivePositions = Swift.max(promptTokenCount, targetPositions)
+        let effectiveNewTokens = Swift.max(1, effectivePositions - promptTokenCount + 1)
+        guard let chosen = try selectPerLayerExpertSlabAndStaging(
+            declaredBudgetBytes: declaredBudgetBytes,
+            config: config,
+            census: census,
+            layerLayouts: layerLayouts,
+            promptTokenCount: promptTokenCount,
+            maximumNewTokens: effectiveNewTokens,
+            mlxCacheBytes: mlxCacheBytes,
+            retainedHostBytes: retainedHostBytes,
+            minimumWidth: minimumWidth,
+            maximumWidth: maximumWidth,
+            stageTopK: stageTopK,
+            policy: policy,
+            residencyCeilingBytes: residencyCeilingBytes,
+            maximumBufferBytes: maximumBufferBytes,
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillPassTokens,
+            laterBlockTokenCount: laterBlockTokenCount,
+            additionalResidentBytes: additionalResidentBytes)
+        else {
+            return nil
+        }
+        return (
+            width: Swift.min(currentWidth, chosen.width),
+            stagingSlots: Swift.min(currentStagingSlots, chosen.stagingSlots)
+        )
+    }
+
     /// The widest per-layer SLRU expert slab width (`minimumWidth...maximumWidth`)
     /// that fits in `declaredBudgetBytes` **after** paying the pinning floor,
     /// every deterministic block (charged resident bytes after clean-mapping
@@ -1421,10 +1665,14 @@ public enum DeepSeekV41ProductMemoryBudget {
         maximumBufferBytes: UInt64? = nil,
         firstBlockTokenCount: Int? = nil,
         prefillPassTokens: Int? = nil,
-        laterBlockTokenCount: Int = 0
+        laterBlockTokenCount: Int = 0,
+        additionalResidentBytes: UInt64 = 0
     ) throws -> Int? {
         guard minimumWidth >= 1, maximumWidth >= minimumWidth else { return nil }
-        guard let minPoolBytes = slabBytes(minimumWidth), minPoolBytes <= declaredBudgetBytes else {
+        guard let minPoolBytes = slabBytes(minimumWidth) else { return nil }
+        let minWithAdditional = minPoolBytes.addingReportingOverflow(additionalResidentBytes)
+        guard !minWithAdditional.overflow, minWithAdditional.partialValue <= declaredBudgetBytes
+        else {
             return nil
         }
         var chargedDense = PlanningUInt64Sum()
@@ -1482,6 +1730,7 @@ public enum DeepSeekV41ProductMemoryBudget {
             footprint.add(pricedFloor.totalBytes)
             footprint.add(chargedDense.value)
             footprint.add(headBytes)
+            footprint.add(additionalResidentBytes)
             guard !footprint.didOverflow, footprint.value <= declaredBudgetBytes else {
                 return false
             }
@@ -1490,6 +1739,7 @@ public enum DeepSeekV41ProductMemoryBudget {
                 gpu.add(pricedFloor.totalBytes)
                 gpu.add(grossDense.value)
                 gpu.add(headBytes)
+                gpu.add(additionalResidentBytes)
                 guard !gpu.didOverflow, gpu.value <= gpuCeiling else { return false }
             }
             return true
@@ -1504,6 +1754,290 @@ public enum DeepSeekV41ProductMemoryBudget {
             if try fits(mid) { low = mid } else { high = mid }
         }
         return low
+    }
+
+    // MARK: - DSpark (`mtp00..02`) Surplus Full-Residency Pricing
+
+    /// Minimum post-backbone surplus required before auto-pinning `DSpark`
+    /// (`10 GB`). Guarantees `DSpark` never activates on streamed budgets or
+    /// tight full-residency budgets, and is always evicted before any Wave 3C-1
+    /// backbone slab shedding.
+    public static let dsparkMinimumSurplusBytes: UInt64 = 10_000_000_000
+
+    /// Explicit byte breakdown of pinning `DSpark` (`mtp00..02`), derived from
+    /// configuration geometry with zero device-model constants (`DECISIONS.md`
+    /// entries 1 & 3).
+    public struct DSparkMemoryBreakdown: Equatable, Sendable {
+        /// Packed FP8 dense bytes across `mtp00..02` (clean-mappable when
+        /// `mapsCleanDenseWeights == true`).
+        public let densePackedBytes: UInt64
+        /// Expanded E8M0 scale bytes across `mtp00..02` (always dirty).
+        public let denseExpandedScaleBytes: UInt64
+        /// Plain BF16/F32 tensors across `mtp00..02` (including `markov_head`
+        /// and `confidence_head`; always dirty).
+        public let plainTensorBytes: UInt64
+        /// Full-bank `draftRoutedExpertCount` MXFP4 expert slabs across all
+        /// draft stages (always dirty).
+        public let routedExpertSlabBytes: UInt64
+        /// Page-aligned sliding-window packed FP8 KV rings for all draft stages.
+        public let windowKVBytes: UInt64
+        /// `DeepSeekV41NativeDSpark` GPU scratch and multi-row routed buffers.
+        public let scratchBytes: UInt64
+        /// Metal library/pipeline runtime allowance for `DeepSeekV41NativeDSpark`.
+        public let runtimeAllowanceBytes: UInt64
+        /// Largest single Metal/MLX array allocated for `DSpark` (checked
+        /// against `MTLDevice.maxBufferLength`).
+        public let largestArrayBytes: UInt64
+        /// Whether clean-mapping credit was applied to `densePackedBytes`.
+        public let mapsCleanDenseWeights: Bool
+
+        /// Charged (dirty) resident bytes counted against `declaredBudgetBytes`.
+        public var chargedTotalBytes: UInt64 {
+            let denseDirty = mapsCleanDenseWeights
+                ? (denseExpandedScaleBytes &+ plainTensorBytes)
+                : (densePackedBytes &+ denseExpandedScaleBytes &+ plainTensorBytes)
+            return denseDirty &+ routedExpertSlabBytes &+ windowKVBytes
+                &+ scratchBytes &+ runtimeAllowanceBytes
+        }
+
+        /// Gross physical/GPU resident bytes counted against `residencyCeilingBytes`.
+        public var grossTotalBytes: UInt64 {
+            densePackedBytes &+ denseExpandedScaleBytes &+ plainTensorBytes
+                &+ routedExpertSlabBytes &+ windowKVBytes &+ scratchBytes &+ runtimeAllowanceBytes
+        }
+    }
+
+    /// Computes the exact `DSpark` resident memory breakdown from `config`.
+    public static func dsparkMemoryBreakdown(
+        config: DeepSeekV41Config,
+        mapsCleanDenseWeights: Bool
+    ) -> DSparkMemoryBreakdown {
+        let stages = config.numberOfDraftLayers
+        guard stages > 0, config.draftBlockSize > 0 else {
+            return DSparkMemoryBreakdown(
+                densePackedBytes: 0, denseExpandedScaleBytes: 0, plainTensorBytes: 0,
+                routedExpertSlabBytes: 0, windowKVBytes: 0, scratchBytes: 0,
+                runtimeAllowanceBytes: 0, largestArrayBytes: 0,
+                mapsCleanDenseWeights: mapsCleanDenseWeights)
+        }
+        let d = UInt64(config.hiddenSize)
+        let hd = UInt64(config.attentionHeadDimension)
+        let heads = UInt64(config.numberOfAttentionHeads)
+        let qRank = UInt64(config.queryLowRank)
+        let oGroups = UInt64(config.outputGroups)
+        let oRank = UInt64(config.outputLowRank)
+        let inter = UInt64(config.expertIntermediateSize)
+        let sharedCount = UInt64(Swift.max(1, config.sharedExpertCount))
+        let m = UInt64(config.hyperConnectionMultiplicity)
+        let targets = UInt64(config.draftTargetLayerIDs.count)
+        let vocab = UInt64(config.vocabularySize)
+        let rank = UInt64(config.draftMarkovRank)
+        let draftExperts = config.draftRoutedExpertCount
+
+        var densePacked: UInt64 = 0
+        var denseScales: UInt64 = 0
+        var plainBytes: UInt64 = 0
+        var largestArray: UInt64 = 0
+
+        func addFP8(_ rows: UInt64, _ cols: UInt64) {
+            let p = rows &* cols
+            let s = rows &* (cols / 32)
+            densePacked &+= p
+            denseScales &+= s
+            largestArray = Swift.max(largestArray, p)
+        }
+        func addPlain(_ bytes: UInt64) {
+            plainBytes &+= bytes
+            largestArray = Swift.max(largestArray, bytes)
+        }
+
+        let perStageMatrices: [(UInt64, UInt64)] = [
+            (qRank, d),
+            (heads &* hd, qRank),
+            (hd, d),
+            (oGroups &* oRank, (heads &* hd) / Swift.max(1, oGroups)),
+            (d, oGroups &* oRank),
+            (inter &* sharedCount, d),
+            (d, inter &* sharedCount),
+            (inter &* sharedCount, d),
+        ]
+        for stage in 0..<stages {
+            for (r, c) in perStageMatrices { addFP8(r, c) }
+            if stage == 0 {
+                addFP8(d, targets &* d) // main_proj.weight
+            }
+            addPlain(heads &* 4) // attn_sink
+            addPlain(qRank &* 2) // q_norm
+            addPlain(hd &* 2) // kv_norm
+            addPlain(d &* 2) // attn_norm
+            addPlain(d &* 2) // ffn_norm
+            addPlain(UInt64(draftExperts) &* d &* 2) // gate.weight
+            addPlain(UInt64(draftExperts) &* 4) // gate.bias
+            addPlain(UInt64(draftExperts) &* 4) // gate.bias_vl
+            let hcFn = m &* (m &+ 2) &* m &* d &* 4
+            let hcBase = m &* (m &+ 2) &* 4
+            addPlain(hcFn); addPlain(hcFn)
+            addPlain(hcBase); addPlain(hcBase)
+            addPlain(3 * 4); addPlain(3 * 4)
+            if stage == 0 {
+                addPlain(d &* 2) // main_norm
+            }
+            if stage == stages - 1 {
+                addPlain(d &* 2) // norm
+                addPlain(vocab &* rank &* 2) // markov_head.embed
+                addPlain(vocab &* rank &* 2) // markov_head.head
+                addPlain((d &+ rank) &* 2) // confidence_head.proj
+            }
+        }
+
+        // Exact page-aligned MXFP4 expert slab reservation matching `ExpertLayerLayout`.
+        let pageSize = UInt64(CleanFileMapping.pageSize)
+        func pageAligned(_ n: UInt64) -> UInt64 {
+            guard n > 0 else { return 0 }
+            return ((n &+ pageSize &- 1) / pageSize) &* pageSize
+        }
+        let expertPackedOne = (inter &* d) / 2
+        let expertScaleOne = (inter &* d) / 32
+        let perProjectionPacked = pageAligned(UInt64(draftExperts) &* expertPackedOne)
+        let perProjectionScale = pageAligned(UInt64(draftExperts) &* expertScaleOne)
+        let perStageExperts = 3 &* (perProjectionPacked &+ perProjectionScale)
+        let routedSlabBytes = UInt64(stages) &* perStageExperts
+        largestArray = Swift.max(largestArray, perProjectionPacked)
+
+        let windowKV = DeepSeekV41NativeDSpark.windowKVBytes(config: config)
+        let scratch = DeepSeekV41NativeDSpark.scratchBytes(config: config)
+        let runtimeAllowance = DeepSeekV41NativeDSpark.runtimeAllowanceBytes
+
+        return DSparkMemoryBreakdown(
+            densePackedBytes: densePacked,
+            denseExpandedScaleBytes: denseScales,
+            plainTensorBytes: plainBytes,
+            routedExpertSlabBytes: routedSlabBytes,
+            windowKVBytes: windowKV,
+            scratchBytes: scratch,
+            runtimeAllowanceBytes: runtimeAllowance,
+            largestArrayBytes: largestArray,
+            mapsCleanDenseWeights: mapsCleanDenseWeights)
+    }
+
+    /// Charged (dirty) bytes required to keep `DSpark` (`mtp00..02`) resident
+    /// (clean-mapped dense dirty bytes + routed expert slabs + `DSpark` window
+    /// KV + scratch + Metal runtime allowance).
+    public static func dsparkResidentBytes(
+        config: DeepSeekV41Config,
+        mapsCleanDenseWeights: Bool
+    ) -> UInt64 {
+        dsparkMemoryBreakdown(config: config, mapsCleanDenseWeights: mapsCleanDenseWeights)
+            .chargedTotalBytes
+    }
+
+    /// Gross GPU working-set bytes required to keep `DSpark` (`mtp00..02`) resident.
+    public static func dsparkGrossResidentBytes(config: DeepSeekV41Config) -> UInt64 {
+        dsparkMemoryBreakdown(config: config, mapsCleanDenseWeights: false).grossTotalBytes
+    }
+
+    /// Computes post-backbone budget & GPU residency surpluses at full-bank
+    /// residency (`perLayerSlabWidth == totalExperts`) and returns whether
+    /// `DSpark` qualifies for auto-pinning:
+    /// `perLayerSlab == totalExperts && surplus >= max(10_000_000_000, dsparkRequiredBytes)`.
+    ///
+    /// Returns `false` unconditionally whenever `perLayerSlabWidth < totalExperts`
+    /// (streamed runs), `config.numberOfDraftLayers == 0`, or surplus falls below
+    /// `max(minimumSurplusBytes, dsparkRequiredBytes)` on either `declaredBudgetBytes`
+    /// or `residencyCeilingBytes`.
+    public static func shouldPinDSpark(
+        perLayerSlabWidth: Int,
+        totalExperts: Int,
+        declaredBudgetBytes: UInt64,
+        config: DeepSeekV41Config,
+        census: DeepSeekV4MemoryDial.Census,
+        layerLayouts: [ExpertLayerLayout],
+        promptTokenCount: Int,
+        maximumNewTokens: Int,
+        mlxCacheBytes: UInt64,
+        retainedHostBytes: UInt64,
+        mapsCleanDenseWeights: Bool,
+        policy: Policy = currentPolicy,
+        residencyCeilingBytes: UInt64? = nil,
+        maximumBufferBytes: UInt64? = nil,
+        firstBlockTokenCount: Int? = nil,
+        prefillPassTokens: Int? = nil,
+        laterBlockTokenCount: Int = 0,
+        additionalResidentBytes: UInt64 = 0,
+        minimumSurplusBytes: UInt64 = dsparkMinimumSurplusBytes
+    ) throws -> Bool {
+        guard config.numberOfDraftLayers > 0,
+            config.draftBlockSize > 0,
+            totalExperts > 0,
+            perLayerSlabWidth >= totalExperts
+        else { return false }
+
+        let breakdown = dsparkMemoryBreakdown(
+            config: config, mapsCleanDenseWeights: mapsCleanDenseWeights)
+        guard breakdown.chargedTotalBytes > 0 else { return false }
+        if let maximumBufferBytes, breakdown.largestArrayBytes > maximumBufferBytes {
+            return false
+        }
+
+        var fullSlabBytes: UInt64 = 0
+        for layout in layerLayouts {
+            let next = fullSlabBytes.addingReportingOverflow(
+                layout.reservedBytes(width: totalExperts))
+            guard !next.overflow else { return false }
+            fullSlabBytes = next.partialValue
+        }
+        var chargedDense = PlanningUInt64Sum()
+        for value in census.layerChargedResidentBytes { chargedDense.add(value) }
+        var grossDense = PlanningUInt64Sum()
+        for value in census.layerResidentBytes { grossDense.add(value) }
+        guard !chargedDense.didOverflow, !grossDense.didOverflow else { return false }
+        let headBytes = census.globals.headResidentBytes
+        let blockCount = census.layerReadBytes.count
+
+        let priced = try plan(
+            declaredBudgetBytes: .max,
+            config: config,
+            promptTokenCount: promptTokenCount,
+            maximumNewTokens: maximumNewTokens,
+            expertPoolBytes: fullSlabBytes,
+            mlxCacheBytes: mlxCacheBytes,
+            pinnedDeterministicBytes: 0,
+            retainedHostBytes: retainedHostBytes,
+            policy: policy,
+            gatherStacksOperands: false,
+            firstBlockTokenCount: firstBlockTokenCount,
+            prefillPassTokens: prefillPassTokens,
+            laterBlockTokenCount: laterBlockTokenCount)
+        guard let baseFloor = DeepSeekV41MemoryDialInputs.floor(pricing: priced, policy: policy),
+            let pricedFloor = baseFloor.pricedForPinnedLayers(blockCount)
+        else { return false }
+
+        var backboneDirty = PlanningUInt64Sum()
+        backboneDirty.add(pricedFloor.totalBytes)
+        backboneDirty.add(chargedDense.value)
+        backboneDirty.add(headBytes)
+        backboneDirty.add(additionalResidentBytes)
+        guard !backboneDirty.didOverflow, declaredBudgetBytes > backboneDirty.value else {
+            return false
+        }
+        let budgetSurplus = declaredBudgetBytes - backboneDirty.value
+        let requiredDirtySurplus = Swift.max(minimumSurplusBytes, breakdown.chargedTotalBytes)
+        guard budgetSurplus >= requiredDirtySurplus else { return false }
+
+        if let gpuCeiling = residencyCeilingBytes {
+            var backboneGross = PlanningUInt64Sum()
+            backboneGross.add(pricedFloor.totalBytes)
+            backboneGross.add(grossDense.value)
+            backboneGross.add(headBytes)
+            backboneGross.add(additionalResidentBytes)
+            guard !backboneGross.didOverflow, gpuCeiling > backboneGross.value else {
+                return false
+            }
+            let gpuSurplus = gpuCeiling - backboneGross.value
+            let requiredGrossSurplus = Swift.max(minimumSurplusBytes, breakdown.grossTotalBytes)
+            guard gpuSurplus >= requiredGrossSurplus else { return false }
+        }
+        return true
     }
 
     /// Exactly what a bounded V4.1 run retains, from the configuration and the

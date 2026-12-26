@@ -61,10 +61,27 @@ public protocol DeepSeekV41RoutedExpertSource: AnyObject {
     func gatherOperandForRun(
         _ experts: [Int], projection: DeepSeekV41ExpertProjection
     ) throws -> DeepSeekV41GatherOperand
+
+    /// Called after an expert-major pass finishes evaluating all runs so a
+    /// cache-backed source can seed its post-prefill residency metadata from
+    /// the completed pass's routing frequencies.
+    func didFinishExpertMajorPass(routedSets: [[Int]])
+
+    /// Whether this source backs speculative staging slots outside its layer
+    /// slab and can accept pre-attention guesses without evicting held experts.
+    var supportsSpeculativeStaging: Bool { get }
+
+    /// Begin speculative reads for predicted non-resident experts into this
+    /// source's staging area, without evicting any resident slab slot.
+    func stage(_ experts: [Int]) throws
 }
 
 extension DeepSeekV41RoutedExpertSource {
     public func prefetch(_ experts: [Int]) throws {}
+
+    public var supportsSpeculativeStaging: Bool { false }
+
+    public func stage(_ experts: [Int]) throws {}
 
     public func expertMajorRuns(routedSets: [[Int]], width: Int) throws -> [[Int]] {
         try DeepSeekV41ExpertStaging.expertMajorRuns(
@@ -89,6 +106,8 @@ extension DeepSeekV41RoutedExpertSource {
     ) throws -> DeepSeekV41GatherOperand {
         try DeepSeekV41GatherOperand(stack: stackRun(experts, projection: projection))
     }
+
+    public func didFinishExpertMajorPass(routedSets: [[Int]]) {}
 }
 
 /// Reads routed-expert halves out of an opened V4.1 block unit.

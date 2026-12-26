@@ -97,6 +97,12 @@ public protocol DeepSeekV41WeightSource: AnyObject {
     func withBlock<R>(
         _ index: Int, outputDownSource: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
     ) throws -> R
+    /// ``withBlock(_:_:)``; when `stageNext` is false, tells a streaming source
+    /// not to begin reading block `index + 1` ahead because this pass will not
+    /// visit it (e.g. final block or last active block of a CED-skipped chunk).
+    func withBlock<R>(
+        _ index: Int, stageNext: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
+    ) throws -> R
     /// Issue the Engram page reads for a token's rows before block 0 runs.
     ///
     /// `rows` is `[engramBlockOrdinal][token][column]` — the hasher's own
@@ -104,6 +110,22 @@ public protocol DeepSeekV41WeightSource: AnyObject {
     /// does nothing, which is right for a source whose rows are already in
     /// memory.
     func prefetchEngramRows(_ rows: [[[Int]]]) throws
+    /// The resident `[vocabulary, hidden]` output head matrix when pinned in
+    /// memory, or `nil` when the head is streamed row-by-row from storage.
+    func pinnedHeadWeight() -> MLXArray?
+    /// Records pinned output-head bytes served when a native chain reads
+    /// ``pinnedHeadWeight()`` directly.
+    func recordPinnedHeadServed()
+    /// Snapshot of routed experts currently resident in the per-layer slab pool
+    /// for `block`, or `nil` when unavailable. Read-only diagnostic hook.
+    func heldRoutedExperts(block: Int) -> Set<Int>?
+    /// Returns the resident block weights for `block` when that block's dense
+    /// tensors are pinned in memory and remain valid without streaming teardown,
+    /// or `nil` when `block` is streamed.
+    func pinnedBlockWeights(_ index: Int) -> DeepSeekV41BlockWeights?
+    /// Records one pinned block served when a native chain reads
+    /// ``pinnedBlockWeights(_:)`` directly.
+    func recordPinnedBlockServed(_ index: Int)
 }
 
 extension DeepSeekV41WeightSource {
@@ -113,7 +135,18 @@ extension DeepSeekV41WeightSource {
         try withBlock(index, body)
     }
 
+    public func withBlock<R>(
+        _ index: Int, stageNext: Bool, _ body: (DeepSeekV41BlockWeights) throws -> R
+    ) throws -> R {
+        try withBlock(index, body)
+    }
+
     public func prefetchEngramRows(_ rows: [[[Int]]]) throws {}
+    public func pinnedHeadWeight() -> MLXArray? { nil }
+    public func recordPinnedHeadServed() {}
+    public func heldRoutedExperts(block: Int) -> Set<Int>? { nil }
+    public func pinnedBlockWeights(_ index: Int) -> DeepSeekV41BlockWeights? { nil }
+    public func recordPinnedBlockServed(_ index: Int) {}
 }
 
 /// Where a run's Engram row addresses come from.
@@ -134,6 +167,21 @@ public protocol DeepSeekV41EngramIndexSource: AnyObject {
     /// `[token][engramBlock][column]` for the next tokens, advancing the
     /// n-gram state by exactly `tokenIDs.count` positions.
     func rows(forTokens tokenIDs: [Int]) throws -> [[[Int]]]
+
+    /// Captures an opaque snapshot of the n-gram state for speculative verify
+    /// rollback, or `nil` when this index source does not support rollback.
+    func saveSnapshot() -> Any?
+
+    /// Restores a snapshot previously returned by ``saveSnapshot()``.
+    func restoreSnapshot(_ snapshot: Any) throws
+}
+
+extension DeepSeekV41EngramIndexSource {
+    public func saveSnapshot() -> Any? { nil }
+
+    public func restoreSnapshot(_ snapshot: Any) throws {
+        throw DeepSeekV41Error.engram("Engram index source does not support rollback")
+    }
 }
 
 /// The published hasher as an index source.
@@ -171,6 +219,17 @@ public final class DeepSeekV41PublishedEngramIndexSource: DeepSeekV41EngramIndex
 
     public func rows(forTokens tokenIDs: [Int]) throws -> [[[Int]]] {
         try hasher.rows(forTokens: tokenIDs)
+    }
+
+    public func saveSnapshot() -> Any? {
+        hasher.stateWords
+    }
+
+    public func restoreSnapshot(_ snapshot: Any) throws {
+        guard let words = snapshot as? [Int64] else {
+            throw DeepSeekV41Error.engram("invalid Engram hasher snapshot")
+        }
+        try hasher.restore(stateWords: words)
     }
 }
 
@@ -348,16 +407,78 @@ extension DeepSeekV41ForwardTrace {
     public func endPass(greedyTokenID: Int) {}
 }
 
+/// Lazy host-readable backing for one native-head step's float32 logits.
+protocol DeepSeekV41LazyLogitsSource: AnyObject, Sendable {
+    var count: Int { get }
+    func values() -> [Float]
+}
+
 /// One pass's logits and the token greedy decoding picked.
 public struct DeepSeekV41Step: Sendable, Equatable {
-    public let logits: [Float]
+    private enum LogitsStorage: Sendable {
+        case eager([Float])
+        case lazy(any DeepSeekV41LazyLogitsSource)
+    }
+
+    private let storage: LogitsStorage
     public let greedyTokenID: Int
     public let completedBlocks: Int
 
+    /// Full float32 logits vector (`[vocabulary]`). Materializes lazily on first
+    /// access when backed by a native GPU head buffer.
+    public var logits: [Float] {
+        switch storage {
+        case .eager(let values): return values
+        case .lazy(let source): return source.values()
+        }
+    }
+
+    /// Number of logits in this step without forcing lazy host materialization.
+    public var logitsCount: Int {
+        switch storage {
+        case .eager(let values): return values.count
+        case .lazy(let source): return source.count
+        }
+    }
+
+    /// Whether every logit is known finite without forcing lazy host
+    /// materialization (the GPU argmax verifies finiteness of all logits).
+    public var allLogitsFinite: Bool {
+        switch storage {
+        case .eager(let values): return values.allSatisfy(\.isFinite)
+        case .lazy: return true
+        }
+    }
+
+    /// A Sendable closure that returns the logits vector on demand without
+    /// materializing eagerly on intermediate decode tokens.
+    public var logitsProvider: @Sendable () -> [Float] {
+        switch storage {
+        case .eager(let values): return { values }
+        case .lazy(let source): return { source.values() }
+        }
+    }
+
     public init(logits: [Float], greedyTokenID: Int, completedBlocks: Int) {
-        self.logits = logits
+        self.storage = .eager(logits)
         self.greedyTokenID = greedyTokenID
         self.completedBlocks = completedBlocks
+    }
+
+    init(
+        lazyLogits: any DeepSeekV41LazyLogitsSource,
+        greedyTokenID: Int,
+        completedBlocks: Int
+    ) {
+        self.storage = .lazy(lazyLogits)
+        self.greedyTokenID = greedyTokenID
+        self.completedBlocks = completedBlocks
+    }
+
+    public static func == (lhs: DeepSeekV41Step, rhs: DeepSeekV41Step) -> Bool {
+        lhs.greedyTokenID == rhs.greedyTokenID
+            && lhs.completedBlocks == rhs.completedBlocks
+            && lhs.logits == rhs.logits
     }
 }
 
@@ -418,6 +539,16 @@ public final class DeepSeekV41Model {
     let makeEngramIndices: (() throws -> any DeepSeekV41EngramIndexSource)?
     /// Nil in every run. See ``DeepSeekV41ForwardTrace``.
     public var trace: (any DeepSeekV41ForwardTrace)?
+    /// Nil in every run unless opt-in `MINIRUN_V41_DSPARK_TRACE` is active.
+    /// Records `(tokenID, top-k expert IDs, h.mean(dim=2))` per token (prefill
+    /// and decode) with zero overhead when nil.
+    public var dsparkTrace: DeepSeekV41DSparkTraceWriter?
+    /// Optional callback invoked after prefill, extend, decode, or verify with
+    /// `(startPosition, mainHiddensBF16)` where each row is `[targetCount * hidden]`
+    /// raw bfloat16 bits of `h.mean(dim=2)` captured at `config.draftTargetLayerIDs`
+    /// right after Engram and before attention (`inference/model.py@314113f8` L1257).
+    /// Nil unless `DeepSeekV41NativeDSpark` is active (`0 B` and `0` dispatches when nil).
+    public var onDSparkMainHiddens: ((_ startPosition: Int, _ mainHiddensBF16: [[UInt16]]) -> Void)?
     /// Nil in every run. See ``DeepSeekV41IndexObserver``.
     public var indexObserver: (any DeepSeekV41IndexObserver)?
     /// Nil unless a run profiles its passes (``DeepSeekV41DecodeProfile``).
@@ -432,6 +563,80 @@ public final class DeepSeekV41Model {
     /// passes on one Metal queue, waiting once a block. Nil, every pass runs
     /// on MLX.
     public var nativeChain: DeepSeekV41NativeChain?
+
+    /// Exact CED prefill layer skipping telemetry and wide-prefill Engram
+    /// deduplication counters accumulated across this model's lifetime.
+    public struct PrefillAccelerationStats: Equatable, Sendable {
+        public var cedChunksEvaluated = 0
+        public var cedChunksWithSkippedBlocks = 0
+        public var cedSkippedBlockPasses = 0
+        public var cedSkippedTokenBlocks = 0
+        public var engramCalls = 0
+        public var engramTotalTokens = 0
+        public var engramProjectedTuples = 0
+        public var engramTotalRowLookups = 0
+        public var engramUniqueRowLookups = 0
+
+        public init() {}
+    }
+
+    /// When true (the default), non-final prefill/extend chunks skip trailing
+    /// decoder blocks `b >= cedStartBlock` whenever at least
+    /// `(numberOfLayers - b) * (slidingWindow - 1) + 1` tokens follow in later
+    /// chunks of the same call. Preserves bit-identical final logits and all
+    /// layers' final sliding-window rings, global KV, index keys, and Engram
+    /// state. Automatically bypassed when `trace != nil` or `indexObserver != nil`.
+    public var enablesCEDPrefill: Bool = true
+    /// When true (the default), multi-token Engram calls deduplicate unique
+    /// row IDs before reads/dequantization and unique 24-id tuples before `wkv`.
+    public var enablesEngramDeduplication: Bool = true
+    /// Cumulative prefill acceleration telemetry for this model instance.
+    public private(set) var prefillAccelerationStats = PrefillAccelerationStats()
+
+    /// The first backbone block eligible for exact CED prefill skipping: one
+    /// past the last global KV / candidate source layer (21 for published V4.1
+    /// Flash). Blocks `>= cedStartBlock` write only their own sliding-window
+    /// ring and never publish global KV, index keys, or a candidate mask.
+    public var cedStartBlock: Int {
+        guard let lastKV = config.keyValueSourceLayers.max() else {
+            return config.numberOfLayers
+        }
+        let lastProducer = max(lastKV, config.candidateSourceLayer)
+        return min(config.numberOfLayers, lastProducer + 1)
+    }
+
+    /// Exact causal sliding-window tail tokens required after a non-final chunk
+    /// for `block` (`cedStartBlock ..< numberOfLayers`) to be skipped at zero
+    /// bit differences: `(numberOfLayers - block) * (slidingWindow - 1) + 1`.
+    public func cedTailTokens(forBlock block: Int) -> Int {
+        guard block >= cedStartBlock, block < config.numberOfLayers else {
+            return .max
+        }
+        let layersFromHere = config.numberOfLayers - block
+        return layersFromHere * (config.slidingWindow - 1) + 1
+    }
+
+    /// Number of leading blocks `0 ..< count` that must execute on a chunk when
+    /// `remainingAfterPass` tokens follow in later chunks of the same
+    /// `prefill` or `extend` call.
+    public func cedActiveBlockCount(remainingAfterPass: Int) -> Int {
+        guard enablesCEDPrefill,
+            remainingAfterPass > 0,
+            trace == nil,
+            indexObserver == nil,
+            dsparkTrace == nil
+        else {
+            return config.numberOfLayers
+        }
+        let start = cedStartBlock
+        guard start < config.numberOfLayers else { return config.numberOfLayers }
+        for block in start..<config.numberOfLayers {
+            if remainingAfterPass >= cedTailTokens(forBlock: block) {
+                return block
+            }
+        }
+        return config.numberOfLayers
+    }
     /// Backbone blocks only. The three DSpark blocks are published and named,
     /// and the text path does not run them (ADR 0017 found V4's drafter did
     /// not pay at this arm length; V4.1's is deferred for the same reason).
@@ -608,10 +813,21 @@ public final class DeepSeekV41Model {
         // progress a caller draws is per block, and a pass walks all of them.
         var step: DeepSeekV41Step?
         for first in stride(from: 0, to: tokenIDs.count, by: length) {
-            let pass = Array(tokenIDs[first..<Swift.min(tokenIDs.count, first + length)])
-            step = try forward(
-                tokens: pass, state: &state, cancellationCheck: cancellationCheck,
+            let end = Swift.min(tokenIDs.count, first + length)
+            let pass = Array(tokenIDs[first..<end])
+            let remainingAfter = tokenIDs.count - end
+            let isFinal = (end == tokenIDs.count)
+            let activeBlocks = cedActiveBlockCount(remainingAfterPass: remainingAfter)
+            prefillAccelerationStats.cedChunksEvaluated += 1
+            if let produced = try forward(
+                tokens: pass, state: &state,
+                activeBlockCount: activeBlocks,
+                computesLogits: isFinal || trace != nil,
+                cancellationCheck: cancellationCheck,
                 onBlockCompleted: onBlockCompleted)
+            {
+                step = produced
+            }
         }
         state.firstBlockTokenCount = tokenIDs.count
         state.prefillPassTokenCount = length
@@ -651,14 +867,57 @@ public final class DeepSeekV41Model {
         guard let nativePass else {
             return try forward(
                 tokens: [tokenID], state: &state,
-                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+                activeBlockCount: config.numberOfLayers,
+                computesLogits: true,
+                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)!
         }
         nativePass.recordDecodePass()
         // The native pass's Metal objects go with the pass that made them.
         return try autoreleasepool {
             try forward(
                 tokens: [tokenID], state: &state,
-                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)
+                activeBlockCount: config.numberOfLayers,
+                computesLogits: true,
+                cancellationCheck: cancellationCheck, onBlockCompleted: onBlockCompleted)!
+        }
+    }
+
+    /// Verifies `candidateTokens` (`[pending, draft_0, ...]` of length
+    /// `2...DeepSeekV41NativeChain.maxVerifyRows`) in a single Metal command
+    /// buffer when full-residency single-CB verify is active, returning the
+    /// `kept` (`1...min(candidateTokens.count, maxEmit)`) accepted steps with
+    /// exact rollback of any rejected rows, or `nil` (leaving `state`
+    /// untouched) when multi-row verify is unavailable.
+    public func verify(
+        candidateTokens: [Int],
+        state: inout DeepSeekV41GenerationState,
+        maxEmit: Int? = nil,
+        eosTokenIDs: Set<Int> = [],
+        cancellationCheck: () throws -> Void = {},
+        onBlockCompleted: (_ completed: Int, _ total: Int) -> Void = { _, _ in }
+    ) throws -> [DeepSeekV41Step]? {
+        guard candidateTokens.count >= 2,
+            candidateTokens.count <= DeepSeekV41NativeChain.maxVerifyRows
+        else { return nil }
+        try validate(candidateTokens)
+        guard state.nextPosition > 0, state.caches.count == config.numberOfLayers else {
+            throw DeepSeekV41Error.configuration("verify requires a prefilled state")
+        }
+        guard state.nextPosition + candidateTokens.count <= state.positionLimit else {
+            return nil
+        }
+        let effectiveMaxEmit = Swift.min(
+            candidateTokens.count, Swift.max(1, maxEmit ?? candidateTokens.count))
+        guard let nativeChain else { return nil }
+        return try autoreleasepool {
+            try nativeChain.verify(
+                model: self,
+                candidateTokens: candidateTokens,
+                state: &state,
+                maxEmit: effectiveMaxEmit,
+                eosTokenIDs: eosTokenIDs,
+                cancellationCheck: cancellationCheck,
+                onBlockCompleted: onBlockCompleted)
         }
     }
 
@@ -704,10 +963,21 @@ public final class DeepSeekV41Model {
         let start = state.nextPosition
         var step: DeepSeekV41Step?
         for first in stride(from: 0, to: tokenIDs.count, by: length) {
-            let pass = Array(tokenIDs[first..<Swift.min(tokenIDs.count, first + length)])
-            step = try forward(
-                tokens: pass, state: &state, cancellationCheck: cancellationCheck,
+            let end = Swift.min(tokenIDs.count, first + length)
+            let pass = Array(tokenIDs[first..<end])
+            let remainingAfter = tokenIDs.count - end
+            let isFinal = (end == tokenIDs.count)
+            let activeBlocks = cedActiveBlockCount(remainingAfterPass: remainingAfter)
+            prefillAccelerationStats.cedChunksEvaluated += 1
+            if let produced = try forward(
+                tokens: pass, state: &state,
+                activeBlockCount: activeBlocks,
+                computesLogits: isFinal || trace != nil,
+                cancellationCheck: cancellationCheck,
                 onBlockCompleted: onBlockCompleted)
+            {
+                step = produced
+            }
         }
         if tokenIDs.count > 1 {
             state.laterBlockSpans.append(
@@ -721,9 +991,11 @@ public final class DeepSeekV41Model {
     private func forward(
         tokens: [Int],
         state: inout DeepSeekV41GenerationState,
+        activeBlockCount: Int,
+        computesLogits: Bool,
         cancellationCheck: () throws -> Void,
         onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
-    ) throws -> DeepSeekV41Step {
+    ) throws -> DeepSeekV41Step? {
         try cancellationCheck()
         let startPosition = state.nextPosition
         guard startPosition + tokens.count <= state.positionLimit else {
@@ -773,15 +1045,36 @@ public final class DeepSeekV41Model {
         shared.indexObserver = indexObserver
         trace?.beginPass(startPosition: startPosition, tokenIDs: tokens)
 
-        for block in 0..<config.numberOfLayers {
+        let activeBlocks = Swift.min(Swift.max(0, activeBlockCount), config.numberOfLayers)
+        let activeDSparkTrace = (activeBlocks == config.numberOfLayers) ? dsparkTrace : nil
+        let targetLayerIDs = config.draftTargetLayerIDs
+        let capturesDSparkHiddens =
+            (activeDSparkTrace != nil || onDSparkMainHiddens != nil)
+            && !targetLayerIDs.isEmpty
+            && activeBlocks == config.numberOfLayers
+        var targetLayerOrdinals = [Int: Int](minimumCapacity: targetLayerIDs.count)
+        if capturesDSparkHiddens {
+            for (ord, layerID) in targetLayerIDs.enumerated() {
+                targetLayerOrdinals[layerID] = ord
+            }
+        }
+        var dsparkExperts: [[[Int]]] = activeDSparkTrace != nil
+            ? Array(repeating: Array(repeating: [], count: config.numberOfLayers), count: tokens.count)
+            : []
+        var dsparkMeans: [[[UInt16]]] = capturesDSparkHiddens
+            ? Array(repeating: Array(repeating: [], count: targetLayerIDs.count), count: tokens.count)
+            : []
+        for block in 0..<activeBlocks {
             try cancellationCheck()
             trace?.recordStream(block: block, stream: stream[tokens.count - 1])
             trace?.recordStreamState(block: block, stream: stream, preMix: preMix)
             let engramOrdinal = config.engramLayerIDs.firstIndex(of: block)
             let caches = state.caches[block]
             let loadStart = profile.map { _ in phaseAccounting?.snapshot }
+            let stageNext = block + 1 < activeBlocks
+            let targetOrd = capturesDSparkHiddens ? targetLayerOrdinals[block] : nil
             let result = try autoreleasepool {
-                try source.withBlock(block) { weights in
+                try source.withBlock(block, stageNext: stageNext) { weights in
                     if let profile, let earlier = loadStart ?? nil,
                         let later = phaseAccounting?.snapshot
                     {
@@ -794,6 +1087,30 @@ public final class DeepSeekV41Model {
                         block, weights: weights, stream: stream, preMix: preMix,
                         caches: caches, shared: shared, startPosition: startPosition,
                         engramRows: engramOrdinal.map { engramRows[$0] },
+                        observePostEngramStream: targetOrd.map { ord in
+                            { [config] postEngram in
+                                let raw = postEngram.asType(.bfloat16).asData(access: .copy).data
+                                let mult = config.hyperConnectionMultiplicity
+                                let d = config.hiddenSize
+                                let perTokenStride = mult * d
+                                raw.withUnsafeBytes { bytes in
+                                    let base = bytes.bindMemory(to: UInt16.self).baseAddress!
+                                    for tokIdx in 0..<tokens.count {
+                                        dsparkMeans[tokIdx][ord] =
+                                            DeepSeekV41DSparkTraceWriter.streamMeanBF16(
+                                                streamsBF16: base + tokIdx * perTokenStride,
+                                                multiplicity: mult,
+                                                hiddenSize: d)
+                                    }
+                                }
+                            }
+                        },
+                        onRoutedIDs: activeDSparkTrace != nil
+                            ? { allTokenIDs in
+                                for tokIdx in 0..<Swift.min(tokens.count, allTokenIDs.count) {
+                                    dsparkExperts[tokIdx][block] = allTokenIDs[tokIdx]
+                                }
+                            } : nil,
                         cancellationCheck: cancellationCheck)
                     if profile?.mode != .forced {
                         MLX.asyncEval([result.stream, result.preMix])
@@ -810,7 +1127,39 @@ public final class DeepSeekV41Model {
             profile?.charge(.blockProgress)
         }
 
+        if activeBlocks < config.numberOfLayers {
+            let skipped = config.numberOfLayers - activeBlocks
+            prefillAccelerationStats.cedChunksWithSkippedBlocks += 1
+            prefillAccelerationStats.cedSkippedBlockPasses += skipped
+            prefillAccelerationStats.cedSkippedTokenBlocks += skipped * tokens.count
+            for block in activeBlocks..<config.numberOfLayers {
+                try cancellationCheck()
+                onBlockCompleted(block + 1, config.numberOfLayers)
+            }
+        }
+
         try cancellationCheck()
+        guard computesLogits else {
+            state.nextPosition = startPosition + tokens.count
+            state.consumedTokenIDs.append(contentsOf: tokens)
+            if let dspark = activeDSparkTrace {
+                for tokIdx in 0..<tokens.count {
+                    try dspark.append(
+                        position: startPosition + tokIdx,
+                        tokenID: tokens[tokIdx],
+                        greedyTokenID: -1,
+                        routedExperts: dsparkExperts[tokIdx],
+                        targetHiddenMeansBF16: dsparkMeans[tokIdx])
+                }
+            }
+            if let onDSparkMainHiddens, capturesDSparkHiddens {
+                let flat = dsparkMeans.map { $0.flatMap { $0 } }
+                onDSparkMainHiddens(startPosition, flat)
+            }
+            profile?.endPass()
+            completed = true
+            return nil
+        }
         trace?.recordStream(block: config.numberOfLayers, stream: stream[tokens.count - 1])
         trace?.recordStreamState(block: config.numberOfLayers, stream: stream, preMix: preMix)
         // Only the last token's logits are read, and the collapse and the norm
@@ -851,6 +1200,20 @@ public final class DeepSeekV41Model {
         state.consumedTokenIDs.append(contentsOf: tokens)
         let greedy = try Self.greedyToken(in: values)
         trace?.endPass(greedyTokenID: greedy)
+        if let dspark = activeDSparkTrace {
+            for tokIdx in 0..<tokens.count {
+                try dspark.append(
+                    position: startPosition + tokIdx,
+                    tokenID: tokens[tokIdx],
+                    greedyTokenID: tokIdx == tokens.count - 1 ? greedy : -1,
+                    routedExperts: dsparkExperts[tokIdx],
+                    targetHiddenMeansBF16: dsparkMeans[tokIdx])
+            }
+        }
+        if let onDSparkMainHiddens, capturesDSparkHiddens {
+            let flat = dsparkMeans.map { $0.flatMap { $0 } }
+            onDSparkMainHiddens(startPosition, flat)
+        }
         profile?.charge(.greedy)
         profile?.endPass()
         completed = true
@@ -869,6 +1232,8 @@ public final class DeepSeekV41Model {
         shared: DeepSeekV41SharedAttentionRuntime,
         startPosition: Int,
         engramRows: [[Int]]?,
+        observePostEngramStream: ((MLXArray) throws -> Void)? = nil,
+        onRoutedIDs: (([[Int]]) -> Void)? = nil,
         cancellationCheck: () throws -> Void
     ) throws -> DeepSeekV41DenseBlock.Result {
         let engramWeights = weights.engram
@@ -882,7 +1247,8 @@ public final class DeepSeekV41Model {
         let profile = self.profile
         let nativePass = self.nativePass
         if let engramRows, let engramWeights {
-            engram = { [config, diagnostics, phaseAccounting] hidden in
+            let deduplicate = enablesEngramDeduplication
+            engram = { [self, config, diagnostics, phaseAccounting] hidden in
                 let output = try DeepSeekV41Engram.apply(
                     hidden,
                     rowIndices: engramRows,
@@ -897,7 +1263,15 @@ public final class DeepSeekV41Model {
                     // width is a property of the table being read.
                     headDimension: config.engramHeadDimension,
                     phaseAccounting: phaseAccounting,
-                    diagnostics: diagnostics)
+                    diagnostics: diagnostics,
+                    deduplicate: deduplicate,
+                    onDeduplication: { stats in
+                        self.prefillAccelerationStats.engramCalls += 1
+                        self.prefillAccelerationStats.engramTotalTokens += stats.totalTokens
+                        self.prefillAccelerationStats.engramProjectedTuples += stats.projectedTuples
+                        self.prefillAccelerationStats.engramTotalRowLookups += stats.totalRowLookups
+                        self.prefillAccelerationStats.engramUniqueRowLookups += stats.uniqueRowLookups
+                    })
                 trace?.recordEngram(block: block, rows: engramRows, output: output)
                 return output
             }
@@ -942,6 +1316,7 @@ public final class DeepSeekV41Model {
                     }
                 }
             },
+            observePostEngramStream: observePostEngramStream,
             moe: {
                 [
                     config, expertActivation, boundsLiveOperands, expertSchedule, diagnostics,
@@ -989,6 +1364,9 @@ public final class DeepSeekV41Model {
                         phaseAccounting: phaseAccounting)
                 }
                 trace?.recordRouting(block: block, selection: selection)
+                if let onRoutedIDs {
+                    onRoutedIDs(selection.ids)
+                }
                 profile?.charge(.router)
                 // An expert-major pass issues its own reads, run by run in file
                 // order, and a whole-block request here would queue the first

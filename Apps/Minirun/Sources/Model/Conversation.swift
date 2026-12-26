@@ -406,6 +406,11 @@ struct ConversationSettings: Codable, Equatable, Sendable {
     /// then; the load carries that switch's value into the chat
     /// (``AppModel/migrateDraftAhead(_:legacySwitch:)``).
     var draftsAhead: Bool?
+    /// Runtime KV cache precision for a model whose runtime supports KV cache
+    /// quantization (Qwen4's `Qwen4KVQuantMode`), stored by raw value (`"q8"`,
+    /// `"q4"`). Nil is full precision (`.bf16`), the default for every new and
+    /// existing chat.
+    var kvQuantMode: String?
 
     init(
         model: ModelID, memoryBudgetBytes: UInt64, maximumNewTokens: Int = 1,

@@ -145,6 +145,8 @@ public struct Qwen4MTPState {
     public var depthCapacity: Int { cache.rollbackWindow + 1 }
     /// Bytes the head's cache holds.
     public var cacheBytes: Int { cache.residentBytes }
+    /// Runtime KV cache quantization mode of the head's QSA cache.
+    public var kvQuantMode: Qwen4KVQuantMode { cache.quantMode }
     /// Rows waiting for a catch-up.
     public var pendingRows: Int { pendingTokens.count }
 }
@@ -230,7 +232,8 @@ extension Qwen4Model {
     public func makeMTPState(depth: Int) throws -> Qwen4MTPState {
         Qwen4MTPState(
             cache: try Qwen4SparseAttentionCache(
-                geometry: attentionGeometry, rollbackWindow: Swift.max(0, depth)))
+                geometry: attentionGeometry, rollbackWindow: Swift.max(0, depth),
+                quantMode: options.kvQuantMode))
     }
 
     /// The main model consumed `consumed`, whose pre-mixer streams are the

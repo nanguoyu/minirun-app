@@ -575,10 +575,30 @@ struct DeepSeekV41HostRetainedMemoryRecord: Codable, Equatable, Sendable {
     }
 }
 
-struct DeepSeekV41WorkloadStep: Sendable, Equatable {
+struct DeepSeekV41WorkloadStep: Sendable {
     let tokenID: Int
-    let logits: [Float]
+    let logitsCount: Int
+    let allLogitsFinite: Bool
+    let logitsProvider: @Sendable () -> [Float]
     let completedBlocks: Int
+
+    var logits: [Float] { logitsProvider() }
+
+    init(tokenID: Int, logits: [Float], completedBlocks: Int) {
+        self.tokenID = tokenID
+        self.logitsCount = logits.count
+        self.allLogitsFinite = logits.allSatisfy(\.isFinite)
+        self.logitsProvider = { logits }
+        self.completedBlocks = completedBlocks
+    }
+
+    init(step: DeepSeekV41Step) {
+        self.tokenID = step.greedyTokenID
+        self.logitsCount = step.logitsCount
+        self.allLogitsFinite = step.allLogitsFinite
+        self.logitsProvider = step.logitsProvider
+        self.completedBlocks = step.completedBlocks
+    }
 }
 
 protocol DeepSeekV41RunWorkload: AnyObject {
@@ -595,6 +615,14 @@ protocol DeepSeekV41RunWorkload: AnyObject {
     var readAccountingSnapshot: DeepSeekV4ReadAccountingSnapshot? { get }
     var phaseMetricsSnapshot: DeepSeekV4PhaseMetrics? { get }
     var deterministicCensus: DeepSeekV4MemoryDial.Census? { get }
+
+    /// The `maximumNewTokens` count `planPinnedTier` prices upfront for this
+    /// workload: the initial stepped KV tier when adaptive per-layer slab
+    /// shedding is active on the native chain, or `requestedMaximumNewTokens`
+    /// otherwise.
+    func initialPlanningMaximumNewTokens(
+        promptTokenCount: Int, requestedMaximumNewTokens: Int
+    ) -> Int
 
     func productMemoryPlan(
         declaredBudgetBytes: UInt64,
@@ -648,6 +676,15 @@ protocol DeepSeekV41RunWorkload: AnyObject {
     var usesPerLayerExpertSlab: Bool { get }
     /// Per-layer SLRU slab width (experts/layer), or nil when inactive.
     var perLayerExpertSlabWidth: Int? { get }
+    /// Pre-attention speculative staging slots allocated on the per-layer slab
+    /// pool (`0` when disabled or on Floor budgets).
+    var perLayerStagingSlots: Int { get }
+    /// Bytes reserved by the pre-attention staging slab (`0` when disabled).
+    var perLayerStagingBytes: UInt64 { get }
+    /// Effective pre-attention staging top-K count (`0` when disabled).
+    var preAttnStageTopK: Int { get }
+    /// Cumulative speculative staging counters from the per-layer slab pool.
+    var perLayerStagingCounts: ExpertSlabPool.StagingCounts? { get }
     /// Whether pinned dense FP8 weights use clean read-only `mmap`.
     var mapsCleanDenseWeights: Bool { get }
     /// Bytes of pinned dense FP8 weights backed by clean read-only `mmap`.
@@ -664,6 +701,12 @@ protocol DeepSeekV41RunWorkload: AnyObject {
     var nativePassRecord: String? { get }
     /// Nil unless the run's native layer chain is on (``DeepSeekV41NativeChain``).
     var nativeChainRecord: String? { get }
+    /// Effective GPU and host-available gross residency ceiling sampled before
+    /// the artifact opened, shared by adaptive per-layer slab sizing and the
+    /// memory dial so neither allocates past working-set or OS headroom.
+    var effectiveResidencyCeilingBytes: UInt64? { get }
+    /// Live host available memory sampled alongside ``effectiveResidencyCeilingBytes``.
+    var hostAvailableAtPrepareBytes: UInt64? { get }
     /// Keeps the native pass when the envelope lends it its bytes beside the
     /// dense read-ahead the run holds, turns it off otherwise, and says
     /// which; nil for a run without the pass.
@@ -694,10 +737,41 @@ protocol DeepSeekV41RunWorkload: AnyObject {
         onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
     ) throws -> DeepSeekV41WorkloadStep
 
+    /// Whether this workload currently satisfies full-residency single-CB
+    /// multi-row verify preconditions (`artifact.isFullBankResident &&
+    /// chain.singleCBMoEEnabled && chain.singleCBVerifyEnabled`).
+    var supportsSingleCBVerify: Bool { get }
+
     func decode(
         tokenID: Int, cancellationCheck: () throws -> Void,
         onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
     ) throws -> DeepSeekV41WorkloadStep
+
+    /// Verifies `candidateTokens` (`[pending, draft_0, ...]`, length `2...6`)
+    /// in a single Metal command buffer with exact rollback on partial
+    /// rejection, or returns `nil` when multi-row verify is unavailable.
+    func verify(
+        candidateTokens: [Int], maxEmit: Int, eosTokenIDs: Set<Int>,
+        cancellationCheck: () throws -> Void,
+        onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
+    ) throws -> [DeepSeekV41WorkloadStep]?
+
+    /// Evaluates whether `DSpark` (`mtp00..02`) qualifies for surplus
+    /// full-residency pinning and pins it lazily. Called strictly after
+    /// `lendNativePass` has established `singleCBVerifyLent`.
+    func maybePinDSpark() throws
+
+    /// Whether `DeepSeekV41NativeDSpark` (`mtp00..02`) is pinned resident and
+    /// ready to propose drafts for hybrid `SAM -> DSpark -> verify`.
+    var supportsDSpark: Bool { get }
+
+    /// Charged resident bytes held by pinned `DSpark` (`0` when unpinned).
+    var dsparkResidentBytes: UInt64 { get }
+
+    /// Proposes up to `maxDrafts` speculative continuation tokens after
+    /// `tokenID` via single-CB `DeepSeekV41NativeDSpark`, or returns `nil`
+    /// when `DSpark` is inactive or has no committed hidden state yet.
+    func draftDSpark(after tokenID: Int, maxDrafts: Int) throws -> [Int]?
 
     /// A later turn's ids as one block at their offset over the state the
     /// run holds, in passes of at most `passTokens`.
@@ -712,6 +786,11 @@ protocol DeepSeekV41RunWorkload: AnyObject {
 
 extension DeepSeekV41RunWorkload {
     var instrumentRecord: DeepSeekV41InstrumentRecord? { nil }
+    func initialPlanningMaximumNewTokens(
+        promptTokenCount: Int, requestedMaximumNewTokens: Int
+    ) -> Int {
+        requestedMaximumNewTokens
+    }
     func prepareForExecution() throws {}
     var phaseMetricsSnapshot: DeepSeekV4PhaseMetrics? { nil }
     var deterministicCensus: DeepSeekV4MemoryDial.Census? { nil }
@@ -735,6 +814,10 @@ extension DeepSeekV41RunWorkload {
     var expertSlabSlotsPerProjection: Int? { nil }
     var usesPerLayerExpertSlab: Bool { false }
     var perLayerExpertSlabWidth: Int? { nil }
+    var perLayerStagingSlots: Int { 0 }
+    var perLayerStagingBytes: UInt64 { 0 }
+    var preAttnStageTopK: Int { 0 }
+    var perLayerStagingCounts: ExpertSlabPool.StagingCounts? { nil }
     var mapsCleanDenseWeights: Bool { false }
     var mappedDenseBytes: Int { 0 }
     var expertsBypassFileCache: Bool { false }
@@ -743,9 +826,26 @@ extension DeepSeekV41RunWorkload {
     var profileRecord: DeepSeekV41DecodeProfile.Record? { nil }
     var nativePassRecord: String? { nil }
     var nativeChainRecord: String? { nil }
+    var effectiveResidencyCeilingBytes: UInt64? { nil }
+    var hostAvailableAtPrepareBytes: UInt64? { nil }
     func lendNativePass(denseReadAheadBytes: UInt64, pinning: Bool) -> String? { nil }
     func setDenseReadAhead(allowed: Bool, pinning: Bool) -> (depth: Int, bytes: UInt64) {
         (0, 0)
+    }
+
+    var supportsSingleCBVerify: Bool { false }
+    func maybePinDSpark() throws {}
+    var supportsDSpark: Bool { false }
+    var dsparkResidentBytes: UInt64 { 0 }
+
+    func draftDSpark(after tokenID: Int, maxDrafts: Int) throws -> [Int]? { nil }
+
+    func verify(
+        candidateTokens: [Int], maxEmit: Int, eosTokenIDs: Set<Int>,
+        cancellationCheck: () throws -> Void,
+        onBlockCompleted: (_ completed: Int, _ total: Int) -> Void
+    ) throws -> [DeepSeekV41WorkloadStep]? {
+        nil
     }
 
     /// A run that carries no conversation: the whole prompt is one block.

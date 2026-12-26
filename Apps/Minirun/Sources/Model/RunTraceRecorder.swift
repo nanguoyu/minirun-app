@@ -602,20 +602,33 @@ final class RunTraceRecorder: @unchecked Sendable {
         var flagged = false
         var sawStart = false
         for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
-            guard
-                let object = try? JSONSerialization.jsonObject(with: Data(line))
-                    as? [String: Any]
-            else { return .unknown }
-            if object["kind"] as? String == "start" {
-                sawStart = true
-                if let format = object["format"] {
-                    guard let number = format as? Int, number <= Self.format else {
-                        return .unknown
+            let lineResult: (valid: Bool, isStart: Bool, formatValid: Bool, flagged: Bool, hasIDs: Bool) =
+                autoreleasepool {
+                    guard
+                        let object = try? JSONSerialization.jsonObject(with: Data(line))
+                            as? [String: Any]
+                    else { return (false, false, true, false, false) }
+                    let isStart = object["kind"] as? String == "start"
+                    var formatValid = true
+                    var lineFlagged = false
+                    if isStart {
+                        if let format = object["format"] {
+                            guard let number = format as? Int, number <= Self.format else {
+                                formatValid = false
+                                return (true, true, false, false, false)
+                            }
+                        }
+                        lineFlagged = object["containsTokenIDs"] as? Bool == true
                     }
+                    let lineHasIDs = tokenIDFields.contains(where: { object[$0] != nil })
+                    return (true, isStart, formatValid, lineFlagged, lineHasIDs)
                 }
-                flagged = object["containsTokenIDs"] as? Bool == true
+            guard lineResult.valid, lineResult.formatValid else { return .unknown }
+            if lineResult.isStart {
+                sawStart = true
+                flagged = lineResult.flagged
             }
-            if tokenIDFields.contains(where: { object[$0] != nil }) { hasIDs = true }
+            if lineResult.hasIDs { hasIDs = true }
         }
         guard sawStart else { return .unknown }
         return hasIDs ? .tokenIDs(flagged: flagged) : .noTokenIDs
@@ -666,17 +679,19 @@ final class RunTraceRecorder: @unchecked Sendable {
         var flagged = false
         var held = false
         for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
-            if let object = try? JSONSerialization.jsonObject(with: Data(line))
-                as? [String: Any]
-            {
-                if object["kind"] as? String == "start" {
-                    flagged = object["containsTokenIDs"] as? Bool == true
+            autoreleasepool {
+                if let object = try? JSONSerialization.jsonObject(with: Data(line))
+                    as? [String: Any]
+                {
+                    if object["kind"] as? String == "start" {
+                        flagged = object["containsTokenIDs"] as? Bool == true
+                    }
+                    if tokenIDFields.contains(where: { object[$0] != nil }) { held = true }
+                } else if let text = String(data: Data(line), encoding: .utf8),
+                    tokenIDFields.contains(where: { text.contains("\"\($0)\"") })
+                {
+                    held = true
                 }
-                if tokenIDFields.contains(where: { object[$0] != nil }) { held = true }
-            } else if let text = String(data: Data(line), encoding: .utf8),
-                tokenIDFields.contains(where: { text.contains("\"\($0)\"") })
-            {
-                held = true
             }
         }
         return held && !flagged
@@ -686,28 +701,29 @@ final class RunTraceRecorder: @unchecked Sendable {
         guard let data = try? Data(contentsOf: url) else { return false }
         var output = Data()
         for line in data.split(separator: UInt8(ascii: "\n")) where !line.isEmpty {
-            guard
-                var object = try? JSONSerialization.jsonObject(with: Data(line))
-                    as? [String: Any]
-            else { return false }
-            switch object["kind"] as? String {
-            case "start":
-                if let ids = object["promptTokenIDs"] as? [Int] {
-                    object["promptTokenIDsSHA256"] = digest(of: ids)
+            let encoded: Data? = autoreleasepool {
+                guard
+                    var object = try? JSONSerialization.jsonObject(with: Data(line))
+                        as? [String: Any]
+                else { return nil }
+                switch object["kind"] as? String {
+                case "start":
+                    if let ids = object["promptTokenIDs"] as? [Int] {
+                        object["promptTokenIDsSHA256"] = digest(of: ids)
+                    }
+                    object["containsTokenIDs"] = false
+                case "end":
+                    if let ids = object["tokenIDs"] as? [Int] {
+                        object["tokenIDsSHA256"] = digest(of: ids)
+                    }
+                default:
+                    break
                 }
-                object["containsTokenIDs"] = false
-            case "end":
-                if let ids = object["tokenIDs"] as? [Int] {
-                    object["tokenIDsSHA256"] = digest(of: ids)
-                }
-            default:
-                break
-            }
-            for field in tokenIDFields { object.removeValue(forKey: field) }
-            guard
-                let encoded = try? JSONSerialization.data(
+                for field in tokenIDFields { object.removeValue(forKey: field) }
+                return try? JSONSerialization.data(
                     withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
-            else { return false }
+            }
+            guard let encoded else { return false }
             output.append(encoded)
             output.append(UInt8(ascii: "\n"))
         }
@@ -864,20 +880,45 @@ final class RunTraceRecorder: @unchecked Sendable {
     }
 
     private func append<Line: Encodable>(_ line: Line) {
-        guard let data = try? encoder.encode(line) else { return }
         lock.lock()
         defer { lock.unlock() }
         guard !isClosed else { return }
-        do {
-            try handle.write(contentsOf: data + Data("\n".utf8))
-            // Not `synchronize()`'s convenience: the promise this file makes is
-            // that a line which returned is a line the kernel has committed, and
-            // a Jetsam kill is not a graceful shutdown that would flush it.
-            try handle.synchronize()
-        } catch {
+        let payload: Data? = autoreleasepool {
+            guard var data = try? encoder.encode(line) else { return nil }
+            data.append(UInt8(ascii: "\n"))
+            return data
+        }
+        guard let payload else { return }
+        // Direct POSIX write(2) + fsync(2) preserves immediate crash-safe durability
+        // while avoiding Objective-C FileHandle/NSData autorelease churn over long runs.
+        if !Self.writeAllAndSync(payload, to: handle.fileDescriptor) {
             isClosed = true
             try? handle.close()
         }
+    }
+
+    private static func writeAllAndSync(_ data: Data, to fd: Int32) -> Bool {
+        let wroteAll = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                let result = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                if result > 0 {
+                    written += result
+                } else if result == -1 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard wroteAll else { return false }
+        while Darwin.fsync(fd) == -1 {
+            if errno == EINTR { continue }
+            return false
+        }
+        return true
     }
 
     // MARK: The heartbeat
@@ -1022,42 +1063,44 @@ final class RunTraceRecorder: @unchecked Sendable {
     /// a line says.
     @discardableResult
     func recordHeartbeatSample() -> Sample? {
-        // Everything mutable is copied out under the lock and the two closures
-        // are called outside it: a `task_info` call is not something to hold a
-        // lock across, and a test's clock is not something to call one under.
-        basisLock.lock()
-        let basis = self.basis
-        let memory = heartbeatMemory
-        let compressed = heartbeatCompressed
-        let now = heartbeatNow
-        let startedAt = heartbeatStartedAt
-        basisLock.unlock()
-        guard let reading = memory() else { return nil }
-        let elapsed = now().timeIntervalSince(startedAt)
-        let line = Sample(
-            source: "timer",
-            elapsed: max(0, elapsed),
-            stage: basis.stage,
-            phase: basis.phase,
-            block: basis.block?.block,
-            blockCount: basis.block?.count,
-            footprintBytes: reading.footprint,
-            residentBytes: reading.resident,
-            budgetedFootprintBytes: basis.budgetedFootprintBytes,
-            peakFootprintBytes: basis.peakFootprintBytes,
-            entryFootprintBytes: basis.entryFootprintBytes,
-            declaredBudgetBytes: basis.declaredBudgetBytes,
-            availableBytes: reading.available,
-            // The App cannot see MLX's allocator from here, and a zero that
-            // looks like a measurement would be worse than a zero a reader
-            // knows to skip: `source` says which lines carry these.
-            mlxActiveBytes: 0, mlxCacheBytes: 0,
-            sentryChecks: basis.sentryChecks,
-            sentryWorstOvershootBytes: basis.sentryWorstOvershootBytes,
-            tokens: basis.tokens,
-            compressedBytes: compressed())
-        append(line)
-        return line
+        autoreleasepool {
+            // Everything mutable is copied out under the lock and the two closures
+            // are called outside it: a `task_info` call is not something to hold a
+            // lock across, and a test's clock is not something to call one under.
+            basisLock.lock()
+            let basis = self.basis
+            let memory = heartbeatMemory
+            let compressed = heartbeatCompressed
+            let now = heartbeatNow
+            let startedAt = heartbeatStartedAt
+            basisLock.unlock()
+            guard let reading = memory() else { return nil }
+            let elapsed = now().timeIntervalSince(startedAt)
+            let line = Sample(
+                source: "timer",
+                elapsed: max(0, elapsed),
+                stage: basis.stage,
+                phase: basis.phase,
+                block: basis.block?.block,
+                blockCount: basis.block?.count,
+                footprintBytes: reading.footprint,
+                residentBytes: reading.resident,
+                budgetedFootprintBytes: basis.budgetedFootprintBytes,
+                peakFootprintBytes: basis.peakFootprintBytes,
+                entryFootprintBytes: basis.entryFootprintBytes,
+                declaredBudgetBytes: basis.declaredBudgetBytes,
+                availableBytes: reading.available,
+                // The App cannot see MLX's allocator from here, and a zero that
+                // looks like a measurement would be worse than a zero a reader
+                // knows to skip: `source` says which lines carry these.
+                mlxActiveBytes: 0, mlxCacheBytes: 0,
+                sentryChecks: basis.sentryChecks,
+                sentryWorstOvershootBytes: basis.sentryWorstOvershootBytes,
+                tokens: basis.tokens,
+                compressedBytes: compressed())
+            append(line)
+            return line
+        }
     }
 
     /// Stop the heartbeat. Idempotent, and called by ``record(_:)-(End)`` so a

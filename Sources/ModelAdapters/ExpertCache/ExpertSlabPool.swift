@@ -24,14 +24,19 @@ public final class ExpertSlabPool: @unchecked Sendable {
     public let verifiesTileDigests: Bool
     /// Whether opened file descriptors bypass the OS file cache (`F_NOCACHE`).
     public let bypassesFileCache: Bool
+    /// Concurrent reader queue depth bounding in-flight storage reads.
+    public let queueDepth: Int
     /// Whether misses use the Dual-FD Selective UBC Victim Cache.
     public var usesUBCVictimCache: Bool { victimCache != nil }
     /// Eviction policy for each layer's slab (`per-layer-slru` or `per-layer-lru`).
     public let cachePolicy: ExpertCachePolicy
     /// Memory backing strategy for newly allocated layer slabs.
     public let slotBacking: ExpertSlotBacking
+    /// QoS class of the pool's concurrent expert-reader dispatch queue.
+    public let readerQoS: DispatchQoS
     private let victimCache: UBCVictimCache?
     private let allowsUBCVictimCacheOnSplitTiles: Bool
+    private let allowsDirectMappedFullBank: Bool
     private let minimumWidth: Int
     private let maximumWidth: Int
     /// Layers whose slabs `setLocksSlabs(true)` allocates eagerly (`layer < eagerLockLayerCount`).
@@ -158,6 +163,8 @@ public final class ExpertSlabPool: @unchecked Sendable {
         ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil,
         cachePolicy: ExpertCachePolicy = .slru,
         slotBacking: ExpertSlotBacking = .perArrayAnonymous,
+        readerQoS: DispatchQoS = .userInitiated,
+        allowsDirectMappedFullBank: Bool = true,
         fill: Fill? = nil
     ) throws {
         guard minimumWidth >= 1, width >= minimumWidth, width <= maximumWidth, queueDepth >= 1 else {
@@ -211,9 +218,12 @@ public final class ExpertSlabPool: @unchecked Sendable {
         self.width = width
         self.verifiesTileDigests = verifiesTileDigests
         self.bypassesFileCache = bypassesFileCache
+        self.queueDepth = queueDepth
         self.cachePolicy = cachePolicy
         self.slotBacking = slotBacking
+        self.readerQoS = readerQoS
         self.allowsUBCVictimCacheOnSplitTiles = allowsUBCVictimCacheOnSplitTiles
+        self.allowsDirectMappedFullBank = allowsDirectMappedFullBank
         let ubcRequested = usesUBCVictimCache || ubcVictimCacheConfiguration != nil
         if bypassesFileCache, ubcRequested, hasBundles || allowsUBCVictimCacheOnSplitTiles {
             self.victimCache = UBCVictimCache(
@@ -231,7 +241,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         self.usesCustomFill = fill != nil
         self.fileAccess = fileAccess
         self.queue = DispatchQueue(
-            label: "minirun.expert-slab-pool", qos: .userInitiated, attributes: .concurrent)
+            label: "minirun.expert-slab-pool", qos: readerQoS, attributes: .concurrent)
         self.semaphore = DispatchSemaphore(value: queueDepth)
         if let fill {
             self.fill = fill
@@ -316,7 +326,15 @@ public final class ExpertSlabPool: @unchecked Sendable {
         if guessed { stagingTally.misses += missing.count }
         for expert in missing where slab.slotOfExpert[expert] == nil {
             guard !shuttingDown else { break }
-            guard let victim = claimVictim(in: slab, excluding: protected) else { break }
+            let victim: Int?
+            if slab.isDirectMapped {
+                victim = claimDirectSlot(expert, in: slab)
+            } else {
+                victim = claimVictim(in: slab, excluding: protected)
+            }
+            guard let victim else {
+                if slab.isDirectMapped { continue } else { break }
+            }
             if slab.slotOfExpert[expert] != nil { continue }
             let isGhostHit = victimCache?.consumeGhostHit(layer: layer, expert: expert) ?? false
             assign(victim, to: expert, in: slab)
@@ -443,6 +461,17 @@ public final class ExpertSlabPool: @unchecked Sendable {
         return stagingTally
     }
 
+    /// Whether `layer` has an active staging area and does not already hold
+    /// every expert of the layer in its slab.
+    public func canStage(layer: Int) -> Bool {
+        condition.lock()
+        let hasStaging = staging != nil && !staged.isEmpty && !shuttingDown
+        let currentWidth = width
+        condition.unlock()
+        guard hasStaging, let layout = layers[layer] else { return false }
+        return currentWidth < layout.expertCount
+    }
+
     public func setStagingSlots(_ slots: Int) throws {
         guard slots >= 0, slots <= maximumWidth else {
             throw ExpertCacheError.configuration(
@@ -475,7 +504,12 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 "a staging area needs every layer's experts of one geometry")
         }
         let made = try LayerSlab(
-            layer: -1, width: slots, projections: shared, backing: slotBacking)
+            layer: -1, width: slots, expertCount: 0, projections: shared, backing: slotBacking)
+        // The staging slab is only read via raw destination pointers in
+        // `copyStaged`; drop its unused MLX array views immediately so they do
+        // not occupy MLX Metal buffer working-set slots while keeping the
+        // underlying LockableRegion backing alive via `regionOwners`.
+        made.releaseMLXViews()
         condition.lock()
         staging = made
         staged = Array(repeating: StagedSlot(), count: slots)
@@ -748,6 +782,100 @@ public final class ExpertSlabPool: @unchecked Sendable {
         )
     }
 
+    /// Waits until at least one expert in `experts` is ready in `layer`'s slab
+    /// (every tile filled and any pending MLX fences completed), leases all
+    /// currently ready experts in `experts`, and returns that lease along with
+    /// the remaining unready experts (ascending).
+    ///
+    /// If no expert in `experts` is currently resident or in flight
+    /// (`filling > 0`), demand-reads the first missing expert so callers always
+    /// make forward progress. `keepExperts` names all experts belonging to the
+    /// same gather (e.g. already-leased hits plus still-pending misses) so a
+    /// demand read never evicts another expert needed by this gather.
+    public func acquireNextReady(
+        layer: Int, experts: [Int], keepExperts: [Int] = []
+    ) throws -> (lease: Lease, remaining: [Int]) {
+        guard !experts.isEmpty else {
+            throw ExpertCacheError.operatorInput("no experts to gather")
+        }
+        let slab = try slabFor(layer)
+        let distinct = Array(Set(experts)).sorted()
+        let allWanted = Array(Set(distinct + keepExperts)).sorted()
+        guard distinct.count <= slab.width, allWanted.count <= slab.width else {
+            throw ExpertCacheError.configuration(
+                "a gather over \(Swift.max(distinct.count, allWanted.count)) experts of layer "
+                    + "\(layer) needs a held pool at least that wide; this one holds "
+                    + "\(slab.width) a layer")
+        }
+        condition.lock()
+        do {
+            while true {
+                guard !shuttingDown else {
+                    throw ExpertCacheError.configuration("the held expert pool has been shut down")
+                }
+                var staleFences: [MLXArray]?
+                var readySlots = [(expert: Int, slot: Int)]()
+                var anyFilling = false
+                for expert in distinct {
+                    if let slot = slab.slotOfExpert[expert] {
+                        if slab.slots[slot].filling > 0 {
+                            anyFilling = true
+                        } else {
+                            let stale = slab.slots[slot].fences
+                            if !stale.isEmpty {
+                                staleFences = stale
+                                break
+                            }
+                            readySlots.append((expert, slot))
+                        }
+                    }
+                }
+                if let stale = staleFences {
+                    complete(stale, in: slab)
+                    continue
+                }
+                if !readySlots.isEmpty {
+                    var leased = [Int]()
+                    leased.reserveCapacity(readySlots.count)
+                    var slotOfExpert = [Int: Int32]()
+                    slotOfExpert.reserveCapacity(readySlots.count)
+                    var readySet = Set<Int>()
+                    readySet.reserveCapacity(readySlots.count)
+                    for (expert, slot) in readySlots {
+                        leaseFilled(slot, in: slab)
+                        leased.append(slot)
+                        slotOfExpert[expert] = Int32(slot)
+                        readySet.insert(expert)
+                    }
+                    let remaining = distinct.filter { !readySet.contains($0) }
+                    condition.unlock()
+                    return (
+                        Lease(pool: self, slab: slab, slots: leased, slotOfExpert: slotOfExpert),
+                        remaining
+                    )
+                }
+                if anyFilling {
+                    condition.wait()
+                    continue
+                }
+                let target = distinct[0]
+                let slot = try leaseOne(target, in: slab, alreadyLeased: [], wanted: allWanted)
+                let remaining = Array(distinct.dropFirst())
+                condition.unlock()
+                return (
+                    Lease(
+                        pool: self, slab: slab, slots: [slot],
+                        slotOfExpert: [target: Int32(slot)]),
+                    remaining
+                )
+            }
+        } catch {
+            condition.broadcast()
+            condition.unlock()
+            throw error
+        }
+    }
+
     private func leaseFilled(_ slot: Int, in slab: LayerSlab) {
         let tiles = ExpertProjectionRole.allCases.count
         slab.slots[slot].leases += 1
@@ -783,15 +911,33 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 leaseFilled(slot, in: slab)
                 return slot
             }
-            let keep = Set(alreadyLeased).union(wanted.compactMap { slab.slotOfExpert[$0] })
-            guard let victim = claimVictim(in: slab, excluding: keep) else {
-                if slab.slots.contains(where: { $0.filling > 0 }) {
-                    condition.wait()
-                    continue
+            let victim: Int
+            if slab.isDirectMapped {
+                guard slab.slots.indices.contains(expert) else {
+                    throw ExpertCacheError.operatorInput(
+                        "expert \(expert) is outside 0..<\(slab.expertCount)")
                 }
-                throw ExpertCacheError.configuration(
-                    "layer \(slab.layer)'s held pool has \(width) slots, all leased by gathers "
-                        + "not yet completed; one more expert does not fit")
+                if let direct = claimDirectSlot(expert, in: slab) {
+                    victim = direct
+                } else {
+                    if slab.slotOfExpert[expert] != nil || slab.slots[expert].filling > 0 {
+                        continue
+                    }
+                    throw ExpertCacheError.configuration(
+                        "layer \(slab.layer) direct slot \(expert) is busy")
+                }
+            } else {
+                let keep = Set(alreadyLeased).union(wanted.compactMap { slab.slotOfExpert[$0] })
+                guard let chosen = claimVictim(in: slab, excluding: keep) else {
+                    if slab.slots.contains(where: { $0.filling > 0 }) {
+                        condition.wait()
+                        continue
+                    }
+                    throw ExpertCacheError.configuration(
+                        "layer \(slab.layer)'s held pool has \(width) slots, all leased by gathers "
+                            + "not yet completed; one more expert does not fit")
+                }
+                victim = chosen
             }
             if slab.slotOfExpert[expert] != nil { continue }
             let layerLayout = layers[slab.layer]!
@@ -1046,8 +1192,242 @@ public final class ExpertSlabPool: @unchecked Sendable {
         }
     }
 
+    // MARK: - Full-bank resident mode (direct-mapped `width == expertCount`)
+
+    /// Contiguous direct-mapped backing description of one projection across
+    /// every expert `0..<expertCount` in a full-bank resident layer slab.
+    public struct FullBankProjectionDescriptor {
+        public let packedArray: UnsafeRawPointer
+        public let packedArrayBytes: Int
+        public let packedSlotStride: Int
+        public let scaleArray: UnsafeRawPointer
+        public let scaleArrayBytes: Int
+        public let scaleSlotStride: Int
+        public let expertCount: Int
+        public let rows: Int
+        public let columns: Int
+        public let hasBiases: Bool
+    }
+
+    /// Pin over a full-bank direct-mapped layer slab (`slot == expert` for all
+    /// `0..<expertCount`). Keeps the slab and its backing memory alive and
+    /// blocks `resize` until ``complete()`` or `deinit`.
+    public final class FullBankLease: @unchecked Sendable {
+        private let pool: ExpertSlabPool
+        private let slab: LayerSlab
+        public let layer: Int
+        public let expertCount: Int
+        private let lock = NSLock()
+        private var completed = false
+
+        fileprivate init(pool: ExpertSlabPool, slab: LayerSlab) {
+            self.pool = pool
+            self.slab = slab
+            self.layer = slab.layer
+            self.expertCount = slab.expertCount
+        }
+
+        public func descriptor(for role: ExpertProjectionRole) -> FullBankProjectionDescriptor? {
+            guard slab.isDirectMapped, let projection = slab.projections[role] else { return nil }
+            let spec = projection.spec
+            return FullBankProjectionDescriptor(
+                packedArray: UnsafeRawPointer(projection.packedBase),
+                packedArrayBytes: slab.width * spec.packedBytes,
+                packedSlotStride: spec.packedBytes,
+                scaleArray: UnsafeRawPointer(projection.scaleBase),
+                scaleArrayBytes: slab.width * spec.scaleBytes,
+                scaleSlotStride: spec.scaleBytes,
+                expertCount: slab.expertCount,
+                rows: spec.geometry.rows,
+                columns: spec.geometry.cols,
+                hasBiases: spec.hasBiases)
+        }
+
+        public func attachment(_ key: String, make: () -> AnyObject?) -> AnyObject? {
+            slab.attachmentLock.lock()
+            defer { slab.attachmentLock.unlock() }
+            if let made = slab.attachments[key] { return made }
+            let made = make()
+            if let made { slab.attachments[key] = made }
+            return made
+        }
+
+        public func complete() {
+            lock.lock()
+            guard !completed else {
+                lock.unlock()
+                return
+            }
+            completed = true
+            lock.unlock()
+            pool.releaseFullBank(slab)
+        }
+
+        deinit { complete() }
+    }
+
+    /// Whether `layer` is configured at full-bank width (`width == expertCount`)
+    /// so every expert `0..<expertCount` can reside simultaneously at direct-mapped
+    /// slot `slot == expert` with zero eviction.
+    public func isFullBankResident(layer: Int) -> Bool {
+        guard allowsDirectMappedFullBank else { return false }
+        condition.lock()
+        defer { condition.unlock() }
+        guard !shuttingDown, let layout = layers[layer], layout.expertCount > 0 else {
+            return false
+        }
+        guard width == layout.expertCount else { return false }
+        if let slab = slabs[layer] {
+            return slab.width == layout.expertCount && slab.isDirectMapped
+        }
+        return true
+    }
+
+    /// Whether every layer in this pool is configured at full-bank width
+    /// (`width == expertCount`). Immediately returns `false` if `resize(width:)`
+    /// shrinks `width` below any layer's `expertCount`.
+    public var isFullBankResident: Bool {
+        guard allowsDirectMappedFullBank else { return false }
+        condition.lock()
+        defer { condition.unlock() }
+        guard !shuttingDown, !layers.isEmpty else { return false }
+        return layers.values.allSatisfy { layout in
+            guard layout.expertCount > 0, width == layout.expertCount else { return false }
+            if let slab = slabs[layout.layer] {
+                return slab.width == layout.expertCount && slab.isDirectMapped
+            }
+            return true
+        }
+    }
+
+    /// Ensures every expert `0..<expertCount` of `layer` is populated at its
+    /// direct-mapped slot `slot == expert` and returns a ``FullBankLease`` that
+    /// pins the slab until ``FullBankLease/complete()``. Returns `nil` without
+    /// allocating anything when `width < expertCount` or the pool is shut down.
+    public func acquireFullBank(layer: Int) throws -> FullBankLease? {
+        guard allowsDirectMappedFullBank else { return nil }
+        condition.lock()
+        guard !shuttingDown, let layerLayout = layers[layer] else {
+            condition.unlock()
+            return nil
+        }
+        let expertCount = layerLayout.expertCount
+        guard expertCount > 0, width == expertCount else {
+            condition.unlock()
+            return nil
+        }
+        if let existing = slabs[layer],
+            existing.width == expertCount,
+            existing.isDirectMapped,
+            existing.fullBankPopulated
+        {
+            existing.fullBankLeases += 1
+            condition.unlock()
+            return FullBankLease(pool: self, slab: existing)
+        }
+        condition.unlock()
+
+        let slab = try slabFor(layer)
+        while true {
+            condition.lock()
+            guard !shuttingDown,
+                width == expertCount,
+                slabs[layer] === slab,
+                slab.width == expertCount,
+                slab.isDirectMapped
+            else {
+                condition.unlock()
+                return nil
+            }
+            let missing = (0..<expertCount).filter { slab.slotOfExpert[$0] == nil }
+            if !missing.isEmpty {
+                condition.unlock()
+                try prefetch(layer: layer, experts: missing)
+                condition.lock()
+                while !shuttingDown, slabs[layer] === slab,
+                    slab.slots.contains(where: { $0.filling > 0 })
+                {
+                    condition.wait()
+                }
+                guard !shuttingDown, width == expertCount, slabs[layer] === slab else {
+                    condition.unlock()
+                    return nil
+                }
+                let stillMissing = (0..<expertCount).filter { slab.slotOfExpert[$0] == nil }
+                if !stillMissing.isEmpty {
+                    do {
+                        for expert in stillMissing {
+                            let slot = try leaseOne(
+                                expert, in: slab, alreadyLeased: [], wanted: [expert])
+                            slab.slots[slot].leases = max(0, slab.slots[slot].leases - 1)
+                        }
+                    } catch {
+                        condition.broadcast()
+                        condition.unlock()
+                        throw error
+                    }
+                    condition.broadcast()
+                }
+                condition.unlock()
+                continue
+            }
+            if slab.slots.contains(where: { $0.filling > 0 }) {
+                condition.wait()
+                condition.unlock()
+                continue
+            }
+            let pending = slab.slots.flatMap(\.fences)
+            if !pending.isEmpty {
+                complete(pending, in: slab)
+                condition.unlock()
+                continue
+            }
+            var verified = true
+            for expert in 0..<expertCount {
+                guard slab.slotOfExpert[expert] == expert,
+                    slab.slots[expert].expert == expert,
+                    slab.slots[expert].filling == 0,
+                    slab.slots[expert].fences.isEmpty
+                else {
+                    verified = false
+                    break
+                }
+                slab.slots[expert].fresh = false
+            }
+            guard verified else {
+                condition.unlock()
+                continue
+            }
+            slab.fullBankPopulated = true
+            slab.fullBankLeases += 1
+            condition.unlock()
+            return FullBankLease(pool: self, slab: slab)
+        }
+    }
+
+    /// Records `expertsPerToken` resident hits served via a full-bank GPU-indirect
+    /// dispatch where every routed expert is guaranteed resident in the slab.
+    public func recordFullBankHits(expertsPerToken: Int) {
+        guard expertsPerToken > 0 else { return }
+        let tiles = expertsPerToken * ExpertProjectionRole.allCases.count
+        condition.lock()
+        tileHits += tiles
+        phaseCounts[phase.rawValue].hits += tiles
+        condition.unlock()
+    }
+
+    fileprivate func releaseFullBank(_ slab: LayerSlab) {
+        condition.lock()
+        slab.fullBankLeases = max(0, slab.fullBankLeases - 1)
+        condition.broadcast()
+        condition.unlock()
+    }
+
     fileprivate func release(_ slots: [Int], in slab: LayerSlab, fences: [MLXArray]) {
         condition.lock()
+        if !fences.isEmpty {
+            slab.fullBankPopulated = false
+        }
         for slot in slots where slab.slots.indices.contains(slot) {
             slab.slots[slot].leases = max(0, slab.slots[slot].leases - 1)
             slab.slots[slot].fences += fences
@@ -1071,6 +1451,19 @@ public final class ExpertSlabPool: @unchecked Sendable {
     }
 
     // MARK: - Slots
+
+    private func claimDirectSlot(_ expert: Int, in slab: LayerSlab) -> Int? {
+        guard slab.slots.indices.contains(expert) else { return nil }
+        while true {
+            guard !shuttingDown else { return nil }
+            if slab.slotOfExpert[expert] != nil { return nil }
+            let slot = slab.slots[expert]
+            guard slot.leases == 0, slot.filling == 0 else { return nil }
+            let pending = slot.fences
+            if pending.isEmpty { return expert }
+            complete(pending, in: slab)
+        }
+    }
 
     private func claimVictim(in slab: LayerSlab, excluding pinned: Set<Int>) -> Int? {
         while true {
@@ -1141,6 +1534,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
     }
 
     private func evict(_ slot: Int, in slab: LayerSlab) {
+        slab.fullBankPopulated = false
         if let expert = slab.slots[slot].expert, slab.slotOfExpert[expert] == slot {
             slab.slotOfExpert[expert] = nil
         }
@@ -1157,6 +1551,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
             return existing
         }
         let closed = shuttingDown
+        let currentWidth = width
         condition.unlock()
         guard !closed else {
             throw ExpertCacheError.configuration("the held expert pool has been shut down")
@@ -1165,7 +1560,9 @@ public final class ExpertSlabPool: @unchecked Sendable {
             throw ExpertCacheError.operatorInput("layer \(layer) has no routed experts")
         }
         let made = try LayerSlab(
-            layer: layer, width: width, projections: layerLayout.projections, backing: slotBacking)
+            layer: layer, width: currentWidth, expertCount: layerLayout.expertCount,
+            allowsDirectMapped: allowsDirectMappedFullBank,
+            projections: layerLayout.projections, backing: slotBacking)
         if lockImmediately { lockIfAsked(made) }
         condition.lock()
         if let existing = slabs[layer] {
@@ -1254,24 +1651,29 @@ public final class ExpertSlabPool: @unchecked Sendable {
             throw ExpertCacheError.configuration("the held expert pool has been shut down")
         }
         for slab in slabs.values {
-            if slab.slots.contains(where: { $0.leases > 0 }) {
+            if slab.fullBankLeases > 0 || slab.slots.contains(where: { $0.leases > 0 }) {
                 condition.unlock()
                 throw ExpertCacheError.configuration(
                     "cannot resize the held expert pool while a gather lease is outstanding")
             }
         }
-        while slabs.values.contains(where: { $0.slots.contains(where: { $0.filling > 0 }) }) {
+        while slabs.values.contains(where: { $0.slots.contains(where: { $0.filling > 0 }) })
+            || staged.contains(where: { $0.filling > 0 || $0.target != nil })
+        {
             guard !shuttingDown else {
                 condition.unlock()
                 throw ExpertCacheError.configuration("the held expert pool has been shut down")
             }
-            if slabs.values.contains(where: { $0.slots.contains(where: { $0.leases > 0 }) }) {
+            if slabs.values.contains(where: {
+                $0.fullBankLeases > 0 || $0.slots.contains(where: { $0.leases > 0 })
+            }) {
                 condition.unlock()
                 throw ExpertCacheError.configuration(
                     "cannot resize the held expert pool while a gather lease is outstanding")
             }
             condition.wait()
         }
+        guessedLayers.removeAll()
         let existingLayers = slabs.keys.sorted()
         let allMatch = slabs.values.allSatisfy { $0.width == newWidth }
         if allMatch {
@@ -1306,7 +1708,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
             condition.unlock()
             return
         }
-        if oldSlab.slots.contains(where: { $0.leases > 0 }) {
+        if oldSlab.fullBankLeases > 0 || oldSlab.slots.contains(where: { $0.leases > 0 }) {
             condition.unlock()
             throw ExpertCacheError.configuration(
                 "cannot resize layer \(layer)'s held pool while a gather lease is outstanding")
@@ -1322,7 +1724,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         if !pending.isEmpty {
             complete(pending, in: oldSlab)
         }
-        if oldSlab.slots.contains(where: { $0.leases > 0 }) {
+        if oldSlab.fullBankLeases > 0 || oldSlab.slots.contains(where: { $0.leases > 0 }) {
             condition.unlock()
             throw ExpertCacheError.configuration(
                 "cannot resize layer \(layer)'s held pool while a gather lease is outstanding")
@@ -1357,13 +1759,20 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 }
             }
         }
+        let hadMLXViews = oldSlab.hasMLXViews
         condition.unlock()
 
         let newSlab = try LayerSlab(
-            layer: layer, width: newWidth, projections: layerLayout.projections, backing: slotBacking)
+            layer: layer, width: newWidth, expertCount: layerLayout.expertCount,
+            allowsDirectMapped: allowsDirectMappedFullBank,
+            projections: layerLayout.projections, backing: slotBacking)
+        if !hadMLXViews {
+            newSlab.releaseMLXViews()
+        }
         lockIfAsked(newSlab)
         var protectedKept = 0
-        for (newIndex, item) in kept.enumerated() {
+        for (seqIndex, item) in kept.enumerated() {
+            let newIndex = newSlab.isDirectMapped ? item.expert : seqIndex
             for role in ExpertProjectionRole.allCases {
                 let src = oldSlab.destination(slot: item.oldIndex, role)
                 let dst = newSlab.destination(slot: newIndex, role)
@@ -1388,6 +1797,38 @@ public final class ExpertSlabPool: @unchecked Sendable {
         slabs[layer] = newSlab
         condition.unlock()
         oldSlab.unlockAll()
+    }
+
+    /// Releases MLX `MLXArray` wrappers for every allocated layer slab while
+    /// keeping the underlying anonymous ``LockableRegion`` memory and all
+    /// resident expert bytes intact for native Metal decode.
+    ///
+    /// Called immediately after an MLX prefill before switching to the native
+    /// Metal chain so MLX's adopted slab `MTLBuffer`s are destroyed instead of
+    /// competing with the native chain's `bytesNoCopy` wrappers inside
+    /// `MTLDevice.recommendedMaxWorkingSetSize` on the first decode passes.
+    /// Any subsequent MLX gather (fallback or next-turn prefill) lazily
+    /// re-adopts the exact same backing pointers with zero copy.
+    @discardableResult
+    public func releaseMLXViews() -> Int {
+        condition.lock()
+        let activeSlabs = Array(slabs.values)
+        let stagingSlab = staging
+        condition.unlock()
+        var released = 0
+        for slab in activeSlabs {
+            if slab.releaseMLXViews() { released += 1 }
+        }
+        _ = stagingSlab?.releaseMLXViews()
+        return released
+    }
+
+    /// Every layer slab's current resident `MLXArray` view status (for tests).
+    internal var retainedMLXViewCount: Int {
+        condition.lock()
+        let activeSlabs = Array(slabs.values)
+        condition.unlock()
+        return activeSlabs.filter(\.hasMLXViews).count
     }
 
     public func shutdown() {
@@ -1415,6 +1856,45 @@ public final class ExpertSlabPool: @unchecked Sendable {
 
     public func slabStacks(layer: Int) throws -> ExpertLayerStacks {
         try slabFor(layer).stacks
+    }
+
+    /// Orders the recency stamps and SLRU protected flags of `layer`'s slab
+    /// from a completed prefill pass's expert ranking without reading storage,
+    /// allocating memory, or modifying read/hit/eviction counters.
+    ///
+    /// - Parameters:
+    ///   - layer: layer index in the pool.
+    ///   - rankedExperts: experts ordered from hottest (most frequently routed /
+    ///     most recent in prefill) to coldest.
+    ///   - multiHitCount: leading count of `rankedExperts` routed by at least
+    ///     two tokens during prefill and thus eligible for SLRU protected
+    ///     promotion (capped at ``protectedCapacity(width:minimumWidth:policy:)``).
+    public func seedPrefillResidency(
+        layer: Int, rankedExperts: [Int], multiHitCount: Int
+    ) {
+        guard !rankedExperts.isEmpty else { return }
+        condition.lock()
+        defer { condition.unlock() }
+        guard !shuttingDown, let slab = slabs[layer] else { return }
+        for expert in rankedExperts.reversed() {
+            guard let slot = slab.slotOfExpert[expert],
+                slab.slots[slot].filling == 0, !slab.slots[slot].failed
+            else { continue }
+            clock &+= 1
+            slab.slots[slot].stamp = clock
+        }
+        let cap = Self.protectedCapacity(
+            width: slab.width, minimumWidth: minimumWidth, policy: cachePolicy)
+        guard cap > 0, multiHitCount > 0 else { return }
+        let promoteCount = Swift.min(cap, Swift.min(multiHitCount, rankedExperts.count))
+        for expert in rankedExperts.prefix(promoteCount).reversed() {
+            guard let slot = slab.slotOfExpert[expert],
+                slab.slots[slot].filling == 0, !slab.slots[slot].failed
+            else { continue }
+            promote(slot, in: slab)
+            clock &+= 1
+            slab.slots[slot].stamp = clock
+        }
     }
 
     // MARK: - Test seams
@@ -1460,6 +1940,13 @@ public final class ExpertSlabPool: @unchecked Sendable {
         condition.lock()
         defer { condition.unlock() }
         return slabs[layer]?.contiguousBacking
+    }
+
+    /// All backing regions of `layer`'s slab (for tests verifying deterministic release).
+    internal func backingRegions(layer: Int) -> [LockableRegion] {
+        condition.lock()
+        defer { condition.unlock() }
+        return slabs[layer]?.regions ?? []
     }
 
     // MARK: - Reading
@@ -1790,26 +2277,56 @@ public final class ExpertSlabPool: @unchecked Sendable {
         var stamp: UInt64 = 0
     }
 
-    /// Reference-counted lifetime holder for ``ExpertSlotBacking/contiguousSlot``,
-    /// ensuring the single shared ``LockableRegion`` frees only when every
-    /// adopted `MLXArray` backed by it has been finalized.
-    private final class ContiguousBackingHolder: @unchecked Sendable {
+    /// Reference-counted owner of a ``LockableRegion`` shared by a ``LayerSlab``
+    /// and any live zero-copy `MLXArray` view adopted from it.
+    ///
+    /// Uses an explicit thread-safe refcount rather than relying on Swift
+    /// closure-capture `deinit`, because `mlx-swift 0.31.4`'s `MLXArray(rawPointer:)`
+    /// finalizer trampoline runs the closure body without releasing the closure
+    /// box. Calling ``release()`` inside each `finalizer` closure and in
+    /// ``LayerSlab/deinit`` deterministically unwires and unmaps ``region``
+    /// once both the slab and every adopted `MLXArray` have been released.
+    private final class SlabRegionOwner: @unchecked Sendable {
+        let region: LockableRegion
         private let lock = NSLock()
-        private let region: LockableRegion
         private var holds: Int
 
-        init(region: LockableRegion, holds: Int) {
+        /// Starts with 1 hold for the owning ``LayerSlab``.
+        init(_ region: LockableRegion) {
             self.region = region
-            self.holds = holds
+            self.holds = 1
         }
 
-        func release() {
+        /// Increments the hold count for a newly adopted `MLXArray` view.
+        /// Must be called while the caller already holds at least one live hold.
+        func retain() {
             lock.lock()
-            holds -= 1
-            let shouldFree = holds <= 0
+            precondition(holds > 0, "SlabRegionOwner retained after final release")
+            holds += 1
             lock.unlock()
-            if shouldFree { region.free() }
         }
+
+        /// Decrements the hold count and frees ``region`` once it reaches zero.
+        /// Thread-safe and idempotent against over-release.
+        func release() {
+            let shouldFree: Bool = lock.withLock {
+                guard holds > 0 else { return false }
+                holds -= 1
+                return holds == 0
+            }
+            if shouldFree {
+                region.free()
+            }
+        }
+
+        deinit { region.free() }
+    }
+
+    private final class CopyFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var flag = false
+        func mark() { lock.withLock { flag = true } }
+        var isMarked: Bool { lock.withLock { flag } }
     }
 
     final class LayerSlab: @unchecked Sendable {
@@ -1820,14 +2337,59 @@ public final class ExpertSlabPool: @unchecked Sendable {
             let biasBase: UnsafeMutableRawPointer?
         }
 
+        private struct StackSpec {
+            let spec: ExpertProjectionSpec
+            let packedBase: UnsafeMutableRawPointer
+            let packedShape: [Int]
+            let packedOwner: SlabRegionOwner
+            let scaleBase: UnsafeMutableRawPointer
+            let scaleShape: [Int]
+            let scaleDType: DType
+            let scaleOwner: SlabRegionOwner
+            let biasBase: UnsafeMutableRawPointer?
+            let biasOwner: SlabRegionOwner?
+
+            func makeWeights() -> ExpertProjectionWeights {
+                let pOwner = packedOwner
+                let sOwner = scaleOwner
+                pOwner.retain()
+                let packed = MLXArray(
+                    rawPointer: packedBase, packedShape, dtype: .uint32,
+                    finalizer: { pOwner.release() })
+                sOwner.retain()
+                let scales = MLXArray(
+                    rawPointer: scaleBase, scaleShape, dtype: scaleDType,
+                    finalizer: { sOwner.release() })
+                let biases: MLXArray? = biasBase.flatMap { base in
+                    guard let bOwner = biasOwner else { return nil }
+                    bOwner.retain()
+                    return MLXArray(
+                        rawPointer: base, scaleShape, dtype: scaleDType,
+                        finalizer: { bOwner.release() })
+                }
+                return ExpertProjectionWeights(
+                    packed: packed, scales: scales, biases: biases, geometry: spec.geometry)
+            }
+        }
+
         let layer: Int
         let width: Int
-        let stacks: ExpertLayerStacks
+        let expertCount: Int
+        let allowsDirectMapped: Bool
+        var isDirectMapped: Bool { allowsDirectMapped && expertCount > 0 && width == expertCount }
+        var fullBankLeases = 0
+        var fullBankPopulated = false
         let projections: [ExpertProjectionRole: Projection]
         let reservedBytes: UInt64
         /// Lockable regions backing this slab (6 or 9 regions under
         /// `.perArrayAnonymous`, 1 contiguous region under `.contiguousSlot`).
         let regions: [LockableRegion]
+        /// Reference-counted owners keeping every backing region alive while
+        /// either this slab or any adopted `MLXArray` still references it.
+        private let regionOwners: [SlabRegionOwner]
+        private let stackSpecs: [ExpertProjectionRole: StackSpec]
+        private let stacksLock = NSLock()
+        private var _stacks: ExpertLayerStacks?
         /// The single contiguous backing region when allocated with
         /// ``ExpertSlotBacking/contiguousSlot``; `nil` otherwise.
         let contiguousBacking: LockableRegion?
@@ -1837,74 +2399,137 @@ public final class ExpertSlabPool: @unchecked Sendable {
         var attachments: [String: AnyObject] = [:]
         let attachmentLock = NSLock()
 
+        var stacks: ExpertLayerStacks {
+            stacksLock.lock()
+            defer { stacksLock.unlock() }
+            if let existing = _stacks { return existing }
+            let built = ExpertLayerStacks(
+                gate: stackSpecs[.gate]!.makeWeights(),
+                up: stackSpecs[.up]!.makeWeights(),
+                down: stackSpecs[.down]!.makeWeights())
+            _stacks = built
+            return built
+        }
+
+        var hasMLXViews: Bool {
+            stacksLock.withLock { _stacks != nil }
+        }
+
+        @discardableResult
+        func releaseMLXViews() -> Bool {
+            stacksLock.withLock {
+                guard _stacks != nil else { return false }
+                _stacks = nil
+                return true
+            }
+        }
+
+        deinit {
+            // Destroy native Metal `bytesNoCopy` attachments and MLX array
+            // views strictly before releasing this slab's own holds on the
+            // backing regions so no `MTLBuffer(bytesNoCopy: deallocator: nil)`
+            // ever outlives its `LockableRegion`.
+            attachmentLock.withLock { attachments.removeAll() }
+            stacksLock.withLock { _stacks = nil }
+            for owner in regionOwners { owner.release() }
+        }
+
         func unlockAll() {
             for region in regions { region.unlock() }
         }
 
         init(
-            layer: Int, width: Int,
+            layer: Int, width: Int, expertCount: Int,
+            allowsDirectMapped: Bool = true,
             projections specs: [ExpertProjectionRole: ExpertProjectionSpec],
             backing: ExpertSlotBacking
         ) throws {
             self.layer = layer
             self.width = width
+            self.expertCount = expertCount
+            self.allowsDirectMapped = allowsDirectMapped
             var weights = [ExpertProjectionRole: ExpertProjectionWeights]()
             var projections = [ExpertProjectionRole: Projection]()
+            var stackSpecs = [ExpertProjectionRole: StackSpec]()
             var regions = [LockableRegion]()
+            var regionOwners = [SlabRegionOwner]()
             var reserved: UInt64 = 0
 
             switch backing {
             case .perArrayAnonymous:
                 self.contiguousBacking = nil
-                for role in ExpertProjectionRole.allCases {
-                    guard let spec = specs[role] else {
-                        throw ExpertCacheError.artifact("layer \(layer) has no \(role.name) spec")
-                    }
-                    try spec.validateForSlab(layer: layer)
-                    let g = spec.geometry
-                    func adopted(_ shape: [Int], _ dtype: DType, _ part: String) throws -> (
-                        MLXArray, UnsafeMutableRawPointer, LockableRegion
-                    ) {
-                        let count = shape.reduce(1, *) * dtype.size
-                        guard let region = LockableRegion.anonymous(
-                            byteCount: count, kind: "heldExperts")
-                        else {
+                var pendingOwners = [SlabRegionOwner]()
+                do {
+                    for role in ExpertProjectionRole.allCases {
+                        guard let spec = specs[role] else {
                             throw ExpertCacheError.artifact(
-                                "layer \(layer) \(role.name): the system did not map "
-                                    + "\(count) B for a slab")
+                                "layer \(layer) has no \(role.name) spec")
                         }
-                        let array = MLXArray(
-                            rawPointer: region.pointer, shape, dtype: dtype,
-                            finalizer: { region.free() })
-                        guard !region.isFreed else {
-                            throw ExpertCacheError.artifact(
-                                "layer \(layer) \(role.name) \(part): MLX copied the slab "
-                                    + "instead of adopting it; refusing to run on a copy")
+                        try spec.validateForSlab(layer: layer)
+                        let g = spec.geometry
+                        func adopted(_ shape: [Int], _ dtype: DType, _ part: String) throws -> (
+                            MLXArray, UnsafeMutableRawPointer, SlabRegionOwner
+                        ) {
+                            let count = shape.reduce(1, *) * dtype.size
+                            guard let region = LockableRegion.anonymous(
+                                byteCount: count, kind: "heldExperts")
+                            else {
+                                throw ExpertCacheError.artifact(
+                                    "layer \(layer) \(role.name): the system did not map "
+                                        + "\(count) B for a slab")
+                            }
+                            let owner = SlabRegionOwner(region)
+                            pendingOwners.append(owner)
+                            owner.retain()
+                            let finalized = CopyFlag()
+                            let array = MLXArray(
+                                rawPointer: region.pointer, shape, dtype: dtype,
+                                finalizer: {
+                                    finalized.mark()
+                                    owner.release()
+                                })
+                            guard !finalized.isMarked else {
+                                throw ExpertCacheError.artifact(
+                                    "layer \(layer) \(role.name) \(part): MLX copied the slab "
+                                        + "instead of adopting it; refusing to run on a copy")
+                            }
+                            try Self.checkOwnership(
+                                array, base: region.pointer, count: count,
+                                name: "layer \(layer) \(role.name) \(part)")
+                            return (array, region.pointer, owner)
                         }
-                        try Self.checkOwnership(
-                            array, base: region.pointer, count: count,
-                            name: "layer \(layer) \(role.name) \(part)")
-                        return (array, region.pointer, region)
+                        let packedShape = spec.packedShape(width: width)
+                        let scaleShape = spec.scaleShape(width: width)
+                        let packed = try adopted(packedShape, .uint32, "packed")
+                        let scales = try adopted(scaleShape, spec.scaleMLXType, "scales")
+                        let biasPart: (MLXArray, UnsafeMutableRawPointer, SlabRegionOwner)?
+                        if spec.hasBiases {
+                            biasPart = try adopted(scaleShape, spec.scaleMLXType, "biases")
+                            regionOwners += [packed.2, scales.2, biasPart!.2]
+                            regions += [packed.2.region, scales.2.region, biasPart!.2.region]
+                        } else {
+                            biasPart = nil
+                            regionOwners += [packed.2, scales.2]
+                            regions += [packed.2.region, scales.2.region]
+                        }
+                        projections[role] = Projection(
+                            spec: spec, packedBase: packed.1, scaleBase: scales.1,
+                            biasBase: biasPart?.1)
+                        stackSpecs[role] = StackSpec(
+                            spec: spec, packedBase: packed.1, packedShape: packedShape,
+                            packedOwner: packed.2, scaleBase: scales.1, scaleShape: scaleShape,
+                            scaleDType: spec.scaleMLXType, scaleOwner: scales.2,
+                            biasBase: biasPart?.1, biasOwner: biasPart?.2)
+                        weights[role] = ExpertProjectionWeights(
+                            packed: packed.0, scales: scales.0, biases: biasPart?.0, geometry: g)
+                        reserved += ExpertSlabPool.reservedBytes(
+                            width: width, packedBytes: spec.packedBytes,
+                            scaleBytes: spec.scaleBytes, hasBiases: spec.hasBiases)
                     }
-                    let packed = try adopted(spec.packedShape(width: width), .uint32, "packed")
-                    let scales = try adopted(spec.scaleShape(width: width), spec.scaleMLXType, "scales")
-                    let biasPart: (MLXArray, UnsafeMutableRawPointer, LockableRegion)?
-                    if spec.hasBiases {
-                        biasPart = try adopted(
-                            spec.scaleShape(width: width), spec.scaleMLXType, "biases")
-                        regions += [packed.2, scales.2, biasPart!.2]
-                    } else {
-                        biasPart = nil
-                        regions += [packed.2, scales.2]
-                    }
-                    projections[role] = Projection(
-                        spec: spec, packedBase: packed.1, scaleBase: scales.1,
-                        biasBase: biasPart?.1)
-                    weights[role] = ExpertProjectionWeights(
-                        packed: packed.0, scales: scales.0, biases: biasPart?.0, geometry: g)
-                    reserved += ExpertSlabPool.reservedBytes(
-                        width: width, packedBytes: spec.packedBytes, scaleBytes: spec.scaleBytes,
-                        hasBiases: spec.hasBiases)
+                } catch {
+                    weights.removeAll()
+                    for owner in pendingOwners { owner.release() }
+                    throw error
                 }
 
             case .contiguousSlot:
@@ -1953,20 +2578,20 @@ public final class ExpertSlabPool: @unchecked Sendable {
                     throw ExpertCacheError.artifact(
                         "layer \(layer): the system did not map \(cursor) B for contiguous slab")
                 }
-                // Extra hold while constructing so a partial failure frees cleanly
-                // once every adopted array and the constructor release their holds.
-                let holder = ContiguousBackingHolder(region: region, holds: plans.count + 1)
-                defer { holder.release() }
+                let owner = SlabRegionOwner(region)
                 var adoptedArrays = [String: (MLXArray, UnsafeMutableRawPointer)]()
-                var createdCount = 0
                 do {
                     for plan in plans {
                         let ptr = region.pointer + plan.offset
+                        owner.retain()
+                        let finalized = CopyFlag()
                         let array = MLXArray(
                             rawPointer: ptr, plan.shape, dtype: plan.dtype,
-                            finalizer: { holder.release() })
-                        createdCount += 1
-                        guard !region.isFreed else {
+                            finalizer: {
+                                finalized.mark()
+                                owner.release()
+                            })
+                        guard !finalized.isMarked else {
                             throw ExpertCacheError.artifact(
                                 "layer \(layer) \(plan.role.name) \(plan.part): MLX copied the "
                                     + "contiguous slab instead of adopting it")
@@ -1977,7 +2602,8 @@ public final class ExpertSlabPool: @unchecked Sendable {
                         adoptedArrays["\(plan.role.name).\(plan.part)"] = (array, ptr)
                     }
                 } catch {
-                    for _ in createdCount..<plans.count { holder.release() }
+                    adoptedArrays.removeAll()
+                    owner.release()
                     throw error
                 }
                 for role in ExpertProjectionRole.allCases {
@@ -1987,17 +2613,25 @@ public final class ExpertSlabPool: @unchecked Sendable {
                     let b = spec.hasBiases ? adoptedArrays["\(role.name).biases"] : nil
                     projections[role] = Projection(
                         spec: spec, packedBase: p.1, scaleBase: s.1, biasBase: b?.1)
+                    stackSpecs[role] = StackSpec(
+                        spec: spec, packedBase: p.1, packedShape: spec.packedShape(width: width),
+                        packedOwner: owner, scaleBase: s.1,
+                        scaleShape: spec.scaleShape(width: width), scaleDType: spec.scaleMLXType,
+                        scaleOwner: owner, biasBase: b?.1, biasOwner: b != nil ? owner : nil)
                     weights[role] = ExpertProjectionWeights(
                         packed: p.0, scales: s.0, biases: b?.0, geometry: spec.geometry)
                 }
                 self.contiguousBacking = region
+                regionOwners = [owner]
                 regions = [region]
                 reserved = UInt64(region.byteCount)
             }
 
-            self.stacks = ExpertLayerStacks(
+            self._stacks = ExpertLayerStacks(
                 gate: weights[.gate]!, up: weights[.up]!, down: weights[.down]!)
             self.projections = projections
+            self.stackSpecs = stackSpecs
+            self.regionOwners = regionOwners
             self.regions = regions
             self.reservedBytes = reserved
             self.slots = Array(repeating: Slot(), count: width)

@@ -517,9 +517,11 @@ struct ConversationView: View {
 
     private func composerArea(_ conversation: Conversation) -> some View {
         @Bindable var model = model
+        let plan = model.budgetPlan(for: conversation)
         // The download's empty state says why the chat waits; a notice above
         // the composer would say it twice.
-        let notice = showsDownloadWait(conversation) ? nil : blockingNotice(conversation)
+        let notice =
+            showsDownloadWait(conversation) ? nil : blockingNotice(conversation, plan: plan)
         return GlassEffectContainer(spacing: MRSpace.s3) {
             VStack(spacing: MRSpace.s2) {
                 if !followsLatest, !showsIntroduction(conversation) {
@@ -540,7 +542,7 @@ struct ConversationView: View {
                     canSend: canSend(conversation),
                     progress: ringProgress,
                     isStalled: layerIsStalled,
-                    status: statusLine(conversation),
+                    status: statusLine(conversation, plan: plan),
                     focus: $composerFocused,
                     thinking: composerThinking(conversation),
                     onSend: { send(conversation) },
@@ -608,8 +610,8 @@ struct ConversationView: View {
         .accessibilityIdentifier("chat-latest")
     }
 
-    private func blockingNotice(_ conversation: Conversation) -> UserNotice? {
-        let plan = model.budgetPlan(for: conversation)
+    private func blockingNotice(_ conversation: Conversation, plan: BudgetPlan? = nil) -> UserNotice? {
+        let resolvedPlan = plan ?? model.budgetPlan(for: conversation)
         return ConversationNotices.blocking(
             ConversationNotices.BlockingInput(
                 awaitingCatalog: model.isAwaitingCatalogEntry(for: conversation.settings.model),
@@ -617,8 +619,8 @@ struct ConversationView: View {
                 modelName: modelName,
                 driveName: unavailableDriveName(for: conversation.settings.model),
                 busy: model.runBusyNotice(for: conversationID),
-                budgetRefusal: plan?.refusal,
-                readAheadRefusal: plan?.readAheadRefusal,
+                budgetRefusal: resolvedPlan?.refusal,
+                readAheadRefusal: resolvedPlan?.readAheadRefusal,
                 preparation: model.runPreparationNotice(for: conversationID),
                 writeError: model.conversationWriteError,
                 storageError: model.conversationStorageError,
@@ -680,12 +682,13 @@ struct ConversationView: View {
         ComposerProgress(snapshot: snapshot)
     }
 
-    private func statusLine(_ conversation: Conversation) -> ChatStatusLine {
+    private func statusLine(_ conversation: Conversation, plan: BudgetPlan? = nil) -> ChatStatusLine {
         let limit = conversation.settings.memoryBudgetBytes
         let live: ChatStatusLine.Live? =
             isRunning
             ? ChatStatusLine.Live(snapshot: snapshot, limitBytes: limit) : nil
         let lastReply = conversation.messages.last { $0.role != .user }
+        let resolvedPlan = plan ?? model.budgetPlan(for: conversation)
         return ChatStatusLine.resolve(
             modelName: modelName,
             limitBytes: limit,
@@ -697,7 +700,7 @@ struct ConversationView: View {
                     ? snapshot.tokensCompleted
                     : (conversation.messages.last.map { $0.role != .user } == true
                         ? conversation.messages.last?.tokenIDs.count ?? 0 : 0),
-                ceiling: model.budgetPlan(for: conversation)?.conversationTokenCeiling))
+                ceiling: resolvedPlan?.conversationTokenCeiling))
     }
 
     // MARK: Actions
@@ -709,9 +712,24 @@ struct ConversationView: View {
         case (.tryAgain, .reply): return model.canStartTurn(in: conversationID)
         case (.tryAgain, .composer):
             return model.conversationWriteError != nil || canSend(conversation)
-        case (.stop, _): return isRunning && !isStopping
+        case (.stop, _):
+            #if os(macOS)
+                return Self.stopNoticeActionEnabled(
+                    isRunning: isRunning,
+                    isStopping: isStopping,
+                    isLocalAPIServerGenerating: model.isLocalAPIServerGenerating)
+            #else
+                return Self.stopNoticeActionEnabled(
+                    isRunning: isRunning, isStopping: isStopping)
+            #endif
         default: return true
         }
+    }
+
+    static func stopNoticeActionEnabled(
+        isRunning: Bool, isStopping: Bool, isLocalAPIServerGenerating: Bool = false
+    ) -> Bool {
+        (isRunning && !isStopping) || isLocalAPIServerGenerating
     }
 
     private func perform(
@@ -2150,29 +2168,359 @@ struct ReplyFreshRange: Equatable, Sendable {
     /// the last block fades; a chunk that rewrote earlier text (a closing
     /// `**` that turns a word bold) fades nothing.
     static func between(_ old: String, _ new: String) -> ReplyFreshRange? {
-        guard new.count > old.count, new.hasPrefix(old) else { return nil }
-        let newBlocks = MRAnswerMarkdown.blocks(in: new)
-        guard let last = newBlocks.indices.last else { return nil }
-        let oldBlocks = MRAnswerMarkdown.blocks(in: old)
-        guard last < oldBlocks.count, sameKind(oldBlocks[last], newBlocks[last]) else {
-            return ReplyFreshRange(block: last, offset: 0)
-        }
-        let before = drawn(oldBlocks[last])
-        let after = drawn(newBlocks[last])
-        guard after.count > before.count, after.hasPrefix(before) else { return nil }
-        return ReplyFreshRange(block: last, offset: before.count)
+        guard new.utf8.count > old.utf8.count,
+            MRAnswerMarkdown.hasRawUTF8Prefix(new, prefix: old)
+        else { return nil }
+        var document = MRAnswerMarkdown.StreamingDocument(source: old)
+        let result = document.update(to: new)
+        guard let block = result.freshBlock, let offset = result.freshOffset else { return nil }
+        return ReplyFreshRange(block: block, offset: offset)
     }
 
     static func drawn(_ block: MRAnswerMarkdown.Block) -> String {
-        if case .code = block.kind { return block.text }
-        return String(MRAnswerMarkdown.inline(block.text).characters)
+        MRAnswerMarkdown.RenderedBlock(block: block).drawn
+    }
+}
+
+/// Caps a view's width while preserving its natural single-line width when narrower,
+/// so table cells inside a horizontal `ScrollView` never stretch infinitely or clip.
+private struct CappedWidthLayout: Layout {
+    var maxWidth: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let limit = min(proposal.width ?? maxWidth, maxWidth)
+        let natural = child.sizeThatFits(.unspecified)
+        if natural.width <= limit || !limit.isFinite {
+            return natural
+        }
+        return child.sizeThatFits(ProposedViewSize(width: limit, height: nil))
     }
 
-    private static func sameKind(_ a: MRAnswerMarkdown.Block, _ b: MRAnswerMarkdown.Block) -> Bool {
-        switch (a.kind, b.kind) {
-        case (.code, .code): return true
-        default: return a.kind == b.kind
+    func placeSubviews(
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) {
+        guard let child = subviews.first else { return }
+        child.place(
+            at: bounds.origin,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+}
+
+/// Native SwiftUI GFM table view. Renders pre-styled `RenderedTable` cells in a
+/// `Grid` with column alignments, tabular digits, hairline dividers, and horizontal
+/// scrolling when wider than the chat column.
+private struct ReplyTableView: View {
+    let table: MRAnswerMarkdown.RenderedTable
+    let freshOffset: Int?
+
+    @ScaledMetric(relativeTo: .body) private var scaledColumnCap: CGFloat = 240
+
+    private var maxColumnWidth: CGFloat {
+        #if os(iOS)
+            return min(max(180, scaledColumnCap * 0.85), 320)
+        #else
+            return min(max(200, scaledColumnCap), 360)
+        #endif
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: MRRadius.tile, style: .continuous)
+        ViewThatFits(in: .horizontal) {
+            tableGrid
+                .background(MRColor.bubble, in: shape)
+                .clipShape(shape)
+            ScrollView(.horizontal, showsIndicators: false) {
+                tableGrid
+            }
+            .background(MRColor.bubble, in: shape)
+            .clipShape(shape)
         }
+    }
+
+    private var tableGrid: some View {
+        let offsets = freshOffset != nil ? Self.cellStartOffsets(for: table) : nil
+        return Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+            headerRow(offsets: offsets?.headers)
+            if !table.rows.isEmpty {
+                headerDivider
+                ForEach(Array(table.rows.enumerated()), id: \.offset) { rowIndex, row in
+                    if rowIndex > 0 {
+                        rowDivider
+                    }
+                    bodyRow(
+                        row,
+                        offsets: offsets.map { $0.rows[rowIndex] })
+                }
+            }
+        }
+        .font(MRTextStyle.secondary.font.monospacedDigit())
+        .foregroundStyle(.primary)
+        .lineSpacing(3)
+    }
+
+    private func headerRow(offsets: [Int?]?) -> some View {
+        GridRow {
+            ForEach(Array(table.headers.enumerated()), id: \.offset) { colIndex, cell in
+                let alignment = columnAlignment(at: colIndex)
+                cellView(
+                    cell,
+                    alignment: alignment,
+                    startOffset: offsets?[colIndex],
+                    isHeader: true)
+            }
+        }
+    }
+
+    private func bodyRow(_ row: [MRAnswerMarkdown.RenderedCell], offsets: [Int?]?) -> some View {
+        GridRow {
+            ForEach(Array(row.enumerated()), id: \.offset) { colIndex, cell in
+                let alignment = columnAlignment(at: colIndex)
+                cellView(
+                    cell,
+                    alignment: alignment,
+                    startOffset: offsets?[colIndex],
+                    isHeader: false)
+            }
+        }
+    }
+
+    private func cellView(
+        _ cell: MRAnswerMarkdown.RenderedCell,
+        alignment: MRAnswerMarkdown.TableAlignment,
+        startOffset: Int?,
+        isHeader: Bool
+    ) -> some View {
+        CappedWidthLayout(maxWidth: maxColumnWidth) {
+            cellText(cell, startOffset: startOffset)
+                .fontWeight(isHeader ? .semibold : .regular)
+                .multilineTextAlignment(Self.textAlignment(alignment))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, MRSpace.s3)
+        .padding(.vertical, isHeader ? MRSpace.s2 + 2 : MRSpace.s2)
+        .gridColumnAlignment(Self.horizontalAlignment(alignment))
+    }
+
+    private var headerDivider: some View {
+        Rectangle()
+            .fill(MRColor.separator.opacity(0.75))
+            .frame(height: 1)
+            .gridCellUnsizedAxes(.horizontal)
+    }
+
+    private var rowDivider: some View {
+        Rectangle()
+            .fill(MRColor.separator.opacity(0.4))
+            .frame(height: 0.5)
+            .gridCellUnsizedAxes(.horizontal)
+    }
+
+    private func columnAlignment(at index: Int) -> MRAnswerMarkdown.TableAlignment {
+        index < table.alignments.count ? table.alignments[index] : .leading
+    }
+
+    private func cellText(_ cell: MRAnswerMarkdown.RenderedCell, startOffset: Int?) -> Text {
+        guard let freshOffset, let startOffset, !cell.drawn.isEmpty else {
+            return Text(cell.styled)
+        }
+        let count = cell.drawn.count
+        if freshOffset >= startOffset + count {
+            return Text(cell.styled)
+        }
+        if freshOffset <= startOffset {
+            return Text(cell.styled).customAttribute(FreshChunk())
+        }
+        return ReplyBlockView.split(cell.styled, at: freshOffset - startOffset)
+    }
+
+    private static func textAlignment(_ alignment: MRAnswerMarkdown.TableAlignment) -> TextAlignment {
+        switch alignment {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    private static func horizontalAlignment(_ alignment: MRAnswerMarkdown.TableAlignment)
+        -> HorizontalAlignment
+    {
+        switch alignment {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    private struct TableOffsets {
+        let headers: [Int?]
+        let rows: [[Int?]]
+    }
+
+    /// Computes exact starting character offsets in `RenderedBlock.drawn` for every
+    /// non-empty cell so streaming `FreshChunk` fades only newly appended text.
+    private static func cellStartOffsets(for table: MRAnswerMarkdown.RenderedTable) -> TableOffsets {
+        var cursor = 0
+        func rowOffsets(_ cells: [MRAnswerMarkdown.RenderedCell]) -> [Int?] {
+            var lastNonEmpty = cells.count - 1
+            while lastNonEmpty >= 0 && cells[lastNonEmpty].drawn.isEmpty {
+                lastNonEmpty -= 1
+            }
+            var starts = [Int?](repeating: nil, count: cells.count)
+            guard lastNonEmpty >= 0 else { return starts }
+            for index in 0...lastNonEmpty {
+                starts[index] = cursor
+                cursor += cells[index].drawn.count
+                if index < lastNonEmpty {
+                    cursor += 1  // "\t"
+                }
+            }
+            return starts
+        }
+
+        let headerStarts = rowOffsets(table.headers)
+        var rowStarts: [[Int?]] = []
+        rowStarts.reserveCapacity(table.rows.count)
+        for row in table.rows {
+            cursor += 1  // "\n"
+            rowStarts.append(rowOffsets(row))
+        }
+        return TableOffsets(headers: headerStarts, rows: rowStarts)
+    }
+}
+
+/// Renders one pre-styled Markdown block. Equatable so settled blocks above
+/// the active tail skip body re-evaluation when later chunks arrive.
+private struct ReplyBlockView: View, Equatable {
+    let rendered: MRAnswerMarkdown.RenderedBlock
+    let freshOffset: Int?
+
+    var body: some View {
+        switch rendered.block.kind {
+        case .paragraph:
+            inlineView
+        case .heading(let level):
+            headingView(level: level)
+        case .bullet:
+            marker("\u{2022}")
+        case .ordered(let number):
+            marker("\(number).")
+        case .task(let checked):
+            taskView(checked: checked)
+        case .quote(let depth):
+            quoteView(depth: depth)
+        case .thematicBreak:
+            Rectangle()
+                .fill(MRColor.separator)
+                .frame(height: 1)
+                .padding(.vertical, MRSpace.s1)
+                .accessibilityHidden(true)
+        case .table:
+            if let table = rendered.table {
+                ReplyTableView(table: table, freshOffset: freshOffset)
+            }
+        case .code(let language):
+            codeView(language: language)
+        }
+    }
+
+    @ViewBuilder
+    private func headingView(level: Int) -> some View {
+        switch level {
+        case 1:
+            inlineView
+                .font(MRTextStyle.title.font)
+        case 2:
+            inlineView
+                .font(.title3.weight(.semibold))
+        case 3:
+            inlineView
+                .font(MRTextStyle.headline.font)
+        case 4:
+            inlineView
+                .font(MRTextStyle.body.font.weight(.semibold))
+        default:
+            inlineView
+                .font(MRTextStyle.secondary.font.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func taskView(checked: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
+            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                .font(MRTextStyle.secondary.font)
+                .foregroundStyle(checked ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                .accessibilityHidden(true)
+            inlineView
+        }
+        .padding(.leading, CGFloat(rendered.block.indent) * MRSpace.s4)
+    }
+
+    private func quoteView(depth: Int) -> some View {
+        let barCount = max(1, depth)
+        let barInset = MRSpace.s3 + CGFloat(barCount - 1) * MRSpace.s2
+        return inlineView
+            .foregroundStyle(.secondary)
+            .padding(.leading, barInset)
+            .overlay(alignment: .leading) {
+                HStack(spacing: MRSpace.s1 + 1) {
+                    ForEach(0..<barCount, id: \.self) { _ in
+                        Capsule()
+                            .fill(.quaternary)
+                            .frame(width: 3)
+                    }
+                }
+            }
+    }
+
+    private func codeView(language: String?) -> some View {
+        VStack(alignment: .leading, spacing: MRSpace.s1) {
+            if let language {
+                Text(language)
+                    .mrTextStyle(.footnote)
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                Self.split(rendered.styled, at: freshOffset)
+                    .font(MRTextStyle.monospacedFootnote.font)
+                    .lineSpacing(2)
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+        }
+        .padding(MRSpace.s3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            MRColor.bubble,
+            in: RoundedRectangle(cornerRadius: MRRadius.tile, style: .continuous))
+    }
+
+    private var inlineView: some View {
+        Self.split(rendered.styled, at: freshOffset)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func marker(_ symbol: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
+            Text(symbol)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            inlineView
+        }
+        .padding(.leading, CGFloat(rendered.block.indent) * MRSpace.s4)
+    }
+
+    /// The text, with the characters from `offset` on marked as the fresh chunk.
+    static func split(_ attributed: AttributedString, at offset: Int?) -> Text {
+        guard let offset, offset < attributed.characters.count else {
+            return Text(attributed)
+        }
+        let index = attributed.index(attributed.startIndex, offsetByCharacters: max(0, offset))
+        let old = Text(AttributedString(attributed[..<index]))
+        let new = Text(AttributedString(attributed[index...])).customAttribute(FreshChunk())
+        return Text("\(old)\(new)")
     }
 }
 
@@ -2183,10 +2531,14 @@ struct ReplyText: View {
     var fresh: ReplyFreshRange?
 
     var body: some View {
-        let blocks = MRAnswerMarkdown.blocks(in: source)
+        let blocks = MRAnswerMarkdown.blocks(in: source).map(MRAnswerMarkdown.RenderedBlock.init(block:))
         VStack(alignment: .leading, spacing: MRSpace.s3) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                view(for: block, fresh: fresh?.block == index ? fresh?.offset : nil)
+                ReplyBlockView(
+                    rendered: block,
+                    freshOffset: fresh?.block == index ? fresh?.offset : nil
+                )
+                .equatable()
             }
         }
         .font(MRTextStyle.body.font)
@@ -2195,122 +2547,135 @@ struct ReplyText: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
-    private func view(for block: MRAnswerMarkdown.Block, fresh: Int?) -> some View {
-        switch block.kind {
-        case .paragraph:
-            inline(block.text, fresh: fresh)
-        case .heading:
-            inline(block.text, fresh: fresh)
-                .font(MRTextStyle.headline.font)
-        case .bullet:
-            marker("\u{2022}", block: block, fresh: fresh)
-        case .ordered(let number):
-            marker("\(number).", block: block, fresh: fresh)
-        case .quote:
-            inline(block.text, fresh: fresh)
-                .foregroundStyle(.secondary)
-                .padding(.leading, MRSpace.s3)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(.quaternary).frame(width: 3)
-                }
-        case .code(let language):
-            VStack(alignment: .leading, spacing: MRSpace.s1) {
-                if let language {
-                    Text(language)
-                        .mrTextStyle(.footnote)
-                }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    split(AttributedString(block.text), at: fresh)
-                        .font(MRTextStyle.monospacedFootnote.font)
-                        .lineSpacing(2)
-                        .fixedSize(horizontal: true, vertical: true)
-                }
-            }
-            .padding(MRSpace.s3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                MRColor.bubble,
-                in: RoundedRectangle(cornerRadius: MRRadius.tile, style: .continuous))
-        }
-    }
-
-    private func inline(_ text: String, fresh: Int?) -> some View {
-        split(Self.styled(text), at: fresh)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func marker(_ symbol: String, block: MRAnswerMarkdown.Block, fresh: Int?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
-            Text(symbol)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            inline(block.text, fresh: fresh)
-        }
-        .padding(.leading, CGFloat(block.indent) * MRSpace.s4)
-    }
-
-    /// The text, with the characters from `offset` on marked as the fresh
-    /// chunk.
-    private func split(_ attributed: AttributedString, at offset: Int?) -> Text {
-        guard let offset, offset < attributed.characters.count else {
-            return Text(attributed)
-        }
-        let index = attributed.index(attributed.startIndex, offsetByCharacters: max(0, offset))
-        let old = Text(AttributedString(attributed[..<index]))
-        let new = Text(AttributedString(attributed[index...])).customAttribute(FreshChunk())
-        return Text("\(old)\(new)")
+    /// A reply as it is drawn: without the whitespace a model often writes
+    /// before its first word.
+    static func shown(_ text: String) -> String {
+        guard let first = text.first, first.isWhitespace || first.isNewline else { return text }
+        return String(text.drop { $0.isWhitespace || $0.isNewline })
     }
 
     /// Inline Markdown in the reply's own type: inline code in monospace on a
     /// quiet fill, at the size of the text around it.
-    /// A reply as it is drawn: without the whitespace a model often writes
-    /// before its first word.
-    static func shown(_ text: String) -> String {
-        String(text.drop { $0.isWhitespace || $0.isNewline })
-    }
-
     static func styled(_ text: String) -> AttributedString {
-        var attributed = MRAnswerMarkdown.inline(text)
-        let code = attributed.runs
-            .filter { $0.inlinePresentationIntent?.contains(.code) == true }
-            .map(\.range)
-        for range in code {
-            attributed[range].swiftUI.font = MRTextStyle.monospacedBody.font
-            attributed[range].swiftUI.backgroundColor = MRColor.bubble
-        }
-        return attributed
+        MRAnswerMarkdown.inline(
+            text,
+            codeFont: MRTextStyle.monospacedBody.font,
+            codeBackground: MRColor.bubble)
     }
 }
 
 /// A reply as it is written. Each new chunk fades in over 0.18 s; text
 /// already on screen stays still. No caret. Under Reduce Motion the words
 /// simply appear.
+///
+/// Settled blocks above the active tail are parsed and styled once and rendered
+/// outside the keyframe animator, so `FreshChunkRenderer` only draws the single
+/// active tail block.
 struct StreamingText: View {
     let text: String
     var isStreaming = true
+    var accessibilityName: String? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var shown: String?
+    @State private var document = MRAnswerMarkdown.StreamingDocument()
+    @State private var hasMounted = false
     @State private var fresh: ReplyFreshRange?
     @State private var chunk = 0
 
     var body: some View {
-        ReplyText(source: shown ?? text, fresh: isStreaming && !reduceMotion ? fresh : nil)
-            .keyframeAnimator(initialValue: 1.0, trigger: chunk) { content, opacity in
-                content.textRenderer(FreshChunkRenderer(opacity: opacity))
-            } keyframes: { _ in
-                KeyframeTrack {
-                    MoveKeyframe(0.0)
-                    LinearKeyframe(1.0, duration: MRMotion.chunkFadeDuration)
+        let activeDocument = hasMounted ? document : MRAnswerMarkdown.StreamingDocument(source: text)
+        let activeFresh = isStreaming && !reduceMotion ? fresh : nil
+        let settledCount = activeDocument.settledPrefixCount
+        let lastIndex = activeDocument.blockCount - 1
+        let content = VStack(alignment: .leading, spacing: MRSpace.s3) {
+            if settledCount > 0 {
+                ForEach(0..<settledCount, id: \.self) { index in
+                    ReplyBlockView(rendered: activeDocument.block(at: index), freshOffset: nil)
+                        .equatable()
                 }
             }
-            .onChange(of: text) { _, new in
-                fresh = ReplyFreshRange.between(shown ?? "", new)
-                shown = new
-                chunk &+= 1
+            if lastIndex >= 0 {
+                let tailBlock = activeDocument.block(at: lastIndex)
+                if isStreaming {
+                    let tailFreshOffset = activeFresh?.block == lastIndex ? activeFresh?.offset : nil
+                    ReplyBlockView(rendered: tailBlock, freshOffset: tailFreshOffset)
+                        .equatable()
+                        .keyframeAnimator(initialValue: 1.0, trigger: chunk) { content, opacity in
+                            content.textRenderer(FreshChunkRenderer(opacity: opacity))
+                        } keyframes: { _ in
+                            KeyframeTrack {
+                                MoveKeyframe(0.0)
+                                LinearKeyframe(1.0, duration: MRMotion.chunkFadeDuration)
+                            }
+                        }
+                } else {
+                    ReplyBlockView(rendered: tailBlock, freshOffset: nil)
+                        .equatable()
+                }
             }
+        }
+        .font(MRTextStyle.body.font)
+        .foregroundStyle(.primary)
+        .lineSpacing(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: text, initial: true) { _, new in
+            if !hasMounted {
+                _ = document.update(to: new)
+                hasMounted = true
+                fresh = nil
+                return
+            }
+            let update = document.update(to: new)
+            guard update.changed else { return }
+            if let block = update.freshBlock, let offset = update.freshOffset {
+                fresh = ReplyFreshRange(block: block, offset: offset)
+            } else {
+                fresh = nil
+            }
+            chunk &+= 1
+        }
+
+        if let accessibilityName {
+            content
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(isStreaming ? "\(accessibilityName), writing" : accessibilityName)
+                .accessibilityValue(activeDocument.spokenText)
+        } else {
+            content
+        }
+    }
+}
+
+/// Equatable answer body isolated from `RunSnapshot` so layer phase and telemetry
+/// updates that do not change the streamed answer skip Markdown and accessibility work.
+private struct PendingAnswerBody: View, Equatable {
+    let text: String
+    let word: String?
+    let isRunning: Bool
+    let name: String
+    let isReplaying: Bool
+
+    var body: some View {
+        Group {
+            if !text.isEmpty {
+                StreamingText(text: text, isStreaming: isRunning, accessibilityName: name)
+            } else if let word {
+                ShimmerWord(word)
+                    .accessibilityIdentifier(
+                        isReplaying ? "conversation.replay" : "conversation.reading")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(name)
+                    .accessibilityValue(word)
+            } else {
+                Color.clear
+                    .frame(height: 0)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(name)
+                    .accessibilityValue("")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -2364,20 +2729,14 @@ struct PendingTurnView: View {
                     endedBeforeAnswer: !isRunning && parts.endedBeforeAnswer,
                     isOpen: thinkingOpen)
             }
-            Group {
-                if !text.isEmpty {
-                    StreamingText(text: text, isStreaming: isRunning)
-                } else if let word {
-                    ShimmerWord(word)
-                        .accessibilityIdentifier(
-                            snapshot.replayProgress == nil
-                                ? "conversation.reading" : "conversation.replay")
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(text.isEmpty || !isRunning ? name : "\(name), writing")
-            .accessibilityValue(text.isEmpty ? (word ?? "") : MRAnswerMarkdown.spokenText(text))
+            PendingAnswerBody(
+                text: text,
+                word: word,
+                isRunning: isRunning,
+                name: name,
+                isReplaying: snapshot.replayProgress != nil
+            )
+            .equatable()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
