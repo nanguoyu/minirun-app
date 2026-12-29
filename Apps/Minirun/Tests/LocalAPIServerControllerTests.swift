@@ -664,6 +664,31 @@
             XCTAssertEqual(
                 appModel.localAPIServer.registeredModelIDs, [ModelID.qwen4_35BA3B.rawValue])
 
+            // Track the lifecycle transition triggered by the interleaved toggles so we
+            // wait for the newer start to actually pass through `.starting` and settle in
+            // `.running`, rather than matching the stale `initialPort` before the scheduled
+            // task begins.
+            let originalOnLifecycleChanged = appModel.localAPIServer.onLifecycleChanged
+            var sawStartingTransition = false
+            var sawRunningAfterStarting = false
+            appModel.localAPIServer.onLifecycleChanged = { [weak appModel] in
+                originalOnLifecycleChanged?()
+                guard let server = appModel?.localAPIServer else { return }
+                switch server.state {
+                case .starting:
+                    sawStartingTransition = true
+                case .running:
+                    if sawStartingTransition {
+                        sawRunningAfterStarting = true
+                    }
+                default:
+                    break
+                }
+            }
+            defer {
+                appModel.localAPIServer.onLifecycleChanged = originalOnLifecycleChanged
+            }
+
             // Rapidly toggle OFF then ON before the stop task finishes unwinding,
             // repeating several times to exercise MainActor re-entrancy across awaits.
             for _ in 0..<5 {
@@ -672,7 +697,8 @@
             }
 
             try await waitUntilTrue("newer start settles in running state with models intact") {
-                appModel.localAPIServer.boundPort != nil
+                sawRunningAfterStarting
+                    && appModel.localAPIServer.boundPort != nil
                     && appModel.localAPIServer.registeredModelIDs
                         == [ModelID.qwen4_35BA3B.rawValue]
             }
