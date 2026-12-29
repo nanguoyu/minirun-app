@@ -16,10 +16,12 @@ final class CatalogNamingTests: XCTestCase {
 
     /// The names the product uses, by identity.
     private static let expected: [ModelID: String] = [
-        .kimiK3: "Kimi K3",
-        .deepseekV4Flash: "DeepSeek V4 Flash",
-        .deepseekV41Flash: "DeepSeek V4.1 Flash",
-        .minimaxH3: "MiniMax H3",
+        .kimiK3: "Kimi K3 (4-bit)",
+        .deepseekV4Flash: "DeepSeek V4 Flash (4-bit)",
+        .deepseekV41Flash: "DeepSeek V4.1 Flash (4-bit)",
+        .deepseekV41Flash_GSQRCO: "DeepSeek V4.1 Flash (2-bit)",
+        .minimaxH3: "MiniMax H3 (8-bit)",
+        .qwen4_35BA3B_GSQRCO: "Qwen4 35B-A3B (3-bit)",
     ]
 
     func testEveryModelIsShownUnderItsRealName() throws {
@@ -28,6 +30,36 @@ final class CatalogNamingTests: XCTestCase {
             XCTAssertEqual(entry.descriptor.displayName, name)
         }
         XCTAssertEqual(CatalogFixtures.all.count, Self.expected.count)
+    }
+
+    /// Two builds of one model differ by their bit width, so every name states it.
+    func testEveryNameStatesItsBitWidth() {
+        let names = ModelCatalog.bundled.models.map(\.displayName)
+            + ModelCatalog.bundled.retained.map(\.descriptor.displayName)
+            + CatalogFixtures.all.map(\.descriptor.displayName)
+            + [Qwen4Publication.displayName]
+        for name in names {
+            XCTAssertNotNil(
+                name.range(of: #"\([0-9]-bit[,)]"#, options: .regularExpression), name)
+        }
+    }
+
+    /// A list saved before the names stated the bit width shows them all the same.
+    func testASavedListTakesThisBuildsNames() throws {
+        let listed = ModelCatalog.bundled.models + ModelCatalog.bundled.retained.map(\.descriptor)
+        for descriptor in listed {
+            var saved = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: MinirunKitJSON.encoder().encode(descriptor))
+                    as? [String: Any])
+            saved["displayName"] = "An earlier name"
+            let snapshot = ModelCatalogSnapshot(
+                generatedAt: Date(), origin: .live,
+                models: [
+                    try MinirunKitJSON.decoder().decode(
+                        ModelDescriptor.self, from: JSONSerialization.data(withJSONObject: saved))
+                ])
+            XCTAssertEqual(ProductCatalogPolicy.applying(to: snapshot).models, [descriptor])
+        }
     }
 
     /// The kit ships its own catalog and the app ships a preview one. They are
@@ -63,6 +95,14 @@ final class CatalogNamingTests: XCTestCase {
             ModelPublisherIdentity.resolve(
                 modelID: .deepseekV4Flash, displayName: "unrelated", repositoryID: nil),
             .deepSeek)
+        XCTAssertEqual(
+            ModelPublisherIdentity.resolve(
+                modelID: .deepseekV41Flash_GSQRCO, displayName: "unrelated", repositoryID: nil),
+            .deepSeek)
+        XCTAssertEqual(
+            ModelPublisherIdentity.resolve(
+                modelID: .qwen4_35BA3B_GSQRCO, displayName: "unrelated", repositoryID: nil),
+            .qwen)
         XCTAssertEqual(
             ModelPublisherIdentity.resolve(
                 modelID: .minimaxH3, displayName: "unrelated", repositoryID: nil),
@@ -446,7 +486,10 @@ final class CatalogNamingTests: XCTestCase {
 
             XCTAssertEqual(
                 model.entries.map(\.id),
-                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .minimaxH3, .qwen4_35BA3B])
+                [
+                    .kimiK3, .deepseekV4Flash, .deepseekV41Flash, .deepseekV41Flash_GSQRCO,
+                    .minimaxH3, .qwen4_35BA3B_GSQRCO, .qwen4_35BA3B,
+                ])
             XCTAssertNotNil(model.entry(.minimaxH3))
             XCTAssertNil(model.capabilities(for: .minimaxH3))
         }
@@ -524,7 +567,7 @@ final class CatalogNamingTests: XCTestCase {
             downloadServices: .preview(entries: entries),
             seedRecordedRuns: false, startDiscovery: false)
 
-        XCTAssertEqual(entries.count, 4)
+        XCTAssertEqual(entries.count, 6)
         XCTAssertEqual(CatalogFixtures.kimiK3.descriptor.runner, .decodeRunner)
         for entry in entries {
             let fitness = model.effectiveProductFitness(for: entry)
@@ -608,9 +651,8 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertTrue(model.catalogEntriesForPresentation.isEmpty)
         XCTAssertEqual(
             model.publishedModelsForPresentation.map(\.id),
-            CatalogFixtures.snapshot.models.compactMap { descriptor in
-                descriptor.source.repo == nil ? nil : descriptor.id
-            }.sorted { $0.rawValue < $1.rawValue })
+            CatalogFixtures.snapshot.models.filter { $0.source.repo != nil }
+                .sorted { $0.displayName < $1.displayName }.map(\.id))
     }
 
     @MainActor
@@ -665,7 +707,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertEqual(source.listCount, 1)
         XCTAssertEqual(source.fetchCount, 0)
         XCTAssertEqual(model.publishedModelsOrigin, .live)
-        XCTAssertEqual(model.publishedModelsForPresentation.count, 4)
+        XCTAssertEqual(model.publishedModelsForPresentation.count, 6)
         XCTAssertEqual(model.snapshot.origin, .cached)
     }
 
@@ -862,7 +904,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertFalse(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
         XCTAssertEqual(
             model.blockingNotice(for: launch.chat)?.text,
-            "Qwen4 35B-A3B isn't on this device.")
+            "Qwen4 35B-A3B (4-bit) isn't on this device.")
         XCTAssertFalse(model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
     }
 
@@ -885,7 +927,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertNil(model.entry(.qwen4_35BA3B))
         XCTAssertEqual(
             model.blockingNotice(for: launch.chat)?.text,
-            UserNotice.cannotUse(model: "Qwen4 35B-A3B").text)
+            UserNotice.cannotUse(model: "Qwen4 35B-A3B (4-bit)").text)
         XCTAssertTrue(model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
     }
 
@@ -904,7 +946,7 @@ final class CatalogNamingTests: XCTestCase {
         await model.refreshPublishedModels()
         XCTAssertTrue(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
 
-        XCTAssertEqual(model.displayName(of: .qwen4_35BA3B), "Qwen4 35B-A3B")
+        XCTAssertEqual(model.displayName(of: .qwen4_35BA3B), "Qwen4 35B-A3B (4-bit)")
         let unknown = ModelID.discoveredHuggingFaceRepository("someone/unpublished")
         XCTAssertEqual(model.displayName(of: unknown), unknown.rawValue)
 
@@ -912,7 +954,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertEqual(waiting.title, ChatSettingsText.loading)
         XCTAssertEqual(
             waiting.unavailable.first { $0.id == .qwen4_35BA3B },
-            .init(id: .qwen4_35BA3B, name: "Qwen4 35B-A3B", reason: ChatSettingsText.loading))
+            .init(id: .qwen4_35BA3B, name: "Qwen4 35B-A3B (4-bit)", reason: ChatSettingsText.loading))
         XCTAssertFalse(waiting.unavailable.contains { $0.reason == "Not supported" })
 
         await gate.release()
@@ -925,8 +967,8 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertFalse(settled.opens)
         XCTAssertEqual(
             model.blockingNotice(for: launch.chat),
-            UserNotice.cannotUse(model: "Qwen4 35B-A3B").with(
-                details: "Qwen4 35B-A3B: \(ModelRunAvailability.missingFromCatalog.reason)"))
+            UserNotice.cannotUse(model: "Qwen4 35B-A3B (4-bit)").with(
+                details: "Qwen4 35B-A3B (4-bit): \(ModelRunAvailability.missingFromCatalog.reason)"))
     }
 
     /// A later launch over a saved list. With the entry an earlier launch

@@ -178,6 +178,12 @@ enum PlanBuilder {
             case 1: return "\(unit)/\(unit)-w\(index).mxfp4tile"
             default: return "\(unit)/\(unit)-engram-p\(index).engrampage"
             }
+        case .v41FlashGGMLContainer:
+            switch index % 3 {
+            case 0: return "\(unit)/\(unit)-deterministic.bin"
+            case 1: return "\(unit)/\(unit)-experts.expb"
+            default: return "\(unit)/\(unit)-engram.engrampage"
+            }
         case .h3UnitBundle:
             return index % 5 == 0
                 ? "\(unit)/\(unit)-\(index).qstream"
@@ -188,6 +194,12 @@ enum PlanBuilder {
             case 1: return "\(unit)/\(unit)-gate.tile"
             case 2: return "\(unit)/\(unit)-up.tile"
             default: return "\(unit)/\(unit)-down.tile"
+            }
+        case .qwen4GGMLContainer:
+            switch index % 3 {
+            case 0: return "\(unit)/\(unit)-deterministic.bin"
+            case 1: return "\(unit)/\(unit)-experts.expb"
+            default: return "\(unit)/\(unit)-ngram.rowpage"
             }
         case .qwenContainerSet, .unrecognized:
             return nil
@@ -200,10 +212,14 @@ enum PlanBuilder {
             return String(format: "layer%02d", index / 4)
         case .v4FlashUnitBundle, .v41FlashUnitBundle:
             return String(format: "layers%02d", index / 12)
+        case .v41FlashGGMLContainer:
+            return String(format: "layer%02d", index / 2)
         case .h3UnitBundle:
             return String(format: "dit-block-%02d", index / 16)
         case .qwen4Container:
             return String(format: "layer%02d", index / 4)
+        case .qwen4GGMLContainer:
+            return String(format: "layer%02d", index / 2)
         case .qwenContainerSet, .unrecognized:
             return nil
         }
@@ -219,9 +235,11 @@ enum PlanBuilder {
             return String(format: "layer%02d", index)
         case .v4FlashUnitBundle, .v41FlashUnitBundle:
             return String(format: "layers%02d", index)
+        case .v41FlashGGMLContainer:
+            return String(format: "layer%02d", index)
         case .h3UnitBundle:
             return String(format: "dit-block-%02d", index)
-        case .qwen4Container:
+        case .qwen4Container, .qwen4GGMLContainer:
             return String(format: "layer%02d", index)
         case .qwenContainerSet, .unrecognized:
             return nil

@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.8.0 (2026122901), 2026-12-29
+
+- Ultra-low-bit GSQ-RCO models (native Metal GGML superblock runtime): adds
+  **Qwen4 35B-A3B (3-bit)** (`IQ3_XXS` + `Q8_0` n-gram table + `mtp00`, 37.5 GB)
+  and **DeepSeek V4.1 Flash (2-bit)** (`IQ1_M` + Engram `IQ4_NL`, 233 GB) as
+  verbatim GGUF-in-container models with zero re-quantization. Includes custom Metal superblock kernels,
+  hit-before-miss SLRU expert overlap, concurrent command encoding, pre-attention
+  speculative expert staging, CED prefill acceleration, GPU gap filler on macOS,
+  and reply-scoped expert slab wiring at large budgets (`0 B` idle, automatic
+  release on memory pressure). On M1 Max: Qwen4 3-bit reaches up to `~23.9 tok/s`
+  at `4 GB` streaming and `~69+ tok/s` full-residency; DeepSeek V4.1 Flash 2-bit
+  holds `~8.0 tok/s` steady from the very first reply at `32 GB` and
+  `~4.2-4.9 tok/s` at `14.5 GB`.
+- DeepSeek V4.1 Flash (4-bit) updated to 1214, plus bit-width model names:
+  the bundled 4-bit DeepSeek V4.1 Flash catalogue entry moves to DeepSeek's
+  `1214` release (`3b745e9f`), while retaining verified `1017` and `original`
+  copies so existing drives keep chatting and incomplete earlier downloads
+  finish from their own release. Every model name now explicitly states its
+  bit width (`(4-bit)`, `(3-bit)`, `(2-bit)`, `(8-bit)`).
+- OpenAI Local Server `tool_calls` streaming and non-streaming support:
+  `MinirunServer` and `minirun-serve` now accept `tools`, `tool_choice`, and
+  `role: "tool"` messages for Qwen4 (`<tool_call>` XML) and DeepSeek V4.1
+  (DSML), streaming incremental `delta.tool_calls` chunks and
+  `finish_reason: "tool_calls"` over `/v1/chat/completions`.
+- Damaged-file download recovery fix: adopted folders now digest metadata as
+  well as payload files during closing verification, and Download Again /
+  repair fetches only the exact corrupted files instead of looping on
+  size-adopted files.
+
 ## 0.7.5 (2026122601), 2026-12-26
 
 - Local OpenAI-compatible API server on macOS: Settings -> General -> Local

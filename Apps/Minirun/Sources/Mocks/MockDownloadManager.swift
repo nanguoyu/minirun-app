@@ -181,39 +181,47 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
         if let progress = snapshot(job)?.progress { emit(.cancelled(progress), to: job) }
     }
 
+    /// A check the person asked for: the count as it goes, and the report as
+    /// the answer. Only a job's own closing pass sends one as an event.
     func verify(_ job: DownloadJobID, depth: VerificationDepth) async throws
         -> VerificationReport
     {
         guard let current = snapshot(job) else { throw DownloadError.unknownJob(job) }
-        try mutate(job) { $0.state = .verifying }
+        return check(current, reading: depth, reportedAs: depth)
+    }
 
-        let files = current.plan.files
+    private func check(
+        _ job: Job, reading depth: VerificationDepth, reportedAs reported: VerificationDepth
+    ) -> VerificationReport {
+        let files = job.plan.files
+        emit(
+            .verificationStarted(
+                depth: depth, filesTotal: files.count, bytesTotal: job.plan.totalBytes),
+            to: job.id)
         let checked = depth == .digestEverything ? files : files.filter(\.isPayload)
-
-        var wrongDigest: [DigestMismatch] = []
+        var damaged: RepoFile?
         if let digestFault, digestFault.pathIndex < checked.count, depth != .sizeOnly {
-            let file = checked[digestFault.pathIndex]
-            wrongDigest.append(
-                DigestMismatch(
-                    path: file.path, algorithm: file.digest.algorithm,
-                    expected: file.digest.hex,
-                    found: PlanBuilder.syntheticHex(file.path + "-corrupt", length: file.digest.hex.count)))
+            damaged = checked[digestFault.pathIndex]
         }
-
-        var bytesToRefetch: UInt64 = 0
-        for mismatch in wrongDigest {
-            guard let file = files.first(where: { $0.path == mismatch.path }) else { continue }
-            let (next, overflow) = bytesToRefetch.addingReportingOverflow(file.sizeBytes)
-            bytesToRefetch = overflow ? .max : next
-        }
-        let report = VerificationReport(
-            job: job, model: current.plan.model, depth: depth, checkedAt: Date(),
-            ok: files.map(\.path).filter { path in !wrongDigest.contains { $0.path == path } },
-            missing: [], wrongSize: [], wrongDigest: wrongDigest, unreadable: [:],
-            extraneous: [], bytesToRefetch: bytesToRefetch)
-        emit(.verificationFinished(report), to: job)
-        try mutate(job) { $0.state = report.isComplete ? .finished : .failed }
-        return report
+        emit(
+            .verificationProgress(
+                filesChecked: files.count, filesTotal: files.count,
+                bytesChecked: job.plan.totalBytes, bytesTotal: job.plan.totalBytes),
+            to: job.id)
+        return VerificationReport(
+            job: job.id, model: job.plan.model, depth: reported, checkedAt: Date(),
+            ok: files.map(\.path).filter { $0 != damaged?.path },
+            missing: [], wrongSize: [],
+            wrongDigest: damaged.map { file in
+                [
+                    DigestMismatch(
+                        path: file.path, algorithm: file.digest.algorithm,
+                        expected: file.digest.hex,
+                        found: PlanBuilder.syntheticHex(
+                            file.path + "-corrupt", length: file.digest.hex.count))
+                ]
+            } ?? [],
+            unreadable: [:], extraneous: [], bytesToRefetch: damaged?.sizeBytes ?? 0)
     }
 
     @discardableResult
@@ -229,7 +237,7 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
                 .fileVerified(path: path, digest: .sha256(hex: PlanBuilder.syntheticHex(path, length: 64)), bytes: 0),
                 to: job)
         }
-        _ = try await verify(job, depth: report.depth)
+        finish(job)
         return job
     }
 
@@ -387,12 +395,19 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
         emit(.failed(error, progress), to: id)
     }
 
+    /// The closing pass and the job's last word, in the real manager's order:
+    /// the report first, then `.finished`, or `.failed` with the first damaged
+    /// file.
     private func finish(_ id: DownloadJobID) {
         guard let job = snapshot(id) else { return }
-        let report = VerificationReport(
-            job: id, model: job.plan.model, depth: .digestPayload, checkedAt: Date(),
-            ok: job.plan.files.map(\.path),
-            missing: [], wrongSize: [], wrongDigest: [], unreadable: [:], extraneous: [])
+        try? mutate(id) { $0.state = .verifying }
+        let report = check(job, reading: .digestEverything, reportedAs: .digestPayload)
+        emit(.verificationFinished(report), to: id)
+        try? mutate(id) { $0.state = report.isComplete ? .finished : .failed }
+        if let damage = report.damage {
+            emit(.failed(damage, job.progress), to: id)
+            return
+        }
         let summary = DownloadSummary(
             job: id, model: job.plan.model, repo: job.plan.repo,
             destinationPath: job.destination, bytesWritten: job.plan.totalBytes,
@@ -401,7 +416,6 @@ final class MockDownloadManager: DownloadManaging, @unchecked Sendable {
             meanBytesPerSecond: job.progress.elapsed > 0
                 ? Double(job.plan.totalBytes) / job.progress.elapsed : 0,
             verification: report)
-        try? mutate(id) { $0.state = .finished }
         emit(.finished(summary), to: id)
     }
 

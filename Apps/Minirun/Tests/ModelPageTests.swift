@@ -228,8 +228,33 @@ final class ModelPagePresentationTests: XCTestCase {
             let h3 = ModelPagePresentation.state(of: .minimaxH3, in: model)
             XCTAssertNil(ModelPagePresentation.primary(for: h3), "\(h3)")
             XCTAssertEqual(
-                ModelPagePresentation.notice(for: h3, model: "MiniMax H3")?.text,
-                "This version of Minirun can't chat with MiniMax H3 yet.")
+                ModelPagePresentation.notice(for: h3, model: "MiniMax H3 (8-bit)")?.text,
+                "This version of Minirun can't chat with MiniMax H3 (8-bit) yet.")
+        }
+
+        /// Two releases of V4.1 on one drive: the page describes the listed
+        /// one, which chats, and Remove Download names the copy it deletes.
+        @MainActor
+        func testTheReviewFixtureWithTwoReleasesNamesEachCopy() throws {
+            let id = ModelID.deepseekV41Flash
+            let model = AppModel.visualReviewPreview(
+                arguments: [
+                    "-MinirunReviewPreview", "YES", "-MinirunReviewState", "several-releases",
+                ])
+            XCTAssertEqual(
+                Set(model.installed.installations(of: id).map(\.displayName)),
+                ["DeepSeek V4.1 Flash (4-bit)", "DeepSeek V4.1 Flash (4-bit, 1017 release)"])
+            XCTAssertEqual(ModelPagePresentation.state(of: id, in: model), .ready)
+            let described = try XCTUnwrap(model.installed.describedCopy(of: id))
+            XCTAssertEqual(described, model.installed.runnableArtifact(for: id))
+            XCTAssertEqual(
+                model.installed.repository(of: described),
+                model.entry(id)?.descriptor.source.repo)
+
+            for copy in model.installed.installations(of: id) {
+                XCTAssertEqual(
+                    model.downloadRemovalName(.installation(copy)), copy.displayName)
+            }
         }
 
         /// DeepSeek V4 Flash on a device whose memory is below its minimum
@@ -244,7 +269,7 @@ final class ModelPagePresentationTests: XCTestCase {
             let v4 = ModelPagePresentation.state(of: .deepseekV4Flash, in: small)
             XCTAssertEqual(ModelPagePresentation.primary(for: v4), .download(prominent: false))
             XCTAssertTrue(
-                ModelPagePresentation.notice(for: v4, model: "DeepSeek V4 Flash")?.text
+                ModelPagePresentation.notice(for: v4, model: "DeepSeek V4 Flash (4-bit)")?.text
                     .contains("of memory") == true, "\(v4)")
         }
     #endif
@@ -962,6 +987,81 @@ enum ModelPageFixtures {
             }
         }
 
+        /// The sheet that completes a 1017 copy on a drive that has room for
+        /// the missing files and not for a whole release, beside a second drive.
+        func testTheSheetForAnEarlierReleasesMissingFilesRendersInBothAppearances() throws {
+            let id = ModelID.deepseekV41Flash
+            let model = Self.incompleteEarlierReleaseModel()
+            let probe = DestinationProbe(model: model, modelID: id)
+            let place = try XCTUnwrap(probe.candidates.first)
+            XCTAssertEqual(probe.candidates.map(\.url.path), ["/Volumes/Models"])
+            XCTAssertEqual(probe.verdict(at: place.url)?.canTakeDownload, true)
+            XCTAssertEqual(
+                probe.sizeLine(selected: nil),
+                "\(MRFormat.size(UInt64(21_000_000_000))) left to download")
+            let page = DestinationPickerPage(
+                modelID: id, selectedDestination: nil, selectedLocationKey: place.key,
+                onSelectRegistered: { _ in }, onChooseFolder: {}
+            )
+            .padding(MRSpace.s4)
+            .environment(model)
+            for (name, width) in [("mac", CGFloat(520)), ("ios", 390)] {
+                for scheme in [ColorScheme.light, .dark] {
+                    let image = try renderView(page, width: width, scheme: scheme)
+                    try write(image, named: "destination-picker-missing-1017-\(name)-\(scheme)")
+                    XCTAssertGreaterThan(image.size.height, 100, "\(name) \(scheme)")
+                }
+            }
+        }
+
+        /// The same copy on a drive without room for its missing files, beside a
+        /// drive with room for the listed release: the offer, and the sheet
+        /// after it. The chat line names the model the header names.
+        func testTheSheetForACopyWithoutRoomOffersTheListedReleaseInBothAppearances() throws {
+            let id = ModelID.deepseekV41Flash
+            let model = Self.incompleteEarlierReleaseModel(freeBytes: [
+                "Models": 9_000_000_000, "Spare": 1_200_000_000_000,
+            ])
+            let listed = try XCTUnwrap(model.entry(id)?.descriptor)
+            let earlier = RetainedPublications.deepseekV41Flash1017.descriptor
+            let before = DestinationProbe(model: model, modelID: id)
+            let after = DestinationProbe(model: model, modelID: id, completesCopy: false)
+            XCTAssertEqual(before.listedAlternative?.displayName, listed.displayName)
+            XCTAssertNil(after.listedAlternative)
+            XCTAssertEqual(before.displayName, earlier.displayName)
+            XCTAssertEqual(
+                before.chatRefusal,
+                "This version of Minirun can't chat with \(earlier.displayName) yet.")
+            XCTAssertEqual(
+                after.chatRefusal,
+                "This version of Minirun can't chat with \(listed.displayName) yet.")
+            let spare = try XCTUnwrap(after.candidates.first { $0.displayName == "Spare" })
+            XCTAssertEqual(after.verdict(at: spare.url)?.canTakeDownload, true)
+            let chosen = try DownloadDestinationAuthorization.authorize(
+                registered: spare.key, storage: model.storage)
+            defer { chosen.scope.release() }
+
+            for (name, completesCopy) in [("offer", true), ("listed", false)] {
+                let page = VStack(alignment: .leading, spacing: MRSpace.s2) {
+                    DestinationPickerPage(
+                        modelID: id, selectedDestination: completesCopy ? nil : chosen,
+                        selectedLocationKey: completesCopy ? nil : spare.key,
+                        completesCopy: completesCopy,
+                        onSelectRegistered: { _ in }, onChooseFolder: {})
+                }
+                .padding(MRSpace.s4)
+                .environment(model)
+                for (device, width) in [("mac", CGFloat(520)), ("ios", 390)] {
+                    for scheme in [ColorScheme.light, .dark] {
+                        let image = try renderView(page, width: width, scheme: scheme)
+                        try write(
+                            image, named: "destination-picker-no-room-\(name)-\(device)-\(scheme)")
+                        XCTAssertGreaterThan(image.size.height, 100, "\(name) \(scheme)")
+                    }
+                }
+            }
+        }
+
         // MARK: Rendering
 
         private func renderView<Content: View>(
@@ -1043,6 +1143,46 @@ enum ModelPageFixtures {
             return model
         }
 
+        /// A 1017 copy of V4.1 Flash that lost 21 GB, on one of two drives, with
+        /// no download record.
+        static func incompleteEarlierReleaseModel(freeBytes: [String: Int64] = [:]) -> AppModel {
+            let earlier = RetainedPublications.deepseekV41Flash1017
+            let index = Data(
+                #"{"source_repo":"\#(earlier.sourceRepository)","source_revision":"\#(earlier.sourceRevision)","units":[]}"#
+                    .utf8)
+            let copy = DiscoveredArtifact(
+                rootPath: "/Volumes/Models/DeepSeek-V4.1-Flash-1017-minirun",
+                locationPath: "/Volumes/Models", index: .parse(index), model: .deepseekV41Flash,
+                displayName: earlier.descriptor.displayName,
+                bytesOnDisk: earlier.descriptor.totalBytes - 21_000_000_000,
+                fileCount: earlier.descriptor.totalFileCount - 2,
+                expectedFileCount: earlier.descriptor.totalFileCount,
+                expectedBytes: earlier.descriptor.totalBytes, verification: .unverified,
+                verifiedAt: nil, scannedAt: scannedAt)
+            let names = ["Models", "Spare"]
+            let key = { (name: String) in StorageKey("artifact-location.\(name.lowercased())") }
+            let model = makeModel(
+                storage: SettingsRenderStorage(
+                    locations: Dictionary(
+                        uniqueKeysWithValues: names.map { (key($0), "/Volumes/\($0)") }),
+                    volumes: names.map {
+                        volume(
+                            name: $0, path: "/Volumes/\($0)", isInternal: false,
+                            freeBytes: freeBytes[$0] ?? 60_000_000_000,
+                            reclaimableBytes: freeBytes[$0] == nil ? 200_000_000_000 : 0)
+                    }),
+                report: DiscoveryReport(
+                    locations: names.map {
+                        LocationScan(
+                            rootPath: "/Volumes/\($0)", displayName: $0, isMounted: true,
+                            storageKey: key($0), artifacts: $0 == "Models" ? [copy] : [],
+                            unreadable: [:], scannedAt: scannedAt)
+                    }, scannedAt: scannedAt),
+                assessmentLedger: InMemoryAssessmentLedger())
+            model.refreshVolumes()
+            return model
+        }
+
         /// Nothing registered: the first-run guidance IS the page.
         static func emptyStorageModel(
             includeQwen4: Bool = false,
@@ -1056,13 +1196,14 @@ enum ModelPageFixtures {
         }
 
         private static func volume(
-            name: String, path: String, isInternal: Bool
+            name: String, path: String, isInternal: Bool, freeBytes: Int64 = 1_200_000_000_000,
+            reclaimableBytes: Int64 = 200_000_000_000
         ) -> VolumeDescriptor {
             VolumeDescriptor(
                 mountPath: path, name: name, filesystemType: "apfs",
                 space: FreeSpace(
-                    optimisticBytes: 1_400_000_000_000,
-                    dependableBytes: 1_200_000_000_000,
+                    optimisticBytes: freeBytes + reclaimableBytes,
+                    dependableBytes: freeBytes,
                     totalBytes: 2_000_000_000_000,
                     volumeName: name, isReadOnly: false, isRemovable: !isInternal),
                 isInternal: isInternal, isEjectable: !isInternal, writeRefusal: nil)

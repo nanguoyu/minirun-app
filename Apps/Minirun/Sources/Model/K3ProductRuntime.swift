@@ -193,7 +193,9 @@ enum ProductRuntimeProviders {
                 K3ProductRuntimeProvider.registration,
                 DeepSeekV4ProductRuntimeProvider.registration,
                 DeepSeekV41ProductRuntimeProvider.registration,
+                DeepSeekV41GGMLProductRuntimeProvider.registration,
                 Qwen4ProductRuntimeProvider.registration,
+                Qwen4GGMLProductRuntimeProvider.registration,
             ]
         #else
             // Both shipping runners require MLX. Keep the universal macOS

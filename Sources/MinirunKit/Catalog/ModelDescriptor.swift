@@ -12,9 +12,15 @@ public struct ModelID: RawRepresentable, Hashable, Codable, Sendable, CustomStri
     public static let kimiK3 = ModelID("kimi-k3")
     public static let deepseekV4Flash = ModelID("deepseek-v4-flash")
     public static let deepseekV41Flash = ModelID("deepseek-v41-flash")
+    /// DeepSeek-V4.1-Flash-1214 GSQ-RCO (`IQ1_M` + `Engram-IQ4_NL`) in a
+    /// verbatim GGML Minirun container (`format_version: 2`, `layout: "gguf"`).
+    public static let deepseekV41Flash_GSQRCO = ModelID("deepseek-v41-flash-gsq-rco")
     /// Qwen4-35B-A3B in a Minirun container built from
     /// `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` (ADR 0026, artifact A).
     public static let qwen4_35BA3B = ModelID("qwen4-35b-a3b")
+    /// Qwen4-35B-A3B GSQ-RCO (`IQ3_XXS` + `ngram-Q8_0`, `mtp00` included) in a
+    /// verbatim GGML Minirun container (`format_version: 3`, `source.layout: "gguf"`).
+    public static let qwen4_35BA3B_GSQRCO = ModelID("qwen4-35b-a3b-gsq-rco")
     public static let minimaxH3 = ModelID("minimax-h3")
 
     /// Stable identity for a repository discovered after this build shipped.
@@ -63,11 +69,21 @@ public enum ArtifactLayout: String, Codable, Sendable, CaseIterable {
     /// split into parts of fixed 4 KiB row pages, addressed by row number
     /// from the geometry in each unit's `manifest.json`.
     case v41FlashUnitBundle
+    /// `layerNN/`, `engramNN/`, `global00/`: verbatim GGML `-deterministic.bin`
+    /// streams, `EXPB` v3 expert bundles (`.expb`), and split `MNRNENG1` v3
+    /// `.engrampage` tables, described by the container's `manifest.json`
+    /// (`format_version: 2`, `layout: "gguf"`).
+    case v41FlashGGMLContainer
     /// `layerNN/`, `ple01/`, `global00/`, `mtp00/`: affine `.tile` files of
     /// one tile per routed expert projection, the n-gram table as affine
     /// `.rowpage`s, and `-deterministic.bin` streams, described by the
     /// container's `manifest.json` (`docs/design/qwen4-35b-a3b.md` section 5).
     case qwen4Container
+    /// `layerNN/`, `ple01/`, `global00/`, `mtp00/`: verbatim GGML
+    /// `-deterministic.bin` streams, `EXPB` v3 expert bundles (`.expb`), and
+    /// `MNRNENG1` v3 n-gram `.rowpage`s, described by the container's
+    /// `manifest.json` (`format_version: 3`, `source.layout: "gguf"`).
+    case qwen4GGMLContainer
     /// `dit-block-NN/`, `vae-*`, `adaln-cache/`; `.h3tile`, `.qstream`.
     case h3UnitBundle
     /// A locally built container set. Retained only so a catalogue cached by an
@@ -354,6 +370,28 @@ public struct ModelDescriptor: Codable, Sendable, Equatable, Identifiable {
         self.licenseName = licenseName
         self.licenseAcknowledgementRequired = licenseAcknowledgementRequired
         self.notes = notes
+    }
+
+    /// The same model under the name this build gives it. A list saved by an
+    /// earlier build carries that build's names.
+    public func carryingThisBuildsName() -> ModelDescriptor {
+        let repositoryID = source.repo?.repoID
+        let retained = RetainedPublications.all.first {
+            guard let repositoryID else { return false }
+            return $0.isRepository(repositoryID)
+        }
+        let name =
+            retained?.descriptor.displayName
+            ?? (repositoryID == Qwen4Publication.repository ? Qwen4Publication.displayName : nil)
+            ?? ModelCatalog.bundled.descriptor(id)?.displayName
+        guard let name, name != displayName else { return self }
+        return ModelDescriptor(
+            id: id, displayName: name, architecture: architecture, layout: layout, source: source,
+            payloadBytes: payloadBytes, metadataBytes: metadataBytes,
+            payloadFileCount: payloadFileCount, metadataFileCount: metadataFileCount,
+            largestFileBytes: largestFileBytes, minimumBudgetBytes: minimumBudgetBytes,
+            runner: runner, licenseName: licenseName,
+            licenseAcknowledgementRequired: licenseAcknowledgementRequired, notes: notes)
     }
 
     public var totalFileCount: Int {

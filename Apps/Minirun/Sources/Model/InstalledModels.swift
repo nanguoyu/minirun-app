@@ -575,24 +575,91 @@ final class InstalledModels {
         Set(report.locations.flatMap { $0.artifacts }.compactMap(\.model)).count
     }
 
-    /// The mounted artifact a run would read, largest first — the most complete
-    /// copy of the model this machine can currently reach. A copy of the listed
-    /// publication comes before a copy of a retained one, whatever their sizes:
-    /// the original V4.1 container is a few kilobytes larger than 1017's.
+    /// The best mounted copy of the model: the one a chat runs when any copy
+    /// can run (``runnableArtifact(for:matching:)`` ranks the same way), and
+    /// otherwise the one nearest to it.
     func preferredArtifact(for model: ModelID) -> DiscoveredArtifact? {
         report.mountedInstallations(of: model)
-            .max { lhs, rhs in
-                let lhsListed = answersToListedPublication(lhs, model: model)
-                let rhsListed = answersToListedPublication(rhs, model: model)
-                if lhsListed != rhsListed { return !lhsListed }
-                return lhs.bytesOnDisk < rhs.bytesOnDisk
-            }
+            .max { rank($0, model: model) < rank($1, model: model) }
     }
 
-    /// Whether this copy answers to the model's listed publication rather than
-    /// to a retained one (``ModelCatalogSnapshot/retainedPublication(for:index:)``).
-    func answersToListedPublication(_ artifact: DiscoveredArtifact, model: ModelID) -> Bool {
-        catalog.retainedPublication(for: model, index: artifact.index) == nil
+    /// The copy the model's row and page speak about: the best mounted one, or
+    /// the best one anywhere when no drive that holds one is plugged in.
+    func describedCopy(of model: ModelID) -> DiscoveredArtifact? {
+        preferredArtifact(for: model)
+            ?? installations(of: model)
+            .max { rank($0, model: model) < rank($1, model: model) }
+    }
+
+    /// The copy Check Files reads: a complete, unchecked copy of a later
+    /// release than the one that chats, so a new release put beside a checked
+    /// one can take over, and otherwise the preferred copy.
+    func copyToCheck(for model: ModelID) -> DiscoveredArtifact? {
+        guard let preferred = preferredArtifact(for: model) else { return nil }
+        return report.mountedInstallations(of: model)
+            .filter {
+                $0.isComplete != false && $0.verification != .fullyVerified
+                    && releaseRank($0, model: model) > releaseRank(preferred, model: model)
+            }
+            .max { rank($0, model: model) < rank($1, model: model) } ?? preferred
+    }
+
+    /// The one order of a model's copies: complete before incomplete, fully
+    /// checked before not, a later release before an earlier one, then larger.
+    /// The release comes before the size because the original V4.1 container is
+    /// almost two megabytes larger than 1017's and 1214's.
+    private func rank(_ artifact: DiscoveredArtifact, model: ModelID) -> (Int, Int, Int, UInt64) {
+        (
+            artifact.isComplete == false ? 0 : 1,
+            artifact.verification == .fullyVerified ? 1 : 0,
+            releaseRank(artifact, model: model), artifact.bytesOnDisk
+        )
+    }
+
+    /// How late the release is that this copy holds: the listed publication
+    /// above every retained one, and retained releases with a repository of
+    /// their own in the order they were retired (``RetainedPublications/all``).
+    /// Earlier commits of the listed repository share the lowest rank.
+    private func releaseRank(_ artifact: DiscoveredArtifact, model: ModelID) -> Int {
+        guard let retained = catalog.retainedPublication(for: model, index: artifact.index)
+        else { return .max }
+        guard !retained.isEarlierCommitOfListing,
+            let retired = catalog.retained.firstIndex(of: retained)
+        else { return 0 }
+        return retired + 1
+    }
+
+    /// The Hugging Face repository this copy came from: the listed
+    /// publication's, or the retained one's whose release the copy holds, at
+    /// the commit its record names. The model page links and names this one,
+    /// so a 1017 copy of V4.1 is not shown as the 1214 repository.
+    func repository(of artifact: DiscoveredArtifact) -> HuggingFaceRepoRef? {
+        publication(of: artifact)?.source.repo
+    }
+
+    /// The publication this copy answers to, the listed one or a retained one.
+    func publication(of artifact: DiscoveredArtifact) -> ModelDescriptor? {
+        guard let model = artifact.model else { return nil }
+        return catalog.publication(
+            for: model, index: artifact.index, ledger: ledger, rootPath: artifact.rootPath)
+    }
+
+    /// Says on the copy why Download Again did not start, and offers it again.
+    func downloadAgainFailed(_ artifact: DiscoveredArtifact, notice: UserNotice) {
+        var notice = notice
+        notice.action = .downloadAgain
+        verificationNotices[artifact.rootPath] = notice
+    }
+
+    /// The earlier release this copy holds, at the commit its record names, or
+    /// nil for a copy of the listed repository at whatever commit.
+    func earlierRelease(of artifact: DiscoveredArtifact) -> ModelDescriptor? {
+        guard let model = artifact.model,
+            let retained = catalog.retainedPublication(for: model, index: artifact.index),
+            !retained.isEarlierCommitOfListing
+        else { return nil }
+        return retained.descriptor(
+            recordedBy: ledger.carryForwardCandidate(rootPath: artifact.rootPath))
     }
 
     /// The mounted artifact a run may actually open. A directory the scan
@@ -605,20 +672,7 @@ final class InstalledModels {
         report.mountedInstallations(of: model)
             .filter { $0.isComplete != false && $0.verification == .fullyVerified }
             .filter(predicate)
-            .max { lhs, rhs in
-                let lhsVerification = verificationRank(lhs.verification)
-                let rhsVerification = verificationRank(rhs.verification)
-                if lhsVerification != rhsVerification {
-                    return lhsVerification < rhsVerification
-                }
-                // Both verified: the listed publication's copy runs, so a
-                // person who downloads 1017 beside an original copy chats with
-                // 1017 from then on.
-                let lhsListed = answersToListedPublication(lhs, model: model)
-                let rhsListed = answersToListedPublication(rhs, model: model)
-                if lhsListed != rhsListed { return !lhsListed }
-                return lhs.bytesOnDisk < rhs.bytesOnDisk
-            }
+            .max { rank($0, model: model) < rank($1, model: model) }
     }
 
     /// Build a run reference only when the consumer receives the same rooted
@@ -642,8 +696,8 @@ final class InstalledModels {
             let remapped = try Self.remappedArtifactAndAuthority(
                 artifact, from: location, to: scope.url)
             // The publication this copy answers to: the listed one, or a
-            // retained one whose release the copy's index states (an original
-            // V4.1 copy after the listing moved to 1017). The same question the
+            // retained one whose release the copy's index states (a 1017 copy
+            // of V4.1 after the listing moved to 1214). The same question the
             // scan and the verifier asked, so the evidence a run is built from
             // is the evidence the row showed.
             guard
@@ -773,14 +827,6 @@ final class InstalledModels {
             scannedAt: artifact.scannedAt,
             metadataOverflowed: artifact.metadataOverflowed)
         return (remapped, authority)
-    }
-
-    private func verificationRank(_ verification: ArtifactVerification) -> Int {
-        switch verification {
-        case .unverified: return 0
-        case .spotChecked: return 1
-        case .fullyVerified: return 2
-        }
     }
 
     // MARK: - Verification, only ever by request

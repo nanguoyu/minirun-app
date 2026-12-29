@@ -391,6 +391,13 @@ public final class LocalAPIServer: @unchecked Sendable {
         let completionID = "chatcmpl-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())"
         let created = Int(Date().timeIntervalSince1970)
         let startsInsideThinking = await backend.startsInsideThinking(for: validated)
+        let activeToolCallFormat: OpenAIToolCallFormat?
+        if validated.allowsToolCalls {
+            let format = await backend.toolCallFormat(for: validated)
+            activeToolCallFormat = (format == .none) ? nil : format
+        } else {
+            activeToolCallFormat = nil
+        }
 
         if validated.stream {
             await executeStreamingCompletion(
@@ -398,6 +405,7 @@ public final class LocalAPIServer: @unchecked Sendable {
                 completionID: completionID,
                 created: created,
                 startsInsideThinking: startsInsideThinking,
+                toolCallFormat: activeToolCallFormat,
                 on: connection,
                 connQueue: connQueue,
                 clientCancellation: clientCancellation)
@@ -407,6 +415,7 @@ public final class LocalAPIServer: @unchecked Sendable {
                 completionID: completionID,
                 created: created,
                 startsInsideThinking: startsInsideThinking,
+                toolCallFormat: activeToolCallFormat,
                 on: connection,
                 clientCancellation: clientCancellation)
         }
@@ -417,6 +426,7 @@ public final class LocalAPIServer: @unchecked Sendable {
         completionID: String,
         created: Int,
         startsInsideThinking: Bool,
+        toolCallFormat: OpenAIToolCallFormat?,
         on connection: NWConnection,
         clientCancellation: LocalAPICancellationToken
     ) async {
@@ -425,16 +435,32 @@ public final class LocalAPIServer: @unchecked Sendable {
         defer { clientCancellation.removeCancelHandler(linkID) }
 
         final class Collector: @unchecked Sendable {
+            private struct ToolCallBuilder {
+                let id: String
+                let name: String
+                var arguments: String
+            }
+
             private let lock = NSLock()
             private var stopFilter: StopSequenceFilter
             private var splitter: ThinkingStreamSplitter
+            private var toolParser: ToolCallStreamParser?
             private var reasoning = ""
             private var content = ""
+            private var toolCallBuilders: [ToolCallBuilder] = []
             private var matchedStop = false
 
-            init(stopSequences: [String], startsInsideThinking: Bool) {
+            init(
+                stopSequences: [String],
+                startsInsideThinking: Bool,
+                toolCallFormat: OpenAIToolCallFormat?,
+                tools: [OpenAIToolDefinition]
+            ) {
                 self.stopFilter = StopSequenceFilter(stopSequences: stopSequences)
                 self.splitter = ThinkingStreamSplitter(startsInsideThinking: startsInsideThinking)
+                if let toolCallFormat {
+                    self.toolParser = ToolCallStreamParser(format: toolCallFormat, tools: tools)
+                }
             }
 
             func push(_ text: String, backendCancellation: LocalAPICancellationToken) {
@@ -447,6 +473,10 @@ public final class LocalAPIServer: @unchecked Sendable {
                     if out.matchedStop {
                         matchedStop = true
                         consume(splitter.finish())
+                        if var parser = toolParser {
+                            consumeToolEvents(parser.finish())
+                            toolParser = parser
+                        }
                         return true
                     }
                     return false
@@ -456,7 +486,10 @@ public final class LocalAPIServer: @unchecked Sendable {
                 }
             }
 
-            func finalize() -> (content: String, reasoning: String?, matchedStop: Bool) {
+            func finalize() -> (
+                content: String, reasoning: String?, toolCalls: [OpenAIToolCall]?,
+                matchedStop: Bool
+            ) {
                 lock.withLock {
                     if !matchedStop {
                         let tail = stopFilter.finish()
@@ -464,23 +497,67 @@ public final class LocalAPIServer: @unchecked Sendable {
                             consume(splitter.push(tail))
                         }
                         consume(splitter.finish())
+                        if var parser = toolParser {
+                            consumeToolEvents(parser.finish())
+                            toolParser = parser
+                        }
                     }
-                    return (content, reasoning.isEmpty ? nil : reasoning, matchedStop)
+                    let calls: [OpenAIToolCall]? =
+                        toolCallBuilders.isEmpty
+                        ? nil
+                        : toolCallBuilders.map {
+                            OpenAIToolCall(
+                                id: $0.id,
+                                type: "function",
+                                function: .init(name: $0.name, arguments: $0.arguments))
+                        }
+                    return (content, reasoning.isEmpty ? nil : reasoning, calls, matchedStop)
                 }
             }
 
             private func consume(_ segments: [ThinkingSegment]) {
                 for segment in segments {
                     switch segment.channel {
-                    case .reasoning: reasoning.append(segment.text)
-                    case .content: content.append(segment.text)
+                    case .reasoning:
+                        reasoning.append(segment.text)
+                    case .content:
+                        if var parser = toolParser {
+                            let events = parser.push(segment.text)
+                            toolParser = parser
+                            consumeToolEvents(events)
+                        } else {
+                            content.append(segment.text)
+                        }
+                    }
+                }
+            }
+
+            private func consumeToolEvents(_ events: [ToolCallStreamEvent]) {
+                for event in events {
+                    switch event {
+                    case .content(let text):
+                        content.append(text)
+                    case .toolCallStart(let index, let id, let name):
+                        while toolCallBuilders.count <= index {
+                            toolCallBuilders.append(
+                                ToolCallBuilder(id: id, name: name, arguments: ""))
+                        }
+                        toolCallBuilders[index] = ToolCallBuilder(
+                            id: id, name: name, arguments: "")
+                    case .toolCallArgumentsDelta(let index, let arguments):
+                        if index < toolCallBuilders.count {
+                            toolCallBuilders[index].arguments.append(arguments)
+                        }
                     }
                 }
             }
         }
 
         let collector = Collector(
-            stopSequences: request.stopSequences, startsInsideThinking: startsInsideThinking)
+            stopSequences: request.stopSequences,
+            startsInsideThinking: startsInsideThinking,
+            toolCallFormat: toolCallFormat,
+            tools: request.tools)
 
         do {
             let result = try await executionQueue.runExclusive(cancellation: clientCancellation) {
@@ -494,13 +571,17 @@ public final class LocalAPIServer: @unchecked Sendable {
             }
             if clientCancellation.isCancelled { return }
             let collected = collector.finalize()
-            let finishReason = collected.matchedStop ? "stop" : result.finishReason
+            let baseReason = collected.matchedStop ? "stop" : result.finishReason
+            let hasToolCalls = !(collected.toolCalls?.isEmpty ?? true)
+            let finishReason =
+                (hasToolCalls && baseReason != "length") ? "tool_calls" : baseReason
             let response = OpenAIChatCompletionResponse(
                 id: completionID,
                 created: created,
                 model: request.model,
                 content: collected.content,
                 reasoningContent: collected.reasoning,
+                toolCalls: collected.toolCalls,
                 finishReason: finishReason,
                 usage: OpenAIUsage(
                     promptTokens: result.promptTokens,
@@ -511,13 +592,15 @@ public final class LocalAPIServer: @unchecked Sendable {
             if clientCancellation.isCancelled { return }
             let collected = collector.finalize()
             if collected.matchedStop {
+                let hasToolCalls = !(collected.toolCalls?.isEmpty ?? true)
                 let response = OpenAIChatCompletionResponse(
                     id: completionID,
                     created: created,
                     model: request.model,
                     content: collected.content,
                     reasoningContent: collected.reasoning,
-                    finishReason: "stop",
+                    toolCalls: collected.toolCalls,
+                    finishReason: hasToolCalls ? "tool_calls" : "stop",
                     usage: OpenAIUsage(promptTokens: 0, completionTokens: 0, cachedTokens: 0))
                 await sendJSON(statusCode: 200, response, on: connection)
             }
@@ -537,6 +620,7 @@ public final class LocalAPIServer: @unchecked Sendable {
         completionID: String,
         created: Int,
         startsInsideThinking: Bool,
+        toolCallFormat: OpenAIToolCallFormat?,
         on connection: NWConnection,
         connQueue: DispatchQueue,
         clientCancellation: LocalAPICancellationToken
@@ -557,6 +641,8 @@ public final class LocalAPIServer: @unchecked Sendable {
             private let encoder = JSONEncoder()
             private var stopFilter: StopSequenceFilter
             private var splitter: ThinkingStreamSplitter
+            private var toolParser: ToolCallStreamParser?
+            private var emittedToolCalls = false
             private var headersSent = false
             private var matchedStop = false
             private var terminated = false
@@ -570,7 +656,9 @@ public final class LocalAPIServer: @unchecked Sendable {
                 model: String,
                 corsOrigin: String,
                 stopSequences: [String],
-                startsInsideThinking: Bool
+                startsInsideThinking: Bool,
+                toolCallFormat: OpenAIToolCallFormat?,
+                tools: [OpenAIToolDefinition]
             ) {
                 self.connection = connection
                 self.connQueue = connQueue
@@ -581,6 +669,9 @@ public final class LocalAPIServer: @unchecked Sendable {
                 self.corsOrigin = corsOrigin
                 self.stopFilter = StopSequenceFilter(stopSequences: stopSequences)
                 self.splitter = ThinkingStreamSplitter(startsInsideThinking: startsInsideThinking)
+                if let toolCallFormat {
+                    self.toolParser = ToolCallStreamParser(format: toolCallFormat, tools: tools)
+                }
             }
 
             var hasSentHeaders: Bool { lock.withLock { headersSent } }
@@ -644,6 +735,7 @@ public final class LocalAPIServer: @unchecked Sendable {
                     if out.matchedStop {
                         matchedStop = true
                         frames.append(contentsOf: encodeSegments(splitter.finish()))
+                        frames.append(contentsOf: finishToolParser())
                         return true
                     }
                     return false
@@ -691,8 +783,13 @@ public final class LocalAPIServer: @unchecked Sendable {
                         for frame in encodeSegments(splitter.finish()) {
                             out.append(frame)
                         }
+                        for frame in finishToolParser() {
+                            out.append(frame)
+                        }
                     }
-                    let resolvedReason = matchedStop ? "stop" : finishReason
+                    let baseReason = matchedStop ? "stop" : finishReason
+                    let resolvedReason =
+                        (emittedToolCalls && baseReason != "length") ? "tool_calls" : baseReason
                     let finalChunk = OpenAIChatCompletionChunk(
                         id: completionID,
                         created: created,
@@ -723,12 +820,80 @@ public final class LocalAPIServer: @unchecked Sendable {
             private func encodeSegments(_ segments: [ThinkingSegment]) -> [Data] {
                 var result: [Data] = []
                 for segment in segments where !segment.text.isEmpty {
-                    let delta: OpenAIChatCompletionChunk.Delta
                     switch segment.channel {
                     case .reasoning:
-                        delta = .init(reasoningContent: segment.text)
+                        let chunk = OpenAIChatCompletionChunk(
+                            id: completionID,
+                            created: created,
+                            model: model,
+                            choices: [
+                                .init(
+                                    index: 0,
+                                    delta: .init(reasoningContent: segment.text),
+                                    finishReason: nil)
+                            ])
+                        if let payload = try? encoder.encode(chunk) {
+                            result.append(HTTP1ResponseEncoder.sseChunkedEvent(payload: payload))
+                        }
                     case .content:
-                        delta = .init(content: segment.text)
+                        if var parser = toolParser {
+                            let events = parser.push(segment.text)
+                            toolParser = parser
+                            result.append(contentsOf: encodeToolEvents(events))
+                        } else {
+                            let chunk = OpenAIChatCompletionChunk(
+                                id: completionID,
+                                created: created,
+                                model: model,
+                                choices: [
+                                    .init(
+                                        index: 0,
+                                        delta: .init(content: segment.text),
+                                        finishReason: nil)
+                                ])
+                            if let payload = try? encoder.encode(chunk) {
+                                result.append(
+                                    HTTP1ResponseEncoder.sseChunkedEvent(payload: payload))
+                            }
+                        }
+                    }
+                }
+                return result
+            }
+
+            private func finishToolParser() -> [Data] {
+                guard var parser = toolParser else { return [] }
+                let events = parser.finish()
+                toolParser = parser
+                return encodeToolEvents(events)
+            }
+
+            private func encodeToolEvents(_ events: [ToolCallStreamEvent]) -> [Data] {
+                var result: [Data] = []
+                for event in events {
+                    let delta: OpenAIChatCompletionChunk.Delta
+                    switch event {
+                    case .content(let text):
+                        guard !text.isEmpty else { continue }
+                        delta = .init(content: text)
+                    case .toolCallStart(let index, let id, let name):
+                        emittedToolCalls = true
+                        delta = .init(
+                            toolCalls: [
+                                OpenAIToolCallDelta(
+                                    index: index,
+                                    id: id,
+                                    type: "function",
+                                    function: .init(name: name, arguments: ""))
+                            ])
+                    case .toolCallArgumentsDelta(let index, let arguments):
+                        guard !arguments.isEmpty else { continue }
+                        delta = .init(
+                            toolCalls: [
+                                OpenAIToolCallDelta(
+                                    index: index,
+                                    function: .init(arguments: arguments))
+                            ])
                     }
                     let chunk = OpenAIChatCompletionChunk(
                         id: completionID,
@@ -780,7 +945,9 @@ public final class LocalAPIServer: @unchecked Sendable {
             model: request.model,
             corsOrigin: configuration.corsAllowedOrigin,
             stopSequences: request.stopSequences,
-            startsInsideThinking: startsInsideThinking)
+            startsInsideThinking: startsInsideThinking,
+            toolCallFormat: toolCallFormat,
+            tools: request.tools)
 
         do {
             let result = try await executionQueue.runExclusive(cancellation: clientCancellation) {

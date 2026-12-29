@@ -3,13 +3,13 @@ import Foundation
 /// A publication this build no longer offers but still verifies and runs.
 ///
 /// When a catalogue entry moves to a new container of the same model (DeepSeek
-/// V4.1 Flash moved from the original release to 1017), a person may already
-/// hold the earlier container, verified. The catalogue holds one descriptor per
-/// model id, and every check of a container on disk used to be made against
-/// that one descriptor: the earlier container would be asked about the new
-/// publication's tree, its record would be withheld as answering another
-/// question, and a fresh pass would fail on every payload digest. Nothing on
-/// the disk would be wrong; the question would be.
+/// V4.1 Flash moved from the original release to 1017, then to 1214), a person
+/// may already hold the earlier container, verified. The catalogue holds one
+/// descriptor per model id, and every check of a container on disk used to be
+/// made against that one descriptor: the earlier container would be asked
+/// about the new publication's tree, its record would be withheld as
+/// answering another question, and a fresh pass would fail on every payload
+/// digest. Nothing on the disk would be wrong; the question would be.
 ///
 /// A retained publication keeps the earlier question askable. It is recognised
 /// by what the container states about itself, the upstream repository and
@@ -146,7 +146,7 @@ public enum RetainedPublications {
     public static let deepseekV41FlashOriginal = RetainedPublication(
         descriptor: ModelDescriptor(
             id: .deepseekV41Flash,
-            displayName: "DeepSeek V4.1 Flash (original release)",
+            displayName: "DeepSeek V4.1 Flash (4-bit, original release)",
             architecture: .deepseekV41FlashMoE,
             layout: .v41FlashUnitBundle,
             source: .huggingFaceRepo(
@@ -170,7 +170,43 @@ public enum RetainedPublications {
         sourceRepository: "deepseek-ai/DeepSeek-V4.1-Flash",
         sourceRevision: "df42c109f1defefcbfcedbe7d905718a12266e40")
 
-    public static let all: [RetainedPublication] = [deepseekV41FlashOriginal]
+    /// DeepSeek V4.1 Flash, 1017 release: `deepseek-ai/DeepSeek-V4.1-Flash-1017`
+    /// at `08c8657f`, published as `nanguoyu/DeepSeek-V4.1-Flash-1017-minirun`.
+    ///
+    /// The values are the bundled catalogue's entry as it shipped from 0.7, at
+    /// the commit that catalogue pinned. The 1214 container replaced it in the
+    /// catalogue; a copy someone already holds, or finishes downloading, is
+    /// still verified and still chats.
+    public static let deepseekV41Flash1017 = RetainedPublication(
+        descriptor: ModelDescriptor(
+            id: .deepseekV41Flash,
+            displayName: "DeepSeek V4.1 Flash (4-bit, 1017 release)",
+            architecture: .deepseekV41FlashMoE,
+            layout: .v41FlashUnitBundle,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun",
+                    revision: "f05a3185ea1372c37328a61c060a486f942677b9")),
+            payloadBytes: 517_260_264_264,
+            metadataBytes: 7_066_074,
+            payloadFileCount: 557,
+            metadataFileCount: 67,
+            largestFileBytes: 8_192_016_384,
+            minimumBudgetBytes: 3_410_000_000,
+            runner: .decodeRunner,
+            licenseName: "MIT (repository tag license:mit)",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "DeepSeek's 1017 release of V4.1 Flash, the container this build listed "
+                    + "before the 1214 release replaced it. A copy already on a drive is "
+                    + "verified against its own publication and chats as before."
+            ]),
+        sourceRepository: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        sourceRevision: "08c8657f02291e11b6f6b63e0e16014f8e748518")
+
+    public static let all: [RetainedPublication] = [
+        deepseekV41FlashOriginal, deepseekV41Flash1017,
+    ]
 
     /// Whether `repoID` names a retained publication's repository.
     public static func isRetained(repositoryID repoID: String) -> Bool {
@@ -188,8 +224,8 @@ public enum RetainedPublications {
     /// Whether a directory whose `index.json` is `index` contradicts a plan to
     /// fill it from `plannedRepository`, although both name the same model: the
     /// index is a retained release and the plan is another publication, or the
-    /// plan is a retained publication and the index another release. A 1017
-    /// transfer must not take an original container's folder as its own.
+    /// plan is a retained publication and the index another release. A 1214
+    /// transfer must not take a 1017 container's folder as its own.
     public static func contradicts(
         _ index: ArtifactIndexIdentity, plannedRepository: String,
         in retained: [RetainedPublication] = all

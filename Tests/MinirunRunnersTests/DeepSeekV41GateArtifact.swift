@@ -145,35 +145,11 @@ struct DeepSeekV41GateArtifact {
         let tree: HuggingFaceTreeClient
         switch configuration.publication {
         case .published(let revision)
-        where release == .original || configuration.usesBundledCatalog:
-            // The shipped app's own pin. For 1017 it is the bundled V4.1 entry,
-            // asked for with `MINIRUN_V41_PRODUCT_CATALOG=bundled`. For the
-            // original it is the retained publication (`RetainedPublications`):
-            // the listing no longer carries the original's repository, so it
-            // has no live route, and the pinned commit is the one a drive that
-            // holds the publication byte for byte answers to while the
-            // repository's head has moved on card-only commits (the 2026-11-10
-            // record).
-            let pinned: ModelDescriptor
-            if release == .original {
-                pinned = RetainedPublications.deepseekV41FlashOriginal.descriptor
-            } else {
-                pinned = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
-            }
-            let published = try XCTUnwrap(pinned.source.repo)
-            guard
-                published.repoID.caseInsensitiveCompare(release.publicationRepository)
-                    == .orderedSame, published.revision == revision
-            else {
-                throw V41ProductGateConfigurationError.invalid(
-                    "MINIRUN_V41_PRODUCT_PUBLICATION_REVISION (this build pins "
-                        + "\(published.repoID)@\(published.revision))", revision)
-            }
-            catalog = ModelCatalogSnapshot(
-                generatedAt: Date(), origin: .bundled, models: [pinned])
+        where release != .release1214 || configuration.usesBundledCatalog:
+            catalog = try pinnedCatalog(release: release, index: index, revision: revision)
             tree = hub
         case .published(let revision):
-            // 1017 at the commit the arm names: the shipped entry over that
+            // 1214 at the commit the arm names: the shipped entry over that
             // commit's own complete tree, so the gate sees what is published
             // there rather than what this build pins.
             let publication = HuggingFaceRepoRef(
@@ -201,7 +177,7 @@ struct DeepSeekV41GateArtifact {
         let scanned = try XCTUnwrap(
             location.artifacts.first(where: { $0.rootPath == root.path }),
             "the armed path holds no artifact")
-        // Both releases' upstreams identify a V4.1 container since 1017 shipped.
+        // Every release's upstream identifies a V4.1 container.
         guard scanned.model == .deepseekV41Flash else {
             throw V41ProductGateConfigurationError.invalid(
                 "MINIRUN_V41_PRODUCT_ARTIFACT (matched as "
@@ -249,8 +225,36 @@ struct DeepSeekV41GateArtifact {
             vocabulary: vocabulary)
     }
 
-    /// A one-entry catalogue for a 1017 tree this build does not pin: the
-    /// unpublished stand-in, or a publication commit the arm names.
+    /// A one-entry catalogue at the shipped app's own pin for `release`.
+    ///
+    /// For 1214 it is the bundled V4.1 entry, asked for with
+    /// `MINIRUN_V41_PRODUCT_CATALOG=bundled`. For the original and 1017 it is
+    /// the retained publication (`RetainedPublications`) whichever catalogue
+    /// the arm asks for: the listing no longer carries their repositories, so
+    /// they have no live route. The original's pinned commit is also the one a
+    /// drive that holds the publication byte for byte answers to while the
+    /// repository's head has moved on card-only commits (the 2026-11-10 record).
+    static func pinnedCatalog(
+        release: DeepSeekV41Release, index: ArtifactIndexIdentity, revision: String
+    ) throws -> ModelCatalogSnapshot {
+        let pinned = try XCTUnwrap(
+            ModelCatalog.bundled.publication(for: .deepseekV41Flash, index: index))
+        let published = try XCTUnwrap(pinned.source.repo)
+        guard
+            published.repoID.caseInsensitiveCompare(release.publicationRepository)
+                == .orderedSame, published.revision == revision
+        else {
+            throw V41ProductGateConfigurationError.invalid(
+                "MINIRUN_V41_PRODUCT_PUBLICATION_REVISION (this build pins "
+                    + "\(published.repoID)@\(published.revision))", revision)
+        }
+        return ModelCatalogSnapshot(generatedAt: Date(), origin: .bundled, models: [pinned])
+    }
+
+    /// A one-entry catalogue for a tree this build does not pin: a 1214
+    /// publication commit the arm names, or 1017's unpublished stand-in. It
+    /// retains nothing, so the container is asked about this tree and not about
+    /// the retained publication of its release.
     ///
     /// ADR 0024 decision 3 holds only while the release's payload is the
     /// original's, file for file and byte for byte in total, so a tree that
@@ -259,11 +263,19 @@ struct DeepSeekV41GateArtifact {
     static func preparedCatalog(
         release: DeepSeekV41Release, repository: HuggingFaceRepoRef, files: [RepoFile]
     ) throws -> ModelCatalogSnapshot {
-        guard release == .release1017 else {
+        let expected: String
+        switch release {
+        case .release1214: expected = release.publicationRepository
+        case .release1017: expected = PreparedCatalogEntries.deepseekV41Flash1017UnpublishedRepository
+        default:
             throw V41ProductGateConfigurationError.invalid(
                 "the release", "\(release.name) has no prepared catalogue entry")
         }
-        let descriptor = try PreparedCatalogEntries.deepseekV41Flash1017(
+        guard repository.repoID.caseInsensitiveCompare(expected) == .orderedSame else {
+            throw V41ProductGateConfigurationError.invalid(
+                "the \(release.name) tree's repository", repository.repoID)
+        }
+        let descriptor = try PreparedCatalogEntries.deepseekV41Flash(
             repository: repository, files: files)
         let original = RetainedPublications.deepseekV41FlashOriginal.descriptor
         guard descriptor.payloadFileCount == original.payloadFileCount,
@@ -275,7 +287,8 @@ struct DeepSeekV41GateArtifact {
                     + "original's is \(original.payloadFileCount) files, "
                     + "\(original.payloadBytes) B")
         }
-        return ModelCatalogSnapshot(generatedAt: Date(), origin: .live, models: [descriptor])
+        return ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live, models: [descriptor], retained: [])
     }
 
     /// The run record names the weights the container holds, the inference code

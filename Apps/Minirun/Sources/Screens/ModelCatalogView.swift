@@ -367,13 +367,11 @@ struct ModelCatalogList: View {
     }
 
     private func localLine(_ entry: CatalogEntry) -> ModelRowLine {
-        let installations = model.installed.installations(of: entry.id)
-        let places = places
-        let copy = ModelCopyState.described(installations, places: places)
+        let copy = model.installed.describedCopy(of: entry.id)
         return ModelRowLine.resolve(
             size: copy?.bytesOnDisk ?? entry.descriptor.totalBytes,
             phase: model.downloadPhase(of: entry.id),
-            copy: ModelCopyState.resolve(installations, places: places),
+            copy: ModelCopyState.resolve(copy, places: places),
             update: copy.flatMap { model.updateState(of: $0) },
             updateStarted: copy.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
             limit: limit(entry), device: DownloadWords.device)

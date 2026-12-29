@@ -73,11 +73,12 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
     /// `docs/experiments/2026-11-10-v41-mac-vs-reference-divergence.md`). It
     /// is a Minirun recording, not the reference's `e56773aa...2e53c`.
     ///
-    /// For 1017, the shipped release: reference job 4210780's ids, and the
-    /// digest of the one Mac floor arm of 2026-12-04. This arm runs at the
-    /// Balanced budget, which no 1017 arm has run at; the original's floor and
-    /// 15 GB arms gave one digest between them, so a different digest here is a
-    /// finding to record, not a reason to edit the table.
+    /// For 1017: reference job 4210780's ids, and the digest of the Mac floor
+    /// arms of 2026-12-04. For 1214, the shipped release: reference job
+    /// 4470633's ids and no Mac digest, so the first run's is the one to record.
+    /// This arm runs at the Balanced budget; the original's floor and 15 GB
+    /// arms gave one digest between them, so a digest other than the table's is
+    /// a finding to record, not a reason to edit the table.
     static func expectation(for release: DeepSeekV41Release) -> DeepSeekV41StandingReference? {
         DeepSeekV41StandingReference.of(release)
     }
@@ -124,9 +125,9 @@ final class DeepSeekV41AppChatGateTests: XCTestCase {
             // tree of every model in the storefront — which is how it earned an
             // HTTP 429 on its first attempt, from a repository that has nothing
             // to do with V4.1. What matters is still asserted: the publication
-            // this build answers the container to — the listed 1017 entry, or
-            // the retained original for an original container — has to be the
-            // one the arm was told to run.
+            // this build answers the container to, the listed 1214 entry or the
+            // retained one for a container of an earlier release, has to be
+            // the one the arm was told to run.
             let catalog = ModelCatalog.bundled
             let ledger = InMemoryVerificationLedger()
             let location = ArtifactLocator(

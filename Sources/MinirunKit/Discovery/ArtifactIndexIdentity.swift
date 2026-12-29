@@ -203,8 +203,9 @@ public struct ArtifactIndexIdentity: Codable, Sendable, Equatable {
     /// actually contained instead of "unknown".
     public let topLevelKeys: [String]
     /// A container manifest's `format_version` (`1` for v1 separate-tile
-    /// containers, `2` for v2 co-located expert-bundle containers). Nil for
-    /// `index.json` documents and for manifests that omit the key.
+    /// containers, `2` for v2 co-located expert-bundle or V4.1 GGML containers,
+    /// `3` for v3 Qwen4 GGML containers). Nil for `index.json` documents and
+    /// for manifests that omit the key.
     public let containerFormatVersion: Int?
 
     public init(
@@ -305,11 +306,17 @@ public struct ArtifactIdentityMatcher: Sendable {
         "moonshotai/kimi-k3": .kimiK3,
         "deepseek-ai/deepseek-v4-flash-0731": .deepseekV4Flash,
         "deepseek-ai/deepseek-v4.1-flash": .deepseekV41Flash,
-        // DeepSeek's 1017 release of the same model (ADR 0024): the listed
-        // container since it replaced the original. Which publication a
-        // container answers to is the catalogue's question, asked by its
-        // release (`ModelCatalogSnapshot.publication(for:index:recorded:)`).
+        // DeepSeek's later releases of the same model (ADR 0024). Which
+        // publication a container answers to is the catalogue's question,
+        // asked by its release
+        // (`ModelCatalogSnapshot.publication(for:index:recorded:)`).
         "deepseek-ai/deepseek-v4.1-flash-1017": .deepseekV41Flash,
+        "deepseek-ai/deepseek-v4.1-flash-1214": .deepseekV41Flash,
+        // GSQ-RCO verbatim GGML containers (ISTA-DASLab upstream GGUFs). The
+        // V4.1 one holds 1214's weights in 2 bits and names the GGUF
+        // repository, never DeepSeek's, so it is not the entry above.
+        "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf": .qwen4_35BA3B_GSQRCO,
+        "ista-daslab/deepseek-v4.1-flash-1214-gsq-rco-gguf": .deepseekV41Flash_GSQRCO,
         // H3 is assembled from five upstreams. Any one of them identifies it;
         // the DiT repo is the one that carries the weights a run reads.
         "pipenetwork/minimax-h3-mlx-8bit": .minimaxH3,
@@ -370,24 +377,27 @@ public struct ArtifactIdentityMatcher: Sendable {
 }
 
 extension ArtifactIndexIdentity {
-    /// A Qwen4 container's `manifest.json` (`docs/design/qwen4-35b-a3b.md`
-    /// section 5.5): the document the container is identified by, for it
-    /// carries no `index.json`.
+    /// A container's `manifest.json` (`docs/design/qwen4-35b-a3b.md`
+    /// section 5.5, and `v41_flash_layer_streams` v2 GGML containers): the
+    /// document a manifest-rooted container is identified by when it carries
+    /// no `index.json`.
     public static let containerManifestFilename = "manifest.json"
     static let qwen4ContainerFormat = "qwen4_moe_container"
+    static let v41GGMLContainerFormat = "v41_flash_layer_streams"
 
-    /// What a Qwen4 container's `manifest.json` says about itself, in the
-    /// terms an `index.json` states them: the one source repository at its
-    /// revision, a byte-preserving repack, the data files it seals and their
-    /// bytes, and the configuration (`config.json`) and tokenizer
-    /// (`tiktoken.model`, with the `LICENSE` its publication carries beside
-    /// it) the builder copied from that source, by size and SHA-256. Nil for
-    /// any other document, and for a manifest that does not state every one
-    /// of those, so a container the builder did not seal is unidentified
-    /// rather than guessed at.
+    /// What a manifest-rooted container's `manifest.json` says about itself,
+    /// in the terms an `index.json` states them: the one source repository at
+    /// its revision, a byte-preserving repack, the data files it seals and
+    /// their bytes, and the configuration (`config.json`) and tokenizer
+    /// (`tiktoken.model` for Qwen4, `tokenizer.json` for DeepSeek V4.1 GGML,
+    /// with the `LICENSE` its publication carries beside it) copied from that
+    /// source, by size and SHA-256. Nil for any other document, and for a
+    /// manifest that does not state every one of those, so a container the
+    /// builder did not seal is unidentified rather than guessed at.
     public static func containerManifest(_ data: Data) -> ArtifactIndexIdentity? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            root["format"] as? String == qwen4ContainerFormat,
+            let format = root["format"] as? String,
+            format == qwen4ContainerFormat || format == v41GGMLContainerFormat,
             let source = root["source"] as? [String: Any],
             let repo = source["repo"] as? String,
             HuggingFaceRepoRef.isCanonicalRepositoryID(repo),
@@ -396,10 +406,44 @@ extension ArtifactIndexIdentity {
             let files = root["files"] as? [String: Any], !files.isEmpty,
             let small = root["metadata_files"] as? [String: Any]
         else { return nil }
+
+        func parsePositiveInt(_ raw: Any) -> Int? {
+            guard let number = raw as? NSNumber,
+                CFGetTypeID(number) != CFBooleanGetTypeID(),
+                let version = Int(exactly: number.doubleValue), version > 0
+            else { return nil }
+            return version
+        }
+
+        func parseUInt64(_ raw: Any?) -> UInt64? {
+            guard let number = raw as? NSNumber,
+                CFGetTypeID(number) != CFBooleanGetTypeID()
+            else { return nil }
+            return UInt64(number.stringValue)
+        }
+
+        var containerFormatVersion: Int?
+        let tokenizerFilename: String
+        if format == v41GGMLContainerFormat {
+            guard let rawVersion = root["format_version"],
+                let version = parsePositiveInt(rawVersion),
+                version == 2,
+                root["layout"] as? String == "gguf"
+            else { return nil }
+            containerFormatVersion = version
+            tokenizerFilename = "tokenizer.json"
+        } else {
+            if let rawVersion = root["format_version"] {
+                guard let version = parsePositiveInt(rawVersion) else { return nil }
+                containerFormatVersion = version
+            }
+            tokenizerFilename = "tiktoken.model"
+        }
+
         var bytes: UInt64 = 0
         for value in files.values {
             guard let entry = value as? [String: Any],
-                let size = (entry["bytes"] as? NSNumber)?.uint64Value
+                let size = parseUInt64(entry["bytes"])
             else { return nil }
             let (sum, overflow) = bytes.addingReportingOverflow(size)
             guard !overflow else { return nil }
@@ -407,31 +451,23 @@ extension ArtifactIndexIdentity {
         }
         func sealed(_ name: String) -> (bytes: UInt64, sha256: String)? {
             guard let entry = small[name] as? [String: Any],
-                let size = (entry["bytes"] as? NSNumber)?.uint64Value, size > 0,
+                let size = parseUInt64(entry["bytes"]), size > 0,
                 let digest = entry["sha256"] as? String, digest.count == 64,
                 digest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
             else { return nil }
             return (size, digest)
         }
-        guard let configuration = sealed("config.json"), let tokenizer = sealed("tiktoken.model")
+        guard let configuration = sealed("config.json"), let tokenizer = sealed(tokenizerFilename)
         else { return nil }
-        var containerFormatVersion: Int?
-        if let rawVersion = root["format_version"] {
-            guard let number = rawVersion as? NSNumber,
-                CFGetTypeID(number) != CFBooleanGetTypeID(),
-                let version = Int(exactly: number.doubleValue), version > 0
-            else { return nil }
-            containerFormatVersion = version
-        }
         return ArtifactIndexIdentity(
             shape: .singleSourceUnits,
             repositories: [ArtifactSourceRepo(repoID: repo, revision: revision)],
-            format: qwen4ContainerFormat,
+            format: format,
             relationship: "byte-preserving repack",
             declaredFileCount: files.count,
             declaredBytes: bytes,
             tokenizer: ArtifactTokenizerIdentity(
-                file: "tiktoken.model", bytes: tokenizer.bytes, sha256: tokenizer.sha256,
+                file: tokenizerFilename, bytes: tokenizer.bytes, sha256: tokenizer.sha256,
                 sourceRepo: repo, sourceRevision: revision, license: "LICENSE"),
             configuration: ArtifactConfigurationIdentity(
                 file: "config.json", bytes: configuration.bytes, sha256: configuration.sha256,

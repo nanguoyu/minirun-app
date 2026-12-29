@@ -399,7 +399,7 @@ final class MemoryDialTests: XCTestCase {
         let cannot = try XCTUnwrap(MemoryNotice.notice(for: k3, placement: .dial, device: "iPhone"))
         XCTAssertEqual(
             cannot.text,
-            "Kimi K3 needs \(MRFormat.size(k3.profile.refusalThresholdBytes)) of memory. "
+            "Kimi K3 (4-bit) needs \(MRFormat.size(k3.profile.refusalThresholdBytes)) of memory. "
                 + "This iPhone has 4.00 GB.")
         XCTAssertNil(cannot.action)
     }

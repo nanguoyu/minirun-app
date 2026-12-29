@@ -494,7 +494,7 @@ final class InstalledModelsTests: XCTestCase {
         let downloadState = model.state(of: .kimiK3)
         XCTAssertTrue(downloadState.isReady)
         let copy = ModelCopyState.resolve(
-            installed.installations(of: .kimiK3),
+            installed.describedCopy(of: .kimiK3),
             places: ModelCatalogPresentation.places(installed.report))
         XCTAssertEqual(copy, .incomplete)
         XCTAssertEqual(ModelPagePresentation.state(of: .kimiK3, in: model), .incomplete)
@@ -535,7 +535,7 @@ final class InstalledModelsTests: XCTestCase {
         XCTAssertNil(model.capabilities(for: .minimaxH3), "this build still ships no H3 runner")
         XCTAssertEqual(
             ModelCopyState.resolve(
-                installed.installations(of: .minimaxH3),
+                installed.describedCopy(of: .minimaxH3),
                 places: ModelCatalogPresentation.places(installed.report)),
             .incomplete)
     }
@@ -1474,7 +1474,7 @@ private final class RecordingVerificationLedger: ArtifactVerificationLedger, @un
     }
 }
 
-// MARK: - DeepSeek V4.1: the listing moves from the original release to 1017
+// MARK: - DeepSeek V4.1: the listing moves from an earlier release to 1214
 
 /// Complete trees by repository and commit, and which of them were asked for.
 private final class PublishedTreesTransport: HTTPTransport, @unchecked Sendable {
@@ -1540,16 +1540,16 @@ private final class PublishedTreesTransport: HTTPTransport, @unchecked Sendable 
     }
 }
 
-/// What a person who already holds the original V4.1 container gets when the
-/// catalogue's V4.1 entry becomes the 1017 container (ADR 0024, steps note).
+/// What a person who already holds an earlier V4.1 container, the original's
+/// or 1017's, gets when the catalogue's V4.1 entry becomes the 1214 container.
 ///
 /// Before `RetainedPublications`, every question about a container on disk was
-/// asked of the one listed descriptor. Once the listing named 1017's
-/// repository, an original copy's record was withheld (it answers a question
+/// asked of the one listed descriptor. Once the listing named another
+/// repository, an earlier copy's record was withheld (it answers a question
 /// about another repository), the row read *Not verified*, chat had no
-/// runnable copy, and a fresh pass read the copy against 1017's tree and failed
+/// runnable copy, and a fresh pass read the copy against the new tree and failed
 /// on every file. `testWithoutRetentionTheMoveWithholdsTheRecordAndFailsThePass`
-/// keeps that behaviour on record. With the retained publication the copy keeps
+/// keeps that behaviour on record. With the retained publications the copy keeps
 /// its evidence, chats, and verifies against its own publication, and nothing
 /// is downloaded.
 ///
@@ -1562,16 +1562,10 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
     private var storage: FixtureStorage!
     private var ledger: InMemoryVerificationLedger!
 
-    private let originalPublication = HuggingFaceRepoRef(
-        repoID: DeepSeekV41Release.original.publicationRepository,
-        revision: String(repeating: "a", count: 40))
     /// A card-only commit after the pinned one, as the original repository has.
     private let laterCardCommit = HuggingFaceRepoRef(
         repoID: DeepSeekV41Release.original.publicationRepository,
         revision: String(repeating: "b", count: 40))
-    private let publication1017 = HuggingFaceRepoRef(
-        repoID: DeepSeekV41Release.release1017.publicationRepository,
-        revision: String(repeating: "c", count: 40))
 
     override func setUpWithError() throws {
         root = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -1591,67 +1585,81 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
     // MARK: The behaviour
 
     func testAVerifiedOriginalCopyKeepsItsEvidenceChatsAndVerifiesAfterTheMove() async throws {
-        let original = files(.original, card: "original card\n")
-        let copy = try write(original, as: "DeepSeek-V4.1-Flash-minirun")
-        let transport = try PublishedTreesTransport([
-            (originalPublication, original), (publication1017, files(.release1017)),
-        ])
+        try await assertAVerifiedCopyOutlivesTheMove(
+            .original, named: "DeepSeek V4.1 Flash (4-bit, original release)")
+    }
+
+    func testAVerified1017CopyKeepsItsEvidenceChatsAndVerifiesAfterTheMove() async throws {
+        try await assertAVerifiedCopyOutlivesTheMove(
+            .release1017, named: "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+    }
+
+    private func assertAVerifiedCopyOutlivesTheMove(
+        _ release: DeepSeekV41Release, named displayName: String
+    ) async throws {
+        XCTAssertTrue(
+            RetainedPublications.all.contains { $0.descriptor.displayName == displayName })
+        let held = files(release)
+        let copy = try write(held, as: folderName(release))
+        let transport = try trees()
         let installed = InstalledModels(
-            storage: storage, catalog: try catalogue(listing: originalPublication, original),
+            storage: storage, catalog: try catalogue(listing: publication(release), held),
             ledger: ledger, treeTransport: transport)
 
-        // As 0.6 had it: the listing is the original, and the copy verifies.
+        // As the earlier build had it: the listing is this release, and the
+        // copy verifies.
         try await rescan(installed)
         try await verifyFully(try row(copy, in: installed), in: installed)
         XCTAssertEqual(try row(copy, in: installed).verification, .fullyVerified)
 
-        // The listing moves to 1017.
-        try installed.updateCatalog(after(retaining: retained(original)))
+        // The listing moves to 1214.
+        installed.updateCatalog(try after(retaining: [.original, .release1017]))
         try await rescan(installed)
 
         let moved = try row(copy, in: installed)
         XCTAssertEqual(moved.model, .deepseekV41Flash)
         XCTAssertEqual(moved.verification, .fullyVerified, "the copy's record still applies")
-        XCTAssertEqual(moved.displayName, "DeepSeek V4.1 Flash (original release)")
-        XCTAssertEqual(moved.expectedFileCount, original.count)
+        XCTAssertEqual(moved.displayName, displayName)
+        XCTAssertEqual(moved.expectedFileCount, held.count)
         XCTAssertEqual(moved.isComplete, true)
+        // The model page links and names the repository the copy came from.
+        XCTAssertEqual(installed.repository(of: moved), publication(release))
 
         // It is the copy chat runs, from evidence about its own publication,
-        // and the product binding takes that evidence as the original release.
+        // and the product binding takes that evidence as its own release.
         XCTAssertEqual(installed.runnableArtifact(for: .deepseekV41Flash)?.rootPath, moved.rootPath)
         let reference = try XCTUnwrap(
             try installed.runnableArtifactReference(for: .deepseekV41Flash))
         let evidence = try XCTUnwrap(reference.runtimeAuthority?.evidence)
         reference.scope?.release()
-        XCTAssertEqual(evidence.repository, originalPublication)
+        XCTAssertEqual(evidence.repository, publication(release))
         XCTAssertEqual(
             DeepSeekV41ProductArtifact.release(
                 publishedBy: evidence.repository, index: evidence.index),
-            .original)
+            release)
 
         // An explicit pass after the move reads the copy against its own tree.
         try await verifyFully(moved, in: installed)
         XCTAssertEqual(try row(copy, in: installed).verification, .fullyVerified)
-        XCTAssertEqual(transport.servedTrees.last, key(originalPublication))
+        XCTAssertEqual(transport.servedTrees.last, key(publication(release)))
         XCTAssertFalse(
-            transport.servedTrees.contains(key(publication1017)),
-            "nothing about the original copy asks for 1017's tree")
+            transport.servedTrees.contains(key(publication(.release1214))),
+            "nothing about the earlier copy asks for 1214's tree")
     }
 
     func testWithoutRetentionTheMoveWithholdsTheRecordAndFailsThePass() async throws {
-        let original = files(.original, card: "original card\n")
-        let copy = try write(original, as: "DeepSeek-V4.1-Flash-minirun")
-        let transport = try PublishedTreesTransport([
-            (originalPublication, original), (publication1017, files(.release1017)),
-        ])
+        let held = files(.release1017)
+        let copy = try write(held, as: folderName(.release1017))
+        let transport = try trees()
         let installed = InstalledModels(
-            storage: storage, catalog: try catalogue(listing: originalPublication, original),
+            storage: storage,
+            catalog: try catalogue(listing: publication(.release1017), held),
             ledger: ledger, treeTransport: transport)
         try await rescan(installed)
         try await verifyFully(try row(copy, in: installed), in: installed)
         XCTAssertEqual(try row(copy, in: installed).verification, .fullyVerified)
 
-        installed.updateCatalog(after(retaining: nil))
+        installed.updateCatalog(try after(retaining: []))
         try await rescan(installed)
 
         let moved = try row(copy, in: installed)
@@ -1661,18 +1669,14 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         XCTAssertNil(try installed.runnableArtifactReference(for: .deepseekV41Flash))
 
         try await verifyFully(moved, in: installed)
-        XCTAssertEqual(transport.servedTrees.last, key(publication1017))
+        XCTAssertEqual(transport.servedTrees.last, key(publication(.release1214)))
         XCTAssertEqual(try row(copy, in: installed).verification, .unverified)
     }
 
     func testACopyVerifiedAtALaterCardOnlyCommitAnswersToThatCommit() async throws {
-        let pinned = files(.original, card: "original card\n")
         let later = files(.original, card: "original card, as revised twice\n")
-        let copy = try write(later, as: "DeepSeek-V4.1-Flash-minirun")
-        let transport = try PublishedTreesTransport([
-            (originalPublication, pinned), (laterCardCommit, later),
-            (publication1017, files(.release1017)),
-        ])
+        let copy = try write(later, as: folderName(.original))
+        let transport = try trees(and: [(laterCardCommit, later)])
         // 0.6 resolved the listing to the repository's head, the later commit.
         let installed = InstalledModels(
             storage: storage, catalog: try catalogue(listing: laterCardCommit, later),
@@ -1681,7 +1685,7 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         try await verifyFully(try row(copy, in: installed), in: installed)
 
         // The retained publication is pinned at the earlier commit.
-        try installed.updateCatalog(after(retaining: retained(pinned)))
+        installed.updateCatalog(try after(retaining: [.original, .release1017]))
         try await rescan(installed)
 
         XCTAssertEqual(try row(copy, in: installed).verification, .fullyVerified)
@@ -1695,95 +1699,209 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         XCTAssertEqual(transport.servedTrees.last, key(laterCardCommit))
     }
 
-    func testA1017CopyBesideAnOriginalCopyIsTheOneThatRuns() async throws {
-        let original = files(
-            .original, card: "original card, longer than the 1017 card by more than its index is\n")
-        let copy1017 = files(.release1017)
-        let originalRoot = try write(original, as: "DeepSeek-V4.1-Flash-minirun")
-        let root1017 = try write(copy1017, as: "DeepSeek-V4.1-Flash-1017-minirun")
-        let transport = try PublishedTreesTransport([
-            (originalPublication, original), (publication1017, copy1017),
-        ])
+    /// The listed release runs before every earlier one, and of two earlier
+    /// ones the later, though the original's copy is the largest of the three.
+    func testTheLatestReleaseOnTheDriveIsTheOneThatRuns() async throws {
+        let transport = try trees()
         let installed = InstalledModels(
-            storage: storage, catalog: try after(retaining: retained(original)),
+            storage: storage, catalog: try after(retaining: [.original, .release1017]),
+            ledger: ledger, treeTransport: transport)
+        var largerThanTheNext = UInt64.max
+        for release in DeepSeekV41Release.known {
+            let copy = try write(files(release), as: folderName(release))
+            try await rescan(installed)
+            try await verifyFully(try row(copy, in: installed), in: installed)
+            let added = try row(copy, in: installed)
+            XCTAssertEqual(added.verification, .fullyVerified, release.name)
+            XCTAssertLessThan(added.bytesOnDisk, largerThanTheNext, release.name)
+            largerThanTheNext = added.bytesOnDisk
+
+            XCTAssertEqual(
+                installed.runnableArtifact(for: .deepseekV41Flash)?.rootPath, added.rootPath,
+                release.name)
+            XCTAssertEqual(
+                installed.preferredArtifact(for: .deepseekV41Flash)?.rootPath, added.rootPath,
+                release.name)
+            XCTAssertEqual(installed.repository(of: added), publication(release))
+        }
+        XCTAssertEqual(installed.installations(of: .deepseekV41Flash).count, 3)
+    }
+
+    /// The page describes the copy that chats: its Source, its Hugging Face
+    /// row, its size and its last check are 1214's, though the original's copy
+    /// is the larger one.
+    func testThePageDescribes1214BesideTheOriginal() async throws {
+        try await assertThePageDescribes1214(beside: .original)
+    }
+
+    func testThePageDescribes1214Beside1017() async throws {
+        try await assertThePageDescribes1214(beside: .release1017)
+    }
+
+    private func assertThePageDescribes1214(beside earlier: DeepSeekV41Release) async throws {
+        let installed = InstalledModels(
+            storage: storage, catalog: try after(retaining: [.original, .release1017]),
+            ledger: ledger, treeTransport: try trees())
+        let old = try write(files(earlier), as: folderName(earlier))
+        try await rescan(installed)
+        try await verifyFully(try row(old, in: installed), in: installed)
+        let new = try write(files(.release1214), as: folderName(.release1214))
+        try await rescan(installed)
+
+        // Until 1214 is checked the earlier copy chats, and the page says so.
+        // Check Files reads 1214, which can then take over.
+        XCTAssertEqual(
+            installed.runnableArtifact(for: .deepseekV41Flash), try row(old, in: installed))
+        XCTAssertEqual(
+            installed.describedCopy(of: .deepseekV41Flash), try row(old, in: installed))
+        XCTAssertEqual(
+            installed.copyToCheck(for: .deepseekV41Flash), try row(new, in: installed))
+
+        try await verifyFully(try row(new, in: installed), in: installed)
+
+        let listed = try row(new, in: installed)
+        XCTAssertLessThan(listed.bytesOnDisk, try row(old, in: installed).bytesOnDisk)
+        let described = try XCTUnwrap(installed.describedCopy(of: .deepseekV41Flash))
+        XCTAssertEqual(described, installed.runnableArtifact(for: .deepseekV41Flash))
+        XCTAssertEqual(described.rootPath, listed.rootPath)
+        XCTAssertEqual(installed.repository(of: described), publication(.release1214))
+        XCTAssertEqual(described.verifiedAt, listed.verifiedAt)
+        XCTAssertEqual(installed.copyToCheck(for: .deepseekV41Flash), listed)
+    }
+
+    /// Locations names the release only where the copies hold more than one.
+    func testLocationsNameTheReleaseOnlyWhereCopiesHoldMoreThanOne() async throws {
+        let installed = InstalledModels(
+            storage: storage, catalog: try after(retaining: [.original, .release1017]),
+            ledger: ledger, treeTransport: try trees())
+        let earlier = try write(files(.release1017), as: folderName(.release1017))
+        _ = try write(files(.release1017), as: "second/" + folderName(.release1017))
+        try await rescan(installed)
+        var copies = installed.installations(of: .deepseekV41Flash)
+        XCTAssertEqual(copies.count, 2)
+        for copy in copies {
+            XCTAssertNil(ModelLocationsView.release(of: copy, among: copies))
+        }
+
+        let listed = try write(files(.release1214), as: folderName(.release1214))
+        try await rescan(installed)
+        copies = installed.installations(of: .deepseekV41Flash)
+        XCTAssertEqual(
+            ModelLocationsView.release(of: try row(earlier, in: installed), among: copies),
+            "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+        XCTAssertEqual(
+            ModelLocationsView.release(of: try row(listed, in: installed), among: copies),
+            "DeepSeek V4.1 Flash (4-bit)")
+    }
+
+    /// A 1017 download that was started before the move and finishes after it:
+    /// its plan is 1017's, so its proof is recorded against 1017's publication
+    /// and the copy chats without a file being read again.
+    func testA1017TransferThatFinishesAfterTheMoveIsRecordedAsVerified() async throws {
+        let held = files(.release1017)
+        let copy = try write(held, as: folderName(.release1017))
+        let transport = try trees()
+        let installed = InstalledModels(
+            storage: storage, catalog: try after(retaining: [.original, .release1017]),
             ledger: ledger, treeTransport: transport)
         try await rescan(installed)
-        try await verifyFully(try row(originalRoot, in: installed), in: installed)
-        try await verifyFully(try row(root1017, in: installed), in: installed)
+        XCTAssertEqual(try row(copy, in: installed).verification, .unverified)
 
-        let originalRow = try row(originalRoot, in: installed)
-        let row1017 = try row(root1017, in: installed)
-        XCTAssertEqual(originalRow.verification, .fullyVerified)
-        XCTAssertEqual(row1017.verification, .fullyVerified)
-        XCTAssertEqual(row1017.displayName, "DeepSeek V4.1 Flash")
-        XCTAssertGreaterThan(originalRow.bytesOnDisk, row1017.bytesOnDisk)
-        XCTAssertEqual(installed.runnableArtifact(for: .deepseekV41Flash)?.rootPath, row1017.rootPath)
-        XCTAssertEqual(installed.preferredArtifact(for: .deepseekV41Flash)?.rootPath, row1017.rootPath)
+        installed.recordDownloadVerification(
+            DownloadVerificationProof(
+                model: .deepseekV41Flash, repository: publication(.release1017), rootPath: copy,
+                files: try held.map { path, data in
+                    try verifiedFile(path, data, in: copy)
+                }, checkedAt: Date()))
+        let deadline = Date().addingTimeInterval(10)
+        while installed.verificationOutcome[copy] == nil, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await rescan(installed)
+
+        let finished = try row(copy, in: installed)
+        XCTAssertEqual(
+            finished.verification, .fullyVerified,
+            installed.verificationOutcome[copy] ?? "the proof was never spent")
+        XCTAssertEqual(finished.displayName, "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+        XCTAssertEqual(
+            installed.runnableArtifact(for: .deepseekV41Flash)?.rootPath, finished.rootPath)
+        XCTAssertEqual(transport.servedTrees, [key(publication(.release1017))])
     }
 
     /// **Nothing ships with an unpinned publication.** The app's own suite is
-    /// what a public export runs, so it fails here too until the commit step 8b
-    /// promotes is filled in as the `deepseek-v41-flash` revision in
-    /// `Sources/MinirunKit/Resources/model-catalog.json`.
+    /// what a public export runs, so it is held here too.
     func testEveryBundledPublicationIsPinnedToACommit() throws {
         for descriptor in ModelCatalog.bundled.models {
             let repository = try XCTUnwrap(descriptor.source.repo)
             XCTAssertTrue(
                 repository.isPinnedCommit,
-                "\(descriptor.id) is pinned to '\(repository.revision)', not a commit: fill in "
-                    + "the commit step 8b promoted (docs/archive/v41-flash-1017-steps.md, step 11)")
+                "\(descriptor.id) is pinned to '\(repository.revision)', not a commit")
         }
         for retained in ModelCatalog.bundled.retained {
             XCTAssertEqual(retained.descriptor.source.repo?.isPinnedCommit, true)
         }
     }
 
-    /// A fresh install has one V4.1 row, the 1017 publication, with the block
-    /// ladder it shares with the original.
-    func testAFreshInstallIsOfferedOnly1017() throws {
+    /// A fresh install has one V4.1 unit-bundle row, the 1214 publication, with
+    /// the block ladder it shares with the original (beside the separate 2-bit
+    /// GGML container row).
+    func testAFreshInstallIsOfferedOnly1214() throws {
         let entries = AppCatalogAdapter.entries(from: ModelCatalog.bundled)
-            .filter { $0.descriptor.architecture == .deepseekV41FlashMoE }
+            .filter {
+                $0.descriptor.architecture == .deepseekV41FlashMoE
+                    && $0.descriptor.layout == .v41FlashUnitBundle
+            }
         XCTAssertEqual(entries.count, 1)
         let entry = try XCTUnwrap(entries.first)
         XCTAssertEqual(entry.id, .deepseekV41Flash)
-        XCTAssertEqual(entry.descriptor.displayName, "DeepSeek V4.1 Flash")
-        XCTAssertEqual(entry.provenanceSubtitle, DeepSeekV41Release.release1017.publicationRepository)
-        XCTAssertNotNil(entry.memory.deepSeekLadder, "1017 has the original's block ladder")
+        XCTAssertEqual(entry.descriptor.displayName, "DeepSeek V4.1 Flash (4-bit)")
+        XCTAssertEqual(entry.provenanceSubtitle, DeepSeekV41Release.release1214.publicationRepository)
+        XCTAssertNotNil(entry.memory.deepSeekLadder, "1214 has the original's block ladder")
         XCTAssertEqual(entry.memory.census, CatalogFixtures.deepseekV41Flash.memory.census)
-        XCTAssertTrue(
-            ModelCatalog.bundled.retained.contains {
-                $0.isRepository(DeepSeekV41Release.original.publicationRepository)
-            })
+        for release in [DeepSeekV41Release.original, .release1017] {
+            XCTAssertTrue(
+                ModelCatalog.bundled.retained.contains {
+                    $0.isRepository(release.publicationRepository)
+                }, release.name)
+        }
     }
 
-    /// An original copy is not evidence that the listing is stale: it has a
-    /// file more than 1017's tree, and must not ask for a refresh or a resolve.
-    func testAnOriginalCopyNeverAsksForTheListingToBeRefreshed() throws {
-        let original = files(.original, card: "original card\n")
-        let index = ArtifactIndexIdentity.parse(original[0].1)
-        let snapshot = try after(retaining: retained(original)).labelled(.cached)
+    /// An earlier copy is not evidence that the listing is stale, though it is
+    /// larger than 1214's tree: it must not ask for a refresh or a resolve.
+    func testAnEarlierCopyNeverAsksForTheListingToBeRefreshed() throws {
+        let snapshot = try after(retaining: [.original, .release1017]).labelled(.cached)
         let listed = try XCTUnwrap(snapshot.descriptor(.deepseekV41Flash))
-        let artifact = DiscoveredArtifact(
-            rootPath: location.appendingPathComponent("DeepSeek-V4.1-Flash-minirun").path,
-            locationPath: location.path, index: index, model: .deepseekV41Flash,
-            displayName: "DeepSeek V4.1 Flash (original release)",
-            bytesOnDisk: listed.totalBytes + 1, fileCount: listed.totalFileCount + 1,
-            expectedFileCount: original.count, expectedBytes: listed.totalBytes + 1,
-            verification: .fullyVerified, verifiedAt: Date(), scannedAt: Date())
-        let report = DiscoveryReport(
-            locations: [
-                LocationScan(
-                    rootPath: location.path, displayName: "drive", isMounted: true,
-                    storageKey: nil, artifacts: [artifact], unreadable: [:], scannedAt: Date())
-            ], scannedAt: Date())
-        XCTAssertFalse(
-            AppModel.publishedReferenceNeedsResolution(
-                PublishedModelReference(
-                    id: .deepseekV41Flash, displayName: listed.displayName,
-                    repository: publication1017),
-                snapshot: snapshot, report: report))
+        for release in [DeepSeekV41Release.original, .release1017] {
+            let held = files(release)
+            let index = ArtifactIndexIdentity.parse(held[0].1)
+            let bytes = UInt64(held.reduce(0) { $0 + $1.1.count })
+            XCTAssertGreaterThan(bytes, listed.totalBytes, release.name)
+            let artifact = DiscoveredArtifact(
+                rootPath: location.appendingPathComponent(folderName(release)).path,
+                locationPath: location.path, index: index, model: .deepseekV41Flash,
+                displayName: "DeepSeek V4.1 Flash (4-bit)", bytesOnDisk: bytes, fileCount: held.count,
+                expectedFileCount: held.count, expectedBytes: bytes,
+                verification: .fullyVerified, verifiedAt: Date(), scannedAt: Date())
+            let report = DiscoveryReport(
+                locations: [
+                    LocationScan(
+                        rootPath: location.path, displayName: "drive", isMounted: true,
+                        storageKey: nil, artifacts: [artifact], unreadable: [:],
+                        scannedAt: Date())
+                ], scannedAt: Date())
+            XCTAssertFalse(
+                AppModel.publishedReferenceNeedsResolution(
+                    PublishedModelReference(
+                        id: .deepseekV41Flash, displayName: listed.displayName,
+                        repository: publication(.release1214)),
+                    snapshot: snapshot, report: report), release.name)
+            XCTAssertFalse(
+                AppModel.cachedCatalogNeedsRefresh(snapshot: snapshot, report: report),
+                release.name)
+            XCTAssertNotNil(snapshot.retainedPublication(for: .deepseekV41Flash, index: index))
+        }
         XCTAssertNil(snapshot.retainedPublication(for: .deepseekV41Flash, index: .unreadable))
-        XCTAssertNotNil(snapshot.retainedPublication(for: .deepseekV41Flash, index: index))
     }
 
     // MARK: Fixtures
@@ -1794,11 +1912,13 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
 
     /// A V4.1-shaped container of `release`: an index that states the release
     /// with its configuration and tokenizer from the same source, a card, one
-    /// unit's manifest and one payload file whose bytes differ by release.
-    private func files(_ release: DeepSeekV41Release, card: String = "1017 card\n")
-        -> [(String, Data)]
-    {
-        let payload = Data(repeating: release == .original ? 7 : 9, count: 4096)
+    /// unit's manifest and one payload file whose bytes differ by release. Each
+    /// earlier release's card is longer than the next one's by more than their
+    /// indexes differ, so an earlier container is always the larger one.
+    private func files(_ release: DeepSeekV41Release, card: String? = nil) -> [(String, Data)] {
+        let number = DeepSeekV41Release.known.firstIndex(of: release) ?? 0
+        let card = card ?? release.name + String(repeating: " card", count: 60 - 20 * number)
+        let payload = Data(repeating: UInt8(7 + number), count: 4096)
         let index: [String: Any] = [
             "source_repo": release.sourceRepository,
             "source_revision": release.sourceRevision,
@@ -1825,6 +1945,44 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
             ("layers00/manifest.json", Data("{}".utf8)),
             ("layers00/layers00-a.bin", payload),
         ]
+    }
+
+    /// The commit this fixture publishes `release` at.
+    private func publication(_ release: DeepSeekV41Release) -> HuggingFaceRepoRef {
+        let digit = ["original": "a", "1017": "c", "1214": "d"][release.name] ?? "0"
+        return HuggingFaceRepoRef(
+            repoID: release.publicationRepository, revision: String(repeating: digit, count: 40))
+    }
+
+    /// The folder a download of `release` makes.
+    private func folderName(_ release: DeepSeekV41Release) -> String {
+        release.publicationRepository.split(separator: "/").last.map(String.init) ?? release.name
+    }
+
+    /// Every release's tree at its own publication, and `more`.
+    private func trees(and more: [(HuggingFaceRepoRef, [(String, Data)])] = []) throws
+        -> PublishedTreesTransport
+    {
+        try PublishedTreesTransport(
+            DeepSeekV41Release.known.map { (publication($0), files($0)) } + more)
+    }
+
+    private func verifiedFile(_ path: String, _ data: Data, in folder: String) throws
+        -> ArtifactVerifiedFile
+    {
+        var status = stat()
+        guard lstat("\(folder)/\(path)", &status) == 0 else { throw POSIXError(.ENOENT) }
+        return ArtifactVerifiedFile(
+            path: path, expectedSizeBytes: UInt64(data.count),
+            digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+            isPayload: RepoFileClassification.isPayload(path: path),
+            filesystem: ArtifactFilesystemIdentity(
+                device: UInt64(bitPattern: Int64(status.st_dev)), inode: UInt64(status.st_ino),
+                sizeBytes: UInt64(status.st_size),
+                modificationSeconds: Int64(status.st_mtimespec.tv_sec),
+                modificationNanoseconds: Int64(status.st_mtimespec.tv_nsec),
+                statusChangeSeconds: Int64(status.st_ctimespec.tv_sec),
+                statusChangeNanoseconds: Int64(status.st_ctimespec.tv_nsec)))
     }
 
     private func write(_ files: [(String, Data)], as name: String) throws -> String {
@@ -1858,33 +2016,36 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
             notes: [])
     }
 
-    /// The catalogue 0.6 shipped: the listing is the original's repository.
+    /// The catalogue an earlier build shipped: it lists `repository`.
     private func catalogue(listing repository: HuggingFaceRepoRef, _ files: [(String, Data)])
         throws -> ModelCatalogSnapshot
     {
         ModelCatalogSnapshot(
             generatedAt: Date(), origin: .live,
-            models: [try descriptor(repository, files, displayName: "DeepSeek V4.1 Flash")],
+            models: [try descriptor(repository, files, displayName: "DeepSeek V4.1 Flash (4-bit)")],
             retained: [])
     }
 
-    /// The catalogue after the move: 1017 listed, and the original retained or
-    /// not (`nil` is how every build before this change behaved).
-    private func after(retaining retained: RetainedPublication?) -> ModelCatalogSnapshot {
-        let listed = (try? descriptor(
-            publication1017, files(.release1017), displayName: "DeepSeek V4.1 Flash"))
-        return ModelCatalogSnapshot(
-            generatedAt: Date(), origin: .live, models: listed.map { [$0] } ?? [],
-            retained: retained.map { [$0] } ?? [])
-    }
-
-    private func retained(_ files: [(String, Data)]) throws -> RetainedPublication {
-        RetainedPublication(
-            descriptor: try descriptor(
-                originalPublication, files,
-                displayName: "DeepSeek V4.1 Flash (original release)"),
-            sourceRepository: DeepSeekV41Release.original.sourceRepository,
-            sourceRevision: DeepSeekV41Release.original.sourceRevision)
+    /// The catalogue after the move: 1214 listed, and these releases retained
+    /// (none is how every build before `RetainedPublications` behaved).
+    private func after(retaining releases: [DeepSeekV41Release]) throws -> ModelCatalogSnapshot {
+        ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live,
+            models: [
+                try descriptor(
+                    publication(.release1214), files(.release1214),
+                    displayName: "DeepSeek V4.1 Flash (4-bit)")
+            ],
+            retained: try releases.map { release in
+                RetainedPublication(
+                    descriptor: try descriptor(
+                        publication(release), files(release),
+                        displayName: "DeepSeek V4.1 Flash (4-bit, "
+                            + (release == .original
+                                ? "original release)" : "\(release.name) release)")),
+                    sourceRepository: release.sourceRepository,
+                    sourceRevision: release.sourceRevision)
+            })
     }
 
     private func row(_ rootPath: String, in installed: InstalledModels) throws

@@ -71,6 +71,18 @@ public struct LocalAPIChatCompletionResult: Sendable, Equatable {
     }
 }
 
+/// Native markup format used by a model to emit tool calls in generated text.
+public enum OpenAIToolCallFormat: String, Sendable, Equatable {
+    /// Automatically detect Qwen4 XML, JSON-in-`<tool_call>`, or DeepSeek V4.1 DSML.
+    case auto
+    /// Qwen4 XML (`<tool_call><function=...><parameter=...>`) and JSON-in-`<tool_call>`.
+    case qwenXML
+    /// DeepSeek V4.1 DSML (`<｜DSML｜ calls><｜DSML｜ invoke ...><｜DSML｜ parameter ...>`).
+    case deepSeekDSML
+    /// Disable tool-call parsing completely.
+    case none
+}
+
 /// Inference backend contract implemented by `OpenAIRunnerCoordinator` (in `MinirunRunners`)
 /// or mock backends in `MinirunServerTests`.
 ///
@@ -84,6 +96,10 @@ public protocol LocalAPIBackend: Sendable {
     /// (e.g. Qwen4 with reasoning effort != off), so the server's `ThinkingStreamSplitter`
     /// begins in reasoning mode.
     func startsInsideThinking(for request: ValidatedChatCompletionRequest) async -> Bool
+
+    /// Native tool-call markup format emitted by the model serving `request`.
+    /// Only consulted when `request.tools` is non-empty and `request.toolChoice != .none`.
+    func toolCallFormat(for request: ValidatedChatCompletionRequest) async -> OpenAIToolCallFormat
 
     /// Execute one chat completion request.
     ///
@@ -105,5 +121,9 @@ public protocol LocalAPIBackend: Sendable {
 public extension LocalAPIBackend {
     func startsInsideThinking(for request: ValidatedChatCompletionRequest) async -> Bool {
         false
+    }
+
+    func toolCallFormat(for request: ValidatedChatCompletionRequest) async -> OpenAIToolCallFormat {
+        .auto
     }
 }

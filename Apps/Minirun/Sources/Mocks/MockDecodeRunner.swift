@@ -107,6 +107,10 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
             // The product runner's own statement: no knobs, the model's
             // position limit, and the plan refusing what a budget cannot hold.
             capabilities = Qwen4DecodeRunner(residencyCeilingBytes: nil).capabilities
+        case .qwen4_35BA3B_GSQRCO:
+            capabilities = Qwen4GGMLProductRuntimeProvider.productCapabilities
+        case .deepseekV41Flash_GSQRCO:
+            capabilities = DeepSeekV41GGMLProductRuntimeProvider.productCapabilities
         default:
             // A fixture with no product runner of its own. It states only the
             // geometry its own descriptor carries rather than borrowing a

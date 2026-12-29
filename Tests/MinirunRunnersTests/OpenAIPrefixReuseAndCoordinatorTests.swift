@@ -1022,6 +1022,12 @@ final class OpenAIPrefixReuseAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(startsHigh)
         XCTAssertFalse(startsV41)
 
+        // Tool-call format routing per model family.
+        let qwenFormat = await coordinator.toolCallFormat(for: reqOff)
+        let v41Format = await coordinator.toolCallFormat(for: reqV41)
+        XCTAssertEqual(qwenFormat, .qwenXML)
+        XCTAssertEqual(v41Format, .deepSeekDSML)
+
         // Unknown model -> 404 model_not_found.
         do {
             _ = try await coordinator.executeChatCompletion(
@@ -1047,5 +1053,121 @@ final class OpenAIPrefixReuseAndCoordinatorTests: XCTestCase {
         // 3-byte CJK 中 = [0xE4, 0xB8, 0xAD]
         XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0xE4, 0xB8]), 0)
         XCTAssertEqual(DeepSeekV4StreamingDecoder.completePrefixLength([0xE4, 0xB8, 0xAD]), 3)
+    }
+
+    // MARK: - Tool-Call Prompt Conversion, Effective Schemas & Prefix Matching
+
+    func testOpenAIConversionAndEffectiveToolSchemasRespectToolChoiceNone() {
+        let tool = OpenAIToolDefinition(
+            function: OpenAIFunctionDefinition(
+                name: "get_weather",
+                description: "Weather",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object(["city": .object(["type": .string("string")])]),
+                ])))
+        let messages: [OpenAIChatMessage] = [
+            .init(role: .developer, content: "System rule"),
+            .init(role: .user, content: "Paris?"),
+            .init(
+                role: .assistant,
+                content: "",
+                toolCalls: [
+                    OpenAIToolCall(
+                        id: "call_1",
+                        function: .init(name: "get_weather", arguments: #"{"city":"Paris"}"#))
+                ]),
+            .init(role: .tool, content: "21C", toolCallId: "call_1", name: "get_weather"),
+        ]
+
+        let reqOmittedChoice = ValidatedChatCompletionRequest(
+            model: "qwen4-35b-a3b", messages: messages, tools: [tool], toolChoice: nil)
+        let reqAuto = ValidatedChatCompletionRequest(
+            model: "qwen4-35b-a3b", messages: messages, tools: [tool], toolChoice: .auto)
+        let reqNone = ValidatedChatCompletionRequest(
+            model: "qwen4-35b-a3b", messages: messages, tools: [tool],
+            toolChoice: OpenAIToolChoice.none)
+        XCTAssertTrue(reqOmittedChoice.allowsToolCalls)
+        XCTAssertTrue(reqAuto.allowsToolCalls)
+        XCTAssertFalse(reqNone.allowsToolCalls)
+
+        // Qwen4 keeps the outer `{"type":"function","function":{...}}` wrapper.
+        let qwenSchemas = OpenAIRunnerCoordinator.effectiveToolSchemas(for: reqOmittedChoice)
+        XCTAssertEqual(qwenSchemas.count, 1)
+        XCTAssertTrue(qwenSchemas[0].hasPrefix(#"{"type":"function","function":{"name":"get_weather""#), qwenSchemas[0])
+        XCTAssertEqual(OpenAIRunnerCoordinator.effectiveToolSchemas(for: reqAuto), qwenSchemas)
+        XCTAssertTrue(OpenAIRunnerCoordinator.effectiveToolSchemas(for: reqNone).isEmpty)
+
+        // DeepSeek V4.1 unwraps `tool["function"]` to `{"name":...,"description":...,"parameters":...}`.
+        let v41Schemas = OpenAIRunnerCoordinator.effectiveDeepSeekV41ToolSchemas(for: reqOmittedChoice)
+        XCTAssertEqual(v41Schemas.count, 1)
+        XCTAssertTrue(v41Schemas[0].hasPrefix(#"{"name":"get_weather","description":"Weather","parameters":{"#), v41Schemas[0])
+        XCTAssertFalse(v41Schemas[0].contains(#""type":"function""#), v41Schemas[0])
+        XCTAssertEqual(OpenAIRunnerCoordinator.effectiveDeepSeekV41ToolSchemas(for: reqAuto), v41Schemas)
+        XCTAssertTrue(OpenAIRunnerCoordinator.effectiveDeepSeekV41ToolSchemas(for: reqNone).isEmpty)
+
+        let qwen = Qwen4PrefixMatcher.convertMessages(messages)
+        XCTAssertEqual(qwen.count, 4)
+        XCTAssertEqual(qwen[0].role, .system)
+        XCTAssertEqual(qwen[2].toolCalls?.first?.name, "get_weather")
+        XCTAssertEqual(qwen[3].role, .tool)
+        XCTAssertEqual(qwen[3].toolCallID, "call_1")
+
+        let v41 = OpenAIRunnerCoordinator.convertDeepSeekV41Messages(messages)
+        XCTAssertEqual(v41.count, 4)
+        XCTAssertEqual(v41[0].role, .system)
+        XCTAssertEqual(v41[2].toolCalls?.first?.name, "get_weather")
+        XCTAssertEqual(v41[3].role, .tool)
+        XCTAssertEqual(v41[3].toolCallID, "call_1")
+    }
+
+    func testQwen4PrefixMatcherCanonicalContinuationRespectsToolSchemasAndToolCalls() throws {
+        let schemaA = #"{"type":"function","function":{"name":"a"}}"#
+        let schemaB = #"{"type":"function","function":{"name":"b"}}"#
+        let prior = Qwen4PrefixMatcher.PriorTurnSnapshot(
+            consumedTokenIDs: [1, 2, 3, 4, 5],
+            isUsable: true,
+            requestMessages: [.user("run a")],
+            toolSchemas: [schemaA],
+            assistantContent: "",
+            assistantReasoning: nil,
+            assistantToolCalls: [Qwen4ToolCall(id: "server_generated_id", name: "a", arguments: #"{"x":1}"#)],
+            reasoningEffort: .off)
+
+        // Matching tool schemas & equivalent tool_calls (even with different call ID) hits canonical continuation.
+        let matching = try Qwen4PrefixMatcher.resolve(
+            promptIDs: [1, 2, 3, 99, 100, 101],
+            messages: [
+                .user("run a"),
+                .assistant("", toolCalls: [Qwen4ToolCall(id: "client_id", name: "a", arguments: #"{ "x" : 1 }"#)]),
+                .tool("done", toolCallID: "client_id"),
+            ],
+            reasoningEffort: .off,
+            toolSchemas: [schemaA],
+            prior: prior,
+            systemCheckpointTokenIDs: nil,
+            systemPrefixTokenCount: nil,
+            encodeContinuationSuffix: { remaining, _ in
+                XCTAssertEqual(remaining.count, 1)
+                XCTAssertEqual(remaining[0].role, .tool)
+                return [88, 89]
+            })
+        XCTAssertEqual(matching, .canonicalMessageContinuation(cachedTokens: 5, continuationTokenIDs: [88, 89]))
+
+        // Changed tool schemas MUST NOT falsely hit canonical continuation.
+        let changedSchemas = try Qwen4PrefixMatcher.resolve(
+            promptIDs: [1, 2, 3, 99, 100, 101],
+            messages: [
+                .user("run a"),
+                .assistant("", toolCalls: [Qwen4ToolCall(id: "client_id", name: "a", arguments: #"{"x":1}"#)]),
+                .tool("done", toolCallID: "client_id"),
+            ],
+            reasoningEffort: .off,
+            toolSchemas: [schemaB],
+            prior: prior,
+            systemCheckpointTokenIDs: nil,
+            systemPrefixTokenCount: nil,
+            encodeContinuationSuffix: { _, _ in [88, 89] })
+        XCTAssertEqual(changedSchemas, .fullPrefill(systemPrefixLength: nil))
     }
 }

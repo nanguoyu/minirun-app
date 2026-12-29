@@ -409,7 +409,7 @@ enum DownloadRemovalTarget: Equatable {
     case installation(DiscoveredArtifact)
 }
 
-/// The confirmation's words: the model, the size and the drive, once.
+/// The confirmation's words: the copy, the size and the drive, once.
 enum RemoveDownloadConfirmation {
     static let actionTitle = "Remove"
     static let menuTitle = "Remove Download…"
@@ -438,6 +438,19 @@ extension AppModel {
                 device: MinirunDeviceClass.current.displayName)
         }
         return controller.volumeName.flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    /// The copy Remove Download… names: a model can have copies of several
+    /// releases, and the question says which one goes. Nil for a download of
+    /// the listed release, which the model's own name says.
+    func downloadRemovalName(_ target: DownloadRemovalTarget) -> String? {
+        switch target {
+        case .installation(let artifact):
+            return artifact.displayName
+        case .job(let job):
+            return controller(forJob: job)?.plan
+                .flatMap(retainedPublication)?.descriptor.displayName
+        }
     }
 
     /// The size Remove Download… names: what was measured on the drive.
@@ -516,6 +529,11 @@ private struct RemoveDownloadConfirmationModifier: ViewModifier {
         Binding(get: { target != nil }, set: { if !$0 { target = nil } })
     }
 
+    private var title: String {
+        RemoveDownloadConfirmation.title(
+            model: target.flatMap(model.downloadRemovalName) ?? modelName)
+    }
+
     private var message: String {
         guard let target else { return "" }
         return RemoveDownloadConfirmation.message(
@@ -525,7 +543,7 @@ private struct RemoveDownloadConfirmationModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if os(macOS)
             content.confirmationDialog(
-                RemoveDownloadConfirmation.title(model: modelName),
+                title,
                 isPresented: isPresented, titleVisibility: .visible
             ) {
                 actions
@@ -534,7 +552,7 @@ private struct RemoveDownloadConfirmationModifier: ViewModifier {
             }
         #else
             content.alert(
-                RemoveDownloadConfirmation.title(model: modelName), isPresented: isPresented
+                title, isPresented: isPresented
             ) {
                 actions
             } message: {
@@ -743,9 +761,13 @@ enum DownloadResumption {
         guard let path = controller.destinationPath else { return false }
         let parent = URL(fileURLWithPath: path, isDirectory: true)
             .deletingLastPathComponent().standardizedFileURL.path
+        let candidates = RegisteredDestinationCandidate.mounted(installed: model.installed)
+        // A copy of an earlier release was completed where it was found, which
+        // can be deeper in the added folder than a new download goes.
+        let continuation = model.downloadContinuation(for: id)
         guard
-            let candidate = RegisteredDestinationCandidate.mounted(installed: model.installed)
-                .first(where: { $0.url.standardizedFileURL.path == parent }),
+            let candidate = candidates.first(where: { $0.url.standardizedFileURL.path == parent })
+                ?? candidates.first(where: { continuation?.isInside($0.url) == true }),
             let destination = try? DownloadDestinationAuthorization.authorize(
                 registered: candidate.key, storage: model.storage)
         else { return false }

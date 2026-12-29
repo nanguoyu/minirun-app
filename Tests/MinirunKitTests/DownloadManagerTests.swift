@@ -817,11 +817,10 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(proof.files.count, plan.files.count)
     }
 
-    /// Nothing is claimed for a file this job did not read. A transfer that
-    /// adopted every file off disk digests nothing on landing; the closing pass
-    /// then digests the payloads and only size-checks the metadata, so the
-    /// metadata has no digest behind it and the hand-off refuses by name.
-    func testAdoptedMetadataHasNoDigestBehindItAndTheHandOffSaysSo() async throws {
+    /// A transfer that adopted every file off disk digested nothing on landing,
+    /// so the closing pass reads them all, metadata included, and the hand-off
+    /// has a digest behind every published file.
+    func testAnAdoptedFolderIsReadWholeAndHandsOverEveryFile() async throws {
         let manager = makeManager()
         let plan = try await manager.plan(for: descriptor())
         // Put the whole artifact in place first, so the second job adopts it.
@@ -838,18 +837,47 @@ final class DownloadManagerTests: XCTestCase {
         let summary = try XCTUnwrap(events.summary, "expected the job to finish: \(events)")
         XCTAssertTrue(summary.verification.isComplete)
         XCTAssertEqual(summary.verification.depth, .digestPayload)
+        XCTAssertEqual(summary.filesVerified.map(\.path), plan.files.map(\.path).sorted())
+        XCTAssertNoThrow(try DownloadVerificationProof(plan: plan, summary: summary))
+    }
 
-        let metadata = plan.files.filter { !$0.isPayload }.map(\.path).sorted()
-        XCTAssertFalse(metadata.isEmpty)
+    /// The closing pass names an adopted metadata file with wrong bytes, and a
+    /// repair from its report fetches that file and no other.
+    func testADamagedAdoptedMetadataFileIsNamedAndRepaired() async throws {
+        let first = makeManager()
+        let plan = try await first.plan(for: descriptor())
+        _ = await drainEvents(
+            of: first,
+            job: try await first.start(
+                plan, into: DownloadDestination(directory: destination),
+                options: testOptions()))
+        let victim = "README.md"
+        XCTAssertEqual(plan.file(at: victim)?.isPayload, false)
+        let url = destination.appendingPathComponent(victim)
+        var bytes = try Data(contentsOf: url)
+        bytes[bytes.startIndex] ^= 0xFF
+        try bytes.write(to: url)
+
+        let manager = makeManager()
+        let job = try await manager.start(
+            plan, into: DownloadDestination(directory: destination), options: testOptions())
+        let events = await drainEvents(of: manager, job: job)
+        XCTAssertNil(events.summary, "a damaged file passed the closing pass")
+        let report = try XCTUnwrap(
+            events.compactMap { event -> VerificationReport? in
+                if case .verificationFinished(let report) = event { return report }
+                return nil
+            }.last)
+        XCTAssertEqual(report.pathsToRefetch, [victim])
+
+        let before = origin.requests.count
+        _ = try await manager.repair(job, from: report)
+        let repaired = await drainEvents(of: manager, job: job)
+        XCTAssertNotNil(repaired.summary, "\(repaired)")
         XCTAssertEqual(
-            summary.filesVerified.map(\.path), plan.files.filter(\.isPayload).map(\.path).sorted(),
-            "the closing pass read the payloads and only measured the metadata")
-        XCTAssertThrowsError(try DownloadVerificationProof(plan: plan, summary: summary)) {
-            guard case ArtifactDownloadEvidenceError.bytesNeverDigested(let paths) = $0 else {
-                return XCTFail("expected a named refusal, got \($0)")
-            }
-            XCTAssertEqual(paths, metadata)
-        }
+            Set(origin.requests.dropFirst(before).filter { $0.hasPrefix("/cdn/") }),
+            ["/cdn/\(victim)"])
+        XCTAssertEqual(try Data(contentsOf: url), origin.bytes(of: victim))
     }
 
     func testTheLargeFileArrivesInSeveralChunksAndStillVerifies() async throws {

@@ -1801,6 +1801,9 @@ extension View {
 /// being truncated.
 struct MRValueRow: View {
     let label: String
+    /// A second line under the label, where the label alone would not tell
+    /// two rows apart.
+    let detail: String?
     let value: String
     /// What VoiceOver says for the value, when the visible value abbreviates
     /// ("47.6 gigabytes" for "47.6 GB").
@@ -1808,8 +1811,9 @@ struct MRValueRow: View {
 
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    init(_ label: String, value: String, spokenValue: String? = nil) {
+    init(_ label: String, detail: String? = nil, value: String, spokenValue: String? = nil) {
         self.label = label
+        self.detail = detail
         self.value = value
         self.spokenValue = spokenValue
     }
@@ -1819,6 +1823,10 @@ struct MRValueRow: View {
             if typeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: MRSpace.s1) {
                     Text(label)
+                    if let detail {
+                        Text(detail)
+                            .foregroundStyle(.secondary)
+                    }
                     Text(value)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -1826,8 +1834,11 @@ struct MRValueRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
             } else {
-                LabeledContent(label) {
+                LabeledContent {
                     Text(value).monospacedDigit()
+                } label: {
+                    Text(label)
+                    if let detail { Text(detail) }
                 }
             }
         }

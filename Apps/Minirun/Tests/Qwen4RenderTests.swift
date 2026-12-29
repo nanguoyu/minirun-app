@@ -528,11 +528,11 @@
                     let entry = CatalogFixtures.qwen4
                     let fitness = model.effectiveProductFitness(for: entry)
                     XCTAssertEqual(fitness.verdict, .runnable)
-                    let installations = model.installed.installations(of: entry.id)
+                    let copy = model.installed.describedCopy(of: entry.id)
                     let places = ModelCatalogPresentation.places(model.installed.report)
                     let line = ModelRowLine.resolve(
-                        size: ModelCopyState.described(installations, places: places)?.bytesOnDisk,
-                        phase: nil, copy: ModelCopyState.resolve(installations, places: places))
+                        size: copy?.bytesOnDisk,
+                        phase: nil, copy: ModelCopyState.resolve(copy, places: places))
                     XCTAssertEqual(line.spoken, MRFormat.size(entry.descriptor.totalBytes))
                     let row = try renderImage(
                         ModelListRow(

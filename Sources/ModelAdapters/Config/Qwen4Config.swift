@@ -56,19 +56,24 @@ public enum Qwen4LayerKind: String, Sendable, Equatable, CaseIterable {
 /// Which publisher's tensor names an artifact uses (design section 1.2).
 ///
 /// Decided from the quantisation table's own keys, every one of which must
-/// belong to the one layout: a table that mixes the two is refused.
+/// belong to the one layout: a table that mixes the two is refused. Container
+/// `format_version: 3` (`quantization.mode == "gguf"`) uses upstream GGUF
+/// tensor names (`blk.N.*`, `token_embd.weight`, `output.weight`).
 public enum Qwen4ModuleLayout: String, Sendable, Equatable {
     /// A: `language_model.model.layers.N`, head `language_model.lm_head`, MTP
     /// under `mtp.`.
     case mlxVLM = "mlx-vlm"
     /// B: `model.layers.N`, head `lm_head`, no MTP.
     case mlxLM = "mlx-lm"
+    /// C (format v3): raw GGUF superblock container (`blk.N.*`, `output.weight`).
+    case gguf = "gguf"
 
     /// Prefix of the decoder layers, the embedding and the final mixer.
     public var textPrefix: String {
         switch self {
         case .mlxVLM: return "language_model.model."
         case .mlxLM: return "model."
+        case .gguf: return ""
         }
     }
 
@@ -77,11 +82,24 @@ public enum Qwen4ModuleLayout: String, Sendable, Equatable {
         switch self {
         case .mlxVLM: return "language_model.lm_head"
         case .mlxLM: return "lm_head"
+        case .gguf: return "output.weight"
         }
     }
 
     /// Prefix of the MTP head's modules. Only A carries any.
     public static let mtpPrefix = "mtp."
+}
+
+/// Top-level `quantization` metadata of a `format_version: 3` (`mode == "gguf"`)
+/// Qwen4 GSQ-RCO configuration. Per-tensor GGML types live in `manifest.json`.
+public struct Qwen4GGUFQuantization: Sendable, Equatable, Hashable {
+    public let sourceArchitecture: String
+    public let fileType: Int?
+
+    public init(sourceArchitecture: String, fileType: Int? = nil) {
+        self.sourceArchitecture = sourceArchitecture
+        self.fileType = fileType
+    }
 }
 
 /// One tensor's MLX affine quantisation.
@@ -106,13 +124,25 @@ public struct Qwen4Quantization: Sendable, Equatable, Hashable, CustomStringConv
         self.groupSize = groupSize
     }
 
+    /// Internal sentinel used only by ``Qwen4QuantizationMap`` when
+    /// `mode == .gguf` (per-tensor GGML quantization lives in `manifest.json`).
+    fileprivate init(ggufSentinel: ()) {
+        self.bits = 0
+        self.groupSize = 0
+    }
+
     /// Packed `uint32` words of one row of `inFeatures` values.
     public func packedWords(inFeatures: Int) -> Int { inFeatures * bits / 32 }
 
-    public var description: String { "\(bits)-bit g\(groupSize)" }
+    public var description: String {
+        bits == 0 && groupSize == 0 ? "gguf" : "\(bits)-bit g\(groupSize)"
+    }
 }
 
-/// The configuration's per-module quantisation: a default and overrides.
+/// The configuration's per-module quantisation: a default and overrides for
+/// MLX affine artifacts (`mode == .affine`), or GGUF superblock metadata for
+/// `format_version: 3` containers (`mode == .gguf`, where per-tensor GGML types
+/// live in `manifest.json`).
 ///
 /// Keys are module paths (`language_model.model.layers.7.self_attn.q_proj`),
 /// without the `.weight` / `.scales` / `.biases` part. A module the table
@@ -121,9 +151,38 @@ public struct Qwen4Quantization: Sendable, Equatable, Hashable, CustomStringConv
 /// `dt_bias` and the convolutions are BF16): a caller asks only for modules
 /// that carry scales.
 public struct Qwen4QuantizationMap: Sendable, Equatable {
+    public enum Mode: String, Sendable, Equatable {
+        case affine = "affine"
+        case gguf = "gguf"
+    }
+
+    public let mode: Mode
     public let defaultQuantization: Qwen4Quantization
     public let overrides: [String: Qwen4Quantization]
     public let layout: Qwen4ModuleLayout
+    public let gguf: Qwen4GGUFQuantization?
+
+    public init(
+        defaultQuantization: Qwen4Quantization,
+        overrides: [String: Qwen4Quantization],
+        layout: Qwen4ModuleLayout
+    ) {
+        self.mode = .affine
+        self.defaultQuantization = defaultQuantization
+        self.overrides = overrides
+        self.layout = layout
+        self.gguf = nil
+    }
+
+    public init(gguf: Qwen4GGUFQuantization) {
+        self.mode = .gguf
+        self.defaultQuantization = Qwen4Quantization(ggufSentinel: ())
+        self.overrides = [:]
+        self.layout = .gguf
+        self.gguf = gguf
+    }
+
+    public var isGGUF: Bool { mode == .gguf }
 
     /// Whether the table names any module of the MTP head (`mtp.`). A's
     /// does; B's configuration declares an MTP layer but its table, like its
@@ -138,7 +197,7 @@ public struct Qwen4QuantizationMap: Sendable, Equatable {
 
     /// Every distinct quantisation the table uses, the default included.
     public var distinctQuantizations: Set<Qwen4Quantization> {
-        Set(overrides.values).union([defaultQuantization])
+        mode == .gguf ? [] : Set(overrides.values).union([defaultQuantization])
     }
 }
 
@@ -150,12 +209,34 @@ public struct Qwen4LayerSpec: Sendable, Equatable {
     /// Whether the PLE layer runs before this layer's attention residual.
     public let hasPLE: Bool
     public let isMTP: Bool
+    /// Upstream GGUF `blk.<N>.` block index (`index` for trunk layers,
+    /// `numberOfLayers + index` for MTP layers).
+    public let ggufBlockIndex: Int
+
+    public init(
+        index: Int,
+        kind: Qwen4LayerKind,
+        hasPLE: Bool,
+        isMTP: Bool,
+        ggufBlockIndex: Int? = nil
+    ) {
+        self.index = index
+        self.kind = kind
+        self.hasPLE = hasPLE
+        self.isMTP = isMTP
+        self.ggufBlockIndex = ggufBlockIndex ?? index
+    }
 
     /// The module path prefix of this layer's tensors, with the trailing dot.
     public func modulePrefix(_ layout: Qwen4ModuleLayout) -> String {
-        isMTP
-            ? "\(Qwen4ModuleLayout.mtpPrefix)layers.\(index)."
-            : "\(layout.textPrefix)layers.\(index)."
+        switch layout {
+        case .gguf:
+            return "blk.\(ggufBlockIndex)."
+        case .mlxVLM, .mlxLM:
+            return isMTP
+                ? "\(Qwen4ModuleLayout.mtpPrefix)layers.\(index)."
+                : "\(layout.textPrefix)layers.\(index)."
+        }
     }
 }
 
@@ -271,6 +352,8 @@ public struct Qwen4Config: Sendable, Equatable {
 
     public let quantization: Qwen4QuantizationMap
     public var layout: Qwen4ModuleLayout { quantization.layout }
+    public var isGGUF: Bool { quantization.isGGUF }
+    public var ggufQuantization: Qwen4GGUFQuantization? { quantization.gguf }
 
     // MARK: Derived
 
@@ -293,18 +376,25 @@ public struct Qwen4Config: Sendable, Equatable {
     }
 
     /// The plan, with the MTP layer when the quantisation table names MTP
-    /// modules. A container manifest's `mtp_units` is the authority when one
-    /// is read; ``layerPlan(includingMTP:)`` takes that answer.
-    public var layerPlan: Qwen4LayerPlan { layerPlan(includingMTP: quantization.declaresMTPModules) }
+    /// modules (or when `mtpLayerCount > 0` for a GGUF container). A container
+    /// manifest's `mtp_units` is the authority when one is read;
+    /// ``layerPlan(includingMTP:)`` takes that answer.
+    public var layerPlan: Qwen4LayerPlan {
+        layerPlan(includingMTP: isGGUF ? mtpLayerCount > 0 : quantization.declaresMTPModules)
+    }
 
     public func layerPlan(includingMTP: Bool) -> Qwen4LayerPlan {
         let layers = layerKinds.enumerated().map { index, kind in
-            Qwen4LayerSpec(index: index, kind: kind, hasPLE: index == pleLayerIndex, isMTP: false)
+            Qwen4LayerSpec(
+                index: index, kind: kind, hasPLE: index == pleLayerIndex, isMTP: false,
+                ggufBlockIndex: index)
         }
         let mtp =
             includingMTP
             ? mtpLayerKinds.enumerated().map { index, kind in
-                Qwen4LayerSpec(index: index, kind: kind, hasPLE: false, isMTP: true)
+                Qwen4LayerSpec(
+                    index: index, kind: kind, hasPLE: false, isMTP: true,
+                    ggufBlockIndex: numberOfLayers + index)
             } : []
         return Qwen4LayerPlan(layers: layers, mtpLayers: mtp)
     }
@@ -548,6 +638,9 @@ public struct Qwen4Config: Sendable, Equatable {
     // MARK: - Quantisation table
 
     private static let scalarQuantizationKeys: Set<String> = ["bits", "group_size", "mode"]
+    private static let ggufQuantizationKeys: Set<String> = [
+        "mode", "source_architecture", "file_type",
+    ]
 
     private static func decodeQuantization(_ root: Qwen4JSONFields) throws -> Qwen4QuantizationMap {
         let table = try root.object("quantization")
@@ -556,6 +649,22 @@ public struct Qwen4Config: Sendable, Equatable {
                 throw Qwen4Error.quantization(
                     "quantization and quantization_config differ; neither can be trusted")
             }
+        }
+        let topMode = try table.optionalString("mode") ?? "affine"
+        if topMode == "gguf" {
+            let sourceArch = try table.optionalString("source_architecture") ?? "qwen4exp"
+            guard sourceArch == "qwen4exp" else {
+                throw Qwen4Error.unsupportedArchitecture(
+                    "gguf source_architecture '\(sourceArch)' is not 'qwen4exp'")
+            }
+            let fileType = try table.optionalInteger("file_type")
+            for key in table.raw.keys where !ggufQuantizationKeys.contains(key) {
+                throw Qwen4Error.quantization(
+                    "quantization.\(key): unexpected key in gguf quantization table")
+            }
+            return Qwen4QuantizationMap(
+                gguf: Qwen4GGUFQuantization(
+                    sourceArchitecture: sourceArch, fileType: fileType))
         }
         func entry(_ fields: Qwen4JSONFields, name: String) throws -> Qwen4Quantization {
             let mode = try fields.optionalString("mode") ?? "affine"

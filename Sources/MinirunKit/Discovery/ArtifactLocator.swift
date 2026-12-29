@@ -173,8 +173,8 @@ public struct ArtifactLocator: Sendable {
 
         let model = matcher.match(identity)
         // The publication this container answers to, which is not always the
-        // listed one: a container of a retained release (an original V4.1 copy
-        // after the catalogue moved to 1017) keeps its own publication, at the
+        // listed one: a container of a retained release (a 1017 copy of V4.1
+        // after the catalogue moved to 1214) keeps its own publication, at the
         // commit its own record names. The stored record only chooses the
         // question; the lookup below still answers it against the files.
         let descriptor = model.flatMap {

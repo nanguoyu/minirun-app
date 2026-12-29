@@ -253,9 +253,9 @@ enum AppCatalogAdapter {
         // the live descriptor still carries the newly pinned commit and the
         // runner rechecks the opened layer census before accepting a plan.
         let supplemental: CatalogEntry?
-        // Both DeepSeek V4.1 publications share it: 1017 has the original's
-        // configuration and tensor table (ADR 0024 decision 3), so the block
-        // ladder measured on the original's container is 1017's.
+        // Every DeepSeek V4.1 publication shares it: 1017 and 1214 have the
+        // original's configuration and tensor table (ADR 0024 decision 3), so
+        // the block ladder measured on the original's container is theirs.
         if let candidate = CatalogFixtures.entry(descriptor.id),
             case .huggingFaceRepo(let current) = descriptor.source,
             case .huggingFaceRepo(let known) = candidate.descriptor.source,
@@ -343,7 +343,7 @@ enum ProductCatalogPolicy {
             schemaVersion: snapshot.schemaVersion,
             generatedAt: snapshot.generatedAt,
             origin: snapshot.origin,
-            models: snapshot.models.filter(includes),
+            models: snapshot.models.filter(includes).map { $0.carryingThisBuildsName() },
             retained: snapshot.retained)
     }
 }
@@ -881,7 +881,7 @@ final class AppModel {
         #if os(macOS)
             if !run.isRunning && !isLocalAPIServerGenerating { ActiveHeldModelStore.releaseAll() }
         #else
-            if !run.isRunning { Qwen4HeldConversations.releaseAll() }
+            if !run.isRunning { ActiveHeldModelStore.releaseAll() }
         #endif
         installed.applicationWillLeaveForeground()
         pauseUpdatesOnLeaving()
@@ -1284,11 +1284,7 @@ final class AppModel {
     private var backgroundDrainEnd: (@MainActor () -> Void)?
     @ObservationIgnored
     var memoryPressureCleanup: () -> Void = {
-        #if os(macOS)
-            ActiveHeldModelStore.releaseAll()
-        #else
-            Qwen4HeldConversations.releaseAll()
-        #endif
+        ActiveHeldModelStore.releaseAll()
         Qwen4HeldConversations.clearAcceleratorCache()
     }
     /// False only for explicit preview/test instances. It is part of the truth
@@ -1374,6 +1370,8 @@ final class AppModel {
     /// Qwen4's rung ladder, read from the verified container once. Its policy
     /// is replaced by this device's when a dial is drawn.
     private var preparedQwen4Ladders: [ModelID: Qwen4DialLadder] = [:]
+    /// GGML rung ladders, read from verified GSQ-RCO containers once.
+    private var preparedGGMLLadders: [ModelID: GGMLDialLadder] = [:]
     /// The prompt each conversation's last preparation assembled, in ids: what
     /// Qwen4's dial and reply limit price the next turn at.
     private var preparedPromptTokenCounts: [UUID: Int] = [:]
@@ -1436,6 +1434,11 @@ final class AppModel {
     /// overwrite another merely because their descriptors share a ModelID.
     private(set) var downloadJobs: [DownloadJobID: DownloadController] = [:]
     private var downloadDrafts: [ModelID: DownloadController] = [:]
+    /// The file lists of earlier releases an incomplete copy is completed from.
+    /// Each is of an immutable commit, so one never goes out of date.
+    private var earlierReleasePlans: [HuggingFaceRepoRef: DownloadPlan] = [:]
+    /// The folder of the copy Download Again is starting on.
+    private(set) var copyDownloadingAgain: String?
     private var selectedDownloadJob: [ModelID: DownloadJobID] = [:]
     private var pendingRestoredDownloads: [DownloadJobID: PendingRestoredDownload] = [:]
     private(set) var downloadRecoveryIssues: [DownloadRecoveryIssue] = []
@@ -2063,8 +2066,8 @@ final class AppModel {
         guard snapshot.origin == .cached else { return false }
         for location in report.locations where location.isMounted {
             for artifact in location.artifacts {
-                // The publication this copy answers to: an original V4.1 copy
-                // is measured against its own tree, not against 1017's.
+                // The publication this copy answers to: a 1017 copy of V4.1
+                // is measured against its own tree, not against 1214's.
                 guard !artifact.metadataOverflowed, let id = artifact.model,
                     let descriptor = snapshot.publication(for: id, index: artifact.index)
                 else { continue }
@@ -2080,6 +2083,7 @@ final class AppModel {
 
     private func handleDiscoveryReport(_ report: DiscoveryReport) {
         refreshQwen4Ladder()
+        refreshGGMLLadders()
         // A newly verified copy is the first moment its ladder can be read,
         // and the dial needs it before any run: the default preset for a new
         // chat is a position on that ladder.
@@ -2137,6 +2141,47 @@ final class AppModel {
             let ladder = try? Qwen4DialLadder(container: container)
         else { return }
         preparedQwen4Ladders[id] = ladder
+    }
+
+    /// Effective GPU residency ceiling for GGML ladders and runners. Treats a
+    /// reported `0` (for example on iOS Simulator) as unbounded (`nil`),
+    /// mirroring ``qwen4ResidencyCeilingBytes``.
+    static var ggmlResidencyCeilingBytes: UInt64? {
+        guard let ceiling = residencyCeilingBytes, ceiling > 0 else { return nil }
+        return ceiling
+    }
+
+    /// Read each verified GGML GSQ-RCO container's ladder off disk once: only
+    /// `config.json` and `manifest.json` beneath rooted verification authority.
+    private func refreshGGMLLadders() {
+        let ceiling = Self.ggmlResidencyCeilingBytes
+        for id in [ModelID.qwen4_35BA3B_GSQRCO, ModelID.deepseekV41Flash_GSQRCO] {
+            guard preparedGGMLLadders[id] == nil,
+                let runtime = runtimes.runtime(for: id),
+                let artifact = try? installed.runnableArtifactReference(
+                    for: id, matching: runtime.accepts),
+                let authority = artifact.runtimeAuthority
+            else { continue }
+            if id == .qwen4_35BA3B_GSQRCO,
+                let container = try? Qwen4GGMLProductArtifact.openContainer(authority),
+                let ladder = try? GGMLDialLadder(
+                    container: container,
+                    policy: Qwen4GGMLProductRuntimeProvider.policy(
+                        residencyCeilingBytes: ceiling),
+                    residencyCeilingBytes: ceiling)
+            {
+                preparedGGMLLadders[id] = ladder
+            } else if id == .deepseekV41Flash_GSQRCO,
+                let container = try? DeepSeekV41GGMLProductArtifact.openContainer(authority),
+                let ladder = try? GGMLDialLadder(
+                    container: container,
+                    policy: DeepSeekV41GGMLProductRuntimeProvider.policy(
+                        residencyCeilingBytes: ceiling),
+                    residencyCeilingBytes: ceiling)
+            {
+                preparedGGMLLadders[id] = ladder
+            }
+        }
     }
 
     /// A fail-closed model for an unsafe visual-review request. It is capable
@@ -2681,6 +2726,12 @@ final class AppModel {
         if Qwen4HeldConversations.heldConversationID == id.uuidString {
             Qwen4HeldConversations.releaseAll()
         }
+        if Qwen4GGMLHeldSessions.heldConversationID == id.uuidString {
+            Qwen4GGMLHeldSessions.releaseAll()
+        }
+        if DeepSeekV41GGMLHeldSessions.heldConversationID == id.uuidString {
+            DeepSeekV41GGMLHeldSessions.releaseAll()
+        }
         // A turn still stopping may write once more at its release;
         // `recordTurn` removes that file when it lands for a chat that is gone.
         conversationSessions.delete(id)
@@ -3018,6 +3069,9 @@ final class AppModel {
         if let ladder = prepared.qwen4Ladder {
             preparedQwen4Ladders[id] = ladder
         }
+        if let ladder = prepared.ggmlLadder {
+            preparedGGMLLadders[id] = ladder
+        }
     }
 
     /// The most new tokens this conversation's response field offers: what
@@ -3028,13 +3082,18 @@ final class AppModel {
     func responseTokenCeiling(for conversation: Conversation) -> Int {
         let id = conversation.settings.model
         let stated = max(1, capabilities(for: id)?.maximumNewTokens ?? 1)
-        // Qwen4's reply limit is what the budget leaves after this chat's
-        // prompt so far, priced under this chat's KV cache mode, as its run
-        // prices it.
-        let prompt = id == .qwen4_35BA3B ? preparedPromptTokenCounts[conversation.id] ?? 1 : 1
+        // Qwen4 and GGML GSQ-RCO reply limits are what the budget leaves after
+        // this chat's prompt so far, priced from the same ladder the run uses.
+        let usesPromptCount = id == .qwen4_35BA3B || preparedGGMLLadders[id] != nil
+        let prompt = usesPromptCount ? preparedPromptTokenCounts[conversation.id] ?? 1 : 1
         if id == .qwen4_35BA3B,
             let ladder = qwen4DeviceLadder(kvQuantMode: conversation.settings.qwen4KVQuantMode)
         {
+            let held = ladder.replyCeiling(
+                budgetBytes: conversation.settings.memoryBudgetBytes, promptTokens: prompt)
+            return max(1, min(stated, held))
+        }
+        if let ladder = preparedGGMLLadders[id] {
             let held = ladder.replyCeiling(
                 budgetBytes: conversation.settings.memoryBudgetBytes, promptTokens: prompt)
             return max(1, min(stated, held))
@@ -3152,10 +3211,19 @@ final class AppModel {
     }
 
     private func startPreparedTurn(_ prepared: PreparedTurn, in id: UUID) {
-        // A Qwen4 conversation's model and state are held between its turns
-        // only while nothing else runs: any other turn releases them first.
-        Qwen4HeldConversations.release(
-            except: prepared.entry.id == .qwen4_35BA3B ? id.uuidString : nil)
+        // A conversation's held model and state stay warm between its turns
+        // only while that same conversation continues; any other turn releases
+        // every other held surface first so at most one GPU model stays resident.
+        switch prepared.entry.id {
+        case .qwen4_35BA3B:
+            Qwen4HeldConversations.release(except: id.uuidString)
+        case .qwen4_35BA3B_GSQRCO:
+            Qwen4GGMLHeldSessions.release(except: id.uuidString)
+        case .deepseekV41Flash_GSQRCO:
+            DeepSeekV41GGMLHeldSessions.release(except: id.uuidString)
+        default:
+            ActiveHeldModelStore.releaseAll()
+        }
         runningConversationID = id
         runSnapshotConversationID = id
         // Instruments follows the reply that starts now.
@@ -3697,8 +3765,8 @@ final class AppModel {
                     syncLocalAPIServerModels()
                 #endif
             }
+            ActiveHeldModelStore.releaseAll()
             #if os(macOS)
-                ActiveHeldModelStore.releaseAll()
                 syncLocalAPIServerModels()
             #endif
             guard await controller.removeFiles() else { return false }
@@ -3898,8 +3966,11 @@ final class AppModel {
                 syncLocalAPIServerModels()
             #endif
         }
+        ActiveHeldModelStore.releaseAll()
+        if let model = artifact.model {
+            preparedGGMLLadders.removeValue(forKey: model)
+        }
         #if os(macOS)
-            ActiveHeldModelStore.releaseAll()
             syncLocalAPIServerModels()
         #endif
 
@@ -3924,17 +3995,124 @@ final class AppModel {
     /// Returns a draft that has no durable identity yet. As soon as manager
     /// `start` returns, its callback promotes the controller into
     /// `downloadJobs` under the real job id.
-    func prepareDownload(for id: ModelID) -> DownloadController? {
+    ///
+    /// Files of an earlier release are completed from that release, where they
+    /// are (``downloadContinuation(for:)``). That controller is never kept as
+    /// the model's draft: a later Download is the listed release.
+    func prepareDownload(for id: ModelID, completingCopy: Bool = true) -> DownloadController? {
         guard downloadStartRefusal(for: id) == nil, let entry = entry(id) else { return nil }
+        if let continuation = downloadContinuation(for: id, completingCopy: completingCopy) {
+            return connected(
+                DownloadController(
+                    entry: entry, manager: downloadManager, continuing: continuation))
+        }
         if let draft = downloadDrafts[id] { return draft }
         let controller = makeDownloadController(entry: entry)
         downloadDrafts[id] = controller
         return controller
     }
 
+    /// The files of an earlier release the model's next download completes, or
+    /// nil when it is a download of the listed one: a stopped download with its
+    /// own plan and folder, or, with no download to show, an incomplete copy
+    /// with no record of how it came to be there. `completingCopy` is false when
+    /// the person chose the listed release over completing that copy.
+    func downloadContinuation(
+        for id: ModelID, completingCopy: Bool = true
+    ) -> DownloadContinuation? {
+        if downloadPhase(of: id) != nil {
+            guard let stopped = download(id), stopped.state.hasStopped,
+                let plan = stopped.plan, let earlier = retainedPublication(of: plan),
+                let path = stopped.destinationPath
+            else { return nil }
+            return DownloadContinuation(
+                publication: earlier.descriptor,
+                folder: URL(fileURLWithPath: path, isDirectory: true), plan: plan, copy: nil)
+        }
+        guard completingCopy, let copy = installed.preferredArtifact(for: id),
+            copy.isComplete == false, let earlier = installed.earlierRelease(of: copy)
+        else { return nil }
+        return DownloadContinuation(
+            publication: earlier, folder: URL(fileURLWithPath: copy.rootPath, isDirectory: true),
+            plan: earlier.source.repo.flatMap { earlierReleasePlans[$0] }, copy: copy)
+    }
+
+    /// The added folder a copy was found in, when a download can write there.
+    func place(of copy: DiscoveredArtifact) -> RegisteredDestinationCandidate? {
+        let key = installed.report.locations
+            .first { $0.rootPath == copy.locationPath }?.storageKey
+        return RegisteredDestinationCandidate.mounted(installed: installed)
+            .first { $0.key == key }
+    }
+
+    /// Download Again on a copy whose check found damaged files: a download of
+    /// the copy's own release in its own folder. Its closing check names the
+    /// damaged files, and those are fetched again.
+    func downloadAgain(_ copy: DiscoveredArtifact) async {
+        guard copyDownloadingAgain == nil else { return }
+        copyDownloadingAgain = copy.rootPath
+        defer { copyDownloadingAgain = nil }
+        guard let id = copy.model, let entry = entry(id), downloadStartRefusal(for: id) == nil,
+            let publication = installed.publication(of: copy), let place = place(of: copy)
+        else {
+            installed.downloadAgainFailed(
+                copy, notice: .actionFailed(details: copy.model.flatMap(downloadStartRefusal)))
+            return
+        }
+        let controller = connected(
+            DownloadController(
+                entry: entry, manager: downloadManager,
+                continuing: DownloadContinuation(
+                    publication: publication,
+                    folder: URL(fileURLWithPath: copy.rootPath, isDirectory: true), plan: nil,
+                    copy: copy),
+                fetchesDamagedFiles: true))
+        do {
+            let destination = try DownloadDestinationAuthorization.authorize(
+                registered: place.key, storage: storage)
+            let started = await controller.start(
+                destination: destination.directory, scope: destination.scope,
+                options: DownloadSettings.options())
+            guard !started else { return }
+            installed.downloadAgainFailed(
+                copy,
+                notice: controller.actionNotice
+                    ?? .actionFailed(details: controller.operationError))
+        } catch {
+            installed.downloadAgainFailed(
+                copy, notice: .actionFailed(details: String(describing: error)))
+        }
+    }
+
+    /// Fetches the file list an incomplete copy of an earlier release is
+    /// completed from, so the destination sheet can say what is left. A failure
+    /// says nothing here: Download asks again and reports it.
+    func planMissingFiles(of id: ModelID) async {
+        guard let continuation = downloadContinuation(for: id), continuation.plan == nil,
+            let repository = continuation.repository,
+            let plan = try? await downloadManager.plan(for: continuation.publication)
+        else { return }
+        earlierReleasePlans[repository] = plan
+    }
+
+    /// The earlier release `plan` fetches, or nil when it fetches the listed
+    /// repository, at whatever commit.
+    func retainedPublication(of plan: DownloadPlan) -> RetainedPublication? {
+        let listed = snapshot.descriptor(plan.model)?.source.repo?.repoID
+        return snapshot.retained.first {
+            $0.model == plan.model && $0.isRepository(plan.repo.repoID)
+                && !(listed.map($0.isRepository) ?? false)
+        }
+    }
+
     func state(of id: ModelID) -> DownloadState { download(id)?.state ?? .notStarted }
 
-    func downloadPlanForPresentation(_ id: ModelID) -> DownloadPlan? {
+    func downloadPlanForPresentation(
+        _ id: ModelID, completingCopy: Bool = true
+    ) -> DownloadPlan? {
+        if let continuation = downloadContinuation(for: id, completingCopy: completingCopy) {
+            return continuation.plan
+        }
         if let resolved = download(id)?.plan { return resolved }
         #if DEBUG
             guard visualReviewNotice != nil, let entry = entry(id) else { return nil }
@@ -4429,7 +4607,11 @@ final class AppModel {
     }
 
     private func makeDownloadController(entry: CatalogEntry) -> DownloadController {
-        let controller = DownloadController(entry: entry, manager: downloadManager)
+        connected(DownloadController(entry: entry, manager: downloadManager))
+    }
+
+    /// `controller` with the callbacks every new download reports through.
+    private func connected(_ controller: DownloadController) -> DownloadController {
         controller.onJobRegistered = { [weak self, weak controller] job in
             guard let self, let controller else { return }
             self.downloadDrafts[controller.model] = nil
@@ -5090,6 +5272,9 @@ final class AppModel {
         preparedDeepSeekLadders = preparedDeepSeekLadders.filter { id, _ in
             snapshot.descriptor(id) == fresh.descriptor(id)
         }
+        preparedGGMLLadders = preparedGGMLLadders.filter { id, _ in
+            snapshot.descriptor(id) == fresh.descriptor(id)
+        }
         let freshEntries = AppCatalogAdapter.entries(from: fresh)
         snapshot = fresh
         entries = freshEntries
@@ -5318,6 +5503,14 @@ final class AppModel {
                 promptTokens: preparedPromptTokenCounts[conversation.id] ?? 0,
                 kvQuantMode: conversation.settings.qwen4KVQuantMode)
         }
+        if let ladder = preparedGGMLLadders[conversation.settings.model] {
+            return ggmlBudgetPlan(
+                for: conversation.settings.model,
+                ladder: ladder,
+                budgetBytes: conversation.settings.memoryBudgetBytes,
+                maximumNewTokens: conversation.settings.maximumNewTokens,
+                promptTokens: preparedPromptTokenCounts[conversation.id] ?? 0)
+        }
         guard let entry = entry(conversation.settings.model),
             let memory = profile(
                 for: conversation.settings.model, artifactCensus: artifactCensus)
@@ -5367,7 +5560,10 @@ final class AppModel {
     /// A default the operator has stated is stored in `NewChatDefaults` and
     /// wins over this; this is only the value they have not overruled.
     static func defaultPreset(for id: ModelID) -> BudgetPlan.Preset {
-        BudgetPlan.streamedModels.contains(id) || id == .qwen4_35BA3B ? .balanced : .floor
+        BudgetPlan.streamedModels.contains(id)
+            || id == .qwen4_35BA3B
+            || BudgetPlan.ggmlModels.contains(id)
+            ? .balanced : .floor
     }
 
     /// Whether a pinning DeepSeek V4.1 run has been measured on a device that
@@ -5438,6 +5634,22 @@ final class AppModel {
             }
             return base.with(budgetBytes: stated)
         }
+        if let ladder = preparedGGMLLadders[id] {
+            let maximumNewTokens = max(1, capabilities(for: id)?.defaultNewTokens ?? 1)
+            guard
+                let base = ggmlBudgetPlan(
+                    for: id, ladder: ladder, budgetBytes: 0,
+                    maximumNewTokens: maximumNewTokens, promptTokens: 0)
+            else { return nil }
+            let floor = base.profile.refusalThresholdBytes
+            guard let stated = defaults.budget(for: id) else {
+                let preset = base.budget(
+                    for: Self.newChatPreset(
+                        for: id, processLimitBytes: device.processLimitBytes, plan: base))
+                return base.with(budgetBytes: preset <= base.deviceCeilingBytes ? preset : floor)
+            }
+            return base.with(budgetBytes: stated)
+        }
         guard let entry = entry(id),
             let memory = profile(for: id, artifactCensus: preparedArtifactCensuses[id])
         else { return nil }
@@ -5469,7 +5681,37 @@ final class AppModel {
         func previewQwen4Ladder(_ ladder: Qwen4DialLadder) {
             preparedQwen4Ladders[.qwen4_35BA3B] = ladder
         }
+
+        /// Previews and tests state a GGML ladder instead of reading it from
+        /// a verified container they do not have.
+        func previewGGMLLadder(_ ladder: GGMLDialLadder, for id: ModelID) {
+            preparedGGMLLadders[id] = ladder
+        }
     #endif
+
+    /// GGML GSQ-RCO dial at `budgetBytes` for a turn after `promptTokens`
+    /// requesting `maximumNewTokens`, priced directly by `GGMLDialLadder`.
+    private func ggmlBudgetPlan(
+        for id: ModelID,
+        ladder: GGMLDialLadder,
+        budgetBytes: UInt64,
+        maximumNewTokens: Int,
+        promptTokens: Int
+    ) -> BudgetPlan? {
+        guard let entry = entry(id) else { return nil }
+        let plannedPositions = max(1, max(1, promptTokens) + max(1, maximumNewTokens) - 1)
+        let profile = MemoryProfile.forGGML(
+            GGMLDialProfile(ladder: ladder, plannedPositions: plannedPositions))
+        return BudgetPlan(
+            model: id,
+            modelName: entry.descriptor.displayName,
+            profile: profile,
+            budgetBytes: budgetBytes,
+            maximumNewTokens: maximumNewTokens,
+            deviceCeilingBytes: device.processMemoryBudgetBytes,
+            residencyCeilingBytes: Self.ggmlResidencyCeilingBytes,
+            readAheadDepth: 0)
+    }
 
     /// Qwen4's dial at `budgetBytes` for a turn after a prompt of
     /// `promptTokens` that asks for `maximumNewTokens`: the ladder read from
@@ -5928,6 +6170,9 @@ extension AppModel {
             case needsCheck = "needs-check"
             case driveAway = "drive-away"
             case incomplete
+            /// DeepSeek V4.1 Flash's listed release beside its 1017 release on
+            /// the one drive, both checked.
+            case severalReleases = "several-releases"
             // DeepSeek V4.1 Flash's download, with Qwen4 ready beside it
             case downloadStarting = "download-starting"
             case downloading
@@ -6049,6 +6294,8 @@ extension AppModel {
             var verification: ArtifactVerification = .fullyVerified
             var mounted = true
             var missingFiles = 0
+            /// The earlier release the copy holds, or nil for the listed one.
+            var release: RetainedPublication?
         }
 
         /// `keepsRunRecords` is set by a launched review: it keeps run
@@ -6178,6 +6425,13 @@ extension AppModel {
                 return [ReviewCopy(model: .qwen4_35BA3B, missingFiles: 3)]
             case .noticeNotOnDevice:
                 return []
+            case .severalReleases:
+                return [
+                    ReviewCopy(model: .deepseekV41Flash),
+                    ReviewCopy(
+                        model: .deepseekV41Flash,
+                        release: RetainedPublications.deepseekV41Flash1017),
+                ]
             case .chatNoThinking:
                 return [ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .deepseekV41Flash)]
             case .noticeNoEngine:
@@ -6194,19 +6448,34 @@ extension AppModel {
             }
         }
 
+        /// The index of a container of `release`: the one source it names.
+        private static func reviewIndex(_ release: RetainedPublication) -> ArtifactIndexIdentity {
+            ArtifactIndexIdentity(
+                shape: .unrecognized,
+                repositories: [
+                    ArtifactSourceRepo(
+                        repoID: release.sourceRepository, revision: release.sourceRevision)
+                ],
+                format: nil, relationship: nil, declaredFileCount: nil, declaredBytes: nil,
+                topLevelKeys: [])
+        }
+
         private static func reviewReport(
             copies: [ReviewCopy], snapshot: ModelCatalogSnapshot
         ) -> DiscoveryReport {
             guard !copies.isEmpty else { return .empty }
             let volume = "/Volumes/\(reviewDrive)"
             let artifacts = copies.compactMap { copy -> DiscoveredArtifact? in
-                guard let descriptor = snapshot.descriptor(copy.model) else { return nil }
+                guard let descriptor = copy.release?.descriptor ?? snapshot.descriptor(copy.model)
+                else { return nil }
                 let files = max(0, descriptor.totalFileCount - copy.missingFiles)
                 let missingShare = copy.missingFiles == 0 ? 0 : descriptor.totalBytes / 40
                 return DiscoveredArtifact(
-                    rootPath: "\(volume)/\(copy.model.rawValue)",
+                    rootPath: "\(volume)/"
+                        + (copy.release.flatMap { $0.repositoryID.split(separator: "/").last }
+                            .map(String.init) ?? copy.model.rawValue),
                     locationPath: volume,
-                    index: .unreadable,
+                    index: copy.release.map(reviewIndex) ?? .unreadable,
                     model: copy.model,
                     displayName: descriptor.displayName,
                     bytesOnDisk: descriptor.totalBytes - missingShare,
@@ -6237,7 +6506,7 @@ extension AppModel {
             _ state: ReviewState, title: String? = nil, opens: Bool = true
         ) {
             switch state {
-            case .emptyLibrary, .ready, .needsCheck, .driveAway, .incomplete:
+            case .emptyLibrary, .ready, .needsCheck, .driveAway, .incomplete, .severalReleases:
                 break
             case .scanning:
                 installed.refresh()

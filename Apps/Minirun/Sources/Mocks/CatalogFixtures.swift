@@ -357,7 +357,7 @@ enum CatalogFixtures {
     static let kimiK3 = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .kimiK3,
-            displayName: "Kimi K3",
+            displayName: "Kimi K3 (4-bit)",
             architecture: .kimiK3MoE,
             layout: .k3FlagshipLayerStreams,
             source: .huggingFaceRepo(
@@ -407,7 +407,7 @@ enum CatalogFixtures {
     static let deepseekV4Flash = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .deepseekV4Flash,
-            displayName: "DeepSeek V4 Flash",
+            displayName: "DeepSeek V4 Flash (4-bit)",
             architecture: .deepseekV4FlashMoE,
             layout: .v4FlashUnitBundle,
             source: .huggingFaceRepo(
@@ -447,15 +447,15 @@ enum CatalogFixtures {
     static let deepseekV41Flash = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .deepseekV41Flash,
-            displayName: "DeepSeek V4.1 Flash",
+            displayName: "DeepSeek V4.1 Flash (4-bit)",
             architecture: .deepseekV41FlashMoE,
             layout: .v41FlashUnitBundle,
             source: .huggingFaceRepo(
                 HuggingFaceRepoRef(
-                    repoID: "nanguoyu/DeepSeek-V4.1-Flash-minirun",
-                    revision: "fbf8d74eae864a622d2773d62085b4a0bc99344e")),
+                    repoID: "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun",
+                    revision: "3b745e9f83d3419192cadc711193e91c606acf72")),
             payloadBytes: 517_260_264_264,
-            metadataBytes: 8_854_542,
+            metadataBytes: 7_074_010,
             payloadFileCount: 557,
             metadataFileCount: 67,
             largestFileBytes: 8_192_016_384,
@@ -475,8 +475,8 @@ enum CatalogFixtures {
             ]),
         index: ArtifactIndexSummary(
             layers: nil, globals: 1, files: 557, bytes: 517_260_264_264,
-            sourceRepo: "nanguoyu/DeepSeek-V4.1-Flash-minirun",
-            sourceRevision: "fbf8d74eae864a622d2773d62085b4a0bc99344e"),
+            sourceRepo: "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun",
+            sourceRevision: "3b745e9f83d3419192cadc711193e91c606acf72"),
         memory: deepSeekV41Memory(policy: DeepSeekV41ProductMemoryBudget.currentPolicy),
         terms: WorkloadTerms(
             deterministicBytesPerToken: 0, expertBytesPerToken: 0,
@@ -486,7 +486,7 @@ enum CatalogFixtures {
     static let minimaxH3 = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .minimaxH3,
-            displayName: "MiniMax H3",
+            displayName: "MiniMax H3 (8-bit)",
             architecture: .minimaxH3Video,
             layout: .h3UnitBundle,
             source: .huggingFaceRepo(
@@ -524,8 +524,97 @@ enum CatalogFixtures {
             computeSecondsPerToken: 0, isMeasuredHere: false),
         architectureSubtitle: "MiniMax H3 video DiT")
 
+    static let deepseekV41FlashGSQRCO = CatalogEntry(
+        descriptor: ModelDescriptor(
+            id: .deepseekV41Flash_GSQRCO,
+            displayName: "DeepSeek V4.1 Flash (2-bit)",
+            architecture: .deepseekV41FlashMoE,
+            layout: .v41FlashGGMLContainer,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: "nanguoyu/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-minirun",
+                    revision: "80acb7eaedd1c3e63cf27942c066a0f1cea59364")),
+            payloadBytes: 233_431_220_224,
+            metadataBytes: 6_445_267,
+            payloadFileCount: 85,
+            metadataFileCount: 8,
+            largestFileBytes: 56_176_173_056,
+            minimumBudgetBytes: 3_410_000_000,
+            runner: .decodeRunner,
+            licenseName: "MIT (repository tag license:mit)",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "93 files: 85 payload, 8 metadata. Verbatim repack of "
+                    + "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF (IQ1_M routed experts "
+                    + "and IQ4_NL Engram tables) at 02631ea947c2548e52b520d72a8fe63d43804bf5.",
+                "This build decodes it with the native Metal GGML runner. The stated minimum is "
+                    + "3.41 GB (single-layer streamed dense weights, streamed output head, and "
+                    + "SLRU expert slab pool); larger budgets keep dense layers, the output head, "
+                    + "and routed experts resident through the memory dial.",
+            ]),
+        index: ArtifactIndexSummary(
+            layers: 40, globals: 1, files: 85, bytes: 233_431_220_224,
+            sourceRepo: "nanguoyu/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-minirun",
+            sourceRevision: "80acb7eaedd1c3e63cf27942c066a0f1cea59364"),
+        memory: MemoryProfile(
+            census: unknownGeometryCensus,
+            expertPoolBytes: 0,
+            workingSetReserveBytes: 3_410_000_000,
+            requiredMinimumBudgetBytes: 3_410_000_000,
+            onRecordMinimumBudgetBytes: nil,
+            provenance: .declaredByIndex),
+        terms: WorkloadTerms(
+            deterministicBytesPerToken: 0, expertBytesPerToken: 0,
+            computeSecondsPerToken: 0, isMeasuredHere: false),
+        architectureSubtitle: "DeepSeek V4.1 Flash MoE")
+
+    static let qwen4GSQRCO = CatalogEntry(
+        descriptor: ModelDescriptor(
+            id: .qwen4_35BA3B_GSQRCO,
+            displayName: "Qwen4 35B-A3B (3-bit)",
+            architecture: .qwen4MoE,
+            layout: .qwen4GGMLContainer,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+                    revision: "e5388744aa4ff33ef1fd043580a700fc227bddeb")),
+            payloadBytes: 37_460_971_520,
+            metadataBytes: 5_405_641,
+            payloadFileCount: 85,
+            metadataFileCount: 8,
+            largestFileBytes: 21_845_839_872,
+            minimumBudgetBytes: 2_300_000_000,
+            runner: .decodeRunner,
+            licenseName: "Apache-2.0 (repository tag license:apache-2.0)",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "93 files: 85 payload, 8 metadata. Verbatim repack of "
+                    + "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (IQ3_XXS routed experts, Q8_0 "
+                    + "n-gram table, and mtp00 draft head) at "
+                    + "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121.",
+                "This build decodes it with the native Metal GGML runner. The stated minimum is "
+                    + "2.30 GB (streamed output head and SLRU expert slab pool); larger budgets "
+                    + "keep the output head, MTP draft head, and routed experts resident through "
+                    + "the memory dial.",
+            ]),
+        index: ArtifactIndexSummary(
+            layers: 40, globals: 1, files: 85, bytes: 37_460_971_520,
+            sourceRepo: "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+            sourceRevision: "e5388744aa4ff33ef1fd043580a700fc227bddeb"),
+        memory: MemoryProfile(
+            census: unknownGeometryCensus,
+            expertPoolBytes: 0,
+            workingSetReserveBytes: 2_300_000_000,
+            requiredMinimumBudgetBytes: 2_300_000_000,
+            onRecordMinimumBudgetBytes: nil,
+            provenance: .declaredByIndex),
+        terms: WorkloadTerms(
+            deterministicBytesPerToken: 0, expertBytesPerToken: 0,
+            computeSecondsPerToken: 0, isMeasuredHere: false),
+        architectureSubtitle: "Qwen4 MoE")
+
     static let all: [CatalogEntry] = [
-        kimiK3, deepseekV4Flash, deepseekV41Flash, minimaxH3,
+        kimiK3, deepseekV4Flash, deepseekV41Flash, deepseekV41FlashGSQRCO, minimaxH3, qwen4GSQRCO,
     ]
 
     /// The DEBUG visual-review catalogue follows the Models product policy: it
@@ -533,7 +622,8 @@ enum CatalogFixtures {
     /// them, while the chat picker separately admits only verified artifacts
     /// with a registered runtime.
     static let productPreview: [CatalogEntry] = [
-        kimiK3, deepseekV4Flash, deepseekV41Flash, minimaxH3, qwen4,
+        kimiK3, deepseekV4Flash, deepseekV41Flash, deepseekV41FlashGSQRCO, minimaxH3, qwen4GSQRCO,
+        qwen4,
     ]
 
     static var snapshot: ModelCatalogSnapshot {
@@ -568,7 +658,7 @@ enum CatalogFixtures {
     static let qwen4 = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .qwen4_35BA3B,
-            displayName: "Qwen4 35B-A3B",
+            displayName: "Qwen4 35B-A3B (4-bit)",
             architecture: .qwen4MoE,
             layout: .qwen4Container,
             source: .huggingFaceRepo(

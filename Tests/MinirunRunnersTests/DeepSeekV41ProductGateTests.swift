@@ -242,7 +242,7 @@ final class DeepSeekV41ProductGateTests: XCTestCase {
                 "\(arm) recorded a different upstream inference revision")
             XCTAssertEqual(record.inferenceRepository, DeepSeekV41UpstreamInference.repository)
             // The weights are the container's own release (ADR 0024), which for
-            // 1017 is a different repository from the inference code's.
+            // 1017 and 1214 is a different repository from the inference code's.
             XCTAssertEqual(record.sourceRevision, configuration.sourceRevision)
             XCTAssertNotNil(
                 DeepSeekV41Release.identify(
@@ -365,7 +365,7 @@ enum V41ProductGateConfigurationError: Error, CustomStringConvertible {
 /// has nothing to be held to, and ADR 0021 says how the digest it produces
 /// becomes the thing the next run is held to.
 ///
-/// Which release the container is, the original or 1017 (ADR 0024), is read
+/// Which release the container is, the original, 1017 or 1214 (ADR 0024), is read
 /// from the container's own `index.json` and looked up in
 /// ``DeepSeekV41Release/known``; the stated source revision has to agree with
 /// it. `reference` as the expected ids holds the run to that release's own
@@ -375,7 +375,7 @@ enum V41ProductGateConfigurationError: Error, CustomStringConvertible {
 /// A container that has no publication yet is run with
 /// `MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE` in place of the publication revision:
 /// see ``DeepSeekV41UnpublishedTree``. The two are exclusive, the original
-/// release is always run against its publication, and a record from such an arm
+/// and 1214 are always run against their publications, and a record from such an arm
 /// names the unpublished stand-in as its publication and carries `-unpublished`
 /// in its file name.
 struct DeepSeekV41ProductGateConfiguration {
@@ -642,13 +642,15 @@ struct DeepSeekV41ProductGateConfiguration {
         switch publication {
         case .published:
             // This build pins a publication of each release: the bundled V4.1
-            // entry is 1017's, and the original is a retained publication.
+            // entry is 1214's, and the original and 1017 are retained.
             break
         case .unpublished(let tree):
-            // The original is published; it is gated against its publication.
-            guard release != .original else {
+            // The stand-in is 1017's name; the original and 1214 are gated
+            // against their publications.
+            guard release == .release1017 else {
                 throw V41ProductGateConfigurationError.invalid(
-                    "MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE for the published original release",
+                    "MINIRUN_V41_PRODUCT_UNPUBLISHED_TREE for the published "
+                        + "\(release.name) release",
                     tree.path)
             }
         }

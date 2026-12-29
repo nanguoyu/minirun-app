@@ -213,7 +213,7 @@ final class Qwen4PublicationTests: XCTestCase {
         XCTAssertEqual(entry.architecture, .qwen4MoE)
         XCTAssertEqual(entry.layout, .qwen4Container)
         XCTAssertEqual(entry.runner, .decodeRunner)
-        XCTAssertEqual(entry.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(entry.displayName, "Qwen4 35B-A3B (4-bit)")
         XCTAssertEqual(entry.payloadFileCount, 4)
         XCTAssertEqual(entry.payloadBytes, 160)
         XCTAssertEqual(entry.source.repo, published)

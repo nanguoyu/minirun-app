@@ -232,6 +232,13 @@ public final class Qwen4Container: @unchecked Sendable {
         let config = try Qwen4Config(json: configData)
         let manifest = try Qwen4Manifest(json: manifestData)
         try manifest.validate(against: config)
+        guard manifest.containerFormatVersion != Qwen4Manifest.ggufFormatVersion,
+            config.layout != .gguf
+        else {
+            throw Qwen4Error.artifact(
+                "format_version \(manifest.containerFormatVersion) (\(manifest.layout.rawValue)) "
+                    + "containers must be opened with Qwen4GGMLContainer")
+        }
         self.config = config
         self.manifest = manifest
         self.fileAccess = fileAccess

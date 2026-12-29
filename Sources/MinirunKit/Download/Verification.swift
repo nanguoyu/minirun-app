@@ -91,6 +91,13 @@ public struct VerificationReport: Sendable, Codable, Equatable {
         missing.isEmpty && wrongSize.isEmpty && wrongDigest.isEmpty && unreadable.isEmpty
     }
 
+    /// The first file with wrong bytes, as the error a job whose closing pass
+    /// found it ends with. Nil when no file on disk is wrong.
+    public var damage: DownloadError? {
+        wrongDigest.first.map(DownloadError.digestMismatch)
+            ?? wrongSize.first.map(DownloadError.sizeMismatch)
+    }
+
     /// Exactly the paths a repair must fetch again, in plan order within each
     /// category and deduplicated across them.
     public var pathsToRefetch: [String] {

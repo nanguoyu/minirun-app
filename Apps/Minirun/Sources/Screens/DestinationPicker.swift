@@ -270,8 +270,13 @@ struct DestinationPicker: View {
     /// spinner for those seconds.
     @State private var isStarting = false
     @State private var problem: DestinationProblem?
+    /// False once the person chose the listed release over the missing files of
+    /// an earlier release's copy, whose own place can't take them.
+    @State private var completesCopy = true
 
-    private var probe: DestinationProbe { DestinationProbe(model: model, modelID: modelID) }
+    private var probe: DestinationProbe {
+        DestinationProbe(model: model, modelID: modelID, completesCopy: completesCopy)
+    }
 
     var body: some View {
         NavigationStack {
@@ -281,12 +286,14 @@ struct DestinationPicker: View {
                     selectedDestination: destinationSelection.destination,
                     selectedLocationKey: selectedLocationKey,
                     problem: problem,
+                    completesCopy: completesCopy,
                     onSelectRegistered: { key in selectRegisteredLocation(key) },
                     onChooseFolder: {
                         beginFolderSelection(
                             startingAt: destinationSelection.destination?.directory
                                 ?? preferredStartingDirectory)
-                    })
+                    },
+                    onDownloadListed: { downloadListedRelease() })
             }
             .mrGroupedForm()
             .navigationTitle("Download")
@@ -344,6 +351,12 @@ struct DestinationPicker: View {
             #endif
             autoSelectRegisteredLocation()
         }
+        .task {
+            // What is left is known now, and a place too small for the whole
+            // release may have room for it.
+            await model.planMissingFiles(of: modelID)
+            if !isStarting, problem == nil { autoSelectRegisteredLocation() }
+        }
         .onDisappear {
             destinationSelection.cancel()
         }
@@ -366,7 +379,10 @@ struct DestinationPicker: View {
                 installed: model.installed,
                 preferredDirectory: preferredStartingDirectory,
                 storage: model.storage,
-                fits: { probe.verdict(at: $0.url)?.canTakeDownload == true })
+                fits: { place in
+                    probe.candidates.contains(place)
+                        && probe.verdict(at: place.url)?.canTakeDownload == true
+                })
             {
                 selectedLocationKey = initial.key
                 problem = nil
@@ -374,6 +390,15 @@ struct DestinationPicker: View {
         } catch {
             problem = .folderUnusable(details: Self.details(error))
         }
+    }
+
+    /// The sheet becomes the plain download of the listed release.
+    private func downloadListedRelease() {
+        completesCopy = false
+        destinationSelection.cancel()
+        selectedLocationKey = nil
+        problem = nil
+        autoSelectRegisteredLocation()
     }
 
     private func selectRegisteredLocation(_ key: StorageKey) {
@@ -429,7 +454,8 @@ struct DestinationPicker: View {
 
     private func startDownload() {
         guard canStartDownload, let destination = destinationSelection.take() else { return }
-        guard let download = model.prepareDownload(for: modelID) else {
+        guard let download = model.prepareDownload(for: modelID, completingCopy: completesCopy)
+        else {
             destination.scope.release()
             selectedLocationKey = nil
             problem = model.entry(modelID) == nil
@@ -492,21 +518,58 @@ enum DestinationProblem: Equatable {
 struct DestinationProbe {
     let model: AppModel
     let modelID: ModelID
+    /// Whether the missing files of an earlier release's copy come first.
+    var completesCopy = true
 
     var entry: CatalogEntry? { model.entry(modelID) }
-    var publishedBytes: UInt64 { entry?.descriptor.totalBytes ?? 0 }
-    var repository: HuggingFaceRepoRef? { entry?.descriptor.source.repo }
+    /// The files of an earlier release this download completes.
+    var continuation: DownloadContinuation? {
+        model.downloadContinuation(for: modelID, completingCopy: completesCopy)
+    }
+    private var plan: DownloadPlan? {
+        model.downloadPlanForPresentation(modelID, completingCopy: completesCopy)
+    }
+    /// What the download is of: the release being completed, else the listed.
+    var displayName: String {
+        continuation?.publication.displayName ?? entry?.descriptor.displayName ?? modelID.rawValue
+    }
+    var publishedBytes: UInt64 {
+        continuation?.totalBytes ?? entry?.descriptor.totalBytes ?? 0
+    }
+    var repository: HuggingFaceRepoRef? {
+        continuation?.repository ?? entry?.descriptor.source.repo
+    }
     var hasFolderName: Bool {
         repository.flatMap(ArtifactFolderPolicy.subfolderName(for:)) != nil
     }
 
+    /// Missing files go where the copy is, so its own place is the only one.
+    var choosesPlace: Bool { continuation?.copy == nil }
+
+    /// The listed release, when the copy's own place can't take its missing
+    /// files: it can go to another place.
+    var listedAlternative: ModelDescriptor? {
+        guard !choosesPlace,
+            !candidates.contains(where: { verdict(at: $0.url)?.canTakeDownload == true })
+        else { return nil }
+        return entry?.descriptor
+    }
+
+    /// Said under the size when the download can't be chatted with.
+    var chatRefusal: String? {
+        guard let entry, !model.hasVerifiedRuntime(for: entry.id) else { return nil }
+        return "This version of Minirun can't chat with \(displayName) yet."
+    }
+
     var candidates: [RegisteredDestinationCandidate] {
-        RegisteredDestinationCandidate.mounted(installed: model.installed)
+        if let copy = continuation?.copy { return model.place(of: copy).map { [$0] } ?? [] }
+        return RegisteredDestinationCandidate.mounted(installed: model.installed)
     }
 
     func layout(for directory: URL?) -> DownloadDestinationLayout? {
         guard let directory, let repository else { return nil }
-        if let plan = model.downloadPlanForPresentation(modelID) {
+        if let continuation { return continuation.layout(picked: directory) }
+        if let plan {
             return ArtifactFolderPolicy.resolve(picked: directory, plan: plan)
         }
         return ArtifactFolderPolicy.resolve(
@@ -516,13 +579,29 @@ struct DestinationProbe {
     /// What still has to land in `directory`: the published size less the
     /// files already there at their size and the bytes partial files hold.
     func remainingBytes(at directory: URL?) -> UInt64 {
-        guard let directory, let plan = model.downloadPlanForPresentation(modelID) else {
-            return publishedBytes
+        guard let directory, let plan else {
+            // The file list of the copy's release is not here yet: what the
+            // scan measured says about how much is left.
+            guard let copy = continuation?.copy else { return publishedBytes }
+            return publishedBytes - min(publishedBytes, copy.bytesOnDisk)
         }
         let kept = KeptFiles.measuring(plan, in: directory)
         guard case .present = kept.destination else { return publishedBytes }
         let landed = kept.bytes
         return landed >= publishedBytes ? 0 : publishedBytes - landed
+    }
+
+    /// The size, or what is left when the place already holds part of it: the
+    /// selected place, or with none selected the one the missing files go to.
+    func sizeLine(selected: URL?) -> String {
+        let place = selected ?? continuation?.copy.map {
+            URL(fileURLWithPath: $0.locationPath, isDirectory: true)
+        }
+        if let place {
+            let left = remainingBytes(at: layout(for: place)?.directory)
+            if left < publishedBytes { return "\(MRFormat.size(left)) left to download" }
+        }
+        return MRFormat.size(publishedBytes)
     }
 
     func space(at directory: URL) -> FreeSpace? {
@@ -562,12 +641,16 @@ struct DestinationPickerPage: View {
     let selectedDestination: AuthorizedDownloadDestination?
     let selectedLocationKey: StorageKey?
     var problem: DestinationProblem? = nil
+    var completesCopy = true
     var onSelectRegistered: (StorageKey) -> Void
     var onChooseFolder: () -> Void
+    var onDownloadListed: () -> Void = {}
 
     @Environment(AppModel.self) private var model
 
-    private var probe: DestinationProbe { DestinationProbe(model: model, modelID: modelID) }
+    private var probe: DestinationProbe {
+        DestinationProbe(model: model, modelID: modelID, completesCopy: completesCopy)
+    }
 
     var body: some View {
         Section {
@@ -594,12 +677,27 @@ struct DestinationPickerPage: View {
                     select: {})
                 .accessibilityIdentifier("destination-place-chosen")
             }
-            Button {
-                onChooseFolder()
-            } label: {
-                Label("Choose Folder…", systemImage: "folder")
+            if probe.choosesPlace {
+                Button {
+                    onChooseFolder()
+                } label: {
+                    Label("Choose Folder…", systemImage: "folder")
+                }
+                .accessibilityIdentifier("destination-choose-folder")
             }
-            .accessibilityIdentifier("destination-choose-folder")
+            if let listed = probe.listedAlternative {
+                Button {
+                    onDownloadListed()
+                } label: {
+                    VStack(alignment: .leading, spacing: MRSpace.s0) {
+                        Text("Download \(listed.displayName) Instead")
+                        Text("\(MRFormat.size(listed.totalBytes)), to another place")
+                            .mrTextStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("destination-download-listed")
+            }
             if let shown = problem ?? (probe.hasFolderName ? nil : .noFolderName) {
                 MRNotice(shown.text, kind: .attention, details: shown.details)
             }
@@ -611,20 +709,20 @@ struct DestinationPickerPage: View {
             ModelPublisherMark(
                 identity: .resolve(
                     modelID: modelID,
-                    displayName: probe.entry?.descriptor.displayName ?? modelID.rawValue,
+                    displayName: probe.displayName,
                     repositoryID: probe.repository?.repoID),
                 fallbackSystemName: "cube",
                 fallbackColor: .secondary,
                 size: 40)
             VStack(alignment: .leading, spacing: MRSpace.s0) {
-                Text(probe.entry?.descriptor.displayName ?? modelID.rawValue)
+                Text(probe.displayName)
                     .mrTextStyle(.headline)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(sizeLine)
+                Text(probe.sizeLine(selected: selectedDestination?.directory))
                     .mrTextStyle(.secondary)
                     .monospacedDigit()
-                if let entry = probe.entry, !model.hasVerifiedRuntime(for: entry.id) {
-                    Text("This version of Minirun can't chat with \(entry.descriptor.displayName) yet.")
+                if let refusal = probe.chatRefusal {
+                    Text(refusal)
                         .mrTextStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -632,17 +730,6 @@ struct DestinationPickerPage: View {
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
-    }
-
-    /// The size, or what is left when the selected place already holds part
-    /// of the download.
-    private var sizeLine: String {
-        let published = probe.publishedBytes
-        if let directory = selectedDestination?.directory {
-            let left = probe.remainingBytes(at: probe.layout(for: directory)?.directory)
-            if left < published { return "\(MRFormat.size(left)) left to download" }
-        }
-        return MRFormat.size(published)
     }
 
     /// A chosen folder by the name Files and Finder give it, never a container

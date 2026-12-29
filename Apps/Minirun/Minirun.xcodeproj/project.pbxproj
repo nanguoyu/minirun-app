@@ -23,6 +23,7 @@
 		0B44DF29A3A3DB7F80288DA9 /* UserNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BECE4D4CD257CD6C017AC9C /* UserNotice.swift */; };
 		0F00E556ACA58AD0147C5949 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DB98DAE51D81245C7954BF4 /* RootView.swift */; };
 		1178547199D15C3F00D8EC94 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D35B4403E843B5192C63F80 /* AboutView.swift */; };
+		1184E49AE1B40BCC327E85E7 /* DeepSeekV41GGMLProductRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15AA10FF95E9C0AC82C6BC14 /* DeepSeekV41GGMLProductRuntime.swift */; };
 		12FCBBA1FD169E6ED36D9F0A /* DevelopmentSettingsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDDAA3985BE7A6FD60AC7488 /* DevelopmentSettingsTests.swift */; };
 		135A7625BFA168E39222D3B3 /* InstrumentSummaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 827E942BA679815B1E611A32 /* InstrumentSummaryTests.swift */; };
 		1399E4664E3EBA1B3460C3A2 /* LocalAPIServerControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCBDBD5D28EC32BE3DF329AC /* LocalAPIServerControllerTests.swift */; };
@@ -68,6 +69,7 @@
 		3D564406E903C7B574F886C8 /* DownloadBackgroundTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C65F0A63A7CAB0DDCFC9A63 /* DownloadBackgroundTests.swift */; };
 		3D6FCE302D8BB4C11B97DC1F /* PanelWindowSizerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F2C99A01DEA2FB109264058 /* PanelWindowSizerTests.swift */; };
 		3D722586D37F36695B178633 /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D35B4403E843B5192C63F80 /* AboutView.swift */; };
+		3E1ADD81F7601F4C9EA540F6 /* DamagedFileDownloadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 642CA63DF6BB36E9A5EE828F /* DamagedFileDownloadTests.swift */; };
 		401B2DA931A60E7CC13088C1 /* Qwen4EndToEndTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F1813F6FEA811787133E6EA /* Qwen4EndToEndTests.swift */; };
 		4063E065FCC38F8B06FE15D0 /* DeepSeekV41ProductRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = D141E4CE3E6B7999B983C191 /* DeepSeekV41ProductRuntime.swift */; };
 		40C5D81E5F51AF2DDAAC76D0 /* CopyRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCAF42409B3DDA6E3BF08C7A /* CopyRulesTests.swift */; };
@@ -96,6 +98,7 @@
 		50E8286A2B420DA9F2E902A7 /* MinirunServer in Frameworks */ = {isa = PBXBuildFile; productRef = 11B871C87B19C2D6DDEABE51 /* MinirunServer */; };
 		55C97EF589C22A40FBF290C8 /* RunTraceRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B623D6F4C60433A3B23E354A /* RunTraceRecorder.swift */; };
 		55F97F67632B0A86C6C29C85 /* Qwen4LiveUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4170BF7CE525ED09E601D3BF /* Qwen4LiveUpdateTests.swift */; };
+		567188A61E6988A2DC8B9A83 /* GGMLProductRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E11224A05BC5A6D860858498 /* GGMLProductRuntimeTests.swift */; };
 		56C9496AAB0BB60C0E54B8F7 /* MemoryNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22A125A1BC8C6E1516CCDC7A /* MemoryNotice.swift */; };
 		57392647BC34EF35BEB83E46 /* ThinkingRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 55A6441A40E5D608B942939E /* ThinkingRow.swift */; };
 		578B2CB470A7C2677DD99E90 /* ConversationListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2E4C8D4C174BDB0E19CF0E /* ConversationListView.swift */; };
@@ -130,11 +133,13 @@
 		7039121984A1E5C633160AE6 /* ModelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6534E68BABDC703360D074B /* ModelDetailView.swift */; };
 		71723EE7A113BD12353E9656 /* MRFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78C769B3DD2C759399780834 /* MRFormat.swift */; };
 		723BF0E74CAEEB611432944B /* InstrumentPanelStatesRenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C93ACDF808C034432F170222 /* InstrumentPanelStatesRenderTests.swift */; };
+		7295EF903D248E65A97F18F2 /* GGMLProductRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E11224A05BC5A6D860858498 /* GGMLProductRuntimeTests.swift */; };
 		73E1F5A67F95380844087EB3 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C206C2D7B96B01E6C0A3C36 /* SettingsView.swift */; };
 		74501ED2548DDA311E098618 /* DevelopmentSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7714F746E3E3E8EDFBB20724 /* DevelopmentSettings.swift */; };
 		76BDE54119BB107164FF2F08 /* IPadMemoryPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4CE42C0024C67D85A991567 /* IPadMemoryPolicy.swift */; };
 		77290781435D93529C0BD3A2 /* ThinkingApartTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DFDB0DA037C29FAA032F4A5 /* ThinkingApartTests.swift */; };
 		77558B2511C3EACAAF6DBDEA /* BudgetPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = 536D180F81B960143A0A930C /* BudgetPlan.swift */; };
+		7A052870383253E77135FB48 /* DamagedFileDownloadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 642CA63DF6BB36E9A5EE828F /* DamagedFileDownloadTests.swift */; };
 		7D74D699F622B4B64CF8118B /* ReplyParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCA02C39E35F1B1615E6D013 /* ReplyParts.swift */; };
 		7DA046973C2690F5D0E3F9AC /* Instruments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A8A6B9E1EC4E72CDCD10BFA /* Instruments.swift */; };
 		7DDBBADF1C1A1572BBF96854 /* DesignFoundationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10B729B77FDBE8F88F772E93 /* DesignFoundationTests.swift */; };
@@ -169,11 +174,13 @@
 		9F042812BF33FDD5C7FD2EC6 /* StorageLocationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 448526E15DEF07D45E52731C /* StorageLocationTests.swift */; };
 		9F5F77A5AC331CEB0ED76139 /* TransferRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE867D2A656D69F7820230AD /* TransferRows.swift */; };
 		A17C31BA2DDB21108CA8CBB8 /* ThinkingLevelPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1428EAA13B5BCE6C72424F3 /* ThinkingLevelPanel.swift */; };
+		A18D58DCBDFAC09C6EE1908B /* DeepSeekV41GGMLProductRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15AA10FF95E9C0AC82C6BC14 /* DeepSeekV41GGMLProductRuntime.swift */; };
 		A3CDC1FFE8481DC07DDD7F20 /* ModelAdapters in Frameworks */ = {isa = PBXBuildFile; productRef = 832BE986EA76F65F5CB90864 /* ModelAdapters */; };
 		A609847DEE3FA37E28D28FE9 /* IOSAccessibilitySemanticsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8FD6F3D781B6891963C51C5 /* IOSAccessibilitySemanticsTests.swift */; };
 		A66991DC4AB79C50A9210B7E /* PreviewTokenizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40CD85A0EA5D6BF84A9CD902 /* PreviewTokenizer.swift */; };
 		A6DE0C746EE8EA3BC2A758D5 /* PreviewTokenizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40CD85A0EA5D6BF84A9CD902 /* PreviewTokenizer.swift */; };
 		A6E635CD8156683D4B39A14C /* Qwen4UpdateOfferTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C14686A595836EA6043D1C8D /* Qwen4UpdateOfferTests.swift */; };
+		A741B1981E2C4696E6CFE415 /* Qwen4GGMLProductRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FE5021140B15593A2628B32 /* Qwen4GGMLProductRuntime.swift */; };
 		A7897CB533BD0AD45C5AE144 /* ExpertResidencyDialTableTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD054AF785D35516524A2F99 /* ExpertResidencyDialTableTests.swift */; };
 		A86EFED428377053FC01DA70 /* ModelAdapters in Frameworks */ = {isa = PBXBuildFile; productRef = 327A9F472B9753BF7101AFA8 /* ModelAdapters */; };
 		AE28F2D70CCBFC07C9AF9023 /* MinirunKit in Frameworks */ = {isa = PBXBuildFile; productRef = 3F970A77AA1EA60FC0957DEB /* MinirunKit */; };
@@ -261,6 +268,7 @@
 		F8B8578297539F3C0A90C996 /* ConversationListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F2E4C8D4C174BDB0E19CF0E /* ConversationListView.swift */; };
 		FB03B2C452589B6FB33D5C30 /* ResponseLimitRenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53FA1D2252B6274AF52F0325 /* ResponseLimitRenderTests.swift */; };
 		FB100FB243E7492B2E3259E6 /* BudgetPlanTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34012DB1B47A8BA43CDF840A /* BudgetPlanTests.swift */; };
+		FB26BAE204E06E4911BC35E3 /* Qwen4GGMLProductRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FE5021140B15593A2628B32 /* Qwen4GGMLProductRuntime.swift */; };
 		FE1B188E307812A369A1439F /* AccessibilityNamesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 782C152792D056673FD1B220 /* AccessibilityNamesTests.swift */; };
 		FE6579F48E59B4C7FC6FE105 /* IPadWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 465BEC17F9F5EFF3EDD61593 /* IPadWorkspace.swift */; };
 		FF5C283A479063EA45AE3816 /* SoftwareUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DA64D1C6288655AFA31B203 /* SoftwareUpdateTests.swift */; };
@@ -294,11 +302,13 @@
 		10B729B77FDBE8F88F772E93 /* DesignFoundationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignFoundationTests.swift; sourceTree = "<group>"; };
 		118E6904F84FBC4D45C70EFF /* LocalAPIServerController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAPIServerController.swift; sourceTree = "<group>"; };
 		1249A4E2EF960978A22E8471 /* AddStorageLocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddStorageLocation.swift; sourceTree = "<group>"; };
+		15AA10FF95E9C0AC82C6BC14 /* DeepSeekV41GGMLProductRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeepSeekV41GGMLProductRuntime.swift; sourceTree = "<group>"; };
 		1A05D40F308B9D5B543BB299 /* RunController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunController.swift; sourceTree = "<group>"; };
 		1C206C2D7B96B01E6C0A3C36 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		1DB98DAE51D81245C7954BF4 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		1E1BE7D32F2B5886527080D2 /* Qwen4ProductRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4ProductRuntime.swift; sourceTree = "<group>"; };
 		1E70B2AF60BB7C7C1FED638A /* MemoryDialView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryDialView.swift; sourceTree = "<group>"; };
+		1FE5021140B15593A2628B32 /* Qwen4GGMLProductRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4GGMLProductRuntime.swift; sourceTree = "<group>"; };
 		214AA31BB774E87976B2695D /* ModelPageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelPageTests.swift; sourceTree = "<group>"; };
 		22A125A1BC8C6E1516CCDC7A /* MemoryNotice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryNotice.swift; sourceTree = "<group>"; };
 		238D59D9207619AA515D15C1 /* CatalogNamingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogNamingTests.swift; sourceTree = "<group>"; };
@@ -330,6 +340,7 @@
 		5F1813F6FEA811787133E6EA /* Qwen4EndToEndTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4EndToEndTests.swift; sourceTree = "<group>"; };
 		5FD3923DC64AB82EE5FC433C /* Primitives.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Primitives.swift; sourceTree = "<group>"; };
 		603AAF8702F457B83CB38E35 /* IPadAdaptationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPadAdaptationTests.swift; sourceTree = "<group>"; };
+		642CA63DF6BB36E9A5EE828F /* DamagedFileDownloadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DamagedFileDownloadTests.swift; sourceTree = "<group>"; };
 		666BA794B3DAAC9791BFD72F /* SoftwareUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareUpdater.swift; sourceTree = "<group>"; };
 		66DCE23ADBA0851E6072D77B /* VolumeAssessmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeAssessmentTests.swift; sourceTree = "<group>"; };
 		68460D773F76808905F3D13D /* K3ProductRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = K3ProductRuntime.swift; sourceTree = "<group>"; };
@@ -389,6 +400,7 @@
 		D6EF89D698188921CC13DF66 /* ConversationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTests.swift; sourceTree = "<group>"; };
 		D92E22C4947660F2A8812022 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		D9B833079D7CD368C9491F11 /* ConversationSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationSettingsView.swift; sourceTree = "<group>"; };
+		E11224A05BC5A6D860858498 /* GGMLProductRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GGMLProductRuntimeTests.swift; sourceTree = "<group>"; };
 		E2DBB8E6B862ADDC5B93D5B0 /* Qwen4AppTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Qwen4AppTests.swift; sourceTree = "<group>"; };
 		E5DDECDCB05DC2DDC87CD236 /* RunTraceRecorderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunTraceRecorderTests.swift; sourceTree = "<group>"; };
 		E8BFAAD5FB6F2AACE93ECD73 /* InstalledModelsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstalledModelsTests.swift; sourceTree = "<group>"; };
@@ -491,6 +503,7 @@
 				CDD20A3ED4B91D741A9CA67B /* ConversationSessionTests.swift */,
 				D6EF89D698188921CC13DF66 /* ConversationTests.swift */,
 				FCAF42409B3DDA6E3BF08C7A /* CopyRulesTests.swift */,
+				642CA63DF6BB36E9A5EE828F /* DamagedFileDownloadTests.swift */,
 				52C555DD06A977C47980C867 /* DeepSeekV4ProductRuntimeTests.swift */,
 				307968BBED41DE917D47936C /* DeepSeekV41PreparationMemoryTests.swift */,
 				9E1741271968F12EAD12E52C /* DeepSeekV41ProductRuntimeTests.swift */,
@@ -500,6 +513,7 @@
 				9C65F0A63A7CAB0DDCFC9A63 /* DownloadBackgroundTests.swift */,
 				B208C5056B33DC3E8D3A15C8 /* DownloadForegroundTests.swift */,
 				FD054AF785D35516524A2F99 /* ExpertResidencyDialTableTests.swift */,
+				E11224A05BC5A6D860858498 /* GGMLProductRuntimeTests.swift */,
 				E8BFAAD5FB6F2AACE93ECD73 /* InstalledModelsTests.swift */,
 				FE35EC3C17CCD2A3D96C012D /* InstrumentPanelRenderTests.swift */,
 				C93ACDF808C034432F170222 /* InstrumentPanelStatesRenderTests.swift */,
@@ -569,6 +583,7 @@
 				84D460FABFBD7C5BA13C2632 /* ConversationSessionStore.swift */,
 				F2B06BE2189BEE49CE15A4B9 /* ConversationStore.swift */,
 				38E30B7578E4871024BE0168 /* DeepSeekV4ProductRuntime.swift */,
+				15AA10FF95E9C0AC82C6BC14 /* DeepSeekV41GGMLProductRuntime.swift */,
 				D141E4CE3E6B7999B983C191 /* DeepSeekV41ProductRuntime.swift */,
 				7714F746E3E3E8EDFBB20724 /* DevelopmentSettings.swift */,
 				A70A5C75BA5E01D8A5329730 /* DownloadBackgroundContinuation.swift */,
@@ -583,6 +598,7 @@
 				F3612ADE3254498240E75B08 /* ModelUpdates.swift */,
 				9EC1C3587459DC0447DF0538 /* PromptAssembler.swift */,
 				2DDF0B2E64E37035D2BF7819 /* Qwen4Binding.swift */,
+				1FE5021140B15593A2628B32 /* Qwen4GGMLProductRuntime.swift */,
 				1E1BE7D32F2B5886527080D2 /* Qwen4ProductRuntime.swift */,
 				0127C2A7FE4626D88E20254B /* ReplyBackgroundContinuation.swift */,
 				FCA02C39E35F1B1615E6D013 /* ReplyParts.swift */,
@@ -839,6 +855,7 @@
 				070C8476AEC47E8F415143C5 /* ConversationSessionTests.swift in Sources */,
 				02D6FE4930DD110C4FF204BB /* ConversationTests.swift in Sources */,
 				40C5D81E5F51AF2DDAAC76D0 /* CopyRulesTests.swift in Sources */,
+				3E1ADD81F7601F4C9EA540F6 /* DamagedFileDownloadTests.swift in Sources */,
 				659CFBA33C11F0D36961C1CA /* DeepSeekV41PreparationMemoryTests.swift in Sources */,
 				9C8A9AC0984026A0840AB9D8 /* DeepSeekV41ProductRuntimeTests.swift in Sources */,
 				D8D61A0FD436C51EE5F29D7B /* DeepSeekV4ProductRuntimeTests.swift in Sources */,
@@ -848,6 +865,7 @@
 				5D3A24AD5909B3D774FC1E61 /* DownloadBackgroundTests.swift in Sources */,
 				D10CB5F1D76561FA4B563CE7 /* DownloadForegroundTests.swift in Sources */,
 				A7897CB533BD0AD45C5AE144 /* ExpertResidencyDialTableTests.swift in Sources */,
+				567188A61E6988A2DC8B9A83 /* GGMLProductRuntimeTests.swift in Sources */,
 				A609847DEE3FA37E28D28FE9 /* IOSAccessibilitySemanticsTests.swift in Sources */,
 				16B88356466340160CE0346F /* IOSProductPresentationTests.swift in Sources */,
 				B3268AA8B6301E8CE53C6869 /* IPadAdaptationTests.swift in Sources */,
@@ -901,6 +919,7 @@
 				188FBDDD50BEFAC1E3D2F0E8 /* ConversationSettingsView.swift in Sources */,
 				E5016C4A358F087681DD67BC /* ConversationStore.swift in Sources */,
 				BBE193FE516ACA1C1449E302 /* ConversationView.swift in Sources */,
+				A18D58DCBDFAC09C6EE1908B /* DeepSeekV41GGMLProductRuntime.swift in Sources */,
 				1D7516F86631785D111369EC /* DeepSeekV41ProductRuntime.swift in Sources */,
 				5EABAD1D905D76D79FEED7D9 /* DeepSeekV4ProductRuntime.swift in Sources */,
 				E1C4C5CF805B38A1A0BB277C /* DestinationPicker.swift in Sources */,
@@ -936,6 +955,7 @@
 				399B309F0E74C7E48AD8BD70 /* Primitives.swift in Sources */,
 				4CDC1E1E6A5D12D0101507D6 /* PromptAssembler.swift in Sources */,
 				DA312FC518B229DDEF6DE038 /* Qwen4Binding.swift in Sources */,
+				FB26BAE204E06E4911BC35E3 /* Qwen4GGMLProductRuntime.swift in Sources */,
 				C91FC170191717D97E9A7C78 /* Qwen4ProductRuntime.swift in Sources */,
 				BF88D2DDE0FBA7ED7F0F7EC2 /* RecordedHubTransport.swift in Sources */,
 				C7ACBC5899666B16C0256D5D /* ReplyBackgroundContinuation.swift in Sources */,
@@ -976,6 +996,7 @@
 				E1A8D6B78AA1590A00DF779B /* ConversationSettingsView.swift in Sources */,
 				2604E8921622244F844F7E38 /* ConversationStore.swift in Sources */,
 				ED78E776B358D7498867C62D /* ConversationView.swift in Sources */,
+				1184E49AE1B40BCC327E85E7 /* DeepSeekV41GGMLProductRuntime.swift in Sources */,
 				4063E065FCC38F8B06FE15D0 /* DeepSeekV41ProductRuntime.swift in Sources */,
 				D28ABD814BBAAC5F9F7EF951 /* DeepSeekV4ProductRuntime.swift in Sources */,
 				3BED610CF88B2DFFF015966F /* DestinationPicker.swift in Sources */,
@@ -1011,6 +1032,7 @@
 				5072C46B310152012AC80E3B /* Primitives.swift in Sources */,
 				8BDC18FB1DF57A0ECEF2EDD7 /* PromptAssembler.swift in Sources */,
 				0981806DBA53F533ACCAAB47 /* Qwen4Binding.swift in Sources */,
+				A741B1981E2C4696E6CFE415 /* Qwen4GGMLProductRuntime.swift in Sources */,
 				1FB2FDD6C7DDDD0849C5CA25 /* Qwen4ProductRuntime.swift in Sources */,
 				170F4C471314FBB4ADE2A0F2 /* RecordedHubTransport.swift in Sources */,
 				B3E81D86FD585524081965D4 /* ReplyBackgroundContinuation.swift in Sources */,
@@ -1048,6 +1070,7 @@
 				CB7942E5935CC3249421F767 /* ConversationSessionTests.swift in Sources */,
 				EE4463594E2CF95174E8B929 /* ConversationTests.swift in Sources */,
 				EC9F588A13279696849E9B92 /* CopyRulesTests.swift in Sources */,
+				7A052870383253E77135FB48 /* DamagedFileDownloadTests.swift in Sources */,
 				CA2665E60BA136E5DC1C6EF5 /* DeepSeekV41PreparationMemoryTests.swift in Sources */,
 				5CFA104B6E75529B642895D7 /* DeepSeekV41ProductRuntimeTests.swift in Sources */,
 				974E21AC3E5EF424EFB40197 /* DeepSeekV4ProductRuntimeTests.swift in Sources */,
@@ -1057,6 +1080,7 @@
 				3D564406E903C7B574F886C8 /* DownloadBackgroundTests.swift in Sources */,
 				BA166F6655F14DBCA89B8D08 /* DownloadForegroundTests.swift in Sources */,
 				0826B2EA4892256087965AEC /* ExpertResidencyDialTableTests.swift in Sources */,
+				7295EF903D248E65A97F18F2 /* GGMLProductRuntimeTests.swift in Sources */,
 				5A3031A293A08F2C730211CB /* IOSAccessibilitySemanticsTests.swift in Sources */,
 				5ABB48558C7BB81299BC9C1D /* IOSProductPresentationTests.swift in Sources */,
 				607BBF6580A975D378511177 /* IPadAdaptationTests.swift in Sources */,
@@ -1120,7 +1144,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026122601;
+				CURRENT_PROJECT_VERSION = 2026122901;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-iOS.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -1128,7 +1152,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.7.5;
+				MARKETING_VERSION = 0.8.0;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1232,7 +1256,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-macOS.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2026122601;
+				CURRENT_PROJECT_VERSION = 2026122901;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-macOS.plist";
@@ -1241,7 +1265,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.7.5;
+				MARKETING_VERSION = 0.8.0;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1260,7 +1284,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026122601;
+				CURRENT_PROJECT_VERSION = 2026122901;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-iOS.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -1268,7 +1292,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.7.5;
+				MARKETING_VERSION = 0.8.0;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1365,7 +1389,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-macOS.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2026122601;
+				CURRENT_PROJECT_VERSION = 2026122901;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-macOS.plist";
@@ -1374,7 +1398,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.7.5;
+				MARKETING_VERSION = 0.8.0;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;

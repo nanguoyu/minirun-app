@@ -14,9 +14,9 @@ import XCTest
 /// nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun was not retained". Its tests used
 /// the review fixture, which never lists anything.
 ///
-/// The recorded test replays the Hub's answers of 2026-12-05
-/// (`UITests/RecordedHub.json`, which the tap-through UI test also serves)
-/// with no network. The live test asks the Hub itself, read-only, and only
+/// The recorded test replays the Hub's answers of 2026-12-05, and of
+/// 2026-12-28 for DeepSeek V4.1 Flash 1214 (`UITests/RecordedHub.json`, which
+/// the tap-through UI test also serves), with no network. The live test asks the Hub itself, read-only, and only
 /// with `MINIRUN_LIVE_HF=1`, like the package's `LiveHuggingFaceTests`:
 ///
 ///     MINIRUN_LIVE_HF=1 xcodebuild test -project Apps/Minirun/Minirun.xcodeproj \
@@ -32,7 +32,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     /// Every row the recording lists, with the counts its tree gives.
     private static let recordedRows: [String: (files: Int, bytes: UInt64)] = [
         "nanguoyu/DeepSeek-V4-Flash-0731-minirun": (630, 166_900_091_236),
-        "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun": (624, 517_267_330_338),
+        "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun": (624, 517_267_338_274),
         "nanguoyu/Kimi-K3-minirun": (471, 1_559_995_798_676),
         "nanguoyu/MiniMax-H3-minirun": (896, 63_970_064_326),
         Qwen4Publication.repository: (qwen4Files, qwen4Bytes),
@@ -148,7 +148,7 @@ final class PublishedModelResolutionTests: XCTestCase {
         let repository = try XCTUnwrap(entry.descriptor.source.repo)
         XCTAssertTrue(Qwen4Publication.isPinnedPublication(repository))
         XCTAssertEqual(repository.revision, "6426c575ca44ebeb1aa7817eb5a8039575a81d88")
-        XCTAssertEqual(entry.descriptor.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(entry.descriptor.displayName, "Qwen4 35B-A3B (4-bit)")
         XCTAssertEqual(entry.descriptor.architecture, .qwen4MoE)
         XCTAssertEqual(entry.descriptor.layout, .qwen4Container)
         XCTAssertEqual(entry.descriptor.totalFileCount, qwen4Files)

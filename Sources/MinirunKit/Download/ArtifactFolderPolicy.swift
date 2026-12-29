@@ -254,8 +254,8 @@ public enum ArtifactFolderPolicy {
             // fetched from `nanguoyu/Kimi-K3-minirun` carries an index that
             // says `moonshotai/Kimi-K3` and nothing else.
             // Not when the folder holds one release and the plan is another
-            // publication of the same model: a 1017 transfer must not adopt
-            // an original V4.1 container's folder as its own.
+            // publication of the same model: a 1214 transfer must not adopt
+            // a 1017 container's folder as its own.
             if let model, ArtifactIdentityMatcher.upstreamRepositories[named] == model,
                 !RetainedPublications.contradicts(
                     identity, plannedRepository: repository.repoID)

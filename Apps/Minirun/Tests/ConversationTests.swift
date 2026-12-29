@@ -1671,10 +1671,15 @@ final class ProductRuntimeTruthGateTests: XCTestCase {
             // Qwen4 when its publication was promoted (I.52 in docs/design/history).
             XCTAssertEqual(
                 ModelRuntimeRegistry.product.registeredModelIDs,
-                [.kimiK3, .deepseekV4Flash, .deepseekV41Flash, .qwen4_35BA3B])
+                [
+                    .kimiK3, .deepseekV4Flash, .deepseekV41Flash, .deepseekV41Flash_GSQRCO,
+                    .qwen4_35BA3B, .qwen4_35BA3B_GSQRCO,
+                ])
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B))
+            XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B_GSQRCO))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV4Flash))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV41Flash))
+            XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV41Flash_GSQRCO))
         #else
             XCTAssertEqual(ModelRuntimeRegistry.product.registeredModelIDs, [])
             XCTAssertNil(ModelRuntimeRegistry.product.runtime(for: .kimiK3))

@@ -122,6 +122,20 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
         }
     }
 
+    public func toolCallFormat(for request: ValidatedChatCompletionRequest) async
+        -> OpenAIToolCallFormat
+    {
+        guard let entry = registeredModel(named: request.model) else { return .auto }
+        switch entry.modelID {
+        case .qwen4_35BA3B:
+            return .qwenXML
+        case .deepseekV41Flash:
+            return .deepSeekDSML
+        default:
+            return .auto
+        }
+    }
+
     public func executeChatCompletion(
         _ request: ValidatedChatCompletionRequest,
         cancellation: LocalAPICancellationToken,
@@ -200,10 +214,12 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
             let effort = Qwen4PrefixMatcher.mapReasoningEffort(
                 request.reasoningEffort, default: entry.qwen4DefaultReasoningEffort)
             let qwenMessages = Qwen4PrefixMatcher.convertMessages(request.messages)
+            let effectiveToolSchemas = Self.effectiveToolSchemas(for: request)
             let promptIDs = try Qwen4ChatEncoding(
                 messages: qwenMessages,
                 reasoningEffort: effort,
-                addGenerationPrompt: true
+                addGenerationPrompt: true,
+                toolSchemas: effectiveToolSchemas
             ).encode(using: tokenizer)
 
             guard !promptIDs.isEmpty else {
@@ -254,22 +270,37 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     consumedTokenIDs: h.session.consumedTokenIDs,
                     isUsable: h.session.isUsable && h.session.matchesKVQuantMode(kvMode),
                     requestMessages: h.lastRequestMessages,
+                    toolSchemas: h.lastToolSchemas,
                     assistantContent: h.lastAssistantContent,
                     assistantReasoning: h.lastAssistantReasoning,
+                    assistantToolCalls: h.lastAssistantToolCalls,
                     reasoningEffort: h.lastReasoningEffort)
             }
             let systemPrefixCount = try Qwen4PrefixMatcher.leadingSystemPrefixTokenCount(
-                messages: qwenMessages, reasoningEffort: effort, using: tokenizer)
+                messages: qwenMessages,
+                reasoningEffort: effort,
+                toolSchemas: effectiveToolSchemas,
+                using: tokenizer)
+            let precedingAssistantToolCalls: [Qwen4ToolCall]? = {
+                guard let prior = priorSnapshot,
+                    qwenMessages.count > prior.requestMessages.count
+                else { return nil }
+                return qwenMessages[prior.requestMessages.count].toolCalls
+            }()
             var prefixPlan = try Qwen4PrefixMatcher.resolve(
                 promptIDs: promptIDs,
                 messages: qwenMessages,
                 reasoningEffort: effort,
+                toolSchemas: effectiveToolSchemas,
                 prior: priorSnapshot,
                 systemCheckpointTokenIDs: held?.systemCheckpoint?.tokenIDs,
                 systemPrefixTokenCount: systemPrefixCount,
                 encodeContinuationSuffix: { remaining, reqEffort in
                     try Qwen4PrefixMatcher.encodeContinuationSuffix(
-                        remainingMessages: remaining, reasoningEffort: reqEffort, using: tokenizer)
+                        remainingMessages: remaining,
+                        reasoningEffort: reqEffort,
+                        precedingToolCalls: precedingAssistantToolCalls,
+                        using: tokenizer)
                 },
                 systemCheckpointMinimumTokens: entry.systemCheckpointMinimumTokens)
 
@@ -557,8 +588,10 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 if stopped.prefillCompleted, let live = activeSession, live.isUsable {
                     let fullRaw = tokenizer.decode(
                         Array(stopped.generatedTokenIDs.prefix { !stopSet.contains($0) }))
-                    let (assistantContent, assistantReasoning) = Self.splitQwen4Reply(
-                        fullRaw, startsInsideThinking: effort != .off)
+                    let parsedReply = Self.splitQwen4Reply(
+                        fullRaw,
+                        startsInsideThinking: effort != .off,
+                        tools: effectiveToolSchemas.isEmpty ? [] : request.tools)
                     ActiveHeldModelStore.holdQwen4OpenAI(
                         Qwen4OpenAIHeldState(
                             artifactKey: artifactKey,
@@ -569,8 +602,10 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                             rung: plan.rung,
                             session: live,
                             lastRequestMessages: qwenMessages,
-                            lastAssistantContent: assistantContent,
-                            lastAssistantReasoning: assistantReasoning,
+                            lastToolSchemas: effectiveToolSchemas,
+                            lastAssistantContent: parsedReply.content,
+                            lastAssistantReasoning: parsedReply.reasoning,
+                            lastAssistantToolCalls: parsedReply.toolCalls,
                             lastReasoningEffort: effort,
                             systemCheckpoint: activeCheckpoint,
                             entryFootprintBytes: entryFootprint,
@@ -612,8 +647,10 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
             if let live = activeSession, live.isUsable {
                 let fullRaw = tokenizer.decode(
                     Array(outcome.generatedTokenIDs.prefix { !stopSet.contains($0) }))
-                let (assistantContent, assistantReasoning) = Self.splitQwen4Reply(
-                    fullRaw, startsInsideThinking: effort != .off)
+                let parsedReply = Self.splitQwen4Reply(
+                    fullRaw,
+                    startsInsideThinking: effort != .off,
+                    tools: effectiveToolSchemas.isEmpty ? [] : request.tools)
                 ActiveHeldModelStore.holdQwen4OpenAI(
                     Qwen4OpenAIHeldState(
                         artifactKey: artifactKey,
@@ -624,8 +661,10 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                         rung: plan.rung,
                         session: live,
                         lastRequestMessages: qwenMessages,
-                        lastAssistantContent: assistantContent,
-                        lastAssistantReasoning: assistantReasoning,
+                        lastToolSchemas: effectiveToolSchemas,
+                        lastAssistantContent: parsedReply.content,
+                        lastAssistantReasoning: parsedReply.reasoning,
+                        lastAssistantToolCalls: parsedReply.toolCalls,
                         lastReasoningEffort: effort,
                         systemCheckpoint: activeCheckpoint,
                         entryFootprintBytes: entryFootprint,
@@ -696,18 +735,12 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 throw RunError.artifactNotReady("DeepSeek V4.1 held session has no tokenizer")
             }
 
-            let v41Messages: [DeepSeekV41NoThinkingChatPrompt.Message] = request.messages.map { msg in
-                switch msg.role {
-                case .system, .developer:
-                    return .init(role: .system, content: msg.content)
-                case .user:
-                    return .init(role: .user, content: msg.content)
-                case .assistant:
-                    return .init(role: .assistant, content: msg.content)
-                }
-            }
+            let v41Messages = Self.convertDeepSeekV41Messages(request.messages)
+            let effectiveToolSchemas = Self.effectiveDeepSeekV41ToolSchemas(for: request)
             let promptIDs = try DeepSeekV41NoThinkingChatPrompt(
-                messages: v41Messages, addAssistantGenerationPrefix: true
+                messages: v41Messages,
+                addAssistantGenerationPrefix: true,
+                toolSchemas: effectiveToolSchemas
             ).encode(using: vocabulary)
             guard !promptIDs.isEmpty else {
                 ActiveHeldModelStore.holdDeepSeekV41OpenAI(held)
@@ -1020,19 +1053,83 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
         return loaded
     }
 
+    static func effectiveToolSchemas(for request: ValidatedChatCompletionRequest) -> [String] {
+        guard request.allowsToolCalls else { return [] }
+        return request.tools.map { $0.canonicalJSONString() }
+    }
+
+    static func effectiveDeepSeekV41ToolSchemas(
+        for request: ValidatedChatCompletionRequest
+    ) -> [String] {
+        guard request.allowsToolCalls else { return [] }
+        return request.tools.map { $0.canonicalFunctionJSONString() }
+    }
+
+    static func convertDeepSeekV41Messages(
+        _ messages: [OpenAIChatMessage]
+    ) -> [DeepSeekV41NoThinkingChatPrompt.Message] {
+        messages.map { msg in
+            switch msg.role {
+            case .system, .developer:
+                return .init(role: .system, content: msg.content)
+            case .user:
+                return .init(role: .user, content: msg.content)
+            case .assistant:
+                let calls = msg.toolCalls?.map {
+                    DeepSeekV41NoThinkingChatPrompt.ToolCall(
+                        id: $0.id, name: $0.function.name, arguments: $0.function.arguments)
+                }
+                return .init(role: .assistant, content: msg.content, toolCalls: calls)
+            case .tool:
+                return .init(
+                    role: .tool,
+                    content: msg.content,
+                    toolCallID: msg.toolCallId,
+                    name: msg.name)
+            }
+        }
+    }
+
     private static func splitQwen4Reply(
-        _ raw: String, startsInsideThinking: Bool
-    ) -> (content: String, reasoning: String?) {
+        _ raw: String,
+        startsInsideThinking: Bool,
+        tools: [OpenAIToolDefinition] = []
+    ) -> (content: String, reasoning: String?, toolCalls: [Qwen4ToolCall]?) {
         var splitter = ThinkingStreamSplitter(startsInsideThinking: startsInsideThinking)
         var reasoning = ""
-        var content = ""
+        var rawContent = ""
         for seg in splitter.push(raw) + splitter.finish() {
             switch seg.channel {
             case .reasoning: reasoning.append(seg.text)
-            case .content: content.append(seg.text)
+            case .content: rawContent.append(seg.text)
             }
         }
-        return (content, reasoning.isEmpty ? nil : reasoning)
+        guard !tools.isEmpty else {
+            return (rawContent, reasoning.isEmpty ? nil : reasoning, nil)
+        }
+        var parser = ToolCallStreamParser(format: .qwenXML, tools: tools)
+        var content = ""
+        var builders: [(id: String, name: String, arguments: String)] = []
+        for event in parser.push(rawContent) + parser.finish() {
+            switch event {
+            case .content(let text):
+                content.append(text)
+            case .toolCallStart(let index, let id, let name):
+                while builders.count <= index {
+                    builders.append((id: id, name: name, arguments: ""))
+                }
+                builders[index] = (id: id, name: name, arguments: "")
+            case .toolCallArgumentsDelta(let index, let arguments):
+                if index < builders.count {
+                    builders[index].arguments.append(arguments)
+                }
+            }
+        }
+        let calls: [Qwen4ToolCall]? =
+            builders.isEmpty
+            ? nil
+            : builders.map { Qwen4ToolCall(id: $0.id, name: $0.name, arguments: $0.arguments) }
+        return (content, reasoning.isEmpty ? nil : reasoning, calls)
     }
 
     private static func verifiedV41Data(

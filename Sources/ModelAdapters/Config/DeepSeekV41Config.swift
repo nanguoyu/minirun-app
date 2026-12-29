@@ -223,11 +223,19 @@ public struct DeepSeekV41Config: Sendable, Equatable {
         (engramMaximumNGramSize - 1) * engramHeadCount
     }
 
+    /// Whether this configuration describes a `format_version: 2` (`layout: "gguf"`)
+    /// GSQ-RCO container rather than a v1 FP8/MXFP4 container.
+    public var isGGUF: Bool {
+        quantizationMethod == "gguf"
+    }
+
     /// Bytes of E8M0 scale that travel with one Engram row —
     /// `engramHeadDimension / 32`, and the reason a row and its scales fit in
-    /// one 4 KiB page fifteen at a time.
+    /// one 4 KiB page fifteen at a time. Returns `0` for single-plane GGML
+    /// containers where scales are inline inside superblocks.
     public var engramRowScaleBytes: Int {
-        engramHeadDimension / quantizedWeightBlock[1]
+        guard quantizedWeightBlock.count >= 2, quantizedWeightBlock[1] > 0 else { return 0 }
+        return engramHeadDimension / quantizedWeightBlock[1]
     }
 
     /// Blocks published in total: the backbone plus the DSpark draft stack.
@@ -262,6 +270,40 @@ public struct DeepSeekV41Config: Sendable, Equatable {
     public func keyValueSourceBlock(for block: Int) throws -> Int? {
         guard try compressionRatio(block: block) != 0 else { return nil }
         return keyValueSourceLayers.last { $0 <= block }
+    }
+
+    /// The first backbone block a prefill chunk may skip: one past the last global KV /
+    /// candidate source layer (21 for published V4.1 Flash). Blocks `>= cedStartBlock`
+    /// write only their own sliding-window ring and never publish global KV, index keys,
+    /// or a candidate mask.
+    public var cedStartBlock: Int {
+        guard let lastKV = keyValueSourceLayers.max() else {
+            return numberOfLayers
+        }
+        let lastProducer = max(lastKV, candidateSourceLayer)
+        return min(numberOfLayers, lastProducer + 1)
+    }
+
+    /// Exact causal sliding-window tail tokens required after a non-final chunk
+    /// for `block` (`cedStartBlock ..< numberOfLayers`) to be skipped at zero
+    /// bit differences: `(numberOfLayers - block) * (slidingWindow - 1) + 1`.
+    public func cedTailTokens(forBlock block: Int) -> Int {
+        guard block >= cedStartBlock, block < numberOfLayers else {
+            return .max
+        }
+        let layersFromHere = numberOfLayers - block
+        return layersFromHere * (slidingWindow - 1) + 1
+    }
+
+    /// Number of leading blocks `0 ..< count` that must execute on a chunk when
+    /// `remainingAfterPass` tokens of the same prompt follow it in later chunks.
+    public func cedActiveBlockCount(remainingAfterPass: Int) -> Int {
+        guard remainingAfterPass > 0 else { return numberOfLayers }
+        for block in cedStartBlock..<numberOfLayers
+        where remainingAfterPass >= cedTailTokens(forBlock: block) {
+            return block
+        }
+        return numberOfLayers
     }
 
     public func hasEngram(block: Int) -> Bool {
@@ -306,6 +348,380 @@ public struct DeepSeekV41Config: Sendable, Equatable {
         try self.init(
             inferenceJSON: Data(contentsOf: inferenceConfigURL),
             huggingFaceJSON: Data(contentsOf: huggingFaceConfigURL))
+    }
+
+    /// Decode a standalone `config.json` from a `format_version: 2` (`layout: "gguf"`)
+    /// DeepSeek V4.1 GSQ-RCO container.
+    public init(ggufConfigURL: URL) throws {
+        try self.init(ggufConfigJSON: Data(contentsOf: ggufConfigURL))
+    }
+
+    /// Decode a standalone `config.json` from a `format_version: 2` (`layout: "gguf"`)
+    /// DeepSeek V4.1 GSQ-RCO container.
+    ///
+    /// Unlike v1 FP8/MXFP4 containers (which pair `inference-config.json` with
+    /// Hugging Face `config.json`), v2 GGUF containers emit a single
+    /// self-contained text `config.json` with `quantization_config.quant_method == "gguf"`.
+    public init(ggufConfigJSON: Data) throws {
+        let doc: GGUFHuggingFaceDocument
+        do {
+            doc = try JSONDecoder().decode(GGUFHuggingFaceDocument.self, from: ggufConfigJSON)
+        } catch {
+            throw DeepSeekV41Error.configuration(
+                "GGUF config.json could not be decoded: \(error)")
+        }
+        let text = doc.text
+
+        guard doc.modelType == "deepseek_v41" else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "model_type '\(doc.modelType)' is not 'deepseek_v41'")
+        }
+        guard doc.architectures.count == 1,
+            doc.architectures[0] == "DeepseekV41ForCausalLM"
+        else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "architectures \(doc.architectures) do not name DeepseekV41ForCausalLM")
+        }
+        guard text.modelType == "deepseek_v41_text" else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "text_config.model_type '\(text.modelType)' is not 'deepseek_v41_text'")
+        }
+        guard doc.tensorDType == "bfloat16" else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "dtype '\(doc.tensorDType)' is not bfloat16")
+        }
+        guard doc.quantization.method == "gguf", doc.quantization.layout == "gguf" else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "quantization_config (\(doc.quantization.method)/\(doc.quantization.layout)) is not gguf")
+        }
+        guard text.hiddenActivation == "silu" else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "hidden_act '\(text.hiddenActivation)' is not silu")
+        }
+        guard text.attentionBias == false, text.attentionDropout == 0 else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "attention bias or nonzero attention dropout is not implemented")
+        }
+        guard text.useCache else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "use_cache is false; the product decoder requires incremental cache semantics")
+        }
+        guard !text.tiesWordEmbeddings else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "tie_word_embeddings is true; the artifact carries a distinct output head")
+        }
+        guard text.routingScoreFunction == "sqrtsoftplus",
+            text.topKMethod == "noaux_tc", text.normalizedTopK
+        else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "routing requires scoring_func sqrtsoftplus, topk_method noaux_tc "
+                    + "and norm_topk_prob true")
+        }
+        guard text.ropeScaling.type.lowercased() == "yarn" else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "rope_scaling.rope_type '\(text.ropeScaling.type)' is not yarn")
+        }
+        guard text.numberOfDraftLayers == 0 else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "num_nextn_predict_layers \(text.numberOfDraftLayers); "
+                    + "GGUF V4.1 containers carry backbone blocks only (DSpark is separate)")
+        }
+
+        guard text.ropeScaling.betaFast.isFinite, text.ropeScaling.betaSlow.isFinite,
+            text.ropeScaling.betaFast == text.ropeScaling.betaFast.rounded(),
+            text.ropeScaling.betaSlow == text.ropeScaling.betaSlow.rounded(),
+            let resolvedBetaFast = Int(exactly: text.ropeScaling.betaFast),
+            let resolvedBetaSlow = Int(exactly: text.ropeScaling.betaSlow)
+        else {
+            throw DeepSeekV41Error.configuration(
+                "rope_scaling beta_fast/beta_slow must be exact integers")
+        }
+
+        func requirePositive(_ value: Int, _ name: String) throws {
+            guard value > 0 else {
+                throw DeepSeekV41Error.configuration(
+                    "\(name) must be positive, got \(value)")
+            }
+        }
+        try requirePositive(text.hiddenSize, "hidden_size")
+        try requirePositive(text.vocabularySize, "vocab_size")
+        try requirePositive(text.numberOfLayers, "num_hidden_layers")
+        try requirePositive(text.numberOfAttentionHeads, "num_attention_heads")
+        try requirePositive(text.attentionHeadDimension, "head_dim")
+        try requirePositive(text.ropeHeadDimension, "qk_rope_head_dim")
+        try requirePositive(text.queryLowRank, "q_lora_rank")
+        try requirePositive(text.outputGroups, "o_groups")
+        try requirePositive(text.outputLowRank, "o_lora_rank")
+        try requirePositive(text.slidingWindow, "sliding_window")
+        try requirePositive(text.indexHeadCount, "index_n_heads")
+        try requirePositive(text.indexHeadDimension, "index_head_dim")
+        try requirePositive(text.indexTopK, "index_topk")
+        try requirePositive(text.candidateTopKBlocks, "candidate_topk_blocks")
+        try requirePositive(text.candidateBlockSize, "candidate_block_size")
+        try requirePositive(text.routedExpertCount, "n_routed_experts")
+        try requirePositive(text.expertsPerToken, "num_experts_per_tok")
+        try requirePositive(text.expertIntermediateSize, "moe_intermediate_size")
+        try requirePositive(text.hyperConnectionMultiplicity, "hc_mult")
+        let (hcPlusTwo, hcAddOverflow) = text.hyperConnectionMultiplicity.addingReportingOverflow(2)
+        let (_, hcMixOverflow) = hcPlusTwo.multipliedReportingOverflow(
+            by: text.hyperConnectionMultiplicity)
+        guard !hcAddOverflow, !hcMixOverflow else {
+            throw DeepSeekV41Error.configuration(
+                "hc_mult \(text.hyperConnectionMultiplicity) overflows hyper-connection mix dimension")
+        }
+        try requirePositive(text.hyperConnectionSinkhornIterations, "hc_sinkhorn_iters")
+        try requirePositive(text.ropeScaling.originalMaximumPositions, "original_max_position_embeddings")
+        try requirePositive(resolvedBetaFast, "beta_fast")
+        try requirePositive(resolvedBetaSlow, "beta_slow")
+        try requirePositive(text.maximumPositionCount, "max_position_embeddings")
+
+        guard text.sharedExpertCount == 1 else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "n_shared_experts \(text.sharedExpertCount); this adapter implements exactly one")
+        }
+        guard text.numberOfKeyValueHeads == 1 else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "num_key_value_heads \(text.numberOfKeyValueHeads); compressed MQA requires one")
+        }
+        guard text.ropeHeadDimension < text.attentionHeadDimension else {
+            throw DeepSeekV41Error.configuration("qk_rope_head_dim must be smaller than head_dim")
+        }
+        guard text.outputGroups <= text.numberOfAttentionHeads,
+            text.numberOfAttentionHeads % text.outputGroups == 0
+        else {
+            throw DeepSeekV41Error.configuration("num_attention_heads is not divisible by o_groups")
+        }
+        guard text.expertsPerToken <= text.routedExpertCount else {
+            throw DeepSeekV41Error.configuration("num_experts_per_tok exceeds n_routed_experts")
+        }
+        guard text.indexTopK <= text.maximumPositionCount else {
+            throw DeepSeekV41Error.configuration("index_topk exceeds max_position_embeddings")
+        }
+
+        // CSA2 schedule validation (identical invariants to v1 over backbone blocks,
+        // permitting trailing 0 entries from unused DSpark draft layers in published
+        // V4.1 GGUF metadata, e.g. 43 ratios for 40 backbone layers).
+        guard text.compressionRatios.count >= text.numberOfLayers else {
+            throw DeepSeekV41Error.configuration(
+                "compress_ratios has \(text.compressionRatios.count) entries; num_hidden_layers is \(text.numberOfLayers)")
+        }
+        let backboneRatios = Array(text.compressionRatios.prefix(text.numberOfLayers))
+        let trailingRatios = text.compressionRatios.dropFirst(text.numberOfLayers)
+        guard trailingRatios.allSatisfy({ $0 == 0 }) else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "compress_ratios trailing entries past num_hidden_layers must be 0")
+        }
+        guard backboneRatios.allSatisfy({ $0 == 0 || $0 == 1 || $0 == 2 }) else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "compress_ratios contains a value other than 0, 1, or 2")
+        }
+        guard let firstDecoder = backboneRatios.firstIndex(of: 1) else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "compress_ratios names no decoder block (ratio 1)")
+        }
+        guard backboneRatios.prefix(firstDecoder).allSatisfy({ $0 == 0 || $0 == 2 }),
+            backboneRatios.dropFirst(firstDecoder).allSatisfy({ $0 == 1 })
+        else {
+            throw DeepSeekV41Error.unsupportedArchitecture(
+                "compress_ratios is not one encoder run followed by one decoder run")
+        }
+
+        func requireAscendingBlocks(_ values: [Int], _ name: String) throws {
+            guard !values.isEmpty,
+                values == values.sorted(),
+                Set(values).count == values.count,
+                values.allSatisfy({ $0 >= 0 && $0 < text.numberOfLayers })
+            else {
+                throw DeepSeekV41Error.configuration(
+                    "\(name) \(values) is not a strictly ascending set of backbone blocks")
+            }
+        }
+        try requireAscendingBlocks(text.keyValueSourceLayers, "kv_source_layer_ids")
+        try requireAscendingBlocks(text.indexSourceLayers, "index_source_layer_ids")
+        guard Set(text.keyValueSourceLayers).isSubset(of: Set(text.indexSourceLayers)) else {
+            throw DeepSeekV41Error.configuration(
+                "kv_source_layer_ids is not a subset of index_source_layer_ids")
+        }
+        guard text.indexSourceLayers.allSatisfy({ backboneRatios[$0] != 0 }) else {
+            throw DeepSeekV41Error.configuration(
+                "an index or KV source block has compress_ratio 0")
+        }
+        guard let firstKeyValueSource = text.keyValueSourceLayers.first,
+            backboneRatios.enumerated().allSatisfy({ block, ratio in
+                ratio == 0 || block >= firstKeyValueSource
+            })
+        else {
+            throw DeepSeekV41Error.configuration(
+                "a block with global attention precedes the first kv_source_layer_id")
+        }
+        guard text.keyValueSourceLayers.contains(text.candidateSourceLayer) else {
+            throw DeepSeekV41Error.configuration(
+                "candidate_source_layer_id \(text.candidateSourceLayer) is not a kv_source_layer_id")
+        }
+        guard backboneRatios[text.candidateSourceLayer] == 1 else {
+            throw DeepSeekV41Error.configuration(
+                "candidate_source_layer_id \(text.candidateSourceLayer) is not a decoder block")
+        }
+
+        // Engram validation.
+        if !text.engramLayerIDs.isEmpty {
+            guard text.engramLayerIDs == text.engramLayerIDs.sorted(),
+                Set(text.engramLayerIDs).count == text.engramLayerIDs.count,
+                text.engramLayerIDs.allSatisfy({ $0 >= 0 && $0 < text.numberOfLayers })
+            else {
+                throw DeepSeekV41Error.engram(
+                    "engram_layer_ids \(text.engramLayerIDs) is not a strictly ascending set of backbone blocks")
+            }
+            guard text.engramRowCounts.count == text.engramLayerIDs.count,
+                text.engramRowCounts.allSatisfy({ $0 > 0 })
+            else {
+                throw DeepSeekV41Error.engram(
+                    "engram_num_embeddings does not give one positive row count per engram layer")
+            }
+            guard text.engramMaximumNGramSize >= 2 else {
+                throw DeepSeekV41Error.engram(
+                    "engram_max_ngram_size \(text.engramMaximumNGramSize) leaves no n-gram order to hash")
+            }
+            try requirePositive(text.engramHeadCount, "engram_n_heads")
+            try requirePositive(text.engramHeadDimension, "engram_head_dim")
+            let (_, engramColsOverflow) = (text.engramMaximumNGramSize - 1)
+                .multipliedReportingOverflow(by: text.engramHeadCount)
+            guard !engramColsOverflow else {
+                throw DeepSeekV41Error.engram(
+                    "engram_max_ngram_size \(text.engramMaximumNGramSize) and engram_n_heads \(text.engramHeadCount) overflow engram rows per token")
+            }
+            guard text.engramPadTokenID >= 0, text.engramPadTokenID < text.vocabularySize else {
+                throw DeepSeekV41Error.engram(
+                    "engram_pad_token_id \(text.engramPadTokenID) is outside the vocabulary")
+            }
+            guard text.engramCompressedVocabularySize > 0,
+                text.engramCompressedVocabularySize <= text.vocabularySize
+            else {
+                throw DeepSeekV41Error.engram(
+                    "engram_compressed_vocab_size \(text.engramCompressedVocabularySize) is outside 1...\(text.vocabularySize)")
+            }
+            guard doc.padTokenID == text.engramPadTokenID else {
+                throw DeepSeekV41Error.disagreement(
+                    "pad_token_id \(doc.padTokenID) is not engram_pad_token_id \(text.engramPadTokenID)")
+            }
+        } else {
+            guard text.engramRowCounts.isEmpty else {
+                throw DeepSeekV41Error.engram(
+                    "engram_num_embeddings must be empty when engram_layer_ids is empty")
+            }
+        }
+
+        // Scalars.
+        guard text.rmsNormEpsilon.isFinite, text.rmsNormEpsilon > 0,
+            text.hyperConnectionEpsilon.isFinite, text.hyperConnectionEpsilon > 0,
+            text.routingScale.isFinite, text.routingScale > 0,
+            text.swiGLULimit.isFinite, text.swiGLULimit >= 0,
+            text.ropeTheta.isFinite, text.ropeTheta > 0,
+            text.compressionRopeTheta.isFinite, text.compressionRopeTheta > 0,
+            text.ropeScaling.factor.isFinite, text.ropeScaling.factor > 0
+        else {
+            throw DeepSeekV41Error.configuration(
+                "normalization, hyper-connection, routing, SwiGLU and rope scalars must be finite and positive")
+        }
+        guard resolvedBetaFast >= resolvedBetaSlow else {
+            throw DeepSeekV41Error.configuration("beta_fast must not be smaller than beta_slow")
+        }
+        guard text.ropeScaling.originalMaximumPositions <= text.maximumPositionCount else {
+            throw DeepSeekV41Error.configuration(
+                "original_max_position_embeddings exceeds max_position_embeddings")
+        }
+        guard doc.bosTokenID >= 0, doc.bosTokenID < text.vocabularySize,
+            doc.eosTokenID >= 0, doc.eosTokenID < text.vocabularySize,
+            doc.padTokenID >= 0, doc.padTokenID < text.vocabularySize,
+            doc.bosTokenID != doc.eosTokenID
+        else {
+            throw DeepSeekV41Error.configuration(
+                "bos_token_id and eos_token_id must be distinct ids inside the vocabulary, and pad_token_id inside it")
+        }
+
+        modelType = doc.modelType
+        architecture = doc.architectures[0]
+        textModelType = text.modelType
+        visionModelType = ""
+        hiddenSize = text.hiddenSize
+        vocabularySize = text.vocabularySize
+        numberOfLayers = text.numberOfLayers
+        numberOfDraftLayers = 0
+        numberOfAttentionHeads = text.numberOfAttentionHeads
+        numberOfKeyValueHeads = text.numberOfKeyValueHeads
+        attentionHeadDimension = text.attentionHeadDimension
+        ropeHeadDimension = text.ropeHeadDimension
+        queryLowRank = text.queryLowRank
+        outputGroups = text.outputGroups
+        outputLowRank = text.outputLowRank
+        slidingWindow = text.slidingWindow
+        compressionRatios = text.compressionRatios
+        compressionRopeTheta = text.compressionRopeTheta
+        keyValueSourceLayers = text.keyValueSourceLayers
+        indexSourceLayers = text.indexSourceLayers
+        indexHeadCount = text.indexHeadCount
+        indexHeadDimension = text.indexHeadDimension
+        indexTopK = text.indexTopK
+        candidateSourceLayer = text.candidateSourceLayer
+        candidateTopKBlocks = text.candidateTopKBlocks
+        candidateBlockSize = text.candidateBlockSize
+        routedExpertCount = text.routedExpertCount
+        expertsPerToken = text.expertsPerToken
+        sharedExpertCount = text.sharedExpertCount
+        expertIntermediateSize = text.expertIntermediateSize
+        routingScoreFunction = text.routingScoreFunction
+        topKMethod = text.topKMethod
+        normalizedTopK = text.normalizedTopK
+        routingScale = text.routingScale
+        swiGLULimit = text.swiGLULimit
+        hyperConnectionMultiplicity = text.hyperConnectionMultiplicity
+        hyperConnectionSinkhornIterations = text.hyperConnectionSinkhornIterations
+        hyperConnectionEpsilon = text.hyperConnectionEpsilon
+        rmsNormEpsilon = text.rmsNormEpsilon
+        ropeTheta = text.ropeTheta
+        ropeFactor = text.ropeScaling.factor
+        ropeOriginalLength = text.ropeScaling.originalMaximumPositions
+        ropeBetaFast = resolvedBetaFast
+        ropeBetaSlow = resolvedBetaSlow
+        maximumPositionCount = text.maximumPositionCount
+        engramLayerIDs = text.engramLayerIDs
+        engramRowCounts = text.engramRowCounts
+        engramMaximumNGramSize = text.engramMaximumNGramSize
+        engramVocabularySize = 0
+        engramCompressedVocabularySize = text.engramCompressedVocabularySize
+        engramPadTokenID = text.engramPadTokenID
+        engramHeadCount = text.engramHeadCount
+        engramHeadDimension = text.engramHeadDimension
+        draftBlockSize = 0
+        draftNoiseTokenID = 0
+        draftTargetLayerIDs = []
+        draftMarkovRank = 0
+        draftRoutedExpertCount = 0
+        draftExpertsPerToken = 0
+        visionLayerCount = 0
+        visionHiddenSize = 0
+        visionHeadCount = 0
+        visionIntermediateSize = 0
+        visionPatchSize = 0
+        visionDownsampleRatio = 0
+        visionMaximumTokenCount = 0
+        visionMinimumPixels = 0
+        visionMaximumWidthHeightRatio = nil
+        visionRopeTheta = 0
+        imageTokenID = 0
+        tensorDType = doc.tensorDType
+        denseDType = "gguf"
+        expertDType = "gguf"
+        quantizationMethod = doc.quantization.method
+        quantizationActivationScheme = ""
+        quantizedScaleFormat = ""
+        quantizedWeightBlock = []
+        bosTokenID = doc.bosTokenID
+        eosTokenID = doc.eosTokenID
+        padTokenID = doc.padTokenID
+        tiesWordEmbeddings = text.tiesWordEmbeddings
+        hiddenActivation = text.hiddenActivation
+        firstDecoderBlock = firstDecoder
     }
 
     public init(inferenceJSON: Data, huggingFaceJSON: Data) throws {
@@ -1191,6 +1607,168 @@ public struct DeepSeekV41Config: Sendable, Equatable {
             case originalMaximumPositions = "original_max_position_embeddings"
             case betaFast = "beta_fast"
             case betaSlow = "beta_slow"
+        }
+    }
+
+    private struct GGUFHuggingFaceDocument: Decodable {
+        let architectures: [String]
+        let modelType: String
+        let tensorDType: String
+        let bosTokenID: Int
+        let eosTokenID: Int
+        let padTokenID: Int
+        let quantization: GGUFQuantization
+        let text: GGUFTextDocument
+
+        enum CodingKeys: String, CodingKey {
+            case architectures
+            case modelType = "model_type"
+            case tensorDType = "dtype"
+            case bosTokenID = "bos_token_id"
+            case eosTokenID = "eos_token_id"
+            case padTokenID = "pad_token_id"
+            case quantization = "quantization_config"
+            case text = "text_config"
+        }
+    }
+
+    private struct GGUFQuantization: Decodable {
+        let method: String
+        let layout: String
+        let fileType: Int?
+        let quantizationVersion: Int?
+        let quantizedBy: String?
+
+        enum CodingKeys: String, CodingKey {
+            case method = "quant_method"
+            case layout
+            case fileType = "file_type"
+            case quantizationVersion = "quantization_version"
+            case quantizedBy = "quantized_by"
+        }
+    }
+
+    private struct GGUFRopeScaling: Decodable {
+        let type: String
+        let factor: Float
+        let originalMaximumPositions: Int
+        let betaFast: Double
+        let betaSlow: Double
+
+        enum CodingKeys: String, CodingKey {
+            case type = "rope_type"
+            case factor
+            case originalMaximumPositions = "original_max_position_embeddings"
+            case betaFast = "beta_fast"
+            case betaSlow = "beta_slow"
+        }
+    }
+
+    private struct GGUFTextDocument: Decodable {
+        let modelType: String
+        let vocabularySize: Int
+        let hiddenSize: Int
+        let expertIntermediateSize: Int
+        let numberOfLayers: Int
+        let numberOfAttentionHeads: Int
+        let numberOfKeyValueHeads: Int
+        let attentionHeadDimension: Int
+        let ropeHeadDimension: Int
+        let queryLowRank: Int
+        let outputLowRank: Int
+        let outputGroups: Int
+        let hiddenActivation: String
+        let swiGLULimit: Float
+        let rmsNormEpsilon: Float
+        let attentionBias: Bool
+        let attentionDropout: Float
+        let useCache: Bool
+        let tiesWordEmbeddings: Bool
+        let maximumPositionCount: Int
+        let ropeTheta: Float
+        let ropeScaling: GGUFRopeScaling
+        let routedExpertCount: Int
+        let sharedExpertCount: Int
+        let expertsPerToken: Int
+        let routingScoreFunction: String
+        let topKMethod: String
+        let normalizedTopK: Bool
+        let routingScale: Float
+        let slidingWindow: Int
+        let compressionRatios: [Int]
+        let compressionRopeTheta: Float
+        let keyValueSourceLayers: [Int]
+        let indexSourceLayers: [Int]
+        let indexHeadCount: Int
+        let indexHeadDimension: Int
+        let indexTopK: Int
+        let candidateSourceLayer: Int
+        let candidateTopKBlocks: Int
+        let candidateBlockSize: Int
+        let hyperConnectionMultiplicity: Int
+        let hyperConnectionSinkhornIterations: Int
+        let hyperConnectionEpsilon: Float
+        let engramLayerIDs: [Int]
+        let engramRowCounts: [UInt64]
+        let engramMaximumNGramSize: Int
+        let engramHeadCount: Int
+        let engramHeadDimension: Int
+        let engramPadTokenID: Int
+        let engramCompressedVocabularySize: Int
+        let numberOfDraftLayers: Int
+
+        enum CodingKeys: String, CodingKey {
+            case modelType = "model_type"
+            case vocabularySize = "vocab_size"
+            case hiddenSize = "hidden_size"
+            case expertIntermediateSize = "moe_intermediate_size"
+            case numberOfLayers = "num_hidden_layers"
+            case numberOfAttentionHeads = "num_attention_heads"
+            case numberOfKeyValueHeads = "num_key_value_heads"
+            case attentionHeadDimension = "head_dim"
+            case ropeHeadDimension = "qk_rope_head_dim"
+            case queryLowRank = "q_lora_rank"
+            case outputLowRank = "o_lora_rank"
+            case outputGroups = "o_groups"
+            case hiddenActivation = "hidden_act"
+            case swiGLULimit = "swiglu_limit"
+            case rmsNormEpsilon = "rms_norm_eps"
+            case attentionBias = "attention_bias"
+            case attentionDropout = "attention_dropout"
+            case useCache = "use_cache"
+            case tiesWordEmbeddings = "tie_word_embeddings"
+            case maximumPositionCount = "max_position_embeddings"
+            case ropeTheta = "rope_theta"
+            case ropeScaling = "rope_scaling"
+            case routedExpertCount = "n_routed_experts"
+            case sharedExpertCount = "n_shared_experts"
+            case expertsPerToken = "num_experts_per_tok"
+            case routingScoreFunction = "scoring_func"
+            case topKMethod = "topk_method"
+            case normalizedTopK = "norm_topk_prob"
+            case routingScale = "routed_scaling_factor"
+            case slidingWindow = "sliding_window"
+            case compressionRatios = "compress_ratios"
+            case compressionRopeTheta = "compress_rope_theta"
+            case keyValueSourceLayers = "kv_source_layer_ids"
+            case indexSourceLayers = "index_source_layer_ids"
+            case indexHeadCount = "index_n_heads"
+            case indexHeadDimension = "index_head_dim"
+            case indexTopK = "index_topk"
+            case candidateSourceLayer = "candidate_source_layer_id"
+            case candidateTopKBlocks = "candidate_topk_blocks"
+            case candidateBlockSize = "candidate_block_size"
+            case hyperConnectionMultiplicity = "hc_mult"
+            case hyperConnectionSinkhornIterations = "hc_sinkhorn_iters"
+            case hyperConnectionEpsilon = "hc_eps"
+            case engramLayerIDs = "engram_layer_ids"
+            case engramRowCounts = "engram_num_embeddings"
+            case engramMaximumNGramSize = "engram_max_ngram_size"
+            case engramHeadCount = "engram_n_heads"
+            case engramHeadDimension = "engram_head_dim"
+            case engramPadTokenID = "engram_pad_token_id"
+            case engramCompressedVocabularySize = "engram_compressed_vocab_size"
+            case numberOfDraftLayers = "num_nextn_predict_layers"
         }
     }
 }

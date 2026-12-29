@@ -1279,7 +1279,8 @@ public actor DownloadManager: DownloadManaging {
         // sizes are still re-read, because a file can be truncated after it was
         // checked. A file that was merely *adopted* off disk — present at the
         // right size when the job started — has never been digested by anyone,
-        // so its presence pulls the whole pass up to a digest.
+        // so its presence pulls the whole pass up to a digest, metadata
+        // included: a size says nothing about a file nobody read.
         let everyFileWasDigested =
             jobs[id]?.state.fileStates.values.allSatisfy {
                 if case .verified = $0 { return true } else { return false }
@@ -1294,7 +1295,7 @@ public actor DownloadManager: DownloadManaging {
                 if case .verified = state { return path }
                 return nil
             })
-        let passDepth: VerificationDepth = everyFileWasDigested ? .sizeOnly : .digestPayload
+        let passDepth: VerificationDepth = everyFileWasDigested ? .sizeOnly : .digestEverything
         let passReport: VerificationReport
         let passIdentities: [String: ArtifactFilesystemIdentity]
         let passDigested: Set<String>
@@ -1333,9 +1334,10 @@ public actor DownloadManager: DownloadManaging {
         // size pass completes (rather than repeats) payload-digest coverage for
         // the immutable job. Advertise the cumulative achieved depth so a
         // product consumer can distinguish it from a standalone size-only
-        // report without reading 1.5 TB twice.
+        // report without reading 1.5 TB twice. A closing report has that one
+        // depth whichever way the job got there.
         let report: VerificationReport
-        if everyFileWasDigested, passReport.depth == .sizeOnly {
+        if passReport.depth != .digestPayload {
             report = VerificationReport(
                 job: passReport.job, model: passReport.model, depth: .digestPayload,
                 checkedAt: passReport.checkedAt, ok: passReport.ok,
@@ -1412,8 +1414,7 @@ public actor DownloadManager: DownloadManaging {
         } else {
             hub.emit(
                 .failed(
-                    report.wrongDigest.first.map(DownloadError.digestMismatch)
-                        ?? report.wrongSize.first.map(DownloadError.sizeMismatch)
+                    report.damage
                         ?? .interrupted(
                             path: report.pathsToRefetch.first ?? "",
                             atByte: 0, underlying: "verification did not pass"),

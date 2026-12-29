@@ -11,6 +11,7 @@ private final class MockLocalAPIBackend: LocalAPIBackend, @unchecked Sendable {
             OpenAIModelObject(id: "deepseek-v41-flash"),
         ]
         var startsInsideThinking: Bool = false
+        var toolCallFormat: OpenAIToolCallFormat = .auto
         var chunks: [String] = ["Hello", " ", "world!"]
         var chunkDelayNs: UInt64 = 0
         var promptTokens: Int = 12
@@ -58,6 +59,10 @@ private final class MockLocalAPIBackend: LocalAPIBackend, @unchecked Sendable {
 
     func startsInsideThinking(for request: ValidatedChatCompletionRequest) async -> Bool {
         lock.withLock { behavior.startsInsideThinking }
+    }
+
+    func toolCallFormat(for request: ValidatedChatCompletionRequest) async -> OpenAIToolCallFormat {
+        lock.withLock { behavior.toolCallFormat }
     }
 
     func executeChatCompletion(
@@ -409,6 +414,355 @@ final class LocalAPIServerIntegrationTests: XCTestCase {
         badMethod.httpMethod = "POST"
         let (_, r2) = try await session.data(for: badMethod)
         XCTAssertEqual((r2 as? HTTPURLResponse)?.statusCode, 405)
+    }
+
+    // MARK: - Tool Calls Streaming SSE & Non-Streaming JSON Integration Tests
+
+    func testStreamingSSEQwen4XMLToolCallsWithThinkingMultipleCallsAndOneCharChunks() async throws {
+        var behavior = MockLocalAPIBackend.Behavior()
+        behavior.startsInsideThinking = true
+        behavior.toolCallFormat = .qwenXML
+        let raw =
+            "Check <tool_call><function=ignored></function></tool_call> in thought.</think>\n\n"
+            + "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n"
+            + "<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>\n"
+            + "<tool_call>\n<function=get_time>\n</function>\n</tool_call>"
+        behavior.chunks = raw.map { String($0) }
+        behavior.promptTokens = 50
+        behavior.completionTokens = 30
+
+        let backend = MockLocalAPIBackend(behavior)
+        let server = LocalAPIServer(
+            configuration: LocalAPIServerConfiguration(host: "127.0.0.1", port: 0),
+            backend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(
+            """
+            {
+              "model": "qwen4-35b-a3b",
+              "messages": [{"role": "user", "content": "Paris weather and time"}],
+              "tools": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                      "type": "object",
+                      "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"}
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "function",
+                  "function": {"name": "get_time"}
+                }
+              ],
+              "stream": true,
+              "stream_options": {"include_usage": true}
+            }
+            """.utf8)
+
+        let (data, resp) = try await makeURLSession().data(for: req)
+        XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+        let body = try XCTUnwrap(String(data: data, encoding: .utf8))
+        let events = body
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        XCTAssertEqual(events.last, "data: [DONE]")
+
+        var reasoning = ""
+        var content = ""
+        var finishReason: String?
+        var callsByIndex: [Int: (id: String, type: String, name: String, args: String)] = [:]
+        var startDeltaCount = 0
+        var argDeltaCount = 0
+
+        for line in events.dropLast() {
+            XCTAssertTrue(line.hasPrefix("data: "), line)
+            let obj = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+            guard let choices = obj["choices"] as? [[String: Any]] else { continue }
+            for choice in choices {
+                if let fr = choice["finish_reason"] as? String {
+                    finishReason = fr
+                }
+                guard let delta = choice["delta"] as? [String: Any] else { continue }
+                if let r = delta["reasoning_content"] as? String { reasoning.append(r) }
+                if let c = delta["content"] as? String { content.append(c) }
+                if let tcList = delta["tool_calls"] as? [[String: Any]] {
+                    for tc in tcList {
+                        let idx = try XCTUnwrap(tc["index"] as? Int)
+                        let fn = try XCTUnwrap(tc["function"] as? [String: Any])
+                        if let id = tc["id"] as? String {
+                            startDeltaCount += 1
+                            XCTAssertTrue(id.hasPrefix("call_"), id)
+                            XCTAssertEqual(tc["type"] as? String, "function")
+                            XCTAssertEqual(fn["arguments"] as? String, "")
+                            let name = try XCTUnwrap(fn["name"] as? String)
+                            callsByIndex[idx] = (id: id, type: "function", name: name, args: "")
+                        } else {
+                            argDeltaCount += 1
+                            XCTAssertNil(tc["id"])
+                            XCTAssertNil(tc["type"])
+                            XCTAssertNil(fn["name"])
+                            let frag = try XCTUnwrap(fn["arguments"] as? String)
+                            callsByIndex[idx]?.args.append(frag)
+                        }
+                    }
+                }
+            }
+        }
+
+        XCTAssertEqual(
+            reasoning, "Check <tool_call><function=ignored></function></tool_call> in thought.")
+        XCTAssertEqual(content, "")
+        XCTAssertEqual(finishReason, "tool_calls")
+        XCTAssertEqual(startDeltaCount, 2)
+        XCTAssertGreaterThan(argDeltaCount, 2)
+        XCTAssertEqual(callsByIndex[0]?.name, "get_weather")
+        let args0 = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(try XCTUnwrap(callsByIndex[0]?.args).utf8))
+                as? [String: Any])
+        XCTAssertEqual(args0["city"] as? String, "Paris")
+        XCTAssertEqual(args0["days"] as? Int, 3)
+        XCTAssertEqual(callsByIndex[1]?.name, "get_time")
+        XCTAssertEqual(callsByIndex[1]?.args, "{}")
+    }
+
+    func testStreamingSSEDeepSeekDSMLToolCallsOneCharChunks() async throws {
+        let d = "\u{FF5C}DSML\u{FF5C}"
+        var behavior = MockLocalAPIBackend.Behavior()
+        behavior.toolCallFormat = .deepSeekDSML
+        let raw =
+            "\n\n<\(d) calls>\n"
+            + "<\(d) invoke name=\"lookup\">\n"
+            + "<\(d) parameter name=\"query\" string=\"true\">Swift concurrency</\(d) parameter>\n"
+            + "<\(d) parameter name=\"limit\" string=\"false\">5</\(d) parameter>\n"
+            + "</\(d) invoke>\n"
+            + "</\(d) calls>"
+        behavior.chunks = raw.map { String($0) }
+
+        let backend = MockLocalAPIBackend(behavior)
+        let server = LocalAPIServer(
+            configuration: LocalAPIServerConfiguration(host: "127.0.0.1", port: 0),
+            backend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(
+            """
+            {
+              "model": "deepseek-v41-flash",
+              "messages": [{"role": "user", "content": "Search Swift"}],
+              "tools": [{"type": "function", "function": {"name": "lookup"}}],
+              "stream": true
+            }
+            """.utf8)
+
+        let (data, resp) = try await makeURLSession().data(for: req)
+        XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+        let body = try XCTUnwrap(String(data: data, encoding: .utf8))
+        let events = body
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        XCTAssertEqual(events.last, "data: [DONE]")
+
+        var content = ""
+        var finishReason: String?
+        var name: String?
+        var args = ""
+        for line in events.dropLast() {
+            let obj = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any])
+            for choice in (obj["choices"] as? [[String: Any]] ?? []) {
+                if let fr = choice["finish_reason"] as? String { finishReason = fr }
+                if let delta = choice["delta"] as? [String: Any] {
+                    if let c = delta["content"] as? String { content.append(c) }
+                    for tc in (delta["tool_calls"] as? [[String: Any]] ?? []) {
+                        if let fn = tc["function"] as? [String: Any] {
+                            if let n = fn["name"] as? String { name = n }
+                            if let a = fn["arguments"] as? String { args.append(a) }
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(content, "")
+        XCTAssertEqual(finishReason, "tool_calls")
+        XCTAssertEqual(name, "lookup")
+        let parsedArgs = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(args.utf8)) as? [String: Any])
+        XCTAssertEqual(parsedArgs["query"] as? String, "Swift concurrency")
+        XCTAssertEqual(parsedArgs["limit"] as? Int, 5)
+    }
+
+    func testNonStreamingJSONToolCallsLengthPreservationAndNonToolIsolation() async throws {
+        // 1. Non-streaming tool call -> message.content is JSON null, finish_reason is "tool_calls".
+        do {
+            var behavior = MockLocalAPIBackend.Behavior()
+            behavior.toolCallFormat = .qwenXML
+            behavior.chunks = [
+                "<tool_call>\n<function=ping>\n<parameter=host>\n127.0.0.1\n</parameter>\n</function>\n</tool_call>"
+            ]
+            let backend = MockLocalAPIBackend(behavior)
+            let server = LocalAPIServer(
+                configuration: LocalAPIServerConfiguration(host: "127.0.0.1", port: 0),
+                backend: backend)
+            let port = try await server.start()
+            defer { Task { await server.stop() } }
+
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+            req.httpMethod = "POST"
+            req.httpBody = Data(
+                """
+                {
+                  "model": "qwen4-35b-a3b",
+                  "messages": [{"role": "user", "content": "Ping"}],
+                  "tools": [{"type": "function", "function": {"name": "ping"}}],
+                  "stream": false
+                }
+                """.utf8)
+            let (data, resp) = try await makeURLSession().data(for: req)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            let rawObj = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let choice0 = try XCTUnwrap((rawObj["choices"] as? [[String: Any]])?.first)
+            XCTAssertEqual(choice0["finish_reason"] as? String, "tool_calls")
+            let msg = try XCTUnwrap(choice0["message"] as? [String: Any])
+            XCTAssertTrue(msg["content"] is NSNull, "Empty content with tool_calls must be null")
+
+            let decoded = try JSONDecoder().decode(OpenAIChatCompletionResponse.self, from: data)
+            XCTAssertNil(decoded.choices.first?.message.content)
+            XCTAssertEqual(decoded.choices.first?.message.toolCalls?.count, 1)
+            XCTAssertEqual(decoded.choices.first?.message.toolCalls?.first?.function.name, "ping")
+            XCTAssertEqual(
+                decoded.choices.first?.message.toolCalls?.first?.function.arguments,
+                "{\"host\":\"127.0.0.1\"}")
+        }
+
+        // 2. Truncated by max_tokens (`finishReason == "length"`) keeps `"length"` even if a tool call started.
+        do {
+            var behavior = MockLocalAPIBackend.Behavior()
+            behavior.toolCallFormat = .qwenXML
+            behavior.finishReason = "length"
+            behavior.chunks = ["<tool_call>\n<function=ping>\n<parameter=host>\n127.0"]
+            let backend = MockLocalAPIBackend(behavior)
+            let server = LocalAPIServer(
+                configuration: LocalAPIServerConfiguration(host: "127.0.0.1", port: 0),
+                backend: backend)
+            let port = try await server.start()
+            defer { Task { await server.stop() } }
+
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+            req.httpMethod = "POST"
+            req.httpBody = Data(
+                """
+                {
+                  "model": "qwen4-35b-a3b",
+                  "messages": [{"role": "user", "content": "Ping"}],
+                  "tools": [{"type": "function", "function": {"name": "ping"}}],
+                  "max_tokens": 5,
+                  "stream": false
+                }
+                """.utf8)
+            let (data, resp) = try await makeURLSession().data(for: req)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            let decoded = try JSONDecoder().decode(OpenAIChatCompletionResponse.self, from: data)
+            XCTAssertEqual(decoded.choices.first?.finishReason, "length")
+            XCTAssertEqual(decoded.choices.first?.message.toolCalls?.count, 1)
+        }
+
+        // 3. No tools or tool_choice: "none" -> raw markup passes verbatim in content, finish_reason: "stop".
+        do {
+            let rawMarkup = "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+            var behavior = MockLocalAPIBackend.Behavior()
+            behavior.toolCallFormat = .qwenXML
+            behavior.chunks = [rawMarkup]
+            let backend = MockLocalAPIBackend(behavior)
+            let server = LocalAPIServer(
+                configuration: LocalAPIServerConfiguration(host: "127.0.0.1", port: 0),
+                backend: backend)
+            let port = try await server.start()
+            defer { Task { await server.stop() } }
+
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+            req.httpMethod = "POST"
+            req.httpBody = Data(
+                """
+                {
+                  "model": "qwen4-35b-a3b",
+                  "messages": [{"role": "user", "content": "Show an example tag"}],
+                  "tools": [{"type": "function", "function": {"name": "ping"}}],
+                  "tool_choice": "none",
+                  "stream": false
+                }
+                """.utf8)
+            let (data, resp) = try await makeURLSession().data(for: req)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            let decoded = try JSONDecoder().decode(OpenAIChatCompletionResponse.self, from: data)
+            XCTAssertEqual(decoded.choices.first?.finishReason, "stop")
+            XCTAssertEqual(decoded.choices.first?.message.content, rawMarkup)
+            XCTAssertNil(decoded.choices.first?.message.toolCalls)
+        }
+    }
+
+    func testMultiTurnToolRoundTripPassesHistoryToBackend() async throws {
+        var behavior = MockLocalAPIBackend.Behavior()
+        behavior.chunks = ["It is 21C in Paris."]
+        let backend = MockLocalAPIBackend(behavior)
+        let server = LocalAPIServer(
+            configuration: LocalAPIServerConfiguration(host: "127.0.0.1", port: 0),
+            backend: backend)
+        let port = try await server.start()
+        defer { Task { await server.stop() } }
+
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!)
+        req.httpMethod = "POST"
+        req.httpBody = Data(
+            """
+            {
+              "model": "qwen4-35b-a3b",
+              "messages": [
+                {"role": "user", "content": "Weather in Paris?"},
+                {
+                  "role": "assistant",
+                  "content": null,
+                  "tool_calls": [
+                    {"id": "call_abc", "type": "function", "function": {"name": "get_weather", "arguments": "{\\"city\\":\\"Paris\\"}"}}
+                  ]
+                },
+                {"role": "tool", "tool_call_id": "call_abc", "name": "get_weather", "content": "21C sunny"}
+              ],
+              "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+              "stream": false
+            }
+            """.utf8)
+        let (data, resp) = try await makeURLSession().data(for: req)
+        XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+        let decoded = try JSONDecoder().decode(OpenAIChatCompletionResponse.self, from: data)
+        XCTAssertEqual(decoded.choices.first?.message.content, "It is 21C in Paris.")
+        XCTAssertEqual(decoded.choices.first?.finishReason, "stop")
+        XCTAssertNil(decoded.choices.first?.message.toolCalls)
+
+        let observed = try XCTUnwrap(backend.observedRequests.first)
+        XCTAssertEqual(observed.messages.count, 3)
+        XCTAssertEqual(observed.messages[1].toolCalls?.first?.id, "call_abc")
+        XCTAssertEqual(observed.messages[2].role, .tool)
+        XCTAssertEqual(observed.messages[2].toolCallId, "call_abc")
+        XCTAssertEqual(observed.messages[2].content, "21C sunny")
     }
 
     // MARK: - Raw TCP Helper

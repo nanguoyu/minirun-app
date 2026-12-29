@@ -19,7 +19,8 @@ public enum EngramContainerError: Error, CustomStringConvertible, LocalizedError
             return
                 "engram part version \(version) is not supported by this reader (FP8 rows are "
                 + "version \(EngramRowPageContainer.readableVersions.map(String.init).joined(separator: " and ")), "
-                + "affine rows version \(EngramRowPageContainer.affineVersion), each with its own reader)"
+                + "affine rows version \(EngramRowPageContainer.affineVersion), "
+                + "GGML rows version \(EngramRowPageContainer.ggmlVersion), each with its own reader)"
         case .malformedHeader(let detail):
             return "engram part header is malformed: \(detail)"
         case .geometryUnsupported(let detail):
@@ -265,16 +266,29 @@ public enum EngramRowPageContainer {
         }
     }
 
-    /// The fixed-size header of a part, in one read.
+    /// The fixed-size header of a part, looping on `EINTR` and partial reads,
+    /// and surfacing POSIX errors instead of misreporting them as truncation.
     static func readHeader(fileDescriptor descriptor: Int32, path: String) throws -> [UInt8] {
         var header = [UInt8](repeating: 0, count: headerBytes)
-        let read = header.withUnsafeMutableBytes { buffer -> Int in
-            pread(descriptor, buffer.baseAddress, headerBytes, 0)
-        }
-        guard read == headerBytes else {
-            throw EngramContainerError.truncated(
-                path: path, expectedBytes: UInt64(headerBytes),
-                actualBytes: UInt64(max(read, 0)))
+        var completed = 0
+        try header.withUnsafeMutableBytes { (buffer: UnsafeMutableRawBufferPointer) throws -> Void in
+            guard let base = buffer.baseAddress else { return }
+            while completed < headerBytes {
+                let n = pread(
+                    descriptor, base + completed, headerBytes - completed, off_t(completed))
+                if n < 0 {
+                    let code = errno
+                    if code == EINTR { continue }
+                    throw StorageCoreError.posix(operation: "pread", path: path, code: code)
+                }
+                if n == 0 {
+                    throw EngramContainerError.truncated(
+                        path: path,
+                        expectedBytes: UInt64(headerBytes),
+                        actualBytes: UInt64(completed))
+                }
+                completed += n
+            }
         }
         return header
     }

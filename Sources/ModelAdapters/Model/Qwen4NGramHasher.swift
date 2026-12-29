@@ -49,11 +49,28 @@ public struct Qwen4NGramGeometry: Sendable, Equatable {
             eosTokenID: config.eosTokenID, pleLayerOrdinal: pleLayerOrdinal)
     }
 
+    /// Constructs the n-gram geometry from `config` while adopting explicit
+    /// multipliers stored in a GGUF v3 container manifest
+    /// (`qwen4exp.ple.layer_multipliers`).
+    public init(
+        config: Qwen4Config,
+        explicitMultipliers: [Int64],
+        pleLayerOrdinal: Int = 0
+    ) throws {
+        try self.init(
+            vocabularySize: config.vocabularySize, ngramSize: config.ngramSize,
+            headsPerNGram: config.headsPerNGram, vocabularySizeBase: config.ngramVocabularySizeBase,
+            divisor: config.ngramVocabularyDivisor, seed: config.ngramSeed,
+            eosTokenID: config.eosTokenID, pleLayerOrdinal: pleLayerOrdinal,
+            explicitMultipliers: explicitMultipliers)
+    }
+
     /// - Parameter pleLayerOrdinal: the PLE layer's position in
     ///   `ple_layer_ids` (0 for the one PLE layer), not its decoder index.
     public init(
         vocabularySize: Int, ngramSize: Int, headsPerNGram: Int, vocabularySizeBase: Int,
-        divisor: Int, seed: Int, eosTokenID: Int, pleLayerOrdinal: Int = 0
+        divisor: Int, seed: Int, eosTokenID: Int, pleLayerOrdinal: Int = 0,
+        explicitMultipliers: [Int64]? = nil
     ) throws {
         guard vocabularySize > 0, ngramSize >= 2, headsPerNGram > 0, vocabularySizeBase > 1,
             divisor > 0, pleLayerOrdinal >= 0
@@ -89,9 +106,25 @@ public struct Qwen4NGramGeometry: Sendable, Equatable {
         self.headOffsets = offsets
         self.rows = total
         self.paddedRows = (total + UInt64(divisor) - 1) / UInt64(divisor) * UInt64(divisor)
-        self.multipliers = Self.multipliers(
-            vocabularySize: vocabularySize, ngramSize: ngramSize,
-            pleLayerOrdinal: pleLayerOrdinal, seed: seed)
+        if let explicitMultipliers {
+            guard explicitMultipliers.count == ngramSize else {
+                throw Qwen4Error.ngram(
+                    "expected \(ngramSize) n-gram multipliers, got \(explicitMultipliers.count)")
+            }
+            let maxToken = Int64(vocabularySize - 1)
+            for (index, multiplier) in explicitMultipliers.enumerated() {
+                let (prod, overflow) = maxToken.multipliedReportingOverflow(by: multiplier)
+                guard multiplier > 0, !overflow, prod >= 0 else {
+                    throw Qwen4Error.ngram(
+                        "explicit n-gram multiplier[\(index)]=\(multiplier) is non-positive or overflows Int64 for vocab \(vocabularySize)")
+                }
+            }
+            self.multipliers = explicitMultipliers
+        } else {
+            self.multipliers = Self.multipliers(
+                vocabularySize: vocabularySize, ngramSize: ngramSize,
+                pleLayerOrdinal: pleLayerOrdinal, seed: seed)
+        }
     }
 
     static func splitmix64(_ value: UInt64) -> UInt64 {

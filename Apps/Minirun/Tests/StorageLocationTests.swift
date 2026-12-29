@@ -1,6 +1,7 @@
 import Foundation
 import iOSBench
 import MinirunKit
+import MinirunRunners
 import Observation
 import StorageCore
 import XCTest
@@ -1872,11 +1873,11 @@ final class StorageLocationTests: XCTestCase {
 
         XCTAssertEqual(
             layout.previewSentence,
-            "Will be saved to /Volumes/K3NVME/DeepSeek-V4.1-Flash-minirun")
+            "Will be saved to /Volumes/K3NVME/DeepSeek-V4.1-Flash-1214-minirun")
         XCTAssertEqual(
             layout.chooserMessage,
             "Choose where to keep this model. Minirun creates a folder named "
-                + "DeepSeek-V4.1-Flash-minirun inside it.")
+                + "DeepSeek-V4.1-Flash-1214-minirun inside it.")
     }
 
     func testTheDestinationSheetShowsThePreviewAndTakesCapacityAgainstTheParent() throws {
@@ -2379,6 +2380,360 @@ final class StorageLocationTests: XCTestCase {
                 atPath: appRoot.appendingPathComponent("Sources/Screens/DownloadsView.swift").path))
     }
 
+    // MARK: - A stopped download of an earlier release
+
+    private func v41Plan(_ descriptor: ModelDescriptor) throws -> DownloadPlan {
+        let files = [
+            RepoFile(
+                path: "layers00/layers00-w1.bin", sizeBytes: 512,
+                digest: .sha256(hex: String(repeating: "a", count: 64)), isPayload: true),
+            RepoFile(
+                path: "layers00/layers00-w2.bin", sizeBytes: 2048,
+                digest: .sha256(hex: String(repeating: "b", count: 64)), isPayload: true),
+        ]
+        return DownloadPlan(
+            model: descriptor.id, repo: try XCTUnwrap(descriptor.source.repo), files: files,
+            index: nil, reconciliation: IndexReconciliation.between(files: files, claim: nil))
+    }
+
+    /// A V4.1 download that stopped as `state` in `<drive>/<repository name>`
+    /// with one of its two files kept, restored in an App whose catalogue lists
+    /// 1214. The manager plans 1214 whenever it is asked to plan.
+    private func stoppedV41Download(
+        of descriptor: ModelDescriptor, as state: DownloadJobSummary.JobState,
+        in name: String? = nil
+    ) async throws -> (model: AppModel, manager: AppDownloadManagerSpy, plan: DownloadPlan, folder: URL) {
+        let listed = try XCTUnwrap(
+            CatalogFixtures.snapshot.descriptor(.deepseekV41Flash))
+        let plan = try v41Plan(descriptor)
+        let drive = root.appendingPathComponent("drive-\(UUID().uuidString)", isDirectory: true)
+        let folder = drive.appendingPathComponent(
+            try name ?? XCTUnwrap(ArtifactFolderPolicy.subfolderName(for: plan.repo)),
+            isDirectory: true)
+        try writePlanFile(plan.files[0], bytes: 512, in: folder)
+        let saved = makeDownloadJobState(
+            plan: plan, destination: folder, bookmark: Data("saved".utf8), runState: state)
+        let store = InMemoryDownloadStateStore()
+        try store.save(saved)
+        let manager = AppDownloadManagerSpy(
+            plan: try v41Plan(listed),
+            restoreReport: DownloadRestoreReport(restoredJobs: [saved.job]),
+            summaries: [makeDownloadSummary(state: saved, reportedState: state)])
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: store, storage: InMemoryLocationStorage())
+        model.installed.addLocation(drive)
+        try await waitUntil {
+            !model.installed.isScanning
+                && !RegisteredDestinationCandidate.mounted(installed: model.installed).isEmpty
+        }
+        await model.restoreDownloads()
+        XCTAssertEqual(model.download(.deepseekV41Flash)?.jobID, saved.job)
+        XCTAssertEqual(model.download(.deepseekV41Flash)?.state.hasStopped, true)
+        return (model, manager, plan, folder)
+    }
+
+    private func assertAStopped1017DownloadGoesOn(
+        _ state: DownloadJobSummary.JobState, action: DownloadAction
+    ) async throws {
+        let earlier = RetainedPublications.deepseekV41Flash1017
+        let (model, manager, plan, folder) = try await stoppedV41Download(
+            of: earlier.descriptor, as: state)
+        XCTAssertEqual(DownloadWords.action(model.downloadPhase(of: .deepseekV41Flash)), action)
+        let stopped = try XCTUnwrap(model.download(.deepseekV41Flash)?.jobID)
+        XCTAssertEqual(
+            model.downloadRemovalName(.job(stopped)), earlier.descriptor.displayName,
+            "Remove Download names the release it deletes")
+
+        let resumed = await DownloadResumption.resume(.deepseekV41Flash, in: model)
+
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(manager.startedPlans.map(\.repo), [plan.repo], "its own plan goes on")
+        XCTAssertEqual(manager.startedPlans.first?.files.map(\.path), plan.files.map(\.path))
+        XCTAssertEqual(
+            manager.startedDestinations.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
+            [folder.standardizedFileURL.path], "in its own folder")
+        XCTAssertTrue(manager.plannedModels.isEmpty, "1214 is not planned")
+        XCTAssertEqual(model.download(.deepseekV41Flash)?.plan?.repo, plan.repo)
+        XCTAssertNotEqual(model.download(.deepseekV41Flash)?.jobID, stopped)
+        XCTAssertEqual(model.downloadJobs(for: .deepseekV41Flash).count, 1)
+    }
+
+    func testResumingACancelled1017DownloadGoesOnInItsOwnFolder() async throws {
+        try await assertAStopped1017DownloadGoesOn(.cancelled, action: .resume(isEnabled: true))
+    }
+
+    func testTryingAFailed1017DownloadAgainGoesOnInItsOwnFolder() async throws {
+        try await assertAStopped1017DownloadGoesOn(.failed, action: .tryAgain)
+    }
+
+    /// A copy completed where it was found can be deeper than a new download
+    /// goes, under another name. Its download resumes there too.
+    func testResumingACancelled1017DownloadInAFolderOfAnotherNameStaysThere() async throws {
+        let (model, manager, plan, folder) = try await stoppedV41Download(
+            of: RetainedPublications.deepseekV41Flash1017.descriptor, as: .cancelled,
+            in: "Models/V4.1 autumn")
+
+        let resumed = await DownloadResumption.resume(.deepseekV41Flash, in: model)
+
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(manager.startedPlans.map(\.repo), [plan.repo])
+        XCTAssertEqual(
+            manager.startedDestinations.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
+            [folder.standardizedFileURL.path])
+    }
+
+    /// When the start is refused the 1017 download is still there to resume,
+    /// and once it is gone the model's next download is the listed release.
+    func testAContinued1017PlanIsNeverTheModelsNextDownload() async throws {
+        let (model, manager, plan, _) = try await stoppedV41Download(
+            of: RetainedPublications.deepseekV41Flash1017.descriptor, as: .cancelled)
+        manager.startError = .destinationNotWritable(path: root.path, reason: "EACCES")
+        let stopped = try XCTUnwrap(model.download(.deepseekV41Flash)?.jobID)
+
+        let resumed = await DownloadResumption.resume(.deepseekV41Flash, in: model)
+
+        XCTAssertFalse(resumed)
+        XCTAssertEqual(model.download(.deepseekV41Flash)?.jobID, stopped)
+        XCTAssertEqual(model.prepareDownload(for: .deepseekV41Flash)?.plan?.repo, plan.repo)
+
+        model.forgetDownloadJob(stopped)
+        let next = try XCTUnwrap(model.prepareDownload(for: .deepseekV41Flash))
+        XCTAssertNil(next.plan)
+        await next.resolvePlan()
+        XCTAssertEqual(
+            next.plan?.repo,
+            CatalogFixtures.snapshot.descriptor(.deepseekV41Flash)?.source.repo)
+    }
+
+    /// A stopped download of the listed release is planned again, as before.
+    func testResumingACancelledDownloadOfTheListedReleasePlansItAgain() async throws {
+        let listed = try XCTUnwrap(CatalogFixtures.snapshot.descriptor(.deepseekV41Flash))
+        let (model, manager, plan, folder) = try await stoppedV41Download(
+            of: listed, as: .cancelled)
+        let stopped = try XCTUnwrap(model.download(.deepseekV41Flash)?.jobID)
+        XCTAssertNil(model.downloadRemovalName(.job(stopped)))
+
+        let resumed = await DownloadResumption.resume(.deepseekV41Flash, in: model)
+
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(manager.plannedModels.map(\.source.repo), [plan.repo])
+        XCTAssertEqual(
+            manager.startedDestinations.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
+            [folder.standardizedFileURL.path])
+    }
+
+    // MARK: - An incomplete copy with no download record
+
+    /// A V4.1 copy in `<drive>/<name>` that holds its index and the first of its
+    /// two payload files, as the scan finds it after a reinstall. The manager
+    /// can plan its publication and the listed one.
+    private func incompleteV41Copy(
+        of descriptor: ModelDescriptor, sourceRepository: String, sourceRevision: String,
+        in name: String
+    ) async throws -> (
+        model: AppModel, manager: AppDownloadManagerSpy, storage: InMemoryLocationStorage,
+        plan: DownloadPlan, folder: URL, drive: URL
+    ) {
+        let index = Data(
+            #"{"source_repo":"\#(sourceRepository)","source_revision":"\#(sourceRevision)","total_bytes":2560,"units":[]}"#
+                .utf8)
+        let payload = try v41Plan(descriptor)
+        let files =
+            [
+                RepoFile(
+                    path: "index.json", sizeBytes: UInt64(index.count),
+                    digest: .sha256(hex: FileDigestComputer.sha256(of: index)), isPayload: false)
+            ] + payload.files
+        let plan = DownloadPlan(
+            model: descriptor.id, repo: payload.repo, files: files, index: nil,
+            reconciliation: IndexReconciliation.between(files: files, claim: nil))
+        let drive = root.appendingPathComponent("drive-\(UUID().uuidString)", isDirectory: true)
+        let folder = drive.appendingPathComponent(name, isDirectory: true)
+        try writePlanFile(plan.files[1], bytes: 512, in: folder)
+        try index.write(to: folder.appendingPathComponent("index.json"))
+
+        let listed = try XCTUnwrap(CatalogFixtures.snapshot.descriptor(.deepseekV41Flash))
+        let manager = AppDownloadManagerSpy(plan: try v41Plan(listed))
+        manager.plansByRepository[plan.repo.repoID] = plan
+        let storage = InMemoryLocationStorage()
+        let model = makeDownloadAppModel(
+            manager: manager, stateStore: InMemoryDownloadStateStore(), storage: storage)
+        // A second place with room, which must not be offered for missing files.
+        let other = root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        model.installed.addLocation(other)
+        model.installed.addLocation(drive)
+        try await waitUntil {
+            !model.installed.isScanning
+                && RegisteredDestinationCandidate.mounted(installed: model.installed).count == 2
+                && model.installed.isInstalled(.deepseekV41Flash)
+        }
+        await model.restoreDownloads()
+        XCTAssertNil(model.download(.deepseekV41Flash)?.jobID)
+        XCTAssertEqual(
+            ModelPagePresentation.primary(
+                for: ModelPagePresentation.state(of: .deepseekV41Flash, in: model)),
+            .downloadMissing)
+        return (model, manager, storage, plan, folder, drive)
+    }
+
+    /// Download Missing Files on an earlier release's copy: that release, in
+    /// the copy's own folder, and only what is not there.
+    private func assertMissingFilesComeFrom(
+        _ earlier: RetainedPublication, in name: String
+    ) async throws {
+        let id = ModelID.deepseekV41Flash
+        let (model, manager, storage, plan, folder, drive) = try await incompleteV41Copy(
+            of: earlier.descriptor, sourceRepository: earlier.sourceRepository,
+            sourceRevision: earlier.sourceRevision, in: name)
+        let probe = DestinationProbe(model: model, modelID: id)
+        let onDisk = UInt64(512) + plan.files[0].sizeBytes
+
+        // The sheet, before the release's file list is here and after.
+        XCTAssertEqual(probe.displayName, earlier.descriptor.displayName)
+        XCTAssertFalse(probe.choosesPlace)
+        XCTAssertEqual(
+            probe.candidates.map { $0.url.standardizedFileURL.path },
+            [drive.standardizedFileURL.path], "only the place the copy is in")
+        let place = try XCTUnwrap(probe.candidates.first)
+        XCTAssertEqual(
+            probe.remainingBytes(at: probe.layout(for: place.url)?.directory),
+            earlier.descriptor.totalBytes - onDisk)
+        await model.planMissingFiles(of: id)
+        let layout = try XCTUnwrap(probe.layout(for: place.url))
+        XCTAssertEqual(layout.directory.path, folder.standardizedFileURL.path)
+        XCTAssertEqual(layout.state, .reusable)
+        XCTAssertEqual(probe.publishedBytes, plan.totalBytes)
+        XCTAssertEqual(probe.remainingBytes(at: layout.directory), 2048)
+        let left = "\(MRFormat.size(UInt64(2048))) left to download"
+        XCTAssertEqual(probe.sizeLine(selected: nil), left, "said before a place is selected")
+        XCTAssertEqual(probe.sizeLine(selected: place.url), left)
+        XCTAssertEqual(probe.verdict(at: place.url)?.canTakeDownload, true)
+        XCTAssertEqual(storage.bytesAskedFor, 2048, "the space check asks for what is missing")
+
+        // Download.
+        let destination = try DownloadDestinationAuthorization.authorize(
+            registered: place.key, storage: model.storage)
+        let download = try XCTUnwrap(model.prepareDownload(for: id))
+        let started = await download.start(
+            destination: destination.directory, scope: destination.scope,
+            options: DownloadOptions())
+        XCTAssertTrue(started, download.operationError ?? "")
+        XCTAssertEqual(manager.startedPlans.map(\.repo), [plan.repo])
+        XCTAssertEqual(
+            manager.startedDestinations.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
+            [folder.standardizedFileURL.path])
+        XCTAssertEqual(
+            KeptFiles.measuring(plan, in: folder).completeBytes, onDisk, "nothing kept was touched")
+        XCTAssertEqual(
+            manager.plannedModels.compactMap(\.source.repo?.repoID), [plan.repo.repoID],
+            "the listed release is never planned")
+    }
+
+    func testMissingFilesOfA1017CopyComeFrom1017() async throws {
+        try await assertMissingFilesComeFrom(
+            RetainedPublications.deepseekV41Flash1017, in: "DeepSeek-V4.1-Flash-1017-minirun")
+    }
+
+    /// The original, in a folder a person moved and renamed.
+    func testMissingFilesOfAnOriginalCopyComeFromTheOriginal() async throws {
+        try await assertMissingFilesComeFrom(
+            RetainedPublications.deepseekV41FlashOriginal, in: "Models/V4.1 original")
+    }
+
+    /// A 1017 copy on a drive that takes no writes: the sheet offers the listed
+    /// release, which goes to another place, and the copy stays as it is.
+    func testACopyWhosePlaceTakesNoFilesLeavesTheListedReleaseToDownload() async throws {
+        let id = ModelID.deepseekV41Flash
+        let listed = try XCTUnwrap(CatalogFixtures.snapshot.descriptor(id))
+        let earlier = RetainedPublications.deepseekV41Flash1017
+        let (model, manager, storage, plan, folder, drive) = try await incompleteV41Copy(
+            of: earlier.descriptor, sourceRepository: earlier.sourceRepository,
+            sourceRevision: earlier.sourceRevision, in: "DeepSeek-V4.1-Flash-1017-minirun")
+        await model.planMissingFiles(of: id)
+        let kept = KeptFiles.measuring(plan, in: folder).completeBytes
+        var probe = DestinationProbe(model: model, modelID: id)
+        XCTAssertNil(probe.listedAlternative, "the copy's place has room")
+
+        storage.readOnlyPath = drive.standardizedFileURL.path
+        XCTAssertEqual(probe.candidates.map { probe.verdict(at: $0.url) }, [.readOnly])
+        XCTAssertEqual(probe.listedAlternative?.displayName, listed.displayName)
+
+        probe.completesCopy = false
+        XCTAssertNil(probe.listedAlternative)
+        XCTAssertTrue(probe.choosesPlace)
+        XCTAssertEqual(probe.displayName, listed.displayName)
+        XCTAssertEqual(probe.sizeLine(selected: nil), MRFormat.size(listed.totalBytes))
+        let open = probe.candidates.filter { probe.verdict(at: $0.url)?.canTakeDownload == true }
+        XCTAssertEqual(probe.candidates.count, 2)
+        XCTAssertEqual(open.map(\.url.lastPathComponent), ["other"])
+
+        let place = try XCTUnwrap(open.first)
+        let layout = try XCTUnwrap(probe.layout(for: place.url))
+        let destination = try DownloadDestinationAuthorization.authorize(
+            registered: place.key, storage: model.storage)
+        let download = try XCTUnwrap(model.prepareDownload(for: id, completingCopy: false))
+        let started = await download.start(
+            destination: destination.directory, scope: destination.scope,
+            options: DownloadOptions())
+        XCTAssertTrue(started, download.operationError ?? "")
+        XCTAssertEqual(manager.startedPlans.map(\.repo), [listed.source.repo])
+        XCTAssertEqual(
+            manager.startedDestinations.map { URL(fileURLWithPath: $0).standardizedFileURL.path },
+            [layout.directory.standardizedFileURL.path])
+        XCTAssertEqual(KeptFiles.measuring(plan, in: folder).completeBytes, kept)
+    }
+
+    /// Once the copy is gone, the plan that would have completed it is not used:
+    /// not for a copy that left since the scan, and not for the model's next
+    /// download, which is the listed release.
+    func testAPlanForMissingFilesIsNeverTheModelsNextDownload() async throws {
+        let id = ModelID.deepseekV41Flash
+        let earlier = RetainedPublications.deepseekV41Flash1017
+        let (model, manager, _, _, folder, drive) = try await incompleteV41Copy(
+            of: earlier.descriptor, sourceRepository: earlier.sourceRepository,
+            sourceRevision: earlier.sourceRevision, in: "DeepSeek-V4.1-Flash-1017-minirun")
+        await model.planMissingFiles(of: id)
+        let download = try XCTUnwrap(model.prepareDownload(for: id))
+        try FileManager.default.removeItem(at: folder)
+
+        let started = await download.start(
+            destination: drive, scope: nil, options: DownloadOptions())
+        XCTAssertFalse(started)
+        XCTAssertTrue(manager.startedPlans.isEmpty, "1017 is not fetched again from zero")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+
+        model.installed.refresh()
+        try await waitUntil {
+            !model.installed.isScanning && !model.installed.isInstalled(id)
+        }
+        XCTAssertNil(model.downloadContinuation(for: id))
+        let next = try XCTUnwrap(model.prepareDownload(for: id))
+        await next.resolvePlan()
+        XCTAssertEqual(
+            next.plan?.repo, CatalogFixtures.snapshot.descriptor(id)?.source.repo)
+        XCTAssertTrue(DestinationProbe(model: model, modelID: id).choosesPlace)
+    }
+
+    /// An incomplete copy of the listed release is completed as before.
+    func testMissingFilesOfAListedCopyArePlannedFromTheListing() async throws {
+        let id = ModelID.deepseekV41Flash
+        let listed = try XCTUnwrap(CatalogFixtures.snapshot.descriptor(id))
+        let release = DeepSeekV41Release.release1214
+        let (model, _, _, _, folder, drive) = try await incompleteV41Copy(
+            of: listed, sourceRepository: release.sourceRepository,
+            sourceRevision: release.sourceRevision, in: "DeepSeek-V4.1-Flash-1214-minirun")
+        let probe = DestinationProbe(model: model, modelID: id)
+
+        XCTAssertNil(model.downloadContinuation(for: id))
+        XCTAssertEqual(probe.candidates.count, 2)
+        XCTAssertTrue(probe.choosesPlace)
+        XCTAssertEqual(probe.displayName, listed.displayName)
+        XCTAssertEqual(
+            probe.layout(for: drive)?.directory.path, folder.standardizedFileURL.path)
+        XCTAssertNil(try XCTUnwrap(model.prepareDownload(for: id)).plan)
+    }
+
     // MARK: - Remove Download
 
     /// A paused download's files go through its own job, and the record goes
@@ -2672,8 +3027,16 @@ private final class InMemoryLocationStorage: StorageManaging, @unchecked Sendabl
     func volumes() throws -> [VolumeDescriptor] { [] }
     func describe(_ url: URL) -> StorageInfo { StorageInfo.describing(path: url.path) }
     func freeSpace(at url: URL) -> FreeSpace { FreeSpace(describe(url)) }
+    /// What the last space check asked for.
+    private(set) var bytesAskedFor: UInt64?
+    /// A drive that takes no writes, by its path.
+    var readOnlyPath: String?
     func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
-        .fits(spareBytes: 0)
+        lock.withLock { bytesAskedFor = bytes }
+        if let readOnlyPath, url.standardizedFileURL.path.hasPrefix(readOnlyPath) {
+            return .refused(.destinationIsReadOnlyVolume(path: readOnlyPath))
+        }
+        return .fits(spareBytes: 0)
     }
     func scope(for url: URL) throws -> StorageScope { StorageScope(url: url) }
 
@@ -2962,10 +3325,20 @@ private final class AppDownloadManagerSpy: DownloadManaging, @unchecked Sendable
 
     var startError: DownloadError?
     var removeError: DownloadError?
+    /// The plan of each repository this manager is asked to plan, where a test
+    /// needs more than the one plan.
+    var plansByRepository: [String: DownloadPlan] = [:]
     private var removed: [DownloadJobID] = []
     var removedJobs: [DownloadJobID] { withLock { removed } }
     var releaseScopeBeforeStartError = false
     private var startedDestinationPaths: [String] = []
+    private var plansStarted: [DownloadPlan] = []
+    private var modelsPlanned: [ModelDescriptor] = []
+
+    /// The plans this manager was told to start, and the descriptors it was
+    /// asked to plan, in order.
+    var startedPlans: [DownloadPlan] { withLock { plansStarted } }
+    var plannedModels: [ModelDescriptor] { withLock { modelsPlanned } }
 
     /// Every directory this manager was actually handed, in order. A refusal
     /// that happens before the handoff leaves this empty, which is the whole
@@ -3004,7 +3377,10 @@ private final class AppDownloadManagerSpy: DownloadManaging, @unchecked Sendable
 
     func releaseVerification() async { await verificationGate?.release() }
 
-    func plan(for model: ModelDescriptor) async throws -> DownloadPlan { resolvedPlan }
+    func plan(for model: ModelDescriptor) async throws -> DownloadPlan {
+        withLock { modelsPlanned.append(model) }
+        return model.source.repo.flatMap { plansByRepository[$0.repoID] } ?? resolvedPlan
+    }
 
     func preflight(
         _ plan: DownloadPlan, into destination: DownloadDestination, options: DownloadOptions
@@ -3022,7 +3398,10 @@ private final class AppDownloadManagerSpy: DownloadManaging, @unchecked Sendable
     func start(
         _ plan: DownloadPlan, into destination: DownloadDestination, options: DownloadOptions
     ) async throws -> DownloadJobID {
-        withLock { startedDestinationPaths.append(destination.directory.path) }
+        withLock {
+            startedDestinationPaths.append(destination.directory.path)
+            plansStarted.append(plan)
+        }
         if let startError {
             if releaseScopeBeforeStartError { destination.scope?.release() }
             throw startError

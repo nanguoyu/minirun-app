@@ -159,6 +159,7 @@ struct ModelRuntime {
                     artifactCensus: inspection.census,
                     deepSeekLadder: inspection.deepSeekLadder,
                     qwen4Ladder: inspection.qwen4Ladder,
+                    ggmlLadder: inspection.ggmlLadder,
                     progressLayerCount: inspection.progressLayerCount,
                     workingSetReserveBytes: inspection.workingSetReserveBytes,
                     promptTokenCeiling: inspection.promptTokenCeiling,
@@ -191,6 +192,7 @@ struct ModelRuntime {
                         artifactCensus: inspection.census,
                         deepSeekLadder: inspection.deepSeekLadder,
                         qwen4Ladder: inspection.qwen4Ladder,
+                        ggmlLadder: inspection.ggmlLadder,
                         progressLayerCount: inspection.progressLayerCount,
                         workingSetReserveBytes: inspection.workingSetReserveBytes,
                         promptTokenCeiling: inspection.promptTokenCeiling,
@@ -232,6 +234,8 @@ struct PreparedArtifactRuntimeInspection {
     /// Qwen4's rung ladder, read from the verified container's census and
     /// configuration. Nil for every other model.
     let qwen4Ladder: Qwen4DialLadder?
+    /// GGML rung ladder for Qwen4 or DeepSeek V4.1 GSQ-RCO containers.
+    let ggmlLadder: GGMLDialLadder?
     /// Exact execution layers from the verified model configuration.
     ///
     /// This is separate from `census`: a runtime can report honest progress
@@ -257,6 +261,7 @@ struct PreparedArtifactRuntimeInspection {
         census: ArtifactCensus?,
         deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile? = nil,
         qwen4Ladder: Qwen4DialLadder? = nil,
+        ggmlLadder: GGMLDialLadder? = nil,
         progressLayerCount: Int? = nil,
         workingSetReserveBytes: (@Sendable (Int, Int) throws -> UInt64)? = nil,
         promptTokenCeiling: Int? = nil,
@@ -265,6 +270,7 @@ struct PreparedArtifactRuntimeInspection {
         self.census = census
         self.deepSeekLadder = deepSeekLadder
         self.qwen4Ladder = qwen4Ladder
+        self.ggmlLadder = ggmlLadder
         self.progressLayerCount = progressLayerCount
         self.workingSetReserveBytes = workingSetReserveBytes
         self.promptTokenCeiling = promptTokenCeiling
@@ -291,6 +297,8 @@ struct PreparedModelRuntime {
     let deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile?
     /// Qwen4's rung ladder. Nil for every other model.
     var qwen4Ladder: Qwen4DialLadder? = nil
+    /// GGML rung ladder. Nil for every non-GGML model.
+    var ggmlLadder: GGMLDialLadder? = nil
     /// Exact layer count used by live progress, when it is independently
     /// available without a planner census.
     let progressLayerCount: Int?

@@ -62,6 +62,42 @@ its Metal kernels, and follows `softmax_single_row` (`softmax.h`) and
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
+## ggml (llama.cpp)
+
+- Source: <https://github.com/ggml-org/llama.cpp>
+- License: MIT
+
+`Sources/StorageCore/Container/GGMLQuantType.swift`,
+`Sources/ModelAdapters/Operators/GGMLQuantReference.swift`, and
+`Sources/ModelAdapters/Operators/GGMLQuantMetalSource.swift` use the
+quantization block layouts, grid lookup tables (`kvalues_iq4nl`, `iq1s_grid`,
+`iq1s_grid_gpu`, `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`, `iq3xxs_grid`,
+`iq3s_grid`, `ksigns_iq2xs`, `kmask_iq2xs`), and dequantization / matrix-vector
+specifications from upstream `ggml` (`ggml-common.h`, `ggml-quants.c`,
+`dequantize.h`, `mul_mv.metal`, `mul_mm.metal`).
+
+> MIT License
+>
+> Copyright (c) 2023-2024 The ggml authors
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in all
+> copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+> SOFTWARE.
+
 ## Sparkle
 
 - Source: <https://github.com/sparkle-project/Sparkle>

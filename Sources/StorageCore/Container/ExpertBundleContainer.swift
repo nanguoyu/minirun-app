@@ -19,7 +19,7 @@ public enum ExpertBundleContainerError: Error, CustomStringConvertible, Localize
         case .unsupportedVersion(let version):
             return
                 "expert bundle container version \(version) is not supported (this build reads "
-                + "\(ExpertBundleContainer.readableVersions.map(String.init).joined(separator: " and ")))"
+                + "\(ExpertBundleContainer.readableVersions.map(String.init).joined(separator: ", ")))"
         case .malformedHeader(let detail):
             return "expert bundle container header is malformed: \(detail)"
         case .geometryUnsupported(let detail):
@@ -70,19 +70,29 @@ public enum ExpertBundleContainerError: Error, CustomStringConvertible, Localize
 ///   2-D Block-FP8 (`scaleBlockRows > 1`). Emitted automatically when any
 ///   projection uses 2-D block scales or has no biases, or when explicitly
 ///   requested via `formatVersion: 2`.
+/// - **v3** — single-plane heterogeneous GGML superblock bundles
+///   (``ExpertBundleContainer+GGML.swift``), marked by
+///   ``FeatureFlags/ggmlSuperblock``. Each projection carries its own
+///   ``GGMLQuantType`` with inline scales (`scaleBytes == 0`, `biasBytes == 0`),
+///   opened and written through ``openGGML(path:)`` and ``writeGGML(path:gate:up:down:expertCount:contentKind:includeDigests:uncached:provider:)``.
 ///
 /// Per-expert SHA-256 digests cover the contiguous unpadded payload
-/// (`bundlePayloadBytes` bytes in `[gate, up, down]` `(packed, scales, biases?)`
-/// order), so verification requires no extra read of the trailing alignment
-/// padding.
+/// (`bundlePayloadBytes` bytes in `[gate, up, down]` order), so verification
+/// requires no extra read of the trailing alignment padding.
 public enum ExpertBundleContainer {
     public static let magic = "EXPB"
     /// Format version emitted by default for 1-D biased affine bundles.
     public static let version: UInt32 = 1
+    /// Format version emitted for 2-D block-scale and biasless tile-geometry bundles.
+    public static let blockScaleVersion: UInt32 = 2
+    /// Format version emitted for single-plane GGML superblock bundles.
+    public static let ggmlVersion: UInt32 = 3
     /// Newest format version this build writes.
-    public static let currentVersion: UInt32 = 2
+    public static let currentVersion: UInt32 = 3
     /// Every format version this build reads.
-    public static let readableVersions: [UInt32] = [1, 2]
+    public static let readableVersions: [UInt32] = [1, 2, 3]
+    /// Format versions readable through the v1/v2 `TileGeometry` API.
+    static let tileGeometryVersions: [UInt32] = [1, 2]
     public static let projectionCount = 3
     public static let regionAlignment = QuantizedTileContainer.regionAlignment  // 16384
     public static let fixedHeaderBytes = 256
@@ -102,8 +112,11 @@ public enum ExpertBundleContainer {
         /// At least one projection uses a 2-D block scale grid (`scaleBlockRows > 1`).
         /// Version 2 only.
         public static let blockScales2D = FeatureFlags(rawValue: 1 << 1)
+        /// Projections store single-plane GGML superblocks (``GGMLQuantType``).
+        /// Version 3 only.
+        public static let ggmlSuperblock = FeatureFlags(rawValue: 1 << 2)
 
-        public static let known: FeatureFlags = [.expertDigests, .blockScales2D]
+        public static let known: FeatureFlags = [.expertDigests, .blockScales2D, .ggmlSuperblock]
     }
 
     /// Fixed slot index for each routed-expert projection inside a bundle.
@@ -331,13 +344,17 @@ public enum ExpertBundleContainer {
             guard readableVersions.contains(requestedVersion) else {
                 throw ExpertBundleContainerError.unsupportedVersion(requestedVersion)
             }
+            guard tileGeometryVersions.contains(requestedVersion) else {
+                throw ExpertBundleContainerError.geometryUnsupported(
+                    "EXPB v\(requestedVersion) carries GGML superblocks; use ggmlLayout/writeGGML")
+            }
             if hasBlockScales2D && requestedVersion < 2 {
                 throw ExpertBundleContainerError.geometryUnsupported(
                     "2-D block scales require EXPB v2")
             }
             resolvedVersion = requestedVersion
         } else if hasBlockScales2D || hasBiasless {
-            resolvedVersion = currentVersion
+            resolvedVersion = blockScaleVersion
         } else {
             resolvedVersion = version
         }
@@ -483,6 +500,10 @@ public enum ExpertBundleContainer {
         guard readableVersions.contains(fileVersion) else {
             throw ExpertBundleContainerError.unsupportedVersion(fileVersion)
         }
+        guard tileGeometryVersions.contains(fileVersion) else {
+            throw ExpertBundleContainerError.contentKindMismatch(
+                "EXPB v\(fileVersion) carries GGML superblock projections; open with ExpertBundleContainer.openGGML")
+        }
         let declaredHeaderBytes = Int(take(UInt32.self))
         guard declaredHeaderBytes >= fixedHeaderBytes,
             declaredHeaderBytes <= maximumHeaderBytes,
@@ -498,6 +519,10 @@ public enum ExpertBundleContainer {
         guard FeatureFlags(rawValue: rawFlags & ~FeatureFlags.known.rawValue).isEmpty else {
             throw ExpertBundleContainerError.malformedHeader(
                 "feature flags 0x\(String(rawFlags, radix: 16)) include unknown bits")
+        }
+        guard !flags.contains(.ggmlSuperblock) else {
+            throw ExpertBundleContainerError.malformedHeader(
+                "ggmlSuperblock feature flag is not permitted in EXPB v\(fileVersion)")
         }
 
         let rawContentKind = take(UInt32.self)
@@ -699,6 +724,10 @@ public enum ExpertBundleContainer {
         guard readableVersions.contains(fileVersion) else {
             throw ExpertBundleContainerError.unsupportedVersion(fileVersion)
         }
+        guard tileGeometryVersions.contains(fileVersion) else {
+            throw ExpertBundleContainerError.contentKindMismatch(
+                "EXPB v\(fileVersion) carries GGML superblock projections; open with ExpertBundleContainer.openGGML")
+        }
         let declaredHeaderBytes = Int(
             prefix.withUnsafeBytes {
                 UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self))
@@ -727,7 +756,7 @@ public enum ExpertBundleContainer {
         return layout
     }
 
-    private static func readExactly(
+    static func readExactly(
         _ descriptor: Int32,
         into buffer: inout [UInt8],
         at offset: UInt64,
@@ -854,19 +883,19 @@ public enum ExpertBundleContainer {
         return finalLayout
     }
 
-    private static func writeData(
+    static func writeData(
         _ descriptor: Int32, _ data: Data, at offset: UInt64, path: String
     ) throws {
         try data.withUnsafeBytes { try writeAll(descriptor, $0, at: offset, path: path) }
     }
 
-    private static func writeAll(
+    static func writeAll(
         _ descriptor: Int32, _ bytes: [UInt8], at offset: UInt64, path: String
     ) throws {
         try bytes.withUnsafeBytes { try writeAll(descriptor, $0, at: offset, path: path) }
     }
 
-    private static func writeAll(
+    static func writeAll(
         _ descriptor: Int32, _ bytes: UnsafeRawBufferPointer, at offset: UInt64, path: String
     ) throws {
         guard let base = bytes.baseAddress, bytes.count > 0 else { return }

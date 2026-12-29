@@ -8,6 +8,7 @@ import ModelAdapters
 /// ADR 0024 makes `deepseek-ai/DeepSeek-V4.1-Flash-1017` a second container
 /// beside the original rather than a new revision of it: different safetensors
 /// bytes, the same configuration, tokenizer, tensor table and inference code.
+/// `deepseek-ai/DeepSeek-V4.1-Flash-1214` is a third on the same terms.
 /// So a container is recognised by what it states about itself, the source
 /// repository and revision in its own `index.json`, and that pair is looked up
 /// here. A pair this table does not name is refused by the runner, the App
@@ -17,7 +18,7 @@ import ModelAdapters
 /// ``DeepSeekV41UpstreamInference``, which names the original repository at
 /// `314113f8`, whichever release the weights come from. A run record therefore
 /// carries the weights source from the container and the inference source from
-/// that constant, and for 1017 the two name different repositories.
+/// that constant, and for 1017 and 1214 the two name different repositories.
 ///
 /// `Tools/v41_flash/v41_sources.py` describes the same releases for the
 /// conversion and publication tools; the two tables are held equal by
@@ -29,9 +30,9 @@ public struct DeepSeekV41Release: Sendable, Hashable, CustomStringConvertible {
     public let sourceRepository: String
     /// The full commit of ``sourceRepository`` the bytes were read at.
     public let sourceRevision: String
-    /// The Minirun repository that publishes the container. For 1017 it is the
-    /// name ADR 0024 proposes; no revision of it exists until step 8 runs, so
-    /// every consumer that needs one takes it as an input.
+    /// The Minirun repository that publishes the container. Its commits are
+    /// pinned elsewhere: the bundled catalogue holds the listed release's and
+    /// `RetainedPublications` the earlier ones'.
     public let publicationRepository: String
 
     public var inferenceRepository: String { DeepSeekV41UpstreamInference.repository }
@@ -56,8 +57,18 @@ public struct DeepSeekV41Release: Sendable, Hashable, CustomStringConvertible {
         sourceRevision: "08c8657f02291e11b6f6b63e0e16014f8e748518",
         publicationRepository: "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun")
 
-    /// Every release a V4.1 container may be converted from, original first.
-    public static let known: [DeepSeekV41Release] = [original, release1017]
+    /// `deepseek-ai/DeepSeek-V4.1-Flash-1214`, the release the catalogue lists.
+    /// The 2-bit entry comes from the same upstream weights but from another
+    /// repository's GGUF, so it is not one of these containers.
+    public static let release1214 = DeepSeekV41Release(
+        name: "1214",
+        sourceRepository: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        sourceRevision: "1589ebaad349c28fa53ee02584ff0b48c1728522",
+        publicationRepository: "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun")
+
+    /// Every release a V4.1 container may be converted from, in the order
+    /// DeepSeek published them.
+    public static let known: [DeepSeekV41Release] = [original, release1017, release1214]
 
     public static func named(_ name: String) -> DeepSeekV41Release? {
         known.first { $0.name == name }

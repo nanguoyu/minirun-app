@@ -130,28 +130,348 @@ public struct OpenAIAPIError: Error, LocalizedError, Sendable, Equatable {
 
 // MARK: - Request Wire Types
 
+/// Arbitrary JSON value for tool parameter schemas and structured arguments.
+public enum OpenAIJSONValue: Codable, Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([OpenAIJSONValue])
+    case object([String: OpenAIJSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let bool = try? container.decode(Bool.self) {
+            self = .bool(bool)
+        } else if let int = try? container.decode(Int64.self) {
+            self = .int(int)
+        } else if let double = try? container.decode(Double.self) {
+            self = .double(double)
+        } else if let string = try? container.decode(String.self) {
+            self = .string(string)
+        } else if let array = try? container.decode([OpenAIJSONValue].self) {
+            self = .array(array)
+        } else if let object = try? container.decode([String: OpenAIJSONValue].self) {
+            self = .object(object)
+        } else {
+            throw DecodingError.dataCorruptedError(
+                in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let value):
+            try container.encode(value)
+        case .int(let value):
+            try container.encode(value)
+        case .double(let value):
+            try container.encode(value)
+        case .string(let value):
+            try container.encode(value)
+        case .array(let value):
+            try container.encode(value)
+        case .object(let value):
+            try container.encode(value)
+        }
+    }
+
+    /// Deterministic compact RFC 8259 JSON representation with sorted object keys
+    /// (preserving KV prefix cache stability across turns).
+    public func compactJSONString() -> String {
+        switch self {
+        case .null:
+            return "null"
+        case .bool(let value):
+            return value ? "true" : "false"
+        case .int(let value):
+            return String(value)
+        case .double(let value):
+            guard value.isFinite else { return "null" }
+            if let data = try? JSONEncoder().encode([value]),
+                let raw = String(data: data, encoding: .utf8),
+                raw.count >= 2
+            {
+                return String(raw.dropFirst().dropLast())
+            }
+            return String(value)
+        case .string(let value):
+            return Self.jsonStringLiteral(value)
+        case .array(let values):
+            return "[" + values.map { $0.compactJSONString() }.joined(separator: ",") + "]"
+        case .object(let map):
+            let pairs = map.keys.sorted().map { key in
+                Self.jsonStringLiteral(key) + ":" + map[key]!.compactJSONString()
+            }
+            return "{" + pairs.joined(separator: ",") + "}"
+        }
+    }
+
+    /// Encode a raw string as a quoted RFC 8259 JSON string literal.
+    public static func jsonStringLiteral(_ value: String) -> String {
+        var out = "\""
+        out.reserveCapacity(value.count + 2)
+        out.append(escapeJSONStringContent(value))
+        out.append("\"")
+        return out
+    }
+
+    /// Escape raw text for placement inside an already-open JSON string literal.
+    public static func escapeJSONStringContent(_ value: String) -> String {
+        var out = ""
+        out.reserveCapacity(value.utf8.count)
+        for scalar in value.unicodeScalars {
+            switch scalar.value {
+            case 0x22: out.append("\\\"")
+            case 0x5C: out.append("\\\\")
+            case 0x08: out.append("\\b")
+            case 0x0C: out.append("\\f")
+            case 0x0A: out.append("\\n")
+            case 0x0D: out.append("\\r")
+            case 0x09: out.append("\\t")
+            case 0x00..<0x20:
+                let hex = String(scalar.value, radix: 16, uppercase: false)
+                out.append("\\u" + String(repeating: "0", count: max(0, 4 - hex.count)) + hex)
+            default:
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+}
+
+public struct OpenAIFunctionDefinition: Codable, Sendable, Equatable {
+    public let name: String
+    public let description: String?
+    public let parameters: OpenAIJSONValue?
+    public let strict: Bool?
+
+    public init(
+        name: String,
+        description: String? = nil,
+        parameters: OpenAIJSONValue? = nil,
+        strict: Bool? = nil
+    ) {
+        self.name = name
+        self.description = description
+        self.parameters = parameters
+        self.strict = strict
+    }
+
+    /// Deterministic compact function schema JSON object (`{"name":...,"description":...,"parameters":...}`)
+    /// without the outer `{"type":"function","function":...}` wrapper (used by DeepSeek V4.1).
+    public func canonicalJSONString() -> String {
+        var functionFields: [String] = []
+        functionFields.append("\"name\":" + OpenAIJSONValue.jsonStringLiteral(name))
+        if let description {
+            functionFields.append(
+                "\"description\":" + OpenAIJSONValue.jsonStringLiteral(description))
+        }
+        if let parameters {
+            functionFields.append("\"parameters\":" + parameters.compactJSONString())
+        }
+        if let strict {
+            functionFields.append("\"strict\":" + (strict ? "true" : "false"))
+        }
+        return "{" + functionFields.joined(separator: ",") + "}"
+    }
+}
+
+public struct OpenAIToolDefinition: Codable, Sendable, Equatable {
+    public let type: String
+    public let function: OpenAIFunctionDefinition
+
+    public init(type: String = "function", function: OpenAIFunctionDefinition) {
+        self.type = type
+        self.function = function
+    }
+
+    /// Deterministic compact OpenAI tool schema JSON string (`{"type":"function","function":{...}}`)
+    /// for chat prompt rendering (used by Qwen4).
+    public func canonicalJSONString() -> String {
+        return "{\"type\":" + OpenAIJSONValue.jsonStringLiteral(type)
+            + ",\"function\":" + function.canonicalJSONString() + "}"
+    }
+
+    /// Deterministic compact unwrapped function schema JSON string (`{"name":...,"description":...,"parameters":...}`)
+    /// for chat prompt rendering (used by DeepSeek V4.1).
+    public func canonicalFunctionJSONString() -> String {
+        function.canonicalJSONString()
+    }
+}
+
+public enum OpenAIToolChoice: Codable, Sendable, Equatable {
+    case auto
+    case none
+    case required
+    case function(name: String)
+
+    private struct NamedChoicePayload: Codable {
+        struct FunctionRef: Codable {
+            let name: String
+        }
+        let type: String
+        let function: FunctionRef
+    }
+
+    public init(from decoder: Decoder) throws {
+        let single = try decoder.singleValueContainer()
+        if let raw = try? single.decode(String.self) {
+            switch raw {
+            case "auto": self = .auto
+            case "none": self = .none
+            case "required": self = .required
+            default:
+                throw OpenAIAPIError.invalidRequest(
+                    "Unsupported tool_choice '\(raw)'. Expected 'auto', 'none', 'required', or a function object",
+                    param: "tool_choice")
+            }
+            return
+        }
+        if let obj = try? single.decode(NamedChoicePayload.self) {
+            guard obj.type == "function" else {
+                throw OpenAIAPIError.invalidRequest(
+                    "Unsupported tool_choice type '\(obj.type)'. Expected 'function'",
+                    param: "tool_choice")
+            }
+            let trimmed = obj.function.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                throw OpenAIAPIError.invalidRequest(
+                    "tool_choice.function.name must not be empty",
+                    param: "tool_choice")
+            }
+            self = .function(name: trimmed)
+            return
+        }
+        throw OpenAIAPIError.invalidRequest(
+            "'tool_choice' must be 'auto', 'none', 'required', or {\"type\":\"function\",\"function\":{\"name\":\"...\"}}",
+            param: "tool_choice")
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var single = encoder.singleValueContainer()
+        switch self {
+        case .auto:
+            try single.encode("auto")
+        case .none:
+            try single.encode("none")
+        case .required:
+            try single.encode("required")
+        case .function(let name):
+            try single.encode(NamedChoicePayload(type: "function", function: .init(name: name)))
+        }
+    }
+}
+
+public struct OpenAIToolCall: Codable, Sendable, Equatable {
+    public struct FunctionCall: Codable, Sendable, Equatable {
+        public let name: String
+        public let arguments: String
+
+        public init(name: String, arguments: String) {
+            self.name = name
+            self.arguments = arguments
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name
+            case arguments
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.name = try container.decode(String.self, forKey: .name)
+            if !container.contains(.arguments) {
+                self.arguments = "{}"
+            } else if try container.decodeNil(forKey: .arguments) {
+                self.arguments = "{}"
+            } else if let str = try? container.decode(String.self, forKey: .arguments) {
+                self.arguments = str
+            } else if let jsonVal = try? container.decode(OpenAIJSONValue.self, forKey: .arguments) {
+                self.arguments = jsonVal.compactJSONString()
+            } else {
+                throw OpenAIAPIError.invalidRequest(
+                    "tool_calls[].function.arguments must be a JSON string",
+                    param: "messages")
+            }
+        }
+    }
+
+    public let id: String
+    public let type: String
+    public let function: FunctionCall
+
+    public init(id: String, type: String = "function", function: FunctionCall) {
+        self.id = id
+        self.type = type
+        self.function = function
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case type
+        case function
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? ""
+        let rawType = try container.decodeIfPresent(String.self, forKey: .type) ?? "function"
+        guard rawType == "function" else {
+            throw OpenAIAPIError.invalidRequest(
+                "Unsupported tool_call type '\(rawType)'. Expected 'function'",
+                param: "messages")
+        }
+        self.type = rawType
+        self.function = try container.decode(FunctionCall.self, forKey: .function)
+    }
+}
+
 public enum OpenAIChatRole: String, Codable, Sendable, Equatable {
     case system
     case developer
     case user
     case assistant
+    case tool
 }
 
 public struct OpenAIChatMessage: Sendable, Equatable, Decodable {
     public let role: OpenAIChatRole
     public let content: String
     public let reasoningContent: String?
+    public let toolCalls: [OpenAIToolCall]?
+    public let toolCallId: String?
+    public let name: String?
 
-    public init(role: OpenAIChatRole, content: String, reasoningContent: String? = nil) {
+    public init(
+        role: OpenAIChatRole,
+        content: String,
+        reasoningContent: String? = nil,
+        toolCalls: [OpenAIToolCall]? = nil,
+        toolCallId: String? = nil,
+        name: String? = nil
+    ) {
         self.role = role
         self.content = content
         self.reasoningContent = reasoningContent
+        self.toolCalls = toolCalls
+        self.toolCallId = toolCallId
+        self.name = name
     }
 
     private enum CodingKeys: String, CodingKey {
         case role
         case content
         case reasoningContent = "reasoning_content"
+        case toolCalls = "tool_calls"
+        case toolCallId = "tool_call_id"
+        case name
     }
 
     private struct ContentPart: Decodable {
@@ -168,6 +488,9 @@ public struct OpenAIChatMessage: Sendable, Equatable, Decodable {
         }
         self.role = role
         self.reasoningContent = try container.decodeIfPresent(String.self, forKey: .reasoningContent)
+        self.toolCalls = try container.decodeIfPresent([OpenAIToolCall].self, forKey: .toolCalls)
+        self.toolCallId = try container.decodeIfPresent(String.self, forKey: .toolCallId)
+        self.name = try container.decodeIfPresent(String.self, forKey: .name)
 
         if !container.contains(.content) {
             self.content = ""
@@ -234,6 +557,9 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
     public let stop: [String]
     public let n: Int?
     public let reasoningEffort: OpenAIReasoningEffort?
+    public let tools: [OpenAIToolDefinition]
+    public let toolChoice: OpenAIToolChoice?
+    public let parallelToolCalls: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case model
@@ -248,6 +574,9 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
         case stop
         case n
         case reasoningEffort = "reasoning_effort"
+        case tools
+        case toolChoice = "tool_choice"
+        case parallelToolCalls = "parallel_tool_calls"
     }
 
     public init(
@@ -262,7 +591,10 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
         seed: UInt64? = nil,
         stop: [String] = [],
         n: Int? = nil,
-        reasoningEffort: OpenAIReasoningEffort? = nil
+        reasoningEffort: OpenAIReasoningEffort? = nil,
+        tools: [OpenAIToolDefinition] = [],
+        toolChoice: OpenAIToolChoice? = nil,
+        parallelToolCalls: Bool? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -276,6 +608,9 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
         self.stop = stop
         self.n = n
         self.reasoningEffort = reasoningEffort
+        self.tools = tools
+        self.toolChoice = toolChoice
+        self.parallelToolCalls = parallelToolCalls
     }
 
     public init(from decoder: Decoder) throws {
@@ -330,6 +665,11 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
         } else {
             self.reasoningEffort = nil
         }
+
+        self.tools = try container.decodeIfPresent([OpenAIToolDefinition].self, forKey: .tools) ?? []
+        self.toolChoice = try container.decodeIfPresent(OpenAIToolChoice.self, forKey: .toolChoice)
+        self.parallelToolCalls = try container.decodeIfPresent(
+            Bool.self, forKey: .parallelToolCalls)
     }
 
     public func validated() throws -> ValidatedChatCompletionRequest {
@@ -339,6 +679,67 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
         }
         guard !messages.isEmpty else {
             throw OpenAIAPIError.invalidRequest("'messages' must not be empty", param: "messages")
+        }
+        for (idx, message) in messages.enumerated() {
+            if let calls = message.toolCalls, !calls.isEmpty {
+                guard message.role == .assistant else {
+                    throw OpenAIAPIError.invalidRequest(
+                        "messages[\(idx)].tool_calls is only valid for assistant messages",
+                        param: "messages")
+                }
+                for call in calls {
+                    guard !call.function.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    else {
+                        throw OpenAIAPIError.invalidRequest(
+                            "messages[\(idx)].tool_calls[].function.name must not be empty",
+                            param: "messages")
+                    }
+                }
+            }
+            if message.role == .tool {
+                if let callId = message.toolCallId,
+                    callId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                {
+                    throw OpenAIAPIError.invalidRequest(
+                        "messages[\(idx)].tool_call_id must not be empty",
+                        param: "messages")
+                }
+                guard message.toolCallId != nil else {
+                    throw OpenAIAPIError.invalidRequest(
+                        "messages[\(idx)] with role 'tool' requires 'tool_call_id'",
+                        param: "messages")
+                }
+            }
+        }
+        for (idx, tool) in tools.enumerated() {
+            guard tool.type == "function" else {
+                throw OpenAIAPIError.invalidRequest(
+                    "Unsupported tool type '\(tool.type)' at tools[\(idx)]. Expected 'function'",
+                    param: "tools")
+            }
+            guard !tool.function.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw OpenAIAPIError.invalidRequest(
+                    "tools[\(idx)].function.name must not be empty",
+                    param: "tools")
+            }
+        }
+        if let toolChoice {
+            switch toolChoice {
+            case .auto, .none:
+                break
+            case .required:
+                guard !tools.isEmpty else {
+                    throw OpenAIAPIError.invalidRequest(
+                        "tool_choice 'required' requires at least one tool",
+                        param: "tool_choice")
+                }
+            case .function(let name):
+                guard tools.contains(where: { $0.function.name == name }) else {
+                    throw OpenAIAPIError.invalidRequest(
+                        "tool_choice references unknown function '\(name)'",
+                        param: "tool_choice")
+                }
+            }
         }
         if let n, n != 1 {
             throw OpenAIAPIError.invalidRequest(
@@ -375,7 +776,10 @@ public struct OpenAIChatCompletionRequest: Decodable, Sendable, Equatable {
             topP: Float(effectiveTopP),
             seed: seed,
             stopSequences: nonEmptyStops,
-            reasoningEffort: reasoningEffort)
+            reasoningEffort: reasoningEffort,
+            tools: tools,
+            toolChoice: toolChoice,
+            parallelToolCalls: parallelToolCalls)
     }
 }
 
@@ -392,6 +796,16 @@ public struct ValidatedChatCompletionRequest: Sendable, Equatable {
     public let seed: UInt64?
     public let stopSequences: [String]
     public let reasoningEffort: OpenAIReasoningEffort?
+    public let tools: [OpenAIToolDefinition]
+    public let toolChoice: OpenAIToolChoice?
+    public let parallelToolCalls: Bool?
+
+    /// True when `tools` is non-empty and `tool_choice` is not explicitly `"none"`.
+    public var allowsToolCalls: Bool {
+        guard !tools.isEmpty else { return false }
+        if case .some(.none) = toolChoice { return false }
+        return true
+    }
 
     public init(
         model: String,
@@ -403,7 +817,10 @@ public struct ValidatedChatCompletionRequest: Sendable, Equatable {
         topP: Float = 1,
         seed: UInt64? = nil,
         stopSequences: [String] = [],
-        reasoningEffort: OpenAIReasoningEffort? = nil
+        reasoningEffort: OpenAIReasoningEffort? = nil,
+        tools: [OpenAIToolDefinition] = [],
+        toolChoice: OpenAIToolChoice? = nil,
+        parallelToolCalls: Bool? = nil
     ) {
         self.model = model
         self.messages = messages
@@ -415,6 +832,9 @@ public struct ValidatedChatCompletionRequest: Sendable, Equatable {
         self.seed = seed
         self.stopSequences = stopSequences
         self.reasoningEffort = reasoningEffort
+        self.tools = tools
+        self.toolChoice = toolChoice
+        self.parallelToolCalls = parallelToolCalls
     }
 }
 
@@ -499,18 +919,56 @@ public struct OpenAIUsage: Codable, Sendable, Equatable {
 public struct OpenAIChatCompletionResponse: Codable, Sendable, Equatable {
     public struct Message: Codable, Sendable, Equatable {
         public let role: String
-        public let content: String
+        public let content: String?
         public let reasoningContent: String?
+        public let toolCalls: [OpenAIToolCall]?
 
         private enum CodingKeys: String, CodingKey {
             case role, content
             case reasoningContent = "reasoning_content"
+            case toolCalls = "tool_calls"
         }
 
-        public init(role: String = "assistant", content: String, reasoningContent: String? = nil) {
+        public init(
+            role: String = "assistant",
+            content: String?,
+            reasoningContent: String? = nil,
+            toolCalls: [OpenAIToolCall]? = nil
+        ) {
             self.role = role
-            self.content = content
+            let normalizedTools = (toolCalls?.isEmpty == false) ? toolCalls : nil
+            if let normalizedTools, (content == nil || content == "") {
+                self.content = nil
+                self.toolCalls = normalizedTools
+            } else {
+                self.content = content ?? ""
+                self.toolCalls = normalizedTools
+            }
             self.reasoningContent = reasoningContent
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.role = try container.decode(String.self, forKey: .role)
+            self.content = try container.decodeIfPresent(String.self, forKey: .content)
+            self.reasoningContent = try container.decodeIfPresent(
+                String.self, forKey: .reasoningContent)
+            self.toolCalls = try container.decodeIfPresent(
+                [OpenAIToolCall].self, forKey: .toolCalls)
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(role, forKey: .role)
+            if let content {
+                try container.encode(content, forKey: .content)
+            } else {
+                try container.encodeNil(forKey: .content)
+            }
+            try container.encodeIfPresent(reasoningContent, forKey: .reasoningContent)
+            if let toolCalls, !toolCalls.isEmpty {
+                try container.encode(toolCalls, forKey: .toolCalls)
+            }
         }
     }
 
@@ -544,6 +1002,7 @@ public struct OpenAIChatCompletionResponse: Codable, Sendable, Equatable {
         model: String,
         content: String,
         reasoningContent: String?,
+        toolCalls: [OpenAIToolCall]? = nil,
         finishReason: String,
         usage: OpenAIUsage
     ) {
@@ -551,16 +1010,48 @@ public struct OpenAIChatCompletionResponse: Codable, Sendable, Equatable {
         self.object = "chat.completion"
         self.created = created
         self.model = model
+        let hasTools = (toolCalls?.isEmpty == false)
+        let messageContent: String? = (hasTools && content.isEmpty) ? nil : content
         self.choices = [
             Choice(
                 index: 0,
                 message: Message(
                     role: "assistant",
-                    content: content,
-                    reasoningContent: reasoningContent),
+                    content: messageContent,
+                    reasoningContent: reasoningContent,
+                    toolCalls: toolCalls),
                 finishReason: finishReason)
         ]
         self.usage = usage
+    }
+}
+
+public struct OpenAIToolCallDelta: Encodable, Sendable, Equatable {
+    public struct FunctionDelta: Encodable, Sendable, Equatable {
+        public let name: String?
+        public let arguments: String?
+
+        public init(name: String? = nil, arguments: String? = nil) {
+            self.name = name
+            self.arguments = arguments
+        }
+    }
+
+    public let index: Int
+    public let id: String?
+    public let type: String?
+    public let function: FunctionDelta?
+
+    public init(
+        index: Int,
+        id: String? = nil,
+        type: String? = nil,
+        function: FunctionDelta? = nil
+    ) {
+        self.index = index
+        self.id = id
+        self.type = type
+        self.function = function
     }
 }
 
@@ -569,16 +1060,24 @@ public struct OpenAIChatCompletionChunk: Encodable, Sendable, Equatable {
         public let role: String?
         public let content: String?
         public let reasoningContent: String?
+        public let toolCalls: [OpenAIToolCallDelta]?
 
         private enum CodingKeys: String, CodingKey {
             case role, content
             case reasoningContent = "reasoning_content"
+            case toolCalls = "tool_calls"
         }
 
-        public init(role: String? = nil, content: String? = nil, reasoningContent: String? = nil) {
+        public init(
+            role: String? = nil,
+            content: String? = nil,
+            reasoningContent: String? = nil,
+            toolCalls: [OpenAIToolCallDelta]? = nil
+        ) {
             self.role = role
             self.content = content
             self.reasoningContent = reasoningContent
+            self.toolCalls = toolCalls
         }
     }
 

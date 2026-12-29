@@ -10,10 +10,8 @@ struct ModelCopyPlace: Equatable {
 
 /// What the files of a model on this device allow, read from the scan.
 ///
-/// The row, the page and the Locations list all say it the same way. The
-/// copy they describe is the best one that is plugged in, and otherwise the
-/// best one anywhere: complete before incomplete, checked before unchecked,
-/// then larger.
+/// The row, the page and the Locations list all say it the same way. The row
+/// and the page speak about one copy, `InstalledModels.describedCopy(of:)`.
 enum ModelCopyState: Equatable {
     case ready
     case needsCheck
@@ -22,9 +20,9 @@ enum ModelCopyState: Equatable {
 
     /// Nil when the model has no copy on this device.
     static func resolve(
-        _ installations: [DiscoveredArtifact], places: [String: ModelCopyPlace]
+        _ copy: DiscoveredArtifact?, places: [String: ModelCopyPlace]
     ) -> ModelCopyState? {
-        guard let copy = described(installations, places: places) else { return nil }
+        guard let copy else { return nil }
         let place = places[copy.locationPath]
         guard place?.isMounted == true else {
             return .driveAway(
@@ -39,14 +37,6 @@ enum ModelCopyState: Equatable {
         return copy.verification == .fullyVerified ? .ready : .needsCheck
     }
 
-    /// The copy a row or the page speaks about.
-    static func described(
-        _ installations: [DiscoveredArtifact], places: [String: ModelCopyPlace]
-    ) -> DiscoveredArtifact? {
-        let mounted = installations.filter { places[$0.locationPath]?.isMounted == true }
-        return (mounted.isEmpty ? installations : mounted).max { rank($0) < rank($1) }
-    }
-
     /// The one status word a Locations row carries, or nil when the copy is
     /// ready.
     var word: String? {
@@ -56,17 +46,6 @@ enum ModelCopyState: Equatable {
         case .driveAway: return "Not connected"
         case .incomplete: return "Incomplete"
         }
-    }
-
-    private static func rank(_ copy: DiscoveredArtifact) -> (Int, Int, UInt64) {
-        let complete = copy.isComplete == false ? 0 : 1
-        let checked: Int
-        switch copy.verification {
-        case .unverified: checked = 0
-        case .spotChecked: checked = 1
-        case .fullyVerified: checked = 2
-        }
-        return (complete, checked, copy.bytesOnDisk)
     }
 }
 
@@ -209,8 +188,12 @@ enum ModelPublisherIdentity: Equatable {
         modelID: ModelID, displayName: String, repositoryID: String?
     ) -> ModelPublisherIdentity {
         if modelID == .kimiK3 { return .kimi }
-        if modelID == .deepseekV4Flash { return .deepSeek }
-        if modelID == .deepseekV41Flash { return .deepSeek }
+        if modelID == .deepseekV4Flash || modelID == .deepseekV41Flash
+            || modelID == .deepseekV41Flash_GSQRCO
+        {
+            return .deepSeek
+        }
+        if modelID == .qwen4_35BA3B || modelID == .qwen4_35BA3B_GSQRCO { return .qwen }
         if modelID == .minimaxH3 { return .miniMax }
 
         let tokens = [modelID.rawValue, displayName, repositoryID ?? ""]

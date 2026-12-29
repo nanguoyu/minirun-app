@@ -302,8 +302,8 @@ public actor ArtifactVerifier {
             throw ArtifactVerificationError.unidentifiedArtifact(rootPath: artifact.rootPath)
         }
         // The publication this container answers to: the listed one, or a
-        // retained one whose release the container's own index states (an
-        // original V4.1 copy after the listing moved to 1017), at the commit
+        // retained one whose release the container's own index states (a
+        // 1017 copy of V4.1 after the listing moved to 1214), at the commit
         // the root's stored record names.
         guard
             let answering = catalog.publication(
@@ -778,8 +778,10 @@ public actor ArtifactVerifier {
     ) async throws -> ArtifactVerificationRecord {
         // The pinned publication the container's release answers to. A
         // transfer is planned from the listing, so a retained release only
-        // arrives here from a transfer started before the listing moved, and
-        // the repository guard below then sends it to an explicit pass.
+        // arrives here from a transfer started before the listing moved. Its
+        // proof is kept when it was planned at the retained pin, as a 1017
+        // transfer was; the repository guard below sends any other commit to
+        // an explicit pass.
         guard let descriptor = catalog.publication(for: proof.model, index: index),
             let repo = descriptor.source.repo
         else {

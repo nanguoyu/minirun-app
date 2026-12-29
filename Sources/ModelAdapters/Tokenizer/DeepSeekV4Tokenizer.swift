@@ -239,6 +239,55 @@ public final class DeepSeekV4Vocabulary: @unchecked Sendable {
             throw VocabularyError.unsupportedText(
                 "message text contains tokenizer control '\(marker)'; controls may only be inserted by the typed V4 chat template")
         }
+        return try encodeOrdinary(text)
+    }
+
+    /// Encodes chat-template scaffolding (e.g. DSML tags and tool instructions),
+    /// resolving any declared added tokens in `text` to their exact token IDs while
+    /// BPE-encoding surrounding ordinary text. Never call this on user-supplied data.
+    public func encodeScaffolding(_ text: String) throws -> [Int] {
+        guard !text.isEmpty else { return [] }
+        guard !addedTokenContents.isEmpty else {
+            return try encodeOrdinary(text)
+        }
+        var result: [Int] = []
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            // Find the earliest occurrence of any declared added token (breaking ties by
+            // longest token first, since `addedTokenContents` is sorted longest-first).
+            var earliestRange: Range<String.Index>?
+            var matchedMarker: String?
+            for marker in addedTokenContents {
+                guard let range = text.range(of: marker, options: .literal, range: cursor..<text.endIndex)
+                else { continue }
+                if let current = earliestRange {
+                    if range.lowerBound < current.lowerBound {
+                        earliestRange = range
+                        matchedMarker = marker
+                    }
+                } else {
+                    earliestRange = range
+                    matchedMarker = marker
+                }
+            }
+            guard let matchRange = earliestRange, let marker = matchedMarker,
+                let tokenID = tokenIDs[marker]
+            else {
+                result.append(contentsOf: try encodeOrdinary(String(text[cursor...])))
+                break
+            }
+            if matchRange.lowerBound > cursor {
+                result.append(
+                    contentsOf: try encodeOrdinary(String(text[cursor..<matchRange.lowerBound])))
+            }
+            result.append(tokenID)
+            cursor = matchRange.upperBound
+        }
+        return result
+    }
+
+    private func encodeOrdinary(_ text: String) throws -> [Int] {
+        guard !text.isEmpty else { return [] }
         var pieces = [text]
         for splitter in splitters {
             pieces = pieces.flatMap { Self.isolatedPieces(in: $0, using: splitter) }

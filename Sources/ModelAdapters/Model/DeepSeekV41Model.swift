@@ -593,27 +593,12 @@ public final class DeepSeekV41Model {
     /// Cumulative prefill acceleration telemetry for this model instance.
     public private(set) var prefillAccelerationStats = PrefillAccelerationStats()
 
-    /// The first backbone block eligible for exact CED prefill skipping: one
-    /// past the last global KV / candidate source layer (21 for published V4.1
-    /// Flash). Blocks `>= cedStartBlock` write only their own sliding-window
-    /// ring and never publish global KV, index keys, or a candidate mask.
-    public var cedStartBlock: Int {
-        guard let lastKV = config.keyValueSourceLayers.max() else {
-            return config.numberOfLayers
-        }
-        let lastProducer = max(lastKV, config.candidateSourceLayer)
-        return min(config.numberOfLayers, lastProducer + 1)
-    }
+    /// ``DeepSeekV41Config/cedStartBlock`` of this model's configuration.
+    public var cedStartBlock: Int { config.cedStartBlock }
 
-    /// Exact causal sliding-window tail tokens required after a non-final chunk
-    /// for `block` (`cedStartBlock ..< numberOfLayers`) to be skipped at zero
-    /// bit differences: `(numberOfLayers - block) * (slidingWindow - 1) + 1`.
+    /// ``DeepSeekV41Config/cedTailTokens(forBlock:)`` of this model's configuration.
     public func cedTailTokens(forBlock block: Int) -> Int {
-        guard block >= cedStartBlock, block < config.numberOfLayers else {
-            return .max
-        }
-        let layersFromHere = config.numberOfLayers - block
-        return layersFromHere * (config.slidingWindow - 1) + 1
+        config.cedTailTokens(forBlock: block)
     }
 
     /// Number of leading blocks `0 ..< count` that must execute on a chunk when
@@ -621,21 +606,13 @@ public final class DeepSeekV41Model {
     /// `prefill` or `extend` call.
     public func cedActiveBlockCount(remainingAfterPass: Int) -> Int {
         guard enablesCEDPrefill,
-            remainingAfterPass > 0,
             trace == nil,
             indexObserver == nil,
             dsparkTrace == nil
         else {
             return config.numberOfLayers
         }
-        let start = cedStartBlock
-        guard start < config.numberOfLayers else { return config.numberOfLayers }
-        for block in start..<config.numberOfLayers {
-            if remainingAfterPass >= cedTailTokens(forBlock: block) {
-                return block
-            }
-        }
-        return config.numberOfLayers
+        return config.cedActiveBlockCount(remainingAfterPass: remainingAfterPass)
     }
     /// Backbone blocks only. The three DSpark blocks are published and named,
     /// and the text path does not run them (ADR 0017 found V4's drafter did

@@ -5,7 +5,7 @@
   "models" : [
     {
       "id" : "deepseek-v4-flash",
-      "displayName" : "DeepSeek V4 Flash",
+      "displayName" : "DeepSeek V4 Flash (4-bit)",
       "architecture" : "deepseekV4FlashMoE",
       "layout" : "v4FlashUnitBundle",
       "source" : {
@@ -31,18 +31,18 @@
     },
     {
       "id" : "deepseek-v41-flash",
-      "displayName" : "DeepSeek V4.1 Flash",
+      "displayName" : "DeepSeek V4.1 Flash (4-bit)",
       "architecture" : "deepseekV41FlashMoE",
       "layout" : "v41FlashUnitBundle",
       "source" : {
         "kind" : "huggingFaceRepo",
         "repo" : {
-          "repoId" : "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun",
-          "revision" : "f05a3185ea1372c37328a61c060a486f942677b9"
+          "repoId" : "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun",
+          "revision" : "3b745e9f83d3419192cadc711193e91c606acf72"
         }
       },
       "payloadBytes" : 517260264264,
-      "metadataBytes" : 7066074,
+      "metadataBytes" : 7074010,
       "payloadFileCount" : 557,
       "metadataFileCount" : 67,
       "largestFileBytes" : 8192016384,
@@ -51,15 +51,41 @@
       "licenseName" : "MIT (repository tag license:mit)",
       "licenseAcknowledgementRequired" : true,
       "notes" : [
-        "DeepSeek's 1017 release of V4.1 Flash, which replaced the original release in this catalogue. The same configuration, tokenizer and tensor table as the original, different weights; a copy of the original already on a drive answers to its own publication (RetainedPublications).",
-        "624 files: 557 payload, 67 metadata. The payload counts and bytes are the tree staged on 2026-12-03 and checked file for file against its digest table on 2026-12-04, and equal the original's. The metadata counts and bytes match the live repository tree at f05a3185ea1372c37328a61c060a486f942677b9: the 66 staged metadata files with the promoted card (6,286 bytes, held by test_v41_publish_to_hub.py) plus the Hub-managed .gitattributes (41,914 bytes).",
+        "DeepSeek's 1214 release of V4.1 Flash, which replaced the 1017 release in this catalogue. The same configuration, tokenizer and tensor table as 1017 and the original, different weights; a copy of either already on a drive answers to its own publication (RetainedPublications).",
+        "624 files: 557 payload, 67 metadata. The counts and bytes are the published tree's at 3b745e9f83d3419192cadc711193e91c606acf72, file for file in the digest table written from that commit on 2026-12-15.",
         "26 of the payload files and 210 GB of the total are the two conditional-memory tables, each a slice of a 384-million-row table stored as 4 KiB row pages and addressed by row number from the geometry in its unit's manifest.json.",
         "This build decodes it. The stated minimum is the product floor DeepSeekV41ProductMemoryBudget declares: the measured transient envelope plus the routed-expert pool at the default twenty slots plus the bounded generation state plus the host buffers a run keeps between reads. At that budget every block is streamed and the output head is walked in row windows; a larger budget buys residency through the memory dial, up to the budget that pins all forty blocks and the head."
       ]
     },
     {
+      "id" : "deepseek-v41-flash-gsq-rco",
+      "displayName" : "DeepSeek V4.1 Flash (2-bit)",
+      "architecture" : "deepseekV41FlashMoE",
+      "layout" : "v41FlashGGMLContainer",
+      "source" : {
+        "kind" : "huggingFaceRepo",
+        "repo" : {
+          "repoId" : "nanguoyu/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-minirun",
+          "revision" : "80acb7eaedd1c3e63cf27942c066a0f1cea59364"
+        }
+      },
+      "payloadBytes" : 233431220224,
+      "metadataBytes" : 6445267,
+      "payloadFileCount" : 85,
+      "metadataFileCount" : 8,
+      "largestFileBytes" : 56176173056,
+      "minimumBudgetBytes" : 3410000000,
+      "runner" : "decodeRunner",
+      "licenseName" : "MIT (repository tag license:mit)",
+      "licenseAcknowledgementRequired" : true,
+      "notes" : [
+        "93 files: 85 payload, 8 metadata. Verbatim repack of ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF (IQ1_M routed experts and IQ4_NL Engram tables) at 02631ea947c2548e52b520d72a8fe63d43804bf5.",
+        "This build decodes it with the native Metal GGML runner. The stated minimum is 3.41 GB (single-layer streamed dense weights, streamed output head, and SLRU expert slab pool); larger budgets keep dense layers, the output head, and routed experts resident through the memory dial."
+      ]
+    },
+    {
       "id" : "kimi-k3",
-      "displayName" : "Kimi K3",
+      "displayName" : "Kimi K3 (4-bit)",
       "architecture" : "kimiK3MoE",
       "layout" : "k3FlagshipLayerStreams",
       "source" : {
@@ -86,7 +112,7 @@
     },
     {
       "id" : "minimax-h3",
-      "displayName" : "MiniMax H3",
+      "displayName" : "MiniMax H3 (8-bit)",
       "architecture" : "minimaxH3Video",
       "layout" : "h3UnitBundle",
       "source" : {
@@ -108,6 +134,32 @@
       "notes" : [
         "896 files: 778 payload, 118 metadata. Sixteen of the payload files are stored as plain git blobs rather than LFS objects, so they carry a git-blob SHA-1 and no SHA-256 at all.",
         "This build can fetch and verify the artifact but ships no runner for it."
+      ]
+    },
+    {
+      "id" : "qwen4-35b-a3b-gsq-rco",
+      "displayName" : "Qwen4 35B-A3B (3-bit)",
+      "architecture" : "qwen4MoE",
+      "layout" : "qwen4GGMLContainer",
+      "source" : {
+        "kind" : "huggingFaceRepo",
+        "repo" : {
+          "repoId" : "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+          "revision" : "e5388744aa4ff33ef1fd043580a700fc227bddeb"
+        }
+      },
+      "payloadBytes" : 37460971520,
+      "metadataBytes" : 5405641,
+      "payloadFileCount" : 85,
+      "metadataFileCount" : 8,
+      "largestFileBytes" : 21845839872,
+      "minimumBudgetBytes" : 2300000000,
+      "runner" : "decodeRunner",
+      "licenseName" : "Apache-2.0 (repository tag license:apache-2.0)",
+      "licenseAcknowledgementRequired" : true,
+      "notes" : [
+        "93 files: 85 payload, 8 metadata. Verbatim repack of ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (IQ3_XXS routed experts, Q8_0 n-gram table, and mtp00 draft head) at 5b8788d17dd22efd7ba0b78c05ac2d02ce35a121.",
+        "This build decodes it with the native Metal GGML runner. The stated minimum is 2.30 GB (streamed output head and SLRU expert slab pool); larger budgets keep the output head, MTP draft head, and routed experts resident through the memory dial."
       ]
     }
   ]

@@ -111,11 +111,11 @@ final class DeepSeekV41ProductTokenizer: VerifiedPromptTokenizing, @unchecked Se
 ///
 /// A container is accepted for what it states about itself: its `index.json`
 /// names one source repository and revision, and that pair must be a
-/// ``DeepSeekV41Release`` (the original or 1017, ADR 0024), with the
+/// ``DeepSeekV41Release`` (the original, 1017 or 1214, ADR 0024), with the
 /// configuration and tokenizer carried from the same source. A verified
 /// publication must also come from that release's own repository, so a 1017
-/// container republished under the original's name, or the original's under
-/// 1017's, is refused rather than run under the other's identity.
+/// container republished under 1214's name, or 1214's under 1017's, is
+/// refused rather than run under the other's identity.
 enum DeepSeekV41ProductArtifact {
     static func accepts(_ index: ArtifactIndexIdentity) -> Bool {
         release(of: index) != nil

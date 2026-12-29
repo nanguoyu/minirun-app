@@ -178,9 +178,10 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
         v41Index(source: release.sourceRepository, revision: release.sourceRevision)
     }
 
-    /// A container is accepted for the release its own index states, the
-    /// original or 1017, and the original stays exactly what it was.
-    func testTheBindingAcceptsEitherReleaseByWhatItsIndexStates() {
+    /// A container is accepted for the release its own index states: the
+    /// original, 1017 or 1214.
+    func testTheBindingAcceptsEveryReleaseByWhatItsIndexStates() {
+        XCTAssertEqual(DeepSeekV41Release.known.map(\.name), ["original", "1017", "1214"])
         for release in DeepSeekV41Release.known {
             XCTAssertTrue(DeepSeekV41ProductArtifact.accepts(v41Index(release)), release.name)
             XCTAssertEqual(DeepSeekV41ProductArtifact.release(of: v41Index(release)), release)
@@ -190,7 +191,16 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
     func testTheBindingRefusesAnUnknownOrCrossedSourceAndASplitIdentity() {
         let original = DeepSeekV41Release.original
         let release1017 = DeepSeekV41Release.release1017
+        let release1214 = DeepSeekV41Release.release1214
         let refused = [
+            v41Index(
+                source: release1214.sourceRepository, revision: String(repeating: "b", count: 40)),
+            v41Index(source: release1214.sourceRepository, revision: release1017.sourceRevision),
+            v41Index(source: release1017.sourceRepository, revision: release1214.sourceRevision),
+            // 1214 weights whose configuration claims 1017's repository.
+            v41Index(
+                source: release1214.sourceRepository, revision: release1214.sourceRevision,
+                configurationSource: release1017.sourceRepository),
             v41Index(source: original.sourceRepository, revision: String(repeating: "b", count: 40)),
             v41Index(source: release1017.sourceRepository, revision: original.sourceRevision),
             v41Index(source: "deepseek-ai/DeepSeek-V4.1-Flash-1018", revision: release1017.sourceRevision),
@@ -223,17 +233,24 @@ final class DeepSeekV41ProductRuntimeTests: XCTestCase {
                         repoID: release.publicationRepository, revision: "main"),
                     index: v41Index(release)))
         }
+        // A container of one release under another's name, every pair both
+        // ways: a 1017 container named 1214 among them.
+        for held in DeepSeekV41Release.known {
+            for named in DeepSeekV41Release.known where named != held {
+                XCTAssertNil(
+                    DeepSeekV41ProductArtifact.release(
+                        publishedBy: HuggingFaceRepoRef(
+                            repoID: named.publicationRepository, revision: commit),
+                        index: v41Index(held)), "\(held.name) named \(named.name)")
+            }
+        }
+        // Nor the 2-bit container's repository, whose name also says 1214.
         XCTAssertNil(
             DeepSeekV41ProductArtifact.release(
                 publishedBy: HuggingFaceRepoRef(
-                    repoID: DeepSeekV41Release.original.publicationRepository, revision: commit),
-                index: v41Index(.release1017)))
-        XCTAssertNil(
-            DeepSeekV41ProductArtifact.release(
-                publishedBy: HuggingFaceRepoRef(
-                    repoID: DeepSeekV41Release.release1017.publicationRepository,
+                    repoID: "nanguoyu/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-minirun",
                     revision: commit),
-                index: v41Index(.original)))
+                index: v41Index(.release1214)))
         XCTAssertNil(
             DeepSeekV41ProductArtifact.release(
                 publishedBy: HuggingFaceRepoRef(

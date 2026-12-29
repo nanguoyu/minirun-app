@@ -26,6 +26,12 @@ final class DownloadController {
     /// failed. The page's notice says it in the failure's sentence.
     private(set) var failureReason: TransferFailureReason?
     private(set) var plan: DownloadPlan?
+    /// The files of an earlier release this download completes, or nil for a
+    /// download of the listed one.
+    @ObservationIgnored private var continuation: DownloadContinuation?
+    /// Whether the damaged files the closing check names are fetched again
+    /// without asking, once: the person already asked with Download Again.
+    @ObservationIgnored private var fetchesDamagedFiles = false
     private(set) var report: VerificationReport?
     private(set) var lastError: DownloadError?
     /// The raw description of the last failure, for Copy Details and logs.
@@ -134,6 +140,21 @@ final class DownloadController {
         self.manager = manager
     }
 
+    /// A download that completes files of an earlier release where they are,
+    /// whatever the catalogue lists now.
+    init(
+        entry: CatalogEntry, manager: any DownloadManaging,
+        continuing continuation: DownloadContinuation, fetchesDamagedFiles: Bool = false
+    ) {
+        self.entry = entry
+        self.model = entry.id
+        self.manager = manager
+        self.continuation = continuation
+        self.fetchesDamagedFiles = fetchesDamagedFiles
+        self.plan = continuation.plan
+        self.state = continuation.plan == nil ? .notStarted : .awaitingDestination
+    }
+
     init(
         entry: CatalogEntry, manager: any DownloadManaging,
         restoredState: DownloadJobState, summary: DownloadJobSummary
@@ -181,7 +202,7 @@ final class DownloadController {
         actionNotice = nil
         state = .resolvingIndex
         do {
-            plan = try await manager.plan(for: entry.descriptor)
+            plan = try await manager.plan(for: continuation?.publication ?? entry.descriptor)
             state = .awaitingDestination
         } catch {
             operationError = String(describing: error)
@@ -216,7 +237,10 @@ final class DownloadController {
             scope?.release()
             return false
         }
-        guard let layout = ArtifactFolderPolicy.resolve(picked: destination, plan: plan) else {
+        let resolved =
+            continuation.map { $0.with(plan: plan).layout(picked: destination) }
+            ?? ArtifactFolderPolicy.resolve(picked: destination, plan: plan)
+        guard let layout = resolved else {
             scope?.release()
             operationError =
                 "\(plan.repo.repoID) is not a repository name Minirun can turn into a folder."
@@ -229,6 +253,14 @@ final class DownloadController {
             scope?.release()
             operationError = refusal
             actionNotice = DestinationRefusal.occupied(detail: refusal).notice
+            return false
+        }
+        if let copy = continuation?.copy, layout.state != .reusable {
+            // The copy left since the scan. Completing it would now be the
+            // whole earlier release again.
+            scope?.release()
+            operationError = "\(copy.rootPath) no longer holds the copy to complete"
+            actionNotice = DestinationRefusal.startFailed(detail: operationError ?? "").notice
             return false
         }
         if layout.state == .absent {
@@ -664,6 +696,20 @@ final class DownloadController {
 
         case .failed(let error, let progress):
             lastError = error
+            if case .incomplete = state, let report, report.damage == error,
+                report.unreadable.isEmpty
+            {
+                // The closing check's own ending. Its report names the files to
+                // fetch again, and a new start would take them up by their size
+                // and fail the same way. With a file it could not read, the
+                // drive may be at fault, and nothing is offered for deletion.
+                if fetchesDamagedFiles {
+                    fetchesDamagedFiles = false
+                    isAwaitingTransfer = true
+                    Task { await repair() }
+                }
+                return
+            }
             operationError = error.description
             switch error {
             case .transport, .interrupted, .scopeLost, .insufficientFreeSpace:
@@ -1130,5 +1176,53 @@ enum TransferFailureReason: Equatable, Sendable {
 
     private static func saysNoSuchFile(_ text: String) -> Bool {
         text.localizedCaseInsensitiveContains("no such file")
+    }
+}
+
+/// Files of an earlier release already on a drive, and what completes them:
+/// the release they came from, never the one listed now, in the folder that
+/// holds them.
+struct DownloadContinuation: Equatable {
+    /// The publication the files answer to.
+    let publication: ModelDescriptor
+    /// The folder the files are in, whatever its name.
+    let folder: URL
+    /// The publication's plan, once it is known.
+    let plan: DownloadPlan?
+    /// The copy to complete or mend, or nil for a stopped download, whose
+    /// plan and folder its own record holds.
+    let copy: DiscoveredArtifact?
+
+    var repository: HuggingFaceRepoRef? { publication.source.repo }
+    var totalBytes: UInt64 { plan?.totalBytes ?? publication.totalBytes }
+
+    /// Whether `directory` is the folder or holds it.
+    func isInside(_ directory: URL) -> Bool {
+        let own = folder.standardizedFileURL.pathComponents
+        let outer = directory.standardizedFileURL.pathComponents
+        return own.starts(with: outer)
+    }
+
+    /// The layout of a download confirmed at `directory`: the folder itself
+    /// where `directory` reaches it, and otherwise as for any new download.
+    func layout(picked directory: URL) -> DownloadDestinationLayout? {
+        guard let repository else { return nil }
+        let planned = plan?.files.map(\.path)
+        guard isInside(directory) else {
+            return ArtifactFolderPolicy.resolve(
+                picked: directory, repository: repository, model: publication.id,
+                plannedPaths: planned)
+        }
+        let own = folder.standardizedFileURL
+        return DownloadDestinationLayout(
+            parent: own.deletingLastPathComponent(), directory: own,
+            subfolderName: own.lastPathComponent,
+            state: ArtifactFolderPolicy.classify(
+                own, repository: repository, model: publication.id, plannedPaths: planned))
+    }
+
+    func with(plan: DownloadPlan) -> DownloadContinuation {
+        DownloadContinuation(
+            publication: publication, folder: folder, plan: plan, copy: copy)
     }
 }

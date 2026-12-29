@@ -78,6 +78,9 @@ struct MemoryProfile: Equatable, Sendable {
     /// Qwen4's rung ladder at one conversation's length, when this profile
     /// describes Qwen4 (``Qwen4DialProfile``). Nil for every other model.
     let qwen4: Qwen4DialProfile?
+    /// GGML rung ladder at one conversation's length, when this profile
+    /// describes a GSQ-RCO GGML container (``GGMLDialProfile``). Nil otherwise.
+    let ggml: GGMLDialProfile?
 
     init(
         census: ArtifactCensus,
@@ -87,7 +90,8 @@ struct MemoryProfile: Equatable, Sendable {
         onRecordMinimumBudgetBytes: UInt64?,
         provenance: Provenance,
         deepSeekLadder: DeepSeekV4MemoryDialInputs.ArtifactProfile? = nil,
-        qwen4: Qwen4DialProfile? = nil
+        qwen4: Qwen4DialProfile? = nil,
+        ggml: GGMLDialProfile? = nil
     ) {
         self.census = census
         self.expertPoolBytes = expertPoolBytes
@@ -97,6 +101,7 @@ struct MemoryProfile: Equatable, Sendable {
         self.provenance = provenance
         self.deepSeekLadder = deepSeekLadder
         self.qwen4 = qwen4
+        self.ggml = ggml
     }
 
     /// Qwen4's profile: nothing but the ladder. The floor rung's plan at the
@@ -108,6 +113,18 @@ struct MemoryProfile: Equatable, Sendable {
             workingSetReserveBytes: 0,
             requiredMinimumBudgetBytes: dial.floorBytes, onRecordMinimumBudgetBytes: nil,
             provenance: provenance, qwen4: dial)
+    }
+
+    /// GGML GSQ-RCO profile backed directly by ``GGMLDialLadder``. The floor
+    /// rung's plan at the conversation's length is the exact refusal boundary.
+    static func forGGML(
+        _ dial: GGMLDialProfile, provenance: Provenance = .measured
+    ) -> MemoryProfile {
+        MemoryProfile(
+            census: CatalogFixtures.unknownGeometryCensus, expertPoolBytes: 0,
+            workingSetReserveBytes: 0,
+            requiredMinimumBudgetBytes: dial.floorBytes, onRecordMinimumBudgetBytes: nil,
+            provenance: provenance, ggml: dial)
     }
 
     /// The planner's floor, built from this profile's own terms.
@@ -146,7 +163,8 @@ struct MemoryProfile: Equatable, Sendable {
     }
 
     var layerCount: Int {
-        qwen4?.ladder.config.numberOfLayers
+        ggml?.ladder.numberOfLayers
+            ?? qwen4?.ladder.config.numberOfLayers
             ?? deepSeekLadder?.layerCount ?? census.layerStoredBytes.count
     }
     var routedLayerCount: Int { census.moeLayerCount }
@@ -180,6 +198,18 @@ struct MemoryProfile: Equatable, Sendable {
     func snapPoints(residencyCeilingBytes: UInt64?, includingExpertRungs: Bool = true)
         -> [UInt64]
     {
+        if let ggml {
+            let points = includingExpertRungs ? ggml.snapPoints : ggml.deterministicSnapPoints
+            let filtered: [GGMLDialSnapPoint]
+            if let ceiling = residencyCeilingBytes {
+                filtered = points.filter { (point: GGMLDialSnapPoint) -> Bool in
+                    point.bytes <= ceiling
+                }
+            } else {
+                filtered = points
+            }
+            return filtered.map { (point: GGMLDialSnapPoint) -> UInt64 in point.bytes }
+        }
         if let qwen4 {
             return qwen4.snapPoints
                 .filter { includingExpertRungs || $0.rung != .everything }
@@ -199,6 +229,16 @@ struct MemoryProfile: Equatable, Sendable {
     /// keeps at most `residencyCeilingBytes` resident, from the kit planner
     /// that owns the ladder.
     func fullExpertResidency(residencyCeilingBytes: UInt64?) -> FullExpertResidency {
+        if let ggml {
+            if let full = ggml.holdsAllExpertsSnapPoint {
+                if let ceiling = residencyCeilingBytes, full.bytes > ceiling {
+                    return .aboveResidencyCeiling(
+                        requiredBytes: full.bytes, ceilingBytes: ceiling)
+                }
+                return .reachable(budgetBytes: full.bytes)
+            }
+            return .noExpertRungs
+        }
         if let ladder = deepSeekLadder {
             return DeepSeekV4MemoryDial.fullExpertResidency(
                 census: ladder.census, floor: ladder.floor,
@@ -476,6 +516,9 @@ struct BudgetPlan: Equatable, Sendable {
     /// lifecycle, not because they share a checkpoint.
     static let streamedModels: Set<ModelID> = [.deepseekV4Flash, .deepseekV41Flash]
 
+    /// The GSQ-RCO models executed by the native Metal GGML runners.
+    static let ggmlModels: Set<ModelID> = [.qwen4_35BA3B_GSQRCO, .deepseekV41Flash_GSQRCO]
+
     let model: ModelID
     let modelName: String
     let profile: MemoryProfile
@@ -510,6 +553,9 @@ struct BudgetPlan: Equatable, Sendable {
     /// conversation, from the ladder the runner reads. Nil for every other
     /// model and for a refused budget.
     let qwen4Plan: Qwen4MemoryPlan?
+    /// GGML GSQ-RCO plan summary at this budget, from ``GGMLDialLadder``.
+    /// Nil for non-GGML models and refused budgets.
+    let ggmlPlan: GGMLDialPlanSummary?
 
     init(
         model: ModelID, modelName: String, profile: MemoryProfile, budgetBytes: UInt64,
@@ -525,7 +571,7 @@ struct BudgetPlan: Equatable, Sendable {
         self.residencyCeilingBytes = residencyCeilingBytes
         self.readAheadDepth = readAheadDepth
         let strategy: Strategy =
-            profile.qwen4 != nil
+            (profile.qwen4 != nil || profile.ggml != nil || Self.ggmlModels.contains(model))
             ? .rungLadder
             : Self.streamedModels.contains(model) ? .boundedLayerStreaming : .residency
         self.strategy = strategy
@@ -547,7 +593,14 @@ struct BudgetPlan: Equatable, Sendable {
                     holdsExperts: $0.holdsExperts)
             }
             : nil
-        if refusal != nil || readAheadRefusal != nil || profile.qwen4 != nil {
+        self.ggmlPlan = refusal == nil
+            ? profile.ggml.flatMap { (dial: GGMLDialProfile) -> GGMLDialPlanSummary? in
+                dial.planSummary(budgetBytes: budgetBytes)
+            }
+            : nil
+        if refusal != nil || readAheadRefusal != nil || profile.qwen4 != nil || profile.ggml != nil
+            || Self.ggmlModels.contains(model)
+        {
             self.pinPlan = nil
         } else if let ladder = profile.deepSeekLadder {
             // The dial floor sits above the product floor for both of these
@@ -584,11 +637,20 @@ struct BudgetPlan: Equatable, Sendable {
     /// The floor, less whatever the staged pair is currently occupying of it.
     var floorBytes: UInt64 {
         if strategy == .rungLadder {
-            guard let plan = qwen4Plan else { return 0 }
-            // What the budget pays for besides the weights it holds. The
-            // weights mapped clean are not among them: the plan does not
-            // charge them (`Qwen4MemoryPlan.mappedResidentBytes`).
-            return plan.requiredBytes.minus(Self.qwen4ChargedPinnedBytes(plan) + plan.heldExpertBytes)
+            if let plan = ggmlPlan {
+                let required = min(plan.requiredBytes, budgetBytes)
+                let weights = min(plan.residentWeightBytes, required)
+                return required - weights
+            }
+            if let plan = qwen4Plan {
+                // What the budget pays for besides the weights it holds. The
+                // weights mapped clean are not among them: the plan does not
+                // charge them (`Qwen4MemoryPlan.mappedResidentBytes`).
+                return plan.requiredBytes.minus(
+                    Self.qwen4ChargedPinnedBytes(plan) + plan.heldExpertBytes)
+            }
+            guard isRunnable, profile.qwen4 == nil, profile.ggml == nil else { return 0 }
+            return min(profile.refusalThresholdBytes, budgetBytes)
         }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
@@ -632,6 +694,10 @@ struct BudgetPlan: Equatable, Sendable {
     /// byte it outranks every other candidate, which is why raising the budget
     /// buys layers long before it buys anything else.
     var pinnedBytes: UInt64 {
+        if let plan = ggmlPlan {
+            let required = min(plan.requiredBytes, budgetBytes)
+            return min(plan.residentWeightBytes, required)
+        }
         if let plan = qwen4Plan {
             return Self.qwen4ChargedPinnedBytes(plan).minus(plan.pinnedExpertBytes)
         }
@@ -647,6 +713,9 @@ struct BudgetPlan: Equatable, Sendable {
     }
 
     var pinnedLayerCount: Int {
+        if let plan = ggmlPlan {
+            return plan.residentDenseStreams ? profile.layerCount : 0
+        }
         if let plan = qwen4Plan {
             return plan.pinnedLayerDenseBytes > 0 ? profile.layerCount : 0
         }
@@ -656,6 +725,7 @@ struct BudgetPlan: Equatable, Sendable {
     /// Whether the plan reached the ladder's globals rung: V4's output head,
     /// the `[vocabulary, hidden]` table a pass walks for every token.
     var pinsOutputHead: Bool {
+        if let plan = ggmlPlan { return plan.residentHead }
         if let plan = qwen4Plan { return plan.pinnedHeadBytes > 0 }
         return pinPlan?.pinnedGlobals?.unit == .outputHead
     }
@@ -666,27 +736,56 @@ struct BudgetPlan: Equatable, Sendable {
     /// read from disk says what it is worth.
     var residentUnitsLabel: String {
         guard pinnedLayerCount > 0 || pinsOutputHead || residentExpertPartCount > 0
-            || qwen4HeldExpertsPerLayer > 0
+            || qwen4HeldExpertsPerLayer > 0 || ggmlHeldExpertsPerLayer > 0
         else {
             // copy-scan: allow negative-assurance (the audit's value for an empty row, section 4.1)
             return "Nothing"
         }
         let total = profile.layerCount
-        let layers =
-            pinnedLayerCount >= total
-            ? "All \(total) layers" : "\(pinnedLayerCount) of \(total) layers"
         let expertShare: Double?
         if residentExpertPartCount > 0, expertPartCount > 0 {
             expertShare = Double(residentExpertPartCount) / Double(expertPartCount)
         } else if qwen4HeldExpertsPerLayer > 0, qwen4RoutedExperts > 0 {
             expertShare = Double(qwen4HeldExpertsPerLayer) / Double(qwen4RoutedExperts)
+        } else if ggmlHeldExpertsPerLayer > 0, ggmlRoutedExperts > 0 {
+            expertShare = Double(ggmlHeldExpertsPerLayer) / Double(ggmlRoutedExperts)
         } else {
             expertShare = nil
         }
-        guard let expertShare else { return layers }
-        let percent = max(1, Int((expertShare * 100).rounded()))
+        let percent = expertShare.map { (share: Double) -> Int in
+            max(1, Int((share * 100).rounded()))
+        }
+        if pinnedLayerCount == 0 {
+            if pinsOutputHead {
+                if let percent {
+                    return "The output head and \(percent) percent of experts"
+                }
+                return "The output head"
+            }
+            if let percent {
+                return "\(percent) percent of experts"
+            }
+            // copy-scan: allow negative-assurance (the audit's value for an empty row, section 4.1)
+            return "Nothing"
+        }
+        let layers =
+            pinnedLayerCount >= total
+            ? "All \(total) layers" : "\(pinnedLayerCount) of \(total) layers"
+        guard let percent else { return layers }
         return "\(layers) and \(percent) percent of experts"
     }
+
+    /// Extra routed experts per layer kept beyond the floor streaming slab
+    /// width on a GGML model, or all routed experts at full residency.
+    var ggmlHeldExpertsPerLayer: Int {
+        guard let plan = ggmlPlan else { return 0 }
+        if plan.holdsAllExperts { return plan.totalExpertsPerLayer }
+        let floorWidth = profile.ggml?.snapPoints.first?.expertSlabWidth ?? 0
+        return plan.expertSlabWidth > floorWidth ? plan.expertSlabWidth : 0
+    }
+
+    /// Total routed experts per layer on a GGML model.
+    var ggmlRoutedExperts: Int { ggmlPlan?.totalExpertsPerLayer ?? 0 }
 
     /// Routed experts each Qwen4 layer holds across tokens in the elastic
     /// LRU pool; 0 for every other model or when streaming experts.
@@ -753,8 +852,14 @@ struct BudgetPlan: Equatable, Sendable {
     /// layer's size — the ladder spends surplus on layers, not on slack.
     var freeBytes: UInt64 {
         if strategy == .rungLadder {
-            guard let plan = qwen4Plan else { return 0 }
-            return budgetBytes.minus(plan.requiredBytes)
+            if let plan = ggmlPlan {
+                return budgetBytes.minus(plan.requiredBytes)
+            }
+            if let plan = qwen4Plan {
+                return budgetBytes.minus(plan.requiredBytes)
+            }
+            guard isRunnable, profile.qwen4 == nil, profile.ggml == nil else { return 0 }
+            return budgetBytes - floorBytes
         }
         if strategy == .boundedLayerStreaming {
             guard isRunnable else { return 0 }
@@ -799,6 +904,11 @@ struct BudgetPlan: Equatable, Sendable {
 
     /// What the next GB of budget would actually buy, from the plan itself.
     var nextPinBudgetBytes: UInt64? {
+        if let ggml = profile.ggml {
+            return ggml.snapPoints.first { (point: GGMLDialSnapPoint) -> Bool in
+                point.bytes > budgetBytes
+            }?.bytes
+        }
         if let qwen4 = profile.qwen4 {
             return qwen4.snapPoints.first { $0.bytes > budgetBytes }?.bytes
         }
@@ -808,6 +918,29 @@ struct BudgetPlan: Equatable, Sendable {
     /// Instruments' Next step row: what the next increase keeps in memory
     /// and what it costs, "1.06 GB more keeps the output head".
     var nextPinSentence: String? {
+        if let ggml = profile.ggml {
+            guard isRunnable,
+                let next = ggml.snapPoints.first(where: { (point: GGMLDialSnapPoint) -> Bool in
+                    point.bytes > budgetBytes
+                }),
+                next.bytes <= deviceCeilingBytes
+            else { return nil }
+            let name: String
+            if next.holdsAllExperts {
+                name = "every expert"
+            } else if next.label == "Resident dense layers" {
+                name = "every layer"
+            } else if next.label == "Resident output head"
+                || next.label == "Resident dense layers and output head"
+            {
+                name = "the output head"
+            } else if next.expertSlabWidth > (ggml.snapPoints.first?.expertSlabWidth ?? 0) {
+                name = "\(next.expertSlabWidth) experts per layer"
+            } else {
+                return nil
+            }
+            return "\(MRFormat.size(next.bytes - budgetBytes)) more keeps \(name)"
+        }
         if let qwen4 = profile.qwen4 {
             // A rung past what the device offers is not one a budget buys here.
             guard isRunnable,
@@ -853,6 +986,7 @@ struct BudgetPlan: Equatable, Sendable {
         return 0
     }
     var bytesSavedPerToken: UInt64 {
+        if let plan = ggmlPlan { return plan.savedBytesPerToken }
         if let plan = qwen4Plan, let qwen4 = profile.qwen4 {
             let floor = qwen4.ladder.plan(.floor, positions: qwen4.positions).readBytesPerToken
             return floor > plan.readBytesPerToken ? floor - plan.readBytesPerToken : 0
@@ -861,8 +995,11 @@ struct BudgetPlan: Equatable, Sendable {
     }
 
     /// The longest conversation, in tokens, this budget holds at the rung it
-    /// buys; nil for every model but Qwen4.
+    /// buys; nil for models whose ladder does not price context length.
     var conversationTokenCeiling: Int? {
+        if let ggml = profile.ggml, ggmlPlan != nil {
+            return ggml.ladder.largestContext(budgetBytes: budgetBytes)
+        }
         guard let plan = qwen4Plan, let qwen4 = profile.qwen4 else { return nil }
         return qwen4.ladder.largestContext(rung: plan.rung, budgetBytes: budgetBytes)
     }
@@ -911,8 +1048,20 @@ struct BudgetPlan: Equatable, Sendable {
     }
 
     var refusal: BudgetRefusal? {
-        Self.refusal(
+        if let base = Self.refusal(
             budgetBytes: budgetBytes, deviceCeilingBytes: deviceCeilingBytes, profile: profile)
+        {
+            return base
+        }
+        if let ggml = profile.ggml, ggmlPlan == nil {
+            if ggml.floorBytes > budgetBytes {
+                return .belowRequiredMinimum(minimum: ggml.floorBytes, stated: budgetBytes)
+            }
+            let ceiling = min(
+                deviceCeilingBytes, ggml.ladder.residencyCeilingBytes ?? deviceCeilingBytes)
+            return .aboveDeviceCeiling(ceiling: ceiling, stated: budgetBytes)
+        }
+        return nil
     }
 
     var isRunnable: Bool { refusal == nil && readAheadRefusal == nil }
@@ -920,7 +1069,14 @@ struct BudgetPlan: Equatable, Sendable {
     /// True when the whole domain is refused — the device cannot host the model
     /// at any budget it can offer.
     var deviceCannotHostModel: Bool {
-        deviceCeilingBytes < profile.refusalThresholdBytes
+        if deviceCeilingBytes < profile.refusalThresholdBytes { return true }
+        if let ggml = profile.ggml,
+            let gpuCeiling = ggml.ladder.residencyCeilingBytes,
+            gpuCeiling < ggml.floorBytes
+        {
+            return true
+        }
+        return false
     }
 
     // MARK: Presets
@@ -1119,19 +1275,44 @@ struct BudgetPlan: Equatable, Sendable {
     /// clean counted (``Qwen4DialProfile/presetSnapPoints``), so the mapping
     /// does not lower it: it holds more at the same budget instead.
     private func rungBudget(for preset: Preset) -> UInt64 {
+        if let ggml = profile.ggml {
+            return ggmlBudget(for: preset, dial: ggml)
+        }
+        guard let qwen4 = profile.qwen4 else {
+            switch preset {
+            case .floor, .balanced:
+                return profile.refusalThresholdBytes
+            case .generous:
+                return max(profile.refusalThresholdBytes, deviceCeilingBytes)
+            }
+        }
         switch preset {
         case .floor:
             // The floor at this conversation and the next turn, with the
             // plan's widest head window and its read-ahead where the device
             // holds them (`Qwen4DialLadder.floorPreset`). The refusal line
             // stays the conversation's own minimum, which the dial reaches.
-            guard let qwen4 = profile.qwen4 else { return profile.refusalThresholdBytes }
             return max(
                 profile.refusalThresholdBytes,
                 qwen4.presetLadder.floorPreset(positions: qwen4.positions))
         case .balanced:
             let shared = qwen4ShareBalancedBudget
             return qwen4PoolBalancedBudget(above: shared) ?? shared
+        case .generous:
+            return max(profile.refusalThresholdBytes, deviceCeilingBytes)
+        }
+    }
+
+    private func ggmlBudget(for preset: Preset, dial: GGMLDialProfile) -> UInt64 {
+        switch preset {
+        case .floor:
+            return max(profile.refusalThresholdBytes, dial.floorBytes)
+        case .balanced:
+            let points = balancedSnapPoints
+            guard points.count > 1 else { return profile.refusalThresholdBytes }
+            let target = balancedShareBytes
+            if let everyUnit = points.last, everyUnit <= target { return everyUnit }
+            return boundary(in: points, atOrBelow: target, fallbackIndex: 1)
         case .generous:
             return max(profile.refusalThresholdBytes, deviceCeilingBytes)
         }
@@ -1318,6 +1499,40 @@ struct Qwen4DialProfile: Equatable, Sendable {
     /// The floor rung's budget at the dial's positions: the least that runs
     /// and the dial's lowest position. The Floor preset sits above it.
     var floorBytes: UInt64 { snapPoints.first?.bytes ?? 0 }
+}
+
+/// GGML rung ladder at one conversation's planned sequence length: what
+/// ``BudgetPlan`` draws for Qwen4 and DeepSeek V4.1 GSQ-RCO containers.
+///
+/// Every floor, snap point, plan summary, and reply ceiling comes directly from
+/// ``GGMLDialLadder``, backed by ``Qwen4GGMLMemoryPlan`` and
+/// ``DeepSeekV41GGMLMemoryPlan``, so the Memory Dial and the runner never
+/// disagree.
+struct GGMLDialProfile: Equatable, Sendable {
+    let ladder: GGMLDialLadder
+    let plannedPositions: Int
+    let floorBytes: UInt64
+    let snapPoints: [GGMLDialSnapPoint]
+    let deterministicSnapPoints: [GGMLDialSnapPoint]
+
+    init(ladder: GGMLDialLadder, plannedPositions: Int) {
+        let positions = max(1, min(plannedPositions, max(1, ladder.maximumPositionCount)))
+        self.ladder = ladder
+        self.plannedPositions = positions
+        self.floorBytes = ladder.floorBytes(plannedPositions: positions)
+        self.snapPoints = ladder.snapPoints(
+            plannedPositions: positions, includingExpertRungs: true)
+        self.deterministicSnapPoints = ladder.snapPoints(
+            plannedPositions: positions, includingExpertRungs: false)
+    }
+
+    func planSummary(budgetBytes: UInt64) -> GGMLDialPlanSummary? {
+        ladder.planSummary(budgetBytes: budgetBytes, plannedPositions: plannedPositions)
+    }
+
+    var holdsAllExpertsSnapPoint: GGMLDialSnapPoint? {
+        snapPoints.first { (point: GGMLDialSnapPoint) -> Bool in point.holdsAllExperts }
+    }
 }
 
 extension UInt64 {

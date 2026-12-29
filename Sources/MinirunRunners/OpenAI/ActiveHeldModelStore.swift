@@ -8,7 +8,9 @@ public enum ActiveHeldModelKind: String, Sendable, Equatable {
     case none
     case qwen4App
     case qwen4OpenAI
+    case qwen4GGML
     case deepseekV41OpenAI
+    case deepseekV41GGML
 }
 
 /// Process-wide coordinator enforcing strictly one held model across both interactive
@@ -32,12 +34,40 @@ public enum ActiveHeldModelStore {
         if Qwen4HeldConversations.heldConversationID != nil {
             return .qwen4App
         }
+        if Qwen4GGMLHeldSessions.heldConversationID != nil {
+            return .qwen4GGML
+        }
+        if DeepSeekV41GGMLHeldSessions.heldConversationID != nil {
+            return .deepseekV41GGML
+        }
         return .none
     }
 
-    /// Drop every held model across App and OpenAI API surfaces and clear MLX's buffer cache.
+    /// Drop every held model across App, GGML, and OpenAI API surfaces and clear MLX's buffer cache.
     /// Intended for clean server shutdown, model switches, and memory-pressure callbacks.
     public static func releaseAll() {
+        Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
+        releaseNonGGMLHeldModels()
+    }
+
+    /// Drop every held model surface other than `kept` without recursing back into the caller's
+    /// GGML held store.
+    static func releaseOtherHeldModels(except kept: ActiveHeldModelKind) {
+        if kept != .qwen4GGML {
+            Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        }
+        if kept != .deepseekV41GGML {
+            DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
+        }
+        if kept != .qwen4App && kept != .qwen4OpenAI && kept != .deepseekV41OpenAI {
+            releaseNonGGMLHeldModels()
+        }
+    }
+
+    /// Drop every non-GGML held model (App v1/v2 Qwen4 and OpenAI Qwen4/V4.1) and clear MLX's
+    /// buffer cache without recursing back into GGML held stores.
+    static func releaseNonGGMLHeldModels() {
         let droppedOpenAI = releaseOpenAIHeldModelsInternal()
         Qwen4HeldConversations.releaseAppOnly()
         if droppedOpenAI {
@@ -47,8 +77,10 @@ public enum ActiveHeldModelStore {
     }
 
     /// Called by `Qwen4HeldConversations` when an App chat takes or holds a conversation,
-    /// guaranteeing no OpenAI held model remains resident alongside an App chat.
+    /// guaranteeing no OpenAI or GGML held model remains resident alongside an App chat.
     static func releaseOpenAIHeldModels() {
+        Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
         if releaseOpenAIHeldModelsInternal() {
             MLX.Memory.clearCache()
             _ = malloc_zone_pressure_relief(nil, 0)
@@ -64,6 +96,8 @@ public enum ActiveHeldModelStore {
         kvQuantMode: Qwen4KVQuantMode
     ) -> Qwen4OpenAIHeldState? {
         Qwen4HeldConversations.releaseAppOnly()
+        Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
         let (candidate, droppedV41): (Qwen4OpenAIHeldState?, DeepSeekV41HeldSession?) =
             lock.withLock {
                 let q = qwen4OpenAI
@@ -101,6 +135,8 @@ public enum ActiveHeldModelStore {
     /// Park the active Qwen4 OpenAI session for subsequent turns, dropping any other held model.
     static func holdQwen4OpenAI(_ state: Qwen4OpenAIHeldState) {
         Qwen4HeldConversations.releaseAppOnly()
+        Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
         let (oldQwen, oldV41): (Qwen4OpenAIHeldState?, DeepSeekV41HeldSession?) = lock.withLock {
             let q = qwen4OpenAI
             let v = deepseekV41OpenAI
@@ -131,6 +167,8 @@ public enum ActiveHeldModelStore {
         declaredBudgetBytes: UInt64
     ) -> DeepSeekV41HeldSession? {
         Qwen4HeldConversations.releaseAppOnly()
+        Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
         let (droppedQwen, candidate): (Qwen4OpenAIHeldState?, DeepSeekV41HeldSession?) =
             lock.withLock {
                 let q = qwen4OpenAI
@@ -167,6 +205,8 @@ public enum ActiveHeldModelStore {
     /// Park the active DeepSeek V4.1 OpenAI session for subsequent turns, dropping any other held model.
     static func holdDeepSeekV41OpenAI(_ session: DeepSeekV41HeldSession) {
         Qwen4HeldConversations.releaseAppOnly()
+        Qwen4GGMLHeldSessions.releaseGGMLOnly()
+        DeepSeekV41GGMLHeldSessions.releaseGGMLOnly()
         let (oldQwen, oldV41): (Qwen4OpenAIHeldState?, DeepSeekV41HeldSession?) = lock.withLock {
             let q = qwen4OpenAI
             let v = deepseekV41OpenAI

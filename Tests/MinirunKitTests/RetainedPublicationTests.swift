@@ -4,27 +4,47 @@ import XCTest
 @testable import MinirunKit
 
 /// Which publication a container on disk answers to once the listing has moved
-/// past its release (DeepSeek V4.1: the original to 1017). The app-level story,
-/// a verified original copy that keeps its evidence, chats and verifies, is
+/// past its release (DeepSeek V4.1: the original to 1017 to 1214). The app-level story,
+/// a verified earlier copy that keeps its evidence, chats and verifies, is
 /// `DeepSeekV41ReleaseHandoverTests` in the app's suite.
 final class RetainedPublicationTests: XCTestCase {
     private let original = RetainedPublications.deepseekV41FlashOriginal
+    private let release1017 = RetainedPublications.deepseekV41Flash1017
 
     /// The original is retained exactly as 0.5 and 0.6 listed it.
     func testTheOriginalIsRetainedAtThePublicationTheEarlierBuildsPinned() throws {
-        XCTAssertEqual(RetainedPublications.all, [original])
+        XCTAssertEqual(RetainedPublications.all, [original, release1017])
         XCTAssertEqual(original.model, .deepseekV41Flash)
         XCTAssertEqual(original.repositoryID, "nanguoyu/DeepSeek-V4.1-Flash-minirun")
         XCTAssertEqual(original.pinnedRevision, "fbf8d74eae864a622d2773d62085b4a0bc99344e")
         XCTAssertEqual(original.sourceRepository, "deepseek-ai/DeepSeek-V4.1-Flash")
         XCTAssertEqual(original.sourceRevision, "df42c109f1defefcbfcedbe7d905718a12266e40")
-        XCTAssertEqual(original.descriptor.displayName, "DeepSeek V4.1 Flash (original release)")
+        XCTAssertEqual(original.descriptor.displayName, "DeepSeek V4.1 Flash (4-bit, original release)")
         let listed = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
         XCTAssertFalse(original.isRepository(try XCTUnwrap(listed.source.repo).repoID))
         XCTAssertTrue(RetainedPublications.isRetained(repositoryID: "NANGUOYU/deepseek-v4.1-flash-minirun"))
         XCTAssertFalse(
             RetainedPublications.isRetained(
-                repositoryID: PreparedCatalogEntries.deepseekV41Flash1017Repository))
+                repositoryID: PreparedCatalogEntries.deepseekV41Flash1214Repository))
+    }
+
+    /// 1017 is retained exactly as the builds before 1214 listed it.
+    func test1017IsRetainedAtThePublicationTheEarlierBuildsPinned() throws {
+        XCTAssertEqual(release1017.model, .deepseekV41Flash)
+        XCTAssertEqual(release1017.repositoryID, "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun")
+        XCTAssertEqual(release1017.pinnedRevision, "f05a3185ea1372c37328a61c060a486f942677b9")
+        XCTAssertEqual(release1017.sourceRepository, "deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        XCTAssertEqual(release1017.sourceRevision, "08c8657f02291e11b6f6b63e0e16014f8e748518")
+        XCTAssertEqual(release1017.descriptor.displayName, "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+        XCTAssertEqual(release1017.descriptor.payloadFileCount, 557)
+        XCTAssertEqual(release1017.descriptor.payloadBytes, 517_260_264_264)
+        XCTAssertEqual(release1017.descriptor.metadataFileCount, 67)
+        XCTAssertEqual(release1017.descriptor.metadataBytes, 7_066_074)
+        let listed = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
+        XCTAssertFalse(release1017.isRepository(try XCTUnwrap(listed.source.repo).repoID))
+        XCTAssertTrue(
+            RetainedPublications.isRetained(
+                repositoryID: "NANGUOYU/deepseek-v4.1-flash-1017-minirun"))
     }
 
     func testAContainerAnswersToThePublicationOfTheReleaseItStates() throws {
@@ -32,15 +52,22 @@ final class RetainedPublicationTests: XCTestCase {
         let listed = try XCTUnwrap(catalog.descriptor(.deepseekV41Flash))
 
         let originalCopy = index(source: original.sourceRepository, revision: original.sourceRevision)
-        XCTAssertEqual(catalog.publication(for: .deepseekV41Flash, index: originalCopy), original.descriptor)
-        XCTAssertEqual(catalog.retainedPublication(for: .deepseekV41Flash, index: originalCopy), original)
+        for retained in [original, release1017] {
+            let copy = index(source: retained.sourceRepository, revision: retained.sourceRevision)
+            XCTAssertEqual(
+                catalog.publication(for: .deepseekV41Flash, index: copy), retained.descriptor)
+            XCTAssertEqual(
+                catalog.retainedPublication(for: .deepseekV41Flash, index: copy), retained)
+        }
 
         for listedCopy in [
             index(
-                source: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-                revision: "08c8657f02291e11b6f6b63e0e16014f8e748518"),
-            // The original's repository at another commit is not the release.
+                source: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"),
+            // A retained repository at another commit is not the release, and
+            // neither is one release's repository at another's commit.
             index(source: original.sourceRepository, revision: String(repeating: "e", count: 40)),
+            index(source: release1017.sourceRepository, revision: original.sourceRevision),
             .unreadable,
         ] {
             XCTAssertEqual(catalog.publication(for: .deepseekV41Flash, index: listedCopy), listed)
@@ -50,16 +77,19 @@ final class RetainedPublicationTests: XCTestCase {
         XCTAssertEqual(catalog.publication(for: .kimiK3, index: originalCopy), catalog.descriptor(.kimiK3))
     }
 
-    /// A catalogue cached by an earlier build still lists the original's
-    /// repository: that listing is the one an original copy answers to.
-    func testAListingThatStillNamesTheOriginalRepositoryIsTheListedOne() throws {
-        let cached = ModelCatalogSnapshot(
-            generatedAt: Date(), origin: .cached,
-            models: [original.descriptor(recordedBy: nil)])
-        let copy = index(source: original.sourceRepository, revision: original.sourceRevision)
-        XCTAssertNil(cached.retainedPublication(for: .deepseekV41Flash, index: copy))
-        XCTAssertEqual(
-            cached.publication(for: .deepseekV41Flash, index: copy), cached.descriptor(.deepseekV41Flash))
+    /// A catalogue cached by an earlier build still lists a retained
+    /// repository: that listing is the one a copy of that release answers to.
+    func testAListingThatStillNamesARetainedRepositoryIsTheListedOne() throws {
+        for retained in [original, release1017] {
+            let cached = ModelCatalogSnapshot(
+                generatedAt: Date(), origin: .cached,
+                models: [retained.descriptor(recordedBy: nil)])
+            let copy = index(source: retained.sourceRepository, revision: retained.sourceRevision)
+            XCTAssertNil(cached.retainedPublication(for: .deepseekV41Flash, index: copy))
+            XCTAssertEqual(
+                cached.publication(for: .deepseekV41Flash, index: copy),
+                cached.descriptor(.deepseekV41Flash))
+        }
     }
 
     /// A retained publication keeps an earlier container of a listed model
@@ -104,8 +134,7 @@ final class RetainedPublicationTests: XCTestCase {
             fixture.descriptor(
                 from: laterCard,
                 at: HuggingFaceRepoRef(
-                    repoID: PreparedCatalogEntries.deepseekV41Flash1017Repository,
-                    revision: later.revision)))
+                    repoID: release1017.repositoryID, revision: later.revision)))
         XCTAssertNil(
             fixture.descriptor(
                 from: laterCard, at: HuggingFaceRepoRef(repoID: pinned.repoID, revision: "main")))
@@ -127,51 +156,40 @@ final class RetainedPublicationTests: XCTestCase {
         XCTAssertEqual(snapshot.labelled(.cached).retained, [])
     }
 
-    /// A 1017 transfer must not adopt an original container's folder, nor the
-    /// other way round; each still adopts its own.
-    func testAFolderOfOneReleaseIsNotTheOtherPublicationsDestination() throws {
+    /// A transfer of one release must not adopt a folder that holds another;
+    /// each still adopts its own.
+    func testAFolderOfOneReleaseIsNotAnotherPublicationsDestination() throws {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
             "retained-folder-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: scratch) }
-        func folder(_ name: String, source: String, revision: String) throws -> URL {
-            let directory = scratch.appendingPathComponent(name, isDirectory: true)
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let releases = [
+            (original.sourceRepository, original.sourceRevision, original.repositoryID),
+            (release1017.sourceRepository, release1017.sourceRevision, release1017.repositoryID),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214", "1589ebaad349c28fa53ee02584ff0b48c1728522",
+                PreparedCatalogEntries.deepseekV41Flash1214Repository
+            ),
+        ]
+        for (number, held) in releases.enumerated() {
+            let folder = scratch.appendingPathComponent("\(number)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try JSONSerialization.data(
                 withJSONObject: [
-                    "source_repo": source, "source_revision": revision,
+                    "source_repo": held.0, "source_revision": held.1,
                     "units": [["unit": "layers00", "files": 1, "bytes": 1] as [String: Any]],
                     "total_bytes": 1,
                 ] as [String: Any]
-            ).write(to: directory.appendingPathComponent("index.json"))
-            return directory
+            ).write(to: folder.appendingPathComponent("index.json"))
+            for planned in releases {
+                let plan = HuggingFaceRepoRef(
+                    repoID: planned.2, revision: String(repeating: "c", count: 40))
+                XCTAssertEqual(
+                    ArtifactFolderPolicy.indexVerdict(
+                        in: folder, repository: plan, model: .deepseekV41Flash),
+                    planned.2 == held.2 ? .matches : .names(held.0),
+                    "\(planned.2) into a folder of \(held.0)")
+            }
         }
-        let originalFolder = try folder(
-            "original", source: original.sourceRepository, revision: original.sourceRevision)
-        let folder1017 = try folder(
-            "1017", source: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            revision: "08c8657f02291e11b6f6b63e0e16014f8e748518")
-        let plan1017 = HuggingFaceRepoRef(
-            repoID: PreparedCatalogEntries.deepseekV41Flash1017Repository,
-            revision: String(repeating: "c", count: 40))
-        let planOriginal = HuggingFaceRepoRef(
-            repoID: original.repositoryID, revision: original.pinnedRevision)
-
-        XCTAssertEqual(
-            ArtifactFolderPolicy.indexVerdict(
-                in: originalFolder, repository: plan1017, model: .deepseekV41Flash),
-            .names(original.sourceRepository))
-        XCTAssertEqual(
-            ArtifactFolderPolicy.indexVerdict(
-                in: folder1017, repository: planOriginal, model: .deepseekV41Flash),
-            .names("deepseek-ai/DeepSeek-V4.1-Flash-1017"))
-        XCTAssertEqual(
-            ArtifactFolderPolicy.indexVerdict(
-                in: folder1017, repository: plan1017, model: .deepseekV41Flash),
-            .matches)
-        XCTAssertEqual(
-            ArtifactFolderPolicy.indexVerdict(
-                in: originalFolder, repository: planOriginal, model: .deepseekV41Flash),
-            .matches)
     }
 
     private func index(source: String, revision: String) -> ArtifactIndexIdentity {

@@ -42,8 +42,10 @@ final class Qwen4OpenAIHeldState {
     var session: Qwen4ChatSession
     /// Messages presented on the most recent completed turn (before its assistant reply).
     var lastRequestMessages: [Qwen4ChatMessage]
+    var lastToolSchemas: [String]
     var lastAssistantContent: String?
     var lastAssistantReasoning: String?
+    var lastAssistantToolCalls: [Qwen4ToolCall]?
     var lastReasoningEffort: Qwen4ReasoningEffort?
     /// Optional 1-slot system-prompt checkpoint (dropped on pressure or tight budget).
     var systemCheckpoint: Qwen4SystemCheckpoint?
@@ -59,8 +61,10 @@ final class Qwen4OpenAIHeldState {
         rung: Qwen4MemoryRung,
         session: Qwen4ChatSession,
         lastRequestMessages: [Qwen4ChatMessage] = [],
+        lastToolSchemas: [String] = [],
         lastAssistantContent: String? = nil,
         lastAssistantReasoning: String? = nil,
+        lastAssistantToolCalls: [Qwen4ToolCall]? = nil,
         lastReasoningEffort: Qwen4ReasoningEffort? = nil,
         systemCheckpoint: Qwen4SystemCheckpoint? = nil,
         entryFootprintBytes: UInt64,
@@ -74,8 +78,10 @@ final class Qwen4OpenAIHeldState {
         self.rung = rung
         self.session = session
         self.lastRequestMessages = lastRequestMessages
+        self.lastToolSchemas = lastToolSchemas
         self.lastAssistantContent = lastAssistantContent
         self.lastAssistantReasoning = lastAssistantReasoning
+        self.lastAssistantToolCalls = lastAssistantToolCalls
         self.lastReasoningEffort = lastReasoningEffort
         self.systemCheckpoint = systemCheckpoint
         self.entryFootprintBytes = entryFootprintBytes
@@ -112,23 +118,29 @@ public enum Qwen4PrefixMatcher {
         public let consumedTokenIDs: [Int]
         public let isUsable: Bool
         public let requestMessages: [Qwen4ChatMessage]
+        public let toolSchemas: [String]
         public let assistantContent: String?
         public let assistantReasoning: String?
+        public let assistantToolCalls: [Qwen4ToolCall]?
         public let reasoningEffort: Qwen4ReasoningEffort?
 
         public init(
             consumedTokenIDs: [Int],
             isUsable: Bool,
             requestMessages: [Qwen4ChatMessage],
+            toolSchemas: [String] = [],
             assistantContent: String?,
             assistantReasoning: String?,
+            assistantToolCalls: [Qwen4ToolCall]? = nil,
             reasoningEffort: Qwen4ReasoningEffort?
         ) {
             self.consumedTokenIDs = consumedTokenIDs
             self.isUsable = isUsable
             self.requestMessages = requestMessages
+            self.toolSchemas = toolSchemas
             self.assistantContent = assistantContent
             self.assistantReasoning = assistantReasoning
+            self.assistantToolCalls = assistantToolCalls
             self.reasoningEffort = reasoningEffort
         }
     }
@@ -140,6 +152,7 @@ public enum Qwen4PrefixMatcher {
         promptIDs: [Int],
         messages: [Qwen4ChatMessage],
         reasoningEffort: Qwen4ReasoningEffort,
+        toolSchemas: [String] = [],
         prior: PriorTurnSnapshot?,
         systemCheckpointTokenIDs: [Int]?,
         systemPrefixTokenCount: Int?,
@@ -160,6 +173,7 @@ public enum Qwen4PrefixMatcher {
         // 2. Canonical message-prefix continuation (handles assistant whitespace normalization).
         if let prior, prior.isUsable, !prior.consumedTokenIDs.isEmpty,
             prior.reasoningEffort == reasoningEffort,
+            prior.toolSchemas == toolSchemas,
             let priorAssistantContent = prior.assistantContent,
             messages.count > prior.requestMessages.count + 1,
             Array(messages.prefix(prior.requestMessages.count)) == prior.requestMessages
@@ -169,7 +183,8 @@ public enum Qwen4PrefixMatcher {
                 Qwen4ChatEncoding.pythonStrip(assistantMsg.content)
                     == Qwen4ChatEncoding.pythonStrip(priorAssistantContent),
                 Qwen4ChatEncoding.pythonStrip(assistantMsg.reasoning ?? "")
-                    == Qwen4ChatEncoding.pythonStrip(prior.assistantReasoning ?? "")
+                    == Qwen4ChatEncoding.pythonStrip(prior.assistantReasoning ?? ""),
+                Self.toolCallsMatchIgnoringIDs(assistantMsg.toolCalls, prior.assistantToolCalls)
             {
                 let remaining = Array(messages[(prior.requestMessages.count + 1)...])
                 let suffixIDs = try encodeContinuationSuffix(remaining, reasoningEffort)
@@ -205,10 +220,11 @@ public enum Qwen4PrefixMatcher {
     }
 
     /// Encode the continuation tokens following `<|im_end|>` for one or more trailing
-    /// messages (system/user/assistant) plus the generation prompt.
+    /// messages (system/user/assistant/tool) plus the generation prompt.
     public static func encodeContinuationSuffix(
         remainingMessages: [Qwen4ChatMessage],
         reasoningEffort: Qwen4ReasoningEffort,
+        precedingToolCalls: [Qwen4ToolCall]? = nil,
         using tokenizer: Qwen4Tokenizer
     ) throws -> [Int] {
         guard !remainingMessages.isEmpty else { return [] }
@@ -218,55 +234,29 @@ public enum Qwen4PrefixMatcher {
                 reasoningEffort: reasoningEffort,
                 using: tokenizer)
         }
-        var ids = try tokenizer.encode("\n", allowSpecial: true)
-        for message in remainingMessages {
-            switch message.role {
-            case .system:
-                ids += try tokenizer.encode("<|im_start|>system\n", allowSpecial: true)
-                if !message.content.isEmpty {
-                    ids += try tokenizer.encode(message.content, allowSpecial: false)
-                }
-                ids += try tokenizer.encode("<|im_end|>\n", allowSpecial: true)
-            case .user:
-                ids += try tokenizer.encode("<|im_start|>user\n", allowSpecial: true)
-                if !message.content.isEmpty {
-                    ids += try tokenizer.encode(message.content, allowSpecial: false)
-                }
-                ids += try tokenizer.encode("<|im_end|>\n", allowSpecial: true)
-            case .assistant:
-                ids += try tokenizer.encode("<|im_start|>assistant\n<think>", allowSpecial: true)
-                let strippedReasoning = Qwen4ChatEncoding.pythonStrip(message.reasoning ?? "")
-                if !strippedReasoning.isEmpty {
-                    ids += try tokenizer.encode(strippedReasoning, allowSpecial: false)
-                }
-                ids += try tokenizer.encode("</think>", allowSpecial: true)
-                let strippedContent = Qwen4ChatEncoding.pythonStrip(message.content)
-                if !strippedContent.isEmpty {
-                    ids += try tokenizer.encode(strippedContent, allowSpecial: false)
-                }
-                ids += try tokenizer.encode("<|im_end|>\n", allowSpecial: true)
-            }
-        }
-        ids += try tokenizer.encode("<|im_start|>assistant\n<think>", allowSpecial: true)
-        if reasoningEffort == .off {
-            ids += try tokenizer.encode("</think>", allowSpecial: true)
-        }
-        return ids
+        return try Qwen4ChatEncoding.encodeContinuation(
+            remainingMessages: remainingMessages,
+            reasoningEffort: reasoningEffort,
+            precedingToolCalls: precedingToolCalls,
+            using: tokenizer)
     }
 
-    /// Token count of the leading system turns (reasoning-effort turn + consecutive leading
-    /// `.system` messages) if the conversation begins with at least one explicit `.system` message.
+    /// Token count of the leading system turns (reasoning-effort turn + optional tools block +
+    /// consecutive leading `.system` messages) if the conversation begins with at least one
+    /// explicit `.system` message or non-empty `toolSchemas`.
     public static func leadingSystemPrefixTokenCount(
         messages: [Qwen4ChatMessage],
         reasoningEffort: Qwen4ReasoningEffort,
+        toolSchemas: [String] = [],
         using tokenizer: Qwen4Tokenizer
     ) throws -> Int? {
         let leadingSystems = Array(messages.prefix { $0.role == .system })
-        guard !leadingSystems.isEmpty else { return nil }
+        guard !leadingSystems.isEmpty || !toolSchemas.isEmpty else { return nil }
         let encoding = Qwen4ChatEncoding(
             messages: leadingSystems,
             reasoningEffort: reasoningEffort,
-            addGenerationPrompt: false)
+            addGenerationPrompt: false,
+            toolSchemas: toolSchemas)
         return try encoding.encode(using: tokenizer).count
     }
 
@@ -284,7 +274,8 @@ public enum Qwen4PrefixMatcher {
         }
     }
 
-    /// Convert OpenAI chat messages (mapping `developer` -> `system`) to `Qwen4ChatMessage`.
+    /// Convert OpenAI chat messages (mapping `developer` -> `system`, preserving `tool`
+    /// and assistant `tool_calls`) to `Qwen4ChatMessage`.
     public static func convertMessages(_ messages: [OpenAIChatMessage]) -> [Qwen4ChatMessage] {
         messages.map { msg in
             switch msg.role {
@@ -293,9 +284,37 @@ public enum Qwen4PrefixMatcher {
             case .user:
                 return .user(msg.content)
             case .assistant:
-                return .assistant(msg.content, reasoning: msg.reasoningContent)
+                let calls = msg.toolCalls?.map {
+                    Qwen4ToolCall(id: $0.id, name: $0.function.name, arguments: $0.function.arguments)
+                }
+                return .assistant(msg.content, reasoning: msg.reasoningContent, toolCalls: calls)
+            case .tool:
+                return .tool(msg.content, toolCallID: msg.toolCallId, name: msg.name)
             }
         }
+    }
+
+    private static func toolCallsMatchIgnoringIDs(
+        _ lhs: [Qwen4ToolCall]?, _ rhs: [Qwen4ToolCall]?
+    ) -> Bool {
+        let left = lhs ?? []
+        let right = rhs ?? []
+        guard left.count == right.count else { return false }
+        for (l, r) in zip(left, right) {
+            guard l.name == r.name else { return false }
+            let lCanon = canonicalArgumentsString(l.arguments)
+            let rCanon = canonicalArgumentsString(r.arguments)
+            if lCanon != rCanon { return false }
+        }
+        return true
+    }
+
+    private static func canonicalArgumentsString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = try? JSONDecoder().decode(OpenAIJSONValue.self, from: Data(trimmed.utf8)) {
+            return parsed.compactJSONString()
+        }
+        return trimmed
     }
 }
 

@@ -22,35 +22,43 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
 
     // MARK: - The table
 
-    func testTheTableNamesBothReleasesAndTheOriginalFirst() {
-        XCTAssertEqual(DeepSeekV41Release.known, [.original, .release1017])
+    func testTheTableNamesEveryReleaseAndTheOriginalFirst() {
+        XCTAssertEqual(DeepSeekV41Release.known, [.original, .release1017, .release1214])
         XCTAssertEqual(DeepSeekV41Release.named("original"), .original)
         XCTAssertEqual(DeepSeekV41Release.named("1017"), .release1017)
+        XCTAssertEqual(DeepSeekV41Release.named("1214"), .release1214)
         XCTAssertNil(DeepSeekV41Release.named("1018"))
         for release in DeepSeekV41Release.known {
             XCTAssertEqual(release.inferenceRepository, "deepseek-ai/DeepSeek-V4.1-Flash")
             XCTAssertEqual(release.inferenceRevision, "314113f8a7dadb388215396ba5fbee2c610a04d6")
         }
-        // 1017 is the shipped V4.1 entry; the original is retained.
+        // 1214 is the shipped V4.1 entry; the earlier releases are retained.
         XCTAssertEqual(
-            DeepSeekV41Release.release1017.publicationRepository,
+            DeepSeekV41Release.release1214.publicationRepository,
             ModelCatalog.bundled.descriptor(.deepseekV41Flash)?.source.repo?.repoID)
         XCTAssertEqual(
-            DeepSeekV41Release.release1017.publicationRepository,
-            PreparedCatalogEntries.deepseekV41Flash1017Repository)
-        let retained = RetainedPublications.deepseekV41FlashOriginal
-        XCTAssertEqual(DeepSeekV41Release.original.publicationRepository, retained.repositoryID)
-        XCTAssertEqual(DeepSeekV41Release.original.sourceRepository, retained.sourceRepository)
-        XCTAssertEqual(DeepSeekV41Release.original.sourceRevision, retained.sourceRevision)
+            DeepSeekV41Release.release1214.publicationRepository,
+            PreparedCatalogEntries.deepseekV41Flash1214Repository)
+        for (release, retained) in [
+            (DeepSeekV41Release.original, RetainedPublications.deepseekV41FlashOriginal),
+            (.release1017, RetainedPublications.deepseekV41Flash1017),
+        ] {
+            XCTAssertEqual(release.publicationRepository, retained.repositoryID)
+            XCTAssertEqual(release.sourceRepository, retained.sourceRepository)
+            XCTAssertEqual(release.sourceRevision, retained.sourceRevision)
+        }
     }
 
     func testAReleaseIsItsRepositoryAtItsFullCommitAndNothingElse() {
         let original = DeepSeekV41Release.original
         let release1017 = DeepSeekV41Release.release1017
-        XCTAssertEqual(
-            DeepSeekV41Release.identify(
-                sourceRepository: release1017.sourceRepository,
-                sourceRevision: release1017.sourceRevision), release1017)
+        let release1214 = DeepSeekV41Release.release1214
+        for release in DeepSeekV41Release.known {
+            XCTAssertEqual(
+                DeepSeekV41Release.identify(
+                    sourceRepository: release.sourceRepository,
+                    sourceRevision: release.sourceRevision), release)
+        }
         XCTAssertEqual(
             DeepSeekV41Release.identify(
                 sourceRepository: "DeepSeek-AI/deepseek-v4.1-flash",
@@ -59,6 +67,14 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
             // 1017's repository at the original's commit, and the other way.
             (release1017.sourceRepository, original.sourceRevision),
             (original.sourceRepository, release1017.sourceRevision),
+            // 1214's repository at 1017's commit, and the other way.
+            (release1214.sourceRepository, release1017.sourceRevision),
+            (release1017.sourceRepository, release1214.sourceRevision),
+            // 1214 at another commit, or named by its own publication.
+            (release1214.sourceRepository, String(repeating: "b", count: 40)),
+            (release1214.publicationRepository, release1214.sourceRevision),
+            // The 2-bit container's upstream, even at 1214's commit.
+            ("ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", release1214.sourceRevision),
             // The inference revision is not a weights release.
             (original.sourceRepository, original.inferenceRevision),
             (original.sourceRepository, "df42c109"),
@@ -100,7 +116,7 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
 
     // MARK: - The runner
 
-    func testTheRunnerAcceptsEitherReleaseByWhatTheContainerStates() throws {
+    func testTheRunnerAcceptsEveryReleaseByWhatTheContainerStates() throws {
         for release in DeepSeekV41Release.known {
             let authority = try container(
                 "accept-\(release.name)", source: release.sourceRepository,
@@ -116,6 +132,12 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
              String(repeating: "b", count: 40)),
             ("crossed", DeepSeekV41Release.release1017.sourceRepository,
              DeepSeekV41Release.original.sourceRevision),
+            ("1214-at-1017", DeepSeekV41Release.release1214.sourceRepository,
+             DeepSeekV41Release.release1017.sourceRevision),
+            ("1017-at-1214", DeepSeekV41Release.release1017.sourceRepository,
+             DeepSeekV41Release.release1214.sourceRevision),
+            ("1214-unknown-revision", DeepSeekV41Release.release1214.sourceRepository,
+             String(repeating: "b", count: 40)),
             ("unknown-repository", "deepseek-ai/DeepSeek-V4.1-Flash-1018",
              DeepSeekV41Release.release1017.sourceRevision),
         ]
@@ -160,7 +182,7 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
             configuration.resultFilename("stop"),
             "deepseek-v41-product-stop-product-unpublished.json")
 
-        // Both, neither, the shipped catalogue, or the original: refused.
+        // Both, neither, the shipped catalogue, the original, or 1214: refused.
         XCTAssertThrowsError(
             try DeepSeekV41ProductGateConfiguration.load(
                 environment: environment(unpublished: tree)))
@@ -173,26 +195,72 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
         let original = try DeepSeekV41ProductGateConfiguration.load(
             environment: environment(publication: "", unpublished: tree))
         XCTAssertThrowsError(try original.release(statedBy: index(.original)))
+        let published = try DeepSeekV41ProductGateConfiguration.load(
+            environment: environment(
+                publication: "", unpublished: tree,
+                source: DeepSeekV41Release.release1214.sourceRevision))
+        XCTAssertThrowsError(try published.release(statedBy: index(.release1214)))
     }
 
     func testTheContainerMustBeTheReleaseTheArmStates() throws {
         let configuration = try DeepSeekV41ProductGateConfiguration.load(environment: environment())
         // The arm states the original's revision; the container is 1017.
         XCTAssertThrowsError(try configuration.release(statedBy: index(.release1017)))
+        // The arm states 1214's; the container is 1017, and the other way.
+        for (stated, held) in [
+            (DeepSeekV41Release.release1214, DeepSeekV41Release.release1017),
+            (.release1017, .release1214),
+        ] {
+            XCTAssertThrowsError(
+                try DeepSeekV41ProductGateConfiguration.load(
+                    environment: environment(source: stated.sourceRevision)
+                ).release(statedBy: index(held)))
+        }
         XCTAssertThrowsError(
             try configuration.release(
                 statedBy: index(
                     source: "deepseek-ai/DeepSeek-V4.1-Flash",
                     revision: String(repeating: "c", count: 40))))
 
-        // The shipped catalogue lists 1017, so a published 1017 arm may use it;
-        // the publication it pins is checked when the arm verifies.
-        var bundled = environment(source: DeepSeekV41Release.release1017.sourceRevision)
-        bundled["MINIRUN_V41_PRODUCT_CATALOG"] = "bundled"
-        XCTAssertEqual(
-            try DeepSeekV41ProductGateConfiguration.load(environment: bundled)
-                .release(statedBy: index(.release1017)),
-            .release1017)
+        // Every release has a pin in this build, so any published arm may use
+        // the bundled catalogue; the pin is checked when the arm verifies.
+        for release in DeepSeekV41Release.known {
+            var bundled = environment(source: release.sourceRevision)
+            bundled["MINIRUN_V41_PRODUCT_CATALOG"] = "bundled"
+            XCTAssertEqual(
+                try DeepSeekV41ProductGateConfiguration.load(environment: bundled)
+                    .release(statedBy: index(release)),
+                release)
+        }
+    }
+
+    /// What an arm at this build's own pin is verified against: the bundled
+    /// entry for 1214, the retained publication for the earlier releases, and
+    /// no other commit or release's commit.
+    func testAPinnedArmIsHeldToItsOwnReleasesPublication() throws {
+        let pins: [(DeepSeekV41Release, String)] = [
+            (.original, "fbf8d74eae864a622d2773d62085b4a0bc99344e"),
+            (.release1017, "f05a3185ea1372c37328a61c060a486f942677b9"),
+            (.release1214, "3b745e9f83d3419192cadc711193e91c606acf72"),
+        ]
+        XCTAssertEqual(pins.map(\.0), DeepSeekV41Release.known)
+        for (release, revision) in pins {
+            let catalog = try DeepSeekV41GateArtifact.pinnedCatalog(
+                release: release, index: index(release), revision: revision)
+            XCTAssertEqual(
+                catalog.publication(for: .deepseekV41Flash, index: index(release))?.source.repo,
+                HuggingFaceRepoRef(repoID: release.publicationRepository, revision: revision))
+            for (other, otherRevision) in pins where other != release {
+                XCTAssertThrowsError(
+                    try DeepSeekV41GateArtifact.pinnedCatalog(
+                        release: release, index: index(release), revision: otherRevision),
+                    "\(release.name) at \(other.name)'s commit")
+                XCTAssertThrowsError(
+                    try DeepSeekV41GateArtifact.pinnedCatalog(
+                        release: release, index: index(other), revision: otherRevision),
+                    "\(release.name) over \(other.name)'s container")
+            }
+        }
     }
 
     func testEachReleaseIsHeldToItsOwnReference() throws {
@@ -206,6 +274,9 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
         XCTAssertEqual(
             try configuration.expectedTokenIDs(for: .original),
             DeepSeekV41StandingReference.original.tokenIDs)
+        XCTAssertEqual(
+            try configuration.expectedTokenIDs(for: .release1214),
+            DeepSeekV41StandingReference.release1214.tokenIDs)
 
         // `reference` needs the standing prompt.
         reference["MINIRUN_V41_PRODUCT_PROMPT"] = "and of hungary?"
@@ -241,9 +312,17 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
         XCTAssertEqual(
             DeepSeekV41StandingReference.of(.release1017)?.minirunLogitsSHA256,
             "1bf4aee47b8dbfe169389c4a439e090f51e117e1e42b17115c6642efa6c476b4")
-        // The shipped V4.1 is 1017, and its reference is the gate's; the
-        // original's stays for containers of the original release.
-        XCTAssertEqual(DeepSeekV41StandingReference.shipped, .release1017)
+        // The cluster's answer over 1214 (job 4470633): the same ids from
+        // other logits, and no Mac digest yet.
+        let of1214 = DeepSeekV41StandingReference.of(.release1214)
+        XCTAssertEqual(of1214?.tokenIDs, DeepSeekV41StandingReference.release1017.tokenIDs)
+        XCTAssertEqual(
+            of1214?.referenceLogitsSHA256,
+            "d7ffebd84351166d80ad675e95b9063e5cec2359a5ac23a69c1444882d3475da")
+        XCTAssertNil(of1214?.minirunLogitsSHA256)
+        // The shipped V4.1 is 1214, and its reference is the gate's; the
+        // earlier ones stay for containers of their releases.
+        XCTAssertEqual(DeepSeekV41StandingReference.shipped, .release1214)
         XCTAssertEqual(
             DeepSeekV41StandingReference.shipped.release.publicationRepository,
             ModelCatalog.bundled.descriptor(.deepseekV41Flash)?.source.repo?.repoID)
@@ -287,7 +366,7 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
         XCTAssertThrowsError(try DeepSeekV41UnpublishedTree(body: gitBlob))
     }
 
-    func testOnly1017HasAPreparedCatalogueAndOnlyWithTheOriginalsPayload() throws {
+    func testAPreparedCatalogueIsItsReleasesOwnAndHasTheOriginalsPayload() throws {
         let body = try treeBody([("index.json", Data("{}".utf8)), ("layers00/a.bin", Data([1]))])
         let table = try DeepSeekV41UnpublishedTree(body: body)
         XCTAssertThrowsError(
@@ -298,6 +377,42 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
                 release: .release1017, repository: table.repository, files: table.files)
         ) { error in
             XCTAssertTrue(String(describing: error).contains("the original's is 557 files"))
+        }
+
+        // The whole payload, in 557 files: 1214 at a named commit of its own
+        // repository, and 1017 as the unpublished stand-in, never crossed.
+        let total: UInt64 = 517_260_264_264
+        let whole = (0..<557).map { number in
+            RepoFile(
+                path: "layers00/\(number).bin", sizeBytes: number == 0 ? total - 556 : 1,
+                digest: .sha256(hex: String(repeating: "0", count: 64)), isPayload: true)
+        }
+        let commit = String(repeating: "a", count: 40)
+        let publication1214 = HuggingFaceRepoRef(
+            repoID: DeepSeekV41Release.release1214.publicationRepository, revision: commit)
+        for (release, repository) in [
+            (DeepSeekV41Release.release1214, publication1214), (.release1017, table.repository),
+        ] {
+            let catalog = try DeepSeekV41GateArtifact.preparedCatalog(
+                release: release, repository: repository, files: whole)
+            // The container is asked about the tree the arm names, not about
+            // its release's retained publication.
+            XCTAssertEqual(
+                catalog.publication(for: .deepseekV41Flash, index: index(release))?.source.repo,
+                repository)
+        }
+        for (release, repository) in [
+            (DeepSeekV41Release.release1017, publication1214), (.release1214, table.repository),
+            (
+                .release1017,
+                HuggingFaceRepoRef(
+                    repoID: DeepSeekV41Release.release1017.publicationRepository, revision: commit)
+            ),
+        ] {
+            XCTAssertThrowsError(
+                try DeepSeekV41GateArtifact.preparedCatalog(
+                    release: release, repository: repository, files: whole),
+                "\(release.name) from \(repository.repoID)")
         }
     }
 
@@ -318,7 +433,7 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
             try data.write(to: url)
         }
         let table = try DeepSeekV41UnpublishedTree(body: try treeBody(contents))
-        let descriptor = try PreparedCatalogEntries.deepseekV41Flash1017(
+        let descriptor = try PreparedCatalogEntries.deepseekV41Flash(
             repository: table.repository, files: table.files)
         let catalog = ModelCatalogSnapshot(
             generatedAt: Date(), origin: .live, models: [descriptor])

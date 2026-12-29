@@ -213,7 +213,11 @@ struct ModelDetailPage: View {
         if let license = ModelLicensePresentation.shortName(entry.descriptor.licenseName) {
             MRValueRow("License", value: license)
         }
-        if let repo = entry.descriptor.source.repo {
+        // The copy's own repository, where there is a copy: one of an earlier
+        // release came from another repository than the one offered now.
+        if let repo = described.flatMap({ model.installed.repository(of: $0) })
+            ?? entry.descriptor.source.repo
+        {
             Button {
                 openURL(ModelSourceLink.url(for: repo))
             } label: {
@@ -254,11 +258,7 @@ struct ModelDetailPage: View {
         }
     }
 
-    private var described: DiscoveredArtifact? {
-        ModelCopyState.described(
-            model.installed.installations(of: modelID),
-            places: ModelCatalogPresentation.places(model.installed.report))
-    }
+    private var described: DiscoveredArtifact? { model.installed.describedCopy(of: modelID) }
 
     private func placeName(_ copy: DiscoveredArtifact) -> String {
         model.installed.report.locations.first { $0.rootPath == copy.locationPath }?.displayName
@@ -291,12 +291,16 @@ struct ModelPageStateBlock: View {
         VStack(alignment: .leading, spacing: MRSpace.s3) {
             progress
             if let notice {
-                MRNotice(notice) { action in
-                    let copy = model.installed.preferredArtifact(for: modelID)
+                MRNotice(notice, isActionEnabled: isEnabled(notice.action)) { action in
                     switch action {
-                    case .checkFiles: pendingCheck = copy
+                    case .downloadAgain:
+                        guard let copy = model.installed.copyToCheck(for: modelID) else { return }
+                        Task { await model.downloadAgain(copy) }
+                    case .checkFiles: pendingCheck = model.installed.copyToCheck(for: modelID)
                     case .tryAgain:
-                        guard case .updateCheckFailed = state, let copy else { return }
+                        guard case .updateCheckFailed = state,
+                            let copy = model.installed.preferredArtifact(for: modelID)
+                        else { return }
                         Task { await model.checkForUpdate(of: copy) }
                     default: break
                     }
@@ -367,17 +371,24 @@ struct ModelPageStateBlock: View {
             || model.downloadRecoveryIssues.contains { $0.model == modelID }
     }
 
+    private func isEnabled(_ action: UserNotice.Action?) -> Bool {
+        action != .downloadAgain
+            || (model.copyDownloadingAgain == nil && model.downloadStartRefusal(for: modelID) == nil)
+    }
+
     /// The state's notice, then what the last check or removal of the copy
     /// left to say.
     private var notice: UserNotice? {
         let name = model.displayName(of: modelID)
         if let notice = ModelPagePresentation.notice(for: state, model: name) { return notice }
-        guard let copy = model.installed.preferredArtifact(for: modelID) else { return nil }
-        if let removal = model.localCopyRemovalNotice(for: copy) { return removal }
-        guard var check = model.installed.verificationNotices[copy.rootPath] else { return nil }
-        // The button under the block already offers Check Files.
-        if ModelPagePresentation.primary(for: state) == .checkFiles { check.action = nil }
-        return check
+        let copies = model.installed.installations(of: modelID)
+        if let removal = copies.lazy.compactMap(model.localCopyRemovalNotice).first {
+            return removal
+        }
+        guard let copy = model.installed.copyToCheck(for: modelID),
+            let check = model.installed.verificationNotices[copy.rootPath]
+        else { return nil }
+        return ModelPagePresentation.checkNotice(check, for: state)
     }
 }
 
@@ -496,7 +507,7 @@ struct ModelPageMenuItems: View {
                 .disabled(!model.modelAvailability(for: modelID).isAvailable)
             case .checkFiles:
                 Button(item.title, systemImage: "checkmark.shield") {
-                    pendingCheck = model.installed.preferredArtifact(for: modelID)
+                    pendingCheck = model.installed.copyToCheck(for: modelID)
                 }
                 .disabled(model.installed.verificationInFlight != nil)
             case .showFiles:
@@ -525,8 +536,8 @@ struct ModelPageMenuItems: View {
 
 // MARK: - Locations
 
-/// Every copy of a model on this device: the drive, and one word when the
-/// copy needs something.
+/// Every copy of a model on this device: the drive, the release when the
+/// copies hold more than one, and one word when the copy needs something.
 struct ModelLocationsView: View {
     let modelID: ModelID
 
@@ -534,19 +545,27 @@ struct ModelLocationsView: View {
 
     var body: some View {
         let places = ModelCatalogPresentation.places(model.installed.report)
+        let copies = model.installed.installations(of: modelID)
         Form {
-            ForEach(model.installed.installations(of: modelID)) { copy in
+            ForEach(copies) { copy in
                 let place = places[copy.locationPath]
                 let state: ModelCopyState =
                     place?.isMounted == true
                     ? ModelCopyState.state(of: copy) : .driveAway(drive: place?.name ?? "")
                 MRValueRow(
                     place?.name ?? URL(fileURLWithPath: copy.locationPath).lastPathComponent,
+                    detail: Self.release(of: copy, among: copies),
                     value: state.word ?? MRFormat.size(copy.bytesOnDisk))
             }
         }
         .mrGroupedForm()
         .navigationTitle("Locations")
+    }
+
+    /// The name of the release `copy` holds, where the copies hold more than
+    /// one and the drive alone would not tell them apart.
+    static func release(of copy: DiscoveredArtifact, among copies: [DiscoveredArtifact]) -> String? {
+        copies.contains { $0.displayName != copy.displayName } ? copy.displayName : nil
     }
 }
 
@@ -575,7 +594,8 @@ struct ModelTechnicalDetailsView: View {
 
     @ViewBuilder private func rows(_ entry: CatalogEntry) -> some View {
         let descriptor = entry.descriptor
-        let copy = model.installed.preferredArtifact(for: modelID)
+        // The copy the page describes, so Source and these rows name one copy.
+        let copy = model.installed.describedCopy(of: modelID)
         let files = copy?.fileCount ?? descriptor.totalFileCount
         if files > 0 {
             MRValueRow("Files", value: MRFormat.grouped(files))
@@ -598,7 +618,9 @@ struct ModelTechnicalDetailsView: View {
             MRValueRow("Architecture", value: architecture)
         }
         switch descriptor.source {
-        case .huggingFaceRepo(let repo):
+        case .huggingFaceRepo(let listed):
+            // The copy's own repository, as Source on the page.
+            let repo = copy.flatMap { model.installed.repository(of: $0) } ?? listed
             copyableRow("Hugging Face", value: repo.repoID, copied: repo.repoID)
             // The commit the copy is checked at, where there is a checked
             // copy: a copy of an earlier version holds, and runs, that one.
@@ -630,7 +652,8 @@ struct ModelTechnicalDetailsView: View {
 
 extension View {
     /// The system confirmation before a full check of a copy's files: "Check
-    /// {model}'s files?", "This reads {size}.", and Check Files.
+    /// {copy}'s files?", "This reads {size}.", and Check Files. The copy's own
+    /// name says which release is read.
     func checkFilesConfirmation(
         _ pending: Binding<DiscoveredArtifact?>, modelName: String
     ) -> some View {
@@ -648,10 +671,14 @@ private struct CheckFilesConfirmationModifier: ViewModifier {
         Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })
     }
 
+    private var title: String {
+        FullVerificationConfirmation.title(model: pending?.displayName ?? modelName)
+    }
+
     func body(content: Content) -> some View {
         #if os(macOS)
             content.confirmationDialog(
-                FullVerificationConfirmation.title(model: modelName), isPresented: isPresented,
+                title, isPresented: isPresented,
                 titleVisibility: .visible
             ) {
                 actions
@@ -659,7 +686,7 @@ private struct CheckFilesConfirmationModifier: ViewModifier {
                 message
             }
         #else
-            content.alert(FullVerificationConfirmation.title(model: modelName), isPresented: isPresented) {
+            content.alert(title, isPresented: isPresented) {
                 actions
             } message: {
                 message
@@ -876,7 +903,7 @@ enum ModelPagePresentation {
             update: preferred.flatMap { model.updateState(of: $0) },
             updateStarted: preferred.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
             isCheckingCopy: installations.contains { model.installed.verificationInFlight == $0.rootPath },
-            copy: ModelCopyState.resolve(installations, places: places),
+            copy: ModelCopyState.resolve(model.installed.describedCopy(of: id), places: places),
             downloadFinished: model.state(of: id).isReady,
             cannotChat: cannotChat,
             versionCannotChat: fitness.verdict == .noRunner,
@@ -916,6 +943,17 @@ enum ModelPagePresentation {
     /// The notice of a copy this version cannot chat with until it is
     /// downloaded again.
     static func outOfDate(model: String) -> String { "This download of \(model) is out of date." }
+
+    /// What a copy's last check left to say, without an action the page's button
+    /// already is. Download Again stays: Check Files would only find the same
+    /// damaged files.
+    static func checkNotice(_ notice: UserNotice, for state: ModelPageState) -> UserNotice {
+        var notice = notice
+        if primary(for: state) == .checkFiles, notice.action != .downloadAgain {
+            notice.action = nil
+        }
+        return notice
+    }
 
     /// The one button, or nil when the state has none.
     static func primary(for state: ModelPageState) -> ModelPagePrimaryAction? {
@@ -1022,15 +1060,19 @@ enum ArtifactPrecisionPresentation {
             return "4-bit experts, 8-bit layers"
         case .v41FlashUnitBundle:
             return "4-bit experts, 8-bit layers, 8-bit memory tables"
+        case .v41FlashGGMLContainer:
+            return "2-bit experts, 4-bit layers, 4-bit memory tables"
         case .qwen4Container:
             return "4-bit experts, 8-bit layers, 6-bit output head"
+        case .qwen4GGMLContainer:
+            return "3-bit experts, 4-bit layers, 8-bit memory table"
         case .h3UnitBundle, .qwenContainerSet, .unrecognized:
             return nil
         }
     }
 }
 
-/// The model's page on Hugging Face, at the version this build lists.
+/// A publication's page on Hugging Face, at its commit.
 enum ModelSourceLink {
     static func url(for repo: HuggingFaceRepoRef) -> URL {
         HuggingFaceEndpoint.default

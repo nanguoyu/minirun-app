@@ -4,15 +4,14 @@ import Foundation
 /// bundled JSON.
 ///
 /// Nothing here is read by ``ModelCatalog``, ``HuggingFaceCatalogSource`` or
-/// ``ArtifactIdentityMatcher``. The DeepSeek V4.1 Flash 1017 entry is
-/// shipped (it is the bundled V4.1 entry); what stays
-/// here is the builder a gate arm uses for a 1017 tree the bundled catalogue
-/// does not pin: the unpublished stand-in, or a publication commit given to
-/// the arm.
+/// ``ArtifactIdentityMatcher``. The DeepSeek V4.1 Flash entry is shipped;
+/// what stays here is the builder a gate arm uses
+/// for a V4.1 tree this build does not pin: a 1214 publication commit given to the arm, or the 1017 container's
+/// unpublished stand-in.
 public enum PreparedCatalogEntries {
-    /// The repository that publishes the 1017 container (ADR 0024), the
-    /// bundled catalogue's DeepSeek V4.1 Flash entry.
-    public static let deepseekV41Flash1017Repository = "nanguoyu/DeepSeek-V4.1-Flash-1017-minirun"
+    /// The repository that publishes the 1214 container, the bundled
+    /// catalogue's DeepSeek V4.1 Flash entry.
+    public static let deepseekV41Flash1214Repository = "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun"
 
     /// The name a 1017 container that has not been published goes by in a
     /// gate arm's verification evidence and run record. It is not a Hugging
@@ -21,23 +20,30 @@ public enum PreparedCatalogEntries {
     public static let deepseekV41Flash1017UnpublishedRepository =
         "unpublished/DeepSeek-V4.1-Flash-1017-minirun"
 
-    /// The bundled DeepSeek V4.1 Flash entry over another tree of the 1017
-    /// container: the same model, name, runner, floor, licence and notes, with
-    /// the counts and sizes taken from `files`, the complete tree at
-    /// `repository`, exactly as a live catalogue derives them. It refuses any
-    /// repository but 1017's publication and its unpublished stand-in, a
-    /// branch, and a tree without payload.
-    public static func deepseekV41Flash1017(
+    /// The DeepSeek V4.1 Flash entry over another tree of a container this
+    /// build knows: the same model, name, runner, floor, licence and notes,
+    /// with the counts and sizes taken from `files`, the complete tree at
+    /// `repository`, exactly as a live catalogue derives them. 1214's
+    /// publication carries over the bundled entry, the 1017 stand-in the
+    /// retained 1017 publication. It refuses any other repository, a branch,
+    /// and a tree without payload.
+    public static func deepseekV41Flash(
         repository: HuggingFaceRepoRef, files: [RepoFile]
     ) throws -> ModelDescriptor {
-        guard
-            [deepseekV41Flash1017Repository, deepseekV41Flash1017UnpublishedRepository]
-                .contains(where: {
-                    $0.caseInsensitiveCompare(repository.repoID) == .orderedSame
-                })
-        else {
+        func names(_ repoID: String) -> Bool {
+            repoID.caseInsensitiveCompare(repository.repoID) == .orderedSame
+        }
+        let known: ModelDescriptor
+        if names(deepseekV41Flash1017UnpublishedRepository) {
+            known = RetainedPublications.deepseekV41Flash1017.descriptor
+        } else if names(deepseekV41Flash1214Repository),
+            let shipped = ModelCatalog.bundled.descriptor(.deepseekV41Flash),
+            let listed = shipped.source.repo, names(listed.repoID)
+        {
+            known = shipped
+        } else {
             throw CatalogError.malformedResponse(
-                "\(repository.repoID) is not the DeepSeek V4.1 Flash 1017 container")
+                "\(repository.repoID) is not a DeepSeek V4.1 Flash container this build prepares")
         }
         guard repository.isPinnedCommit else {
             throw CatalogError.unpinnedRevision(
@@ -47,15 +53,9 @@ public enum PreparedCatalogEntries {
             throw CatalogError.malformedResponse(
                 "\(repository.repoID) at \(repository.revision) lists no payload files")
         }
-        guard let shipped = ModelCatalog.bundled.descriptor(.deepseekV41Flash),
-            shipped.source.repo?.repoID.caseInsensitiveCompare(deepseekV41Flash1017Repository)
-                == .orderedSame
-        else {
-            throw CatalogError.unknownModel(.deepseekV41Flash)
-        }
         return HuggingFaceCatalogSource.descriptor(
-            id: shipped.id, layout: shipped.layout, architecture: shipped.architecture,
-            repo: repository, files: files, carryingOver: shipped)
+            id: known.id, layout: known.layout, architecture: known.architecture,
+            repo: repository, files: files, carryingOver: known)
     }
 }
 
@@ -75,7 +75,7 @@ public enum Qwen4Publication {
     /// The publication repository.
     public static let repository = "nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun"
     /// The entry's name, which Find Models also shows for the repository.
-    public static let displayName = "Qwen4 35B-A3B"
+    public static let displayName = "Qwen4 35B-A3B (4-bit)"
     /// The candidate branch's commit, read back and download-checked on
     /// 2026-12-11 (`minirun-upload-ad2f5579298f48860b90`): A at `b2ba2a33`,
     /// container v2 (`EXPB` co-located expert bundles).
