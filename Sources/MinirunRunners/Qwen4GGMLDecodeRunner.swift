@@ -291,14 +291,16 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
         tokenizer: Qwen4Tokenizer? = nil,
         stopTokenIDs: [Int]? = nil,
-        pipelineCacheDirectory: URL? = nil
+        pipelineCacheDirectory: URL? = nil,
+        expertSlabLockCalls: MemoryLockCalls = .system
     ) throws {
         let resolvedStops = Self.resolveStopTokenIDs(
             override: stopTokenIDs, config: container.config)
         let pass = try Qwen4GGMLPass(
             container: container,
             configuration: plan.passConfiguration(pipelineCacheDirectory: pipelineCacheDirectory),
-            device: device)
+            device: device,
+            expertSlabLockCalls: expertSlabLockCalls)
         self.container = container
         self.plan = plan
         self.pass = pass
@@ -317,7 +319,8 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
         loadTokenizer: Bool = false,
         allowTokenizerSlice: Bool = false,
         stopTokenIDs: [Int]? = nil,
-        pipelineCacheDirectory: URL? = nil
+        pipelineCacheDirectory: URL? = nil,
+        expertSlabLockCalls: MemoryLockCalls = .system
     ) throws {
         let container = try Qwen4GGMLContainer(directory: directory)
         let clampedPositions = Swift.min(plannedPositions, container.config.maximumPositionCount)
@@ -335,7 +338,8 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
             device: device,
             tokenizer: tokenizer,
             stopTokenIDs: stopTokenIDs,
-            pipelineCacheDirectory: pipelineCacheDirectory)
+            pipelineCacheDirectory: pipelineCacheDirectory,
+            expertSlabLockCalls: expertSlabLockCalls)
     }
 
     deinit {
@@ -433,7 +437,7 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
             minDraftLength: samDepth)
     }
 
-    /// Runs one complete prefill + autoregressive (or lossless greedy hybrid SAM+MTP) decode turn on ``pass``.
+    /// Runs one complete prefill + autoregressive (or lossless hybrid SAM+MTP) decode turn on ``pass``.
     public func generate(
         inputTokenIDs: [Int],
         maxNewTokens: Int,
@@ -482,8 +486,13 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
         let needsFullLogits = !sampling.isGreedy || usesRepetitionPenalty
         let requestedMTPDepth = mtpDepth ?? (plan.enableMTP ? Swift.max(0, plan.maxVerifyTokens - 1) : 0)
         let effectiveMTPDepth = Swift.max(0, Swift.min(requestedMTPDepth, Swift.max(0, pass.maxVerifyTokens - 1)))
-        let usesMTP = pass.hasMTP && sampling.isGreedy && !usesRepetitionPenalty && effectiveMTPDepth > 0
+        let usesMTP = pass.hasMTP && !usesRepetitionPenalty && effectiveMTPDepth > 0
 
+        // Wire streamed expert slabs only for the duration of this reply (released
+        // immediately via `defer` on completion/stop/error/cancel, or earlier on OS memory pressure).
+        // LIFO defer order drains gap-filler segments before unwiring slabs.
+        _ = try pass.beginReplySlabLock()
+        defer { pass.endReplySlabLock() }
         defer { pass.endDecodeTurn() }
 
         // 1. Chunked prefill bounded by `prefillChunkTokens ?? plan.prefillPassTokens`.
@@ -545,12 +554,12 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
         }
         pendingTokenID = nil
 
-        // 2. Emit first token (from prefill) and run either lossless greedy hybrid SAM+MTP or autoregressive decode.
+        // 2. Emit first token (from prefill) and run either lossless hybrid SAM+MTP or autoregressive decode.
         var generated: [Int] = []
         generated.reserveCapacity(Swift.min(maxNewTokens, 1024))
         var decodeSeconds: [Double] = []
         var finishReason = "length"
-        var sampler = HostTokenSampler(parameters: sampling)
+        let sampler = HostTokenSampler(parameters: sampling)
         var seenTokens: Set<Int> = usesRepetitionPenalty ? Set(consumedTokenIDs) : []
         var finalLogits: [Float] = needsFullLogits ? current.lastTokenLogits : []
         var lastLogitsRow = 0
@@ -568,7 +577,8 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
             if sampling.isGreedy {
                 firstToken = Self.argmax(logits)
             } else {
-                firstToken = sampler.sample(logits: logits, greedyFallback: current.lastTokenArgmax)
+                firstToken = sampler.sample(
+                    atPosition: 0, logits: logits, greedyFallback: current.lastTokenArgmax)
             }
         }
 
@@ -659,13 +669,13 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
                 }
                 let verifySecs = MonotonicClock.seconds(since: tVerify0)
 
-                var accepted = 0
-                while accepted < drafts.count
-                    && drafts[accepted] == verifyOut.greedyTokenIDs[accepted]
-                {
-                    accepted += 1
-                }
-                let candidates = Array(verifyOut.greedyTokenIDs[0...accepted])
+                let verification = sampler.verifyDrafts(
+                    startPosition: generated.count,
+                    drafts: drafts,
+                    greedyTokenIDs: verifyOut.greedyTokenIDs,
+                    rowLogits: { row in pass.readLastLogitsRow(row) })
+                let accepted = verification.accepted
+                let candidates = verification.candidates
 
                 var kept = 0
                 var cycleStopped = false
@@ -685,6 +695,14 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
                         finishReason = "length"
                         cycleStopped = true
                         break
+                    }
+                }
+
+                if !sampling.isGreedy {
+                    if kept == candidates.count, let lastRow = verification.lastRowLogits {
+                        finalLogits = lastRow
+                    } else {
+                        finalLogits = pass.readLastLogitsRow(kept - 1)
                     }
                 }
 
@@ -733,7 +751,9 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
                 }
 
                 if cycleStopped {
-                    finalLogits = pass.readLastLogitsRow(kept - 1)
+                    if finalLogits.isEmpty {
+                        finalLogits = pass.readLastLogitsRow(kept - 1)
+                    }
                     break
                 }
                 pendingToken = candidates[kept - 1]
@@ -784,7 +804,9 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
                             nextToken = Self.argmax(logits)
                         } else {
                             nextToken = sampler.sample(
-                                logits: logits, greedyFallback: current.lastTokenArgmax)
+                                atPosition: generated.count,
+                                logits: logits,
+                                greedyFallback: current.lastTokenArgmax)
                         }
                     }
                     if pass.hasMTP {
@@ -927,6 +949,7 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
     public let allowTokenizerSlice: Bool
     public let pipelineCacheDirectory: URL?
     public let device: MTLDevice?
+    public let expertSlabLockCalls: MemoryLockCalls
 
     public init(
         model: ModelID = .qwen4_35BA3B,
@@ -940,7 +963,8 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
         decodesTokenText: Bool = false,
         allowTokenizerSlice: Bool = false,
         pipelineCacheDirectory: URL? = nil,
-        device: MTLDevice? = nil
+        device: MTLDevice? = nil,
+        expertSlabLockCalls: MemoryLockCalls = .system
     ) {
         self.model = model
         self.layout = layout
@@ -954,6 +978,7 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
         self.allowTokenizerSlice = allowTokenizerSlice
         self.pipelineCacheDirectory = pipelineCacheDirectory
         self.device = device
+        self.expertSlabLockCalls = expertSlabLockCalls
     }
 
     public var capabilities: RunnerCapabilities {
@@ -1031,6 +1056,7 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
             allowTokenizerSlice: allowTokenizerSlice,
             pipelineCacheDirectory: pipelineCacheDirectory,
             device: device,
+            expertSlabLockCalls: expertSlabLockCalls,
             latch: latch,
             runReads: runReads,
             payloadFlow: payloadFlow,
@@ -1053,6 +1079,23 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
             events: events,
             payloadFlow: payloadFlow.stream,
             cancel: { latch.cancel() })
+    }
+
+    /// Whether an already-loaded warm held session's plan and live buffer
+    /// accounting fit strictly within a new turn's `candidate` plan without
+    /// rebuilding the session.
+    static func canReuseHeldPlan(
+        _ held: Qwen4GGMLMemoryPlan,
+        for candidate: Qwen4GGMLMemoryPlan,
+        liveStateBufferBytes: UInt64
+    ) -> Bool {
+        held.expertSlabWidth == candidate.expertSlabWidth
+            && held.headMode == candidate.headMode
+            && held.enableMTP == candidate.enableMTP
+            && held.maxVerifyTokens == candidate.maxVerifyTokens
+            && held.locksExpertSlabs == candidate.locksExpertSlabs
+            && held.residentWorkspaceBytes <= candidate.residentWorkspaceBytes
+            && liveStateBufferBytes <= candidate.stateBufferBytes
     }
 }
 
@@ -1089,6 +1132,7 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
     let allowTokenizerSlice: Bool
     let pipelineCacheDirectory: URL?
     let device: MTLDevice?
+    let expertSlabLockCalls: MemoryLockCalls
     let latch: RunCancellationLatch
     let runReads: Qwen4GGMLRunReads
     let payloadFlow: RunPayloadFlowMeter
@@ -1126,6 +1170,7 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         allowTokenizerSlice: Bool,
         pipelineCacheDirectory: URL?,
         device: MTLDevice?,
+        expertSlabLockCalls: MemoryLockCalls,
         latch: RunCancellationLatch,
         runReads: Qwen4GGMLRunReads,
         payloadFlow: RunPayloadFlowMeter,
@@ -1143,6 +1188,7 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         self.allowTokenizerSlice = allowTokenizerSlice
         self.pipelineCacheDirectory = pipelineCacheDirectory
         self.device = device
+        self.expertSlabLockCalls = expertSlabLockCalls
         self.latch = latch
         self.runReads = runReads
         self.payloadFlow = payloadFlow
@@ -1315,10 +1361,12 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         }
         let freshPositions = fullPromptIDs.count + request.maximumNewTokens - 1
 
-        // Compute effective policy: deduct live entry baseline from `residencyCeilingBytes`
-        // only (`nonWeightReserveBytes: 0`), since `Qwen4GGMLMemoryPlan.plan` prices
-        // `policy.nonWeightGPUReserveBytes` into `requiredBytes` exactly once.
+        // Compute effective policy: pass live `entryFootprintBytes` for the `3/4`
+        // process-limit working-set margin, and deduct live entry baseline from
+        // `residencyCeilingBytes` only (`nonWeightReserveBytes: 0`), since
+        // `Qwen4GGMLMemoryPlan.plan` prices `policy.nonWeightGPUReserveBytes` once.
         var effectivePolicy = policy
+        effectivePolicy.entryFootprintBytes = Swift.max(policy.entryFootprintBytes, entryFootprint)
         if let rawResidency = policy.residencyCeilingBytes {
             effectivePolicy.residencyCeilingBytes =
                 NativeGPUResidencyAccounting.effectiveResidencyCeilingBytes(
@@ -1345,12 +1393,10 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
                 budgetBytes: request.memoryBudgetBytes,
                 plannedPositions: current.session.plan.initialKVCapacity,
                 policy: effectivePolicy),
-            current.session.plan.expertSlabWidth == candidate.expertSlabWidth,
-            current.session.plan.headMode == candidate.headMode,
-            current.session.plan.enableMTP == candidate.enableMTP,
-            current.session.plan.maxVerifyTokens == candidate.maxVerifyTokens,
-            current.session.plan.residentWorkspaceBytes <= candidate.residentWorkspaceBytes,
-            UInt64(current.session.pass.memoryAccounting.stateBufferBytes) <= candidate.stateBufferBytes
+            Qwen4GGMLDecodeRunner.canReuseHeldPlan(
+                current.session.plan,
+                for: candidate,
+                liveStateBufferBytes: UInt64(current.session.pass.memoryAccounting.stateBufferBytes))
         {
             plan = candidate
             reuseHeld = true
@@ -1392,7 +1438,8 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
                 device: device,
                 tokenizer: tokenizer,
                 stopTokenIDs: stopTokenIDs,
-                pipelineCacheDirectory: pipelineCacheDirectory)
+                pipelineCacheDirectory: pipelineCacheDirectory,
+                expertSlabLockCalls: expertSlabLockCalls)
             ownedSession = session
         }
 
@@ -1409,11 +1456,13 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         case .streamed(let rows):
             headLabel = "streamed(\(rows) rows)"
         }
+        let slabLockLabel = plan.locksExpertSlabs ? "wired-per-reply" : "not wired"
         let planLine =
             "plan: \(plan.rung.rawValue), slab \(plan.expertSlabWidth)/\(plan.routedExpertCount) "
             + "(fullResidency=\(plan.isFullResidency)), head \(headLabel), "
             + "kvCap \(plan.initialKVCapacity), prefillChunk \(plan.prefillPassTokens), "
-            + "requires \(plan.requiredBytes) B of \(request.memoryBudgetBytes) B; "
+            + "requires \(plan.requiredBytes) B of \(request.memoryBudgetBytes) B, "
+            + "slabs \(slabLockLabel); "
             + (continuingHeld ? "continued from held GGML state" : "prefilled from scratch")
         lines.append(planLine)
         continuation.yield(.log(planLine))

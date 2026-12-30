@@ -78,7 +78,7 @@ final class DeepSeekV4ProductRuntimeTests: XCTestCase {
                 ModelRuntimeRegistry.product.registeredModelIDs,
                 [
                     .kimiK3, .deepseekV4Flash, .deepseekV41Flash, .deepseekV41Flash_GSQRCO,
-                    .qwen4_35BA3B, .qwen4_35BA3B_GSQRCO,
+                    .qwen4_35BA3B, .qwen4_35BA3B_oQ3e, .qwen4_35BA3B_GSQRCO,
                 ])
             XCTAssertEqual(
                 runtime.capabilities.minimumBudgetBytes,

@@ -146,7 +146,7 @@ public final class Qwen4NativeMTP {
         for matrix in [weights.fcEmbedding, weights.fcHidden] {
             guard matrix.experts == nil,
                 matrix.inFeatures == D, matrix.outFeatures == D,
-                [4, 6, 8].contains(matrix.bits),
+                [3, 4, 5, 6, 8].contains(matrix.bits),
                 [32, 64, 128].contains(matrix.groupSize),
                 matrix.inFeatures % matrix.groupSize == 0,
                 (matrix.inFeatures * matrix.bits) % 32 == 0,
@@ -186,7 +186,7 @@ public final class Qwen4NativeMTP {
         } else {
             compileOptions.fastMathEnabled = false
         }
-        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe|rowsMax=\(Self.maximumRows)"
+        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe|rowsMax=\(Self.maximumRows)|qbits=356m"
         let pipelineCache = Qwen4NativePipelineCache(
             device: device, label: "qwen4-mtp", source: Qwen4NativeMTPKernels.source,
             compileSignature: signature, cacheDirectory: kernels.pipelineCacheDirectory)

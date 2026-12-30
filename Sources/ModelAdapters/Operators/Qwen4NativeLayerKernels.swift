@@ -124,12 +124,16 @@ enum Qwen4NativeLayerKernels {
           int cachedGroups; int totalGroups; int scoreStride; float sqrtIdxDim;
         };
 
-        // The widths and groups of a kernel's first and second matrix, fixed
-        // when its pipeline is made, so q4n_rows_any folds to one product.
+        // The widths and groups of a kernel's matrix parts (up to four), fixed
+        // when its pipeline is made, so q4n_rows_any folds to one product per part.
         constant int FC_A_BITS [[function_constant(0)]];
         constant int FC_A_GS [[function_constant(1)]];
         constant int FC_B_BITS [[function_constant(2)]];
         constant int FC_B_GS [[function_constant(3)]];
+        constant int FC_C_BITS [[function_constant(5)]];
+        constant int FC_C_GS [[function_constant(6)]];
+        constant int FC_D_BITS [[function_constant(7)]];
+        constant int FC_D_GS [[function_constant(8)]];
 
         // ---- MLX (quantized.h), MIT licence, Copyright 2023 Apple Inc. ----
 
@@ -144,9 +148,15 @@ enum Qwen4NativeLayerKernels {
           return power_of_2_bits ? (wsize / 8) : (bits == 5 ? 5 : 3);
         }
 
+        template <int bits>
+        inline constexpr short q4n_packs_per_thread() {
+          return (bits == 3 || bits == 5) ? 1 : 2;
+        }
+
         template <typename XP, typename U, int values_per_thread, int bits>
         inline U q4n_load_vector(XP x, thread U* x_thread) {
-          static_assert(bits == 4 || bits == 8, "q4n: 4 or 8 bits");
+          static_assert(bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8,
+              "q4n: 3, 4, 5, 6 or 8 bits");
           U sum = 0;
           if (bits == 4) {
             for (int i = 0; i < values_per_thread; i += 4) {
@@ -161,6 +171,11 @@ enum Qwen4NativeLayerKernels {
               sum += x[i];
               x_thread[i] = x[i];
             }
+          } else if (bits == 3 || bits == 5 || bits == 6) {
+            for (int i = 0; i < values_per_thread; i++) {
+              sum += x[i];
+              x_thread[i] = x[i];
+            }
           }
           return sum;
         }
@@ -168,7 +183,8 @@ enum Qwen4NativeLayerKernels {
         template <typename U, int values_per_thread, int bits>
         inline U q4n_qdot(
             const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum) {
-          static_assert(bits == 4 || bits == 8, "q4n: 4 or 8 bits");
+          static_assert(bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8,
+              "q4n: 3, 4, 5, 6 or 8 bits");
           U accum = 0;
           if (bits == 4) {
             const device ushort2* ws = (const device ushort2*)w;
@@ -232,6 +248,60 @@ enum Qwen4NativeLayerKernels {
                 accum += x_thread[4 * i + 3] * U(d.w);
               }
             }
+          } else if (bits == 6) {
+            if (values_per_thread == 8) {
+              const device uint16_t* w16 = (const device uint16_t*)w;
+              const uint32_t u0 = uint32_t(w16[0]);
+              const uint32_t u1 = uint32_t(w16[1]);
+              const uint32_t u2 = uint32_t(w16[2]);
+              const uint32_t p0 = u0 | ((u1 & 0xffu) << 16);
+              const uint32_t p1 = (u1 >> 8) | (u2 << 8);
+              accum += x_thread[0] * U(p0 & 0x3fu);
+              accum += x_thread[1] * U((p0 >> 6) & 0x3fu);
+              accum += x_thread[2] * U((p0 >> 12) & 0x3fu);
+              accum += x_thread[3] * U((p0 >> 18) & 0x3fu);
+              accum += x_thread[4] * U(p1 & 0x3fu);
+              accum += x_thread[5] * U((p1 >> 6) & 0x3fu);
+              accum += x_thread[6] * U((p1 >> 12) & 0x3fu);
+              accum += x_thread[7] * U((p1 >> 18) & 0x3fu);
+            } else {
+              for (int i = 0; i < (values_per_thread / 4); i++) {
+                const device uint8_t* wi = w + 3 * i;
+                const uint32_t p = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
+                accum += x_thread[4 * i + 0] * U(p & 0x3fu);
+                accum += x_thread[4 * i + 1] * U((p >> 6) & 0x3fu);
+                accum += x_thread[4 * i + 2] * U((p >> 12) & 0x3fu);
+                accum += x_thread[4 * i + 3] * U((p >> 18) & 0x3fu);
+              }
+            }
+          } else if (bits == 5) {
+            for (int i = 0; i < (values_per_thread / 8); i++) {
+              const device uint8_t* wi = w + 5 * i;
+              const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
+                  | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
+              const uint32_t hi = uint32_t(wi[4]);
+              accum += x_thread[8 * i + 0] * U(lo & 0x1fu);
+              accum += x_thread[8 * i + 1] * U((lo >> 5) & 0x1fu);
+              accum += x_thread[8 * i + 2] * U((lo >> 10) & 0x1fu);
+              accum += x_thread[8 * i + 3] * U((lo >> 15) & 0x1fu);
+              accum += x_thread[8 * i + 4] * U((lo >> 20) & 0x1fu);
+              accum += x_thread[8 * i + 5] * U((lo >> 25) & 0x1fu);
+              accum += x_thread[8 * i + 6] * U(((lo >> 30) | (hi << 2)) & 0x1fu);
+              accum += x_thread[8 * i + 7] * U((hi >> 3) & 0x1fu);
+            }
+          } else if (bits == 3) {
+            for (int i = 0; i < (values_per_thread / 8); i++) {
+              const device uint8_t* wi = w + 3 * i;
+              const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
+              accum += x_thread[8 * i + 0] * U(u & 0x7u);
+              accum += x_thread[8 * i + 1] * U((u >> 3) & 0x7u);
+              accum += x_thread[8 * i + 2] * U((u >> 6) & 0x7u);
+              accum += x_thread[8 * i + 3] * U((u >> 9) & 0x7u);
+              accum += x_thread[8 * i + 4] * U((u >> 12) & 0x7u);
+              accum += x_thread[8 * i + 5] * U((u >> 15) & 0x7u);
+              accum += x_thread[8 * i + 6] * U((u >> 18) & 0x7u);
+              accum += x_thread[8 * i + 7] * U((u >> 21) & 0x7u);
+            }
           }
           return scale * accum + sum * bias;
         }
@@ -240,12 +310,12 @@ enum Qwen4NativeLayerKernels {
         // input range [k0, k1), MLX's qmv_fast block walk. Rows at or past
         // `rows` repeat the last row and are not stored by the caller. `x` is
         // a pointer to the activations.
-        template <int BITS, int GS, typename XP>
+        template <int BITS, int GS, int PACKS = q4n_packs_per_thread<BITS>(), typename XP>
         inline void q4n_rows(
             const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
             int K, int row0, int rows, XP x, int k0, int k1, uint lane, thread float* result) {
           typedef float U;
-          constexpr int packs_per_thread = 2;
+          constexpr int packs_per_thread = PACKS;
           constexpr int pack_factor = q4n_pack_factor<BITS, 32>();
           constexpr int bytes_per_pack = q4n_bytes_per_pack<BITS, 32>();
           constexpr int values_per_thread = pack_factor * packs_per_thread;
@@ -305,12 +375,42 @@ enum Qwen4NativeLayerKernels {
             q4n_rows<8, 128>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
           } else if (bits == 8 && gs == 32) {
             q4n_rows<8, 32>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 6 && gs == 64) {
+            q4n_rows<6, 64>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 6 && gs == 128) {
+            q4n_rows<6, 128>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 6 && gs == 32) {
+            q4n_rows<6, 32>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 5 && gs == 64) {
+            q4n_rows<5, 64>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 5 && gs == 128) {
+            q4n_rows<5, 128>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 5 && gs == 32) {
+            q4n_rows<5, 32>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
           } else if (bits == 4 && gs == 64) {
-            q4n_rows<4, 64>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            if (((k1 - k0) & 511) == 0) {
+              q4n_rows<4, 64, 2>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            } else {
+              q4n_rows<4, 64, 1>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            }
           } else if (bits == 4 && gs == 128) {
-            q4n_rows<4, 128>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            if (((k1 - k0) & 511) == 0) {
+              q4n_rows<4, 128, 2>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            } else {
+              q4n_rows<4, 128, 1>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            }
           } else if (bits == 4 && gs == 32) {
-            q4n_rows<4, 32>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            if (((k1 - k0) & 511) == 0) {
+              q4n_rows<4, 32, 2>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            } else {
+              q4n_rows<4, 32, 1>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+            }
+          } else if (bits == 3 && gs == 64) {
+            q4n_rows<3, 64>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 3 && gs == 128) {
+            q4n_rows<3, 128>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
+          } else if (bits == 3 && gs == 32) {
+            q4n_rows<3, 32>(w, scales, biases, K, row0, rows, x, k0, k1, lane, result);
           }
         }
 
@@ -437,7 +537,7 @@ enum Qwen4NativeLayerKernels {
             q4n_rows_any(FC_A_BITS, FC_A_GS, w, sc, bi, K, row0, p.mixSplit, x, ks * kper,
                 (ks + 1) * kper, lane, res);
           } else {
-            q4n_rows_any(FC_A_BITS, FC_A_GS, w2, sc2, bi2, K, row0 - p.mixSplit, p.mixRows - p.mixSplit, x,
+            q4n_rows_any(FC_B_BITS, FC_B_GS, w2, sc2, bi2, K, row0 - p.mixSplit, p.mixRows - p.mixSplit, x,
                 ks * kper, (ks + 1) * kper, lane, res);
           }
           for (int r = 0; r < 4; ++r) {
@@ -513,13 +613,13 @@ enum Qwen4NativeLayerKernels {
           if (row0 < p.inSplit1) {
             q4n_rows_any(FC_A_BITS, FC_A_GS, w0, s0, b0, p.D, row0, p.inSplit1, x, 0, p.D, lane, res);
           } else if (row0 < p.inSplit2) {
-            q4n_rows_any(FC_A_BITS, FC_A_GS, w1, s1, b1, p.D, row0 - p.inSplit1, p.inSplit2 - p.inSplit1, x,
+            q4n_rows_any(FC_B_BITS, FC_B_GS, w1, s1, b1, p.D, row0 - p.inSplit1, p.inSplit2 - p.inSplit1, x,
                 0, p.D, lane, res);
           } else if (row0 < p.inSplit3) {
-            q4n_rows_any(FC_A_BITS, FC_A_GS, w2, s2, b2, p.D, row0 - p.inSplit2, p.inSplit3 - p.inSplit2, x,
+            q4n_rows_any(FC_C_BITS, FC_C_GS, w2, s2, b2, p.D, row0 - p.inSplit2, p.inSplit3 - p.inSplit2, x,
                 0, p.D, lane, res);
           } else {
-            q4n_rows_any(FC_A_BITS, FC_A_GS, w3, s3, b3, p.D, row0 - p.inSplit3, p.inRows - p.inSplit3, x,
+            q4n_rows_any(FC_D_BITS, FC_D_GS, w3, s3, b3, p.D, row0 - p.inSplit3, p.inRows - p.inSplit3, x,
                 0, p.D, lane, res);
           }
         }
@@ -784,7 +884,7 @@ enum Qwen4NativeLayerKernels {
             if (sg == 0) {
               q4n_rows_any(FC_A_BITS, FC_A_GS, gw, gs, gb, D, row0, p.Is, x, 0, D, lane, res);
             } else {
-              q4n_rows_any(FC_A_BITS, FC_A_GS, uw, us, ub, D, row0, p.Is, x, 0, D, lane, res);
+              q4n_rows_any(FC_C_BITS, FC_C_GS, uw, us, ub, D, row0, p.Is, x, 0, D, lane, res);
             }
             for (int r = 0; r < 4; ++r) {
               float v = simd_sum(res[r]);
@@ -1231,7 +1331,7 @@ enum Qwen4NativeLayerKernels {
           const int rg = int(sg) / 2;
           const int which = int(sg) % 2;
           const int row0 = int(tgp.x) * RG * 4 + rg * 4;
-          if (FC_A_BITS == 4) {
+          if (FC_A_BITS == 4 && FC_B_BITS == 4 && FC_A_GS == FC_B_GS) {
             const int D = p.D;
             const int in_vec_size_w = D / 2;
             const int in_vec_size_g = D / FC_A_GS;
@@ -1296,13 +1396,15 @@ enum Qwen4NativeLayerKernels {
               gu[which][rg * 4 + 3] = res3;
             }
           } else {
-            const long wstride = long(p.I) * long(p.D) * long(p.gateBits) / 8;
-            const long gstride = long(p.I) * long(p.D / p.gateGS);
+            const int partBits = (which == 0) ? FC_A_BITS : FC_B_BITS;
+            const int partGS = (which == 0) ? FC_A_GS : FC_B_GS;
+            const long wstride = long(p.I) * long(p.D) * long(partBits) / 8;
+            const long gstride = long(p.I) * long(p.D / partGS);
             const device uint8_t* W = (which == 0 ? gw : uw) + e * wstride;
             const device bfloat* SC = (which == 0 ? gs : us) + e * gstride;
             const device bfloat* BI = (which == 0 ? gb : ub) + e * gstride;
             float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            q4n_rows_any(FC_A_BITS, FC_A_GS, W, SC, BI, p.D, row0, p.I, x, 0, p.D, lane, res);
+            q4n_rows_any(partBits, partGS, W, SC, BI, p.D, row0, p.I, x, 0, p.D, lane, res);
             for (int r = 0; r < 4; ++r) {
               float v = simd_sum(res[r]);
               if (lane == 0) gu[which][rg * 4 + r] = v;
@@ -1317,10 +1419,10 @@ enum Qwen4NativeLayerKernels {
           }
         }
 
-        // Hoisted I == 512 (4-bit routed) / Is == 512 (8-bit or 4-bit shared)
-        // down rows for one simdgroup across p.downQuads quads, matching
-        // q4n_rows_any's arithmetic bit for bit. When toPart is false, writes
-        // into threadgroup red[sg * 16 + 4 * q + r]; when toPart is true,
+        // Hoisted I == 512 (3-bit or 4-bit routed) / Is == 512 (3/4/5/6/8-bit
+        // shared) down rows for one simdgroup across p.downQuads quads,
+        // matching q4n_rows_any's arithmetic bit for bit. When toPart is false,
+        // writes into threadgroup red[sg * 16 + 4 * q + r]; when toPart is true,
         // writes into device part[sg * p.D + row0 + r].
         template <bool toPart>
         inline void q4n_down_512_sg(
@@ -1331,41 +1433,81 @@ enum Qwen4NativeLayerKernels {
             threadgroup float* red, device float* part) {
           if (sg < p.topK) {
             const long e = long(ids[sg]);
-            const long wstride = long(p.D) * 256;
-            const long gstride = long(p.D) * (512 / FC_A_GS);
-            const int in_vec_size_g = 512 / FC_A_GS;
-            const device uint8_t* ws = dw + e * wstride + lane * 8;
-            const device bfloat* sc = ds + e * gstride + lane / (FC_A_GS / 16);
-            const device bfloat* bi = db + e * gstride + lane / (FC_A_GS / 16);
-            #if Q4N_EXPERT_FP16 != 0
-            const Q4NExpVec4 v_exp = q4n_load_exp_4bit(act + sg * 512 + int(lane) * 16);
-            #else
-            thread float x_thread[16];
-            const float sum = q4n_load_vector_4bit<device const q4n_act*, float>(
-                act + sg * 512 + int(lane) * 16, x_thread);
-            #endif
-            for (int q = 0; q < p.downQuads; ++q) {
-              const int row0 = rowBase + 4 * q;
-              if (row0 >= p.D) break;
-              #pragma clang loop unroll(full)
-              for (int r = 0; r < 4; ++r) {
-                const int row = min(row0 + r, p.D - 1);
-                float acc = 0.0f;
-                #if Q4N_EXPERT_FP16 != 0
-                acc += q4n_qdot_exp_4bit(
-                    ws + row * 256, v_exp, float(sc[row * in_vec_size_g]),
-                    float(bi[row * in_vec_size_g]));
-                #else
-                acc += q4n_qdot_4bit_u32<float>(
-                    ws + row * 256, x_thread, float(sc[row * in_vec_size_g]),
-                    float(bi[row * in_vec_size_g]), sum);
-                #endif
-                float v = simd_sum(acc);
-                if (lane == 0) {
-                  if (toPart) {
-                    if (row0 + r < p.D) part[sg * p.D + row0 + r] = v;
-                  } else {
-                    red[sg * 16 + 4 * q + r] = v;
+            if (FC_A_BITS == 4) {
+              const long wstride = long(p.D) * 256;
+              const long gstride = long(p.D) * (512 / FC_A_GS);
+              const int in_vec_size_g = 512 / FC_A_GS;
+              const device uint8_t* ws = dw + e * wstride + lane * 8;
+              const device bfloat* sc = ds + e * gstride + lane / (FC_A_GS / 16);
+              const device bfloat* bi = db + e * gstride + lane / (FC_A_GS / 16);
+              #if Q4N_EXPERT_FP16 != 0
+              const Q4NExpVec4 v_exp = q4n_load_exp_4bit(act + sg * 512 + int(lane) * 16);
+              #else
+              thread float x_thread[16];
+              const float sum = q4n_load_vector_4bit<device const q4n_act*, float>(
+                  act + sg * 512 + int(lane) * 16, x_thread);
+              #endif
+              for (int q = 0; q < p.downQuads; ++q) {
+                const int row0 = rowBase + 4 * q;
+                if (row0 >= p.D) break;
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                  const int row = min(row0 + r, p.D - 1);
+                  float acc = 0.0f;
+                  #if Q4N_EXPERT_FP16 != 0
+                  acc += q4n_qdot_exp_4bit(
+                      ws + row * 256, v_exp, float(sc[row * in_vec_size_g]),
+                      float(bi[row * in_vec_size_g]));
+                  #else
+                  acc += q4n_qdot_4bit_u32<float>(
+                      ws + row * 256, x_thread, float(sc[row * in_vec_size_g]),
+                      float(bi[row * in_vec_size_g]), sum);
+                  #endif
+                  float v = simd_sum(acc);
+                  if (lane == 0) {
+                    if (toPart) {
+                      if (row0 + r < p.D) part[sg * p.D + row0 + r] = v;
+                    } else {
+                      red[sg * 16 + 4 * q + r] = v;
+                    }
+                  }
+                }
+              }
+            } else {
+              // 3-bit routed down (I == 512): hoist two 256-element blocks in x_thread[16],
+              // matching q4n_rows<3, FC_A_GS> bit for bit.
+              const long wstride = long(p.D) * 192;
+              const long gstride = long(p.D) * (512 / FC_A_GS);
+              const int in_vec_size_g = 512 / FC_A_GS;
+              const int gstep = 256 / FC_A_GS;
+              const device uint8_t* ws0 = dw + e * wstride + lane * 3;
+              const device bfloat* sc0 = ds + e * gstride + lane / (FC_A_GS / 8);
+              const device bfloat* bi0 = db + e * gstride + lane / (FC_A_GS / 8);
+              thread float x_thread[16];
+              const float sum0 = q4n_load_vector_8bit<device const q4n_act*, float>(
+                  act + sg * 512 + int(lane) * 8, x_thread);
+              const float sum1 = q4n_load_vector_8bit<device const q4n_act*, float>(
+                  act + sg * 512 + 256 + int(lane) * 8, x_thread + 8);
+              for (int q = 0; q < p.downQuads; ++q) {
+                const int row0 = rowBase + 4 * q;
+                if (row0 >= p.D) break;
+                #pragma clang loop unroll(full)
+                for (int r = 0; r < 4; ++r) {
+                  const int row = min(row0 + r, p.D - 1);
+                  float acc = 0.0f;
+                  acc += q4n_qdot<float, 8, 3>(
+                      ws0 + row * 192, x_thread, float(sc0[row * in_vec_size_g]),
+                      float(bi0[row * in_vec_size_g]), sum0);
+                  acc += q4n_qdot<float, 8, 3>(
+                      ws0 + row * 192 + 96, x_thread + 8, float(sc0[row * in_vec_size_g + gstep]),
+                      float(bi0[row * in_vec_size_g + gstep]), sum1);
+                  float v = simd_sum(acc);
+                  if (lane == 0) {
+                    if (toPart) {
+                      if (row0 + r < p.D) part[sg * p.D + row0 + r] = v;
+                    } else {
+                      red[sg * 16 + 4 * q + r] = v;
+                    }
                   }
                 }
               }
@@ -1404,7 +1546,7 @@ enum Qwen4NativeLayerKernels {
                 }
               }
             }
-          } else {
+          } else if (FC_B_BITS == 4) {
             thread float x_thread[16];
             const int in_vec_size_g = 512 / FC_B_GS;
             const device uint8_t* ws = sw + lane * 8;
@@ -1422,6 +1564,53 @@ enum Qwen4NativeLayerKernels {
                 acc += q4n_qdot_4bit_u32<float>(
                     ws + row * 256, x_thread, float(sc[row * in_vec_size_g]),
                     float(bi[row * in_vec_size_g]), sum);
+                float v = simd_sum(acc);
+                if (lane == 0) {
+                  if (toPart) {
+                    if (row0 + r < p.D) part[sg * p.D + row0 + r] = v;
+                  } else {
+                    red[sg * 16 + 4 * q + r] = v;
+                  }
+                }
+              }
+            }
+          } else {
+            // 3-, 5-, or 6-bit shared down (Is == 512): hoist two 256-element blocks.
+            thread float x_thread[16];
+            const int in_vec_size_w = 512 * FC_B_BITS / 8;
+            const int block_w = 256 * FC_B_BITS / 8;
+            const int in_vec_size_g = 512 / FC_B_GS;
+            const int gstep = 256 / FC_B_GS;
+            const device uint8_t* ws0 = sw + lane * FC_B_BITS;
+            const device bfloat* sc0 = ss + lane / (FC_B_GS / 8);
+            const device bfloat* bi0 = sb + lane / (FC_B_GS / 8);
+            const float sum0 = q4n_load_vector_8bit<device const q4n_act*, float>(
+                sharedAct + int(lane) * 8, x_thread);
+            const float sum1 = q4n_load_vector_8bit<device const q4n_act*, float>(
+                sharedAct + 256 + int(lane) * 8, x_thread + 8);
+            for (int q = 0; q < p.downQuads; ++q) {
+              const int row0 = rowBase + 4 * q;
+              if (row0 >= p.D) break;
+              #pragma clang loop unroll(full)
+              for (int r = 0; r < 4; ++r) {
+                const int row = min(row0 + r, p.D - 1);
+                const device uint8_t* w0 = ws0 + row * in_vec_size_w;
+                const device uint8_t* w1 = w0 + block_w;
+                const float s0 = float(sc0[row * in_vec_size_g]);
+                const float b0 = float(bi0[row * in_vec_size_g]);
+                const float s1 = float(sc0[row * in_vec_size_g + gstep]);
+                const float b1 = float(bi0[row * in_vec_size_g + gstep]);
+                float acc = 0.0f;
+                if (FC_B_BITS == 6) {
+                  acc += q4n_qdot<float, 8, 6>(w0, x_thread, s0, b0, sum0);
+                  acc += q4n_qdot<float, 8, 6>(w1, x_thread + 8, s1, b1, sum1);
+                } else if (FC_B_BITS == 5) {
+                  acc += q4n_qdot<float, 8, 5>(w0, x_thread, s0, b0, sum0);
+                  acc += q4n_qdot<float, 8, 5>(w1, x_thread + 8, s1, b1, sum1);
+                } else {
+                  acc += q4n_qdot<float, 8, 3>(w0, x_thread, s0, b0, sum0);
+                  acc += q4n_qdot<float, 8, 3>(w1, x_thread + 8, s1, b1, sum1);
+                }
                 float v = simd_sum(acc);
                 if (lane == 0) {
                   if (toPart) {

@@ -24,7 +24,7 @@ struct ConversationSessionStore: Sendable {
 
     static func fileExtension(for model: ModelID) -> String {
         switch model {
-        case .qwen4_35BA3B: return qwen4FileExtension
+        case .qwen4_35BA3B, .qwen4_35BA3B_oQ3e: return qwen4FileExtension
         default: return fileExtension
         }
     }

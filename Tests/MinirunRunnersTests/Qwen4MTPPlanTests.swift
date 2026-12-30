@@ -468,4 +468,204 @@ final class Qwen4MTPPlanTests: XCTestCase {
             mlxChosen.plan.nativeDecodeBytes,
             "mtpChoice must not attach nativeDecodeBytes when choice fell back to MLX")
     }
+
+    func testOQ3EHeadEvidenceSelectsDepthThreeWithCalibratedGate() {
+        let direct = Qwen4MTPEvidence.forHead(
+            sourceRevision: "1aec04a401ea582d5d6cd50a91e8b4acfe51516e", thinking: false)
+        XCTAssertEqual(direct.gainingDepths(rung: .layerDenseAndHead).first, 3)
+        XCTAssertEqual(direct.gate(rung: .layerDenseAndHead, depth: 3), .calibrated)
+        XCTAssertEqual(direct.gainingDepths(rung: .everything).first, 3)
+        XCTAssertEqual(direct.gate(rung: .everything, depth: 3), .calibrated)
+
+        let thinking = Qwen4MTPEvidence.forHead(
+            sourceRevision: "1aec04a401ea582d5d6cd50a91e8b4acfe51516e", thinking: true)
+        XCTAssertEqual(thinking.gainingDepths(rung: .layerDenseAndHead).first, 2)
+        XCTAssertNil(thinking.gate(rung: .layerDenseAndHead, depth: 2))
+        XCTAssertNil(thinking.gate(rung: .layerDenseAndHead, depth: 3))
+        XCTAssertEqual(thinking.gainingDepths(rung: .everything).first, 2)
+        XCTAssertNil(thinking.gate(rung: .everything, depth: 2))
+    }
+
+    /// Mixed-bit `layer00..N` (3-bit) + `mtp00` (4-bit) manifests must price
+    /// `mtp00`'s held slab and `largestHeldArrayBytes` at `mtp00`'s real 4-bit
+    /// geometry rather than under-pricing with `layer00`'s 3-bit tiles.
+    func testMixedBitManifestCensusAndMTPPlanPricesMTP00At4Bit() throws {
+        let root = try Qwen4ModelFixture.makeScratch("mtp-mixed-bit-census")
+        defer { Qwen4ModelFixture.removeScratch(root) }
+        let dir = try Qwen4ModelFixture.unpack("a", into: root)
+        let config = try Qwen4Config(
+            json: try Data(contentsOf: dir.appendingPathComponent("config.json")))
+        let baseData = try Data(contentsOf: dir.appendingPathComponent("manifest.json"))
+        guard var manifestObj = try JSONSerialization.jsonObject(with: baseData) as? [String: Any],
+            var files = manifestObj["files"] as? [String: [String: Any]]
+        else {
+            return XCTFail("fixture manifest unreadable")
+        }
+
+        // Convert main layers (`layer00..layer0N`) to 3-bit while leaving `mtp00` at 4-bit.
+        var mtpExpectedHeldPerExpert: UInt64 = 0
+        var mtpExpectedWidestPacked: UInt64 = 0
+        for (path, var rec) in files where rec["kind"] as? String == "tiles" {
+            guard let unit = rec["unit"] as? String,
+                let rows = rec["rows"] as? Int,
+                let cols = rec["cols"] as? Int,
+                let groupSize = rec["group_size"] as? Int
+            else { continue }
+            if unit == "mtp00" {
+                let bits = rec["bits"] as! Int
+                let packed = UInt64(rows * cols * bits / 8)
+                let scale = UInt64(rows * (cols / groupSize) * 2)
+                mtpExpectedHeldPerExpert += packed + 2 * scale
+                mtpExpectedWidestPacked = Swift.max(mtpExpectedWidestPacked, packed)
+            } else if unit.hasPrefix("layer") {
+                let packed = rows * cols * 3 / 8
+                let scale = rows * (cols / groupSize) * 2
+                rec["bits"] = 3
+                rec["tile_stride"] = packed + 2 * scale
+                files[path] = rec
+            }
+        }
+        manifestObj["files"] = files
+        // Fixture "a" omits most MTP dense tensors; populate the required MTP dense
+        // keys so `Qwen4ByteCensus.carriesMTPHead` is true and reads `mtp00`'s tiles.
+        if var tensors = manifestObj["tensors"] as? [String: [String: Any]],
+            let template = tensors["mtp.pre_fc_norm_hidden.weight"]
+        {
+            for suffix in [
+                "fc_embedding.weight", "fc_hidden.weight", "pre_fc_norm_embedding.weight",
+                "pre_fc_norm_hidden.weight",
+                "hyper_connection_mixer.input_mix_weight_down.weight",
+                "layers.0.self_attn.q_proj.weight", "layers.0.self_attn.o_proj.weight",
+                "layers.0.mlp.gate.weight", "layers.0.attn_hyper_connection.hc_norm.weight",
+            ] {
+                let name = Qwen4ModuleLayout.mtpPrefix + suffix
+                if tensors[name] == nil {
+                    var entry = template
+                    entry["name"] = name
+                    tensors[name] = entry
+                }
+            }
+            manifestObj["tensors"] = tensors
+        }
+        let mixedData = try JSONSerialization.data(withJSONObject: manifestObj, options: [.sortedKeys])
+        let mixedManifest = try Qwen4Manifest(json: mixedData)
+        let census = try Qwen4ByteCensus(manifest: mixedManifest, config: config)
+
+        let width = config.expertsPerToken
+        let plan = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: census, config: config,
+            policy: Qwen4MemoryPolicy.mac.withContext(64), budgetBytes: 0,
+            heldExpertsPerLayer: width)
+        let terms = Qwen4MTPPlan.terms(depth: 1, plan: plan, census: census, config: config)
+        let expectedMTPHeldBytes = UInt64(3) * Qwen4ExpertSlabPool.reservedBytes(
+            width: width, packedBytes: Int(mtpExpectedWidestPacked),
+            scaleBytes: Int((mtpExpectedHeldPerExpert / 3 - mtpExpectedWidestPacked) / 2))
+        XCTAssertEqual(census.mtpExpertTiles.count, 3)
+        XCTAssertEqual(census.mtpSingleExpertBytes, mtpExpectedHeldPerExpert)
+        XCTAssertEqual(census.mtpLargestExpertTileBytes, mtpExpectedHeldPerExpert / 3)
+        XCTAssertGreaterThan(expectedMTPHeldBytes, census.heldExpertLayerBytes(width: width))
+        XCTAssertEqual(census.heldMTPExpertLayerBytes(width: width), expectedMTPHeldBytes)
+        XCTAssertEqual(terms.expertBytes, expectedMTPHeldBytes)
+        XCTAssertEqual(
+            census.largestHeldMTPArrayBytes(width: width), UInt64(width) * mtpExpectedWidestPacked)
+        XCTAssertEqual(
+            census.largestHeldArrayBytes(width: width), UInt64(width) * mtpExpectedWidestPacked)
+
+        // Real-scale 40-layer oQ3e-mtp (3-bit main layers + 4-bit mtp00):
+        // +393,216 B per held expert for mtp00, 4-bit packed array bound,
+        // and 4-bit streaming pool/operand pricing.
+        let realConfig = try Qwen4MemoryPlanTests.realConfig("a")
+        let oq3eCensus = Qwen4ByteCensus(
+            layers: 40, expertsPerToken: 8, routedExperts: 256,
+            layerDenseBytes: 1_627_389_466 - 282, largestLayerDenseBytes: 60_500_000,
+            finalMixerBytes: 2_899_968, headBytes: 413_204_480, headTileBytes: 851_968,
+            embeddingRowBytes: 2_048 + 64 + 64, ngramPageBytes: 4_096, ngramHeads: 16,
+            routedExpertBytes: 14_092_861_440, expertBytes: 1_376_256,
+            largestExpertTileBytes: 458_752, mtpDenseBytes: 32_272_000,
+            mtpExpertBytes: 452_984_832,
+            expertTiles: Array(
+                repeating: Qwen4ExpertTileBytes(packedBytes: 393_216, scaleBytes: 32_768),
+                count: 3),
+            mtpExpertTiles: Array(
+                repeating: Qwen4ExpertTileBytes(packedBytes: 524_288, scaleBytes: 32_768),
+                count: 3),
+            mtpSingleExpertBytes: 1_769_472,
+            mtpLargestExpertTileBytes: 589_824)
+        for heldWidth in [8, 16, 103, 145] {
+            let heldPlan = Qwen4MemoryPlan.plan(
+                rung: .layerDenseAndHead, census: oq3eCensus, config: realConfig,
+                policy: Qwen4MemoryPolicy.mac.withContext(2_048), budgetBytes: 0,
+                heldExpertsPerLayer: heldWidth)
+            let heldTerms = Qwen4MTPPlan.terms(
+                depth: 3, plan: heldPlan, census: oq3eCensus, config: realConfig)
+            XCTAssertEqual(
+                heldTerms.expertBytes,
+                oq3eCensus.heldExpertLayerBytes(width: heldWidth) + UInt64(heldWidth) * 393_216,
+                "width \(heldWidth)")
+            XCTAssertEqual(
+                oq3eCensus.largestHeldArrayBytes(width: heldWidth), UInt64(heldWidth) * 524_288,
+                "width \(heldWidth)")
+            XCTAssertEqual(
+                oq3eCensus.largestHeldMTPArrayBytes(width: heldWidth), UInt64(heldWidth) * 524_288,
+                "width \(heldWidth)")
+        }
+
+        // Streaming (held == 0) prices widened pool & live gather operands at 4-bit mtp00 sizes.
+        let streamPlan = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: realConfig,
+            policy: Qwen4MemoryPolicy.mac.withContext(2_048), budgetBytes: 0)
+        XCTAssertEqual(streamPlan.heldExpertsPerLayer, 0)
+        let streamTerms = Qwen4MTPPlan.terms(
+            depth: 1, plan: streamPlan, census: oq3eCensus, config: realConfig)
+        XCTAssertEqual(
+            streamPlan.expertPoolBytes + streamPlan.liveGatherOperandBytes + streamTerms.expertBytes,
+            UInt64(streamTerms.expertPoolSlots) * 589_824 + UInt64(2 * 8) * 1_769_472)
+
+        // Tight Metal buffer ceiling between 3-bit main (16 * 393,216 = 6,291,456) and
+        // 4-bit mtp00 (16 * 524,288 = 8,388,608) refuses MTP on a forced width-16 plan.
+        var tightBufPolicy = Qwen4MemoryPolicy.mac.withContext(2_048)
+        tightBufPolicy.maximumBufferBytes = 7_000_000
+        let forced16 = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: realConfig,
+            policy: tightBufPolicy, budgetBytes: 0, heldExpertsPerLayer: 16)
+        let refusedMTP = Qwen4MTPPlan.choice(
+            for: forced16, census: oq3eCensus, config: realConfig,
+            budgetBytes: 12_000_000_000, enabled: true,
+            evidence: .forHead(
+                sourceRevision: "1aec04a401ea582d5d6cd50a91e8b4acfe51516e", thinking: false))
+        XCTAssertEqual(refusedMTP.depth, 0)
+
+        // 4-bit oQ4e-mtp (where mtp00 == layer00) produces byte-for-byte identical plans.
+        let oq4WithoutMTPTiles = Qwen4HeldExpertPlanTests.realCensus("a")
+        var oq4WithMTPTiles = oq4WithoutMTPTiles
+        oq4WithMTPTiles.mtpExpertTiles = oq4WithoutMTPTiles.expertTiles
+        oq4WithMTPTiles.mtpSingleExpertBytes = oq4WithoutMTPTiles.expertBytes
+        oq4WithMTPTiles.mtpLargestExpertTileBytes = oq4WithoutMTPTiles.largestExpertTileBytes
+        let oq4PlanBefore = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq4WithoutMTPTiles, config: realConfig,
+            policy: Qwen4MemoryPolicy.mac.withContext(2_048), budgetBytes: 0,
+            heldExpertsPerLayer: 103)
+        let oq4PlanAfter = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq4WithMTPTiles, config: realConfig,
+            policy: Qwen4MemoryPolicy.mac.withContext(2_048), budgetBytes: 0,
+            heldExpertsPerLayer: 103)
+        XCTAssertEqual(oq4PlanAfter, oq4PlanBefore)
+        XCTAssertEqual(
+            Qwen4MTPPlan.terms(depth: 3, plan: oq4PlanAfter, census: oq4WithMTPTiles, config: realConfig),
+            Qwen4MTPPlan.terms(depth: 3, plan: oq4PlanBefore, census: oq4WithoutMTPTiles, config: realConfig))
+        XCTAssertEqual(
+            oq4WithMTPTiles.largestHeldArrayBytes(width: 103),
+            oq4WithoutMTPTiles.largestHeldArrayBytes(width: 103))
+
+        // Legacy serialized Qwen4ByteCensus JSON without MTP tile keys decodes cleanly.
+        let encoded = try JSONEncoder().encode(oq4WithoutMTPTiles)
+        var legacyJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        legacyJSON.removeValue(forKey: "mtpExpertTiles")
+        legacyJSON.removeValue(forKey: "mtpSingleExpertBytes")
+        legacyJSON.removeValue(forKey: "mtpLargestExpertTileBytes")
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
+        let decodedLegacy = try JSONDecoder().decode(Qwen4ByteCensus.self, from: legacyData)
+        XCTAssertEqual(decodedLegacy, oq4WithoutMTPTiles)
+    }
 }

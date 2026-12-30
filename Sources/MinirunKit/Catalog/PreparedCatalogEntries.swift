@@ -74,8 +74,14 @@ public enum PreparedCatalogEntries {
 public enum Qwen4Publication {
     /// The publication repository.
     public static let repository = "nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun"
-    /// The entry's name, which Find Models also shows for the repository.
-    public static let displayName = "Qwen4 35B-A3B (4-bit)"
+    /// The entry's clean model title, which Models also shows for the repository.
+    public static let displayName = "Qwen4 35B-A3B"
+    /// Uniform precision label shown beside file size.
+    public static let precisionTag = "4-bit (oQ4e-mtp)"
+    /// Compact variant-aware name for single-line surfaces without file size.
+    public static var compactName: String {
+        ModelNameFormatting.compactName(baseName: displayName, precisionTag: precisionTag)
+    }
     /// The candidate branch's commit, read back and download-checked on
     /// 2026-12-11 (`minirun-upload-ad2f5579298f48860b90`): A at `b2ba2a33`,
     /// container v2 (`EXPB` co-located expert bundles).
@@ -206,7 +212,8 @@ public enum Qwen4Publication {
         earlierReleases.map { release in
             RetainedPublication(
                 descriptor: ModelDescriptor(
-                    id: .qwen4_35BA3B, displayName: displayName, architecture: .qwen4MoE,
+                    id: .qwen4_35BA3B, displayName: displayName, precisionTag: precisionTag,
+                    architecture: .qwen4MoE,
                     layout: .qwen4Container, source: .huggingFaceRepo(release.reference),
                     payloadBytes: release.payloadBytes, metadataBytes: release.metadataBytes,
                     payloadFileCount: release.payloadFileCount,
@@ -218,6 +225,62 @@ public enum Qwen4Publication {
                 isEarlierCommitOfListing: true,
                 containerFormatVersion: release.containerFormatVersion)
         }
+    }
+}
+
+/// Where Qwen4-35B-A3B (`oQ3e-mtp`, 3-bit affine routed experts, mixed-bit
+/// dense layers, and MTP draft head) is published, and the source it repacks.
+///
+/// Unlike ``Qwen4Publication`` (4-bit `oQ4e-mtp`), `oQ3e-mtp` ships directly in
+/// the bundled catalogue (`model-catalog.json`) at its promoted `main` commit
+/// so it is immediately available offline and online.
+public enum Qwen4OQ3EPublication {
+    /// The publication repository.
+    public static let repository = "nanguoyu/Qwen4-35B-A3B-oQ3e-mtp-minirun"
+    /// The entry's clean model title.
+    public static let displayName = "Qwen4 35B-A3B"
+    /// Uniform precision label shown beside file size.
+    public static let precisionTag = "3-bit (oQ3e-mtp)"
+    /// Compact variant-aware name for single-line surfaces without file size.
+    public static var compactName: String {
+        ModelNameFormatting.compactName(baseName: displayName, precisionTag: precisionTag)
+    }
+    /// The candidate branch's commit (`minirun-upload-faecb770a1fd41202258`),
+    /// container v2 (`EXPB` co-located expert bundles).
+    public static let candidateRevision = "3750aa4487c74d1716d8bcc431992b271755fe19"
+    /// `main`'s commit, promoted from the candidate commit.
+    public static let promotedRevision: String? = "3e853d8b6746b9ffc7a52a17e38bfb318e193aca"
+    /// Container `format_version` of the pinned publication (`2` for `EXPB`
+    /// co-located expert bundles).
+    public static let containerFormatVersion = 2
+
+    /// The revision the catalogue pins: the promoted commit, or the
+    /// candidate until there is one.
+    public static var revision: String { promotedRevision ?? candidateRevision }
+
+    /// Whether the pinned revision is the promoted `main` commit.
+    public static var pinsPromotedMain: Bool { promotedRevision != nil }
+
+    /// The upstream MLX artifact the container repacks byte for byte.
+    public static let sourceRepository = "mlx-community/Qwen4-35B-A3B-oQ3e-mtp"
+    public static let sourceRevision = "1aec04a401ea582d5d6cd50a91e8b4acfe51516e"
+    /// The official repository the tokenizer and configuration come from.
+    public static let officialRepository = "Qwen/Qwen4-35B-A3B"
+    public static let officialRevision = "849378c8db0d4537b7c6731738147378729d8920"
+
+    /// The publication at the pinned revision.
+    public static var published: HuggingFaceRepoRef? {
+        Qwen4Publication.published(repository: repository, revision: revision)
+    }
+
+    /// Whether `repoID` names the `oQ3e-mtp` publication repository.
+    public static func isRepository(_ repoID: String) -> Bool {
+        repository.caseInsensitiveCompare(repoID) == .orderedSame
+    }
+
+    /// Whether `reference` is the `oQ3e-mtp` publication at its pinned revision.
+    public static func isPinnedPublication(_ reference: HuggingFaceRepoRef) -> Bool {
+        isRepository(reference.repoID) && reference.revision == revision
     }
 }
 
@@ -258,6 +321,7 @@ extension PreparedCatalogEntries {
     static let qwen4Template = ModelDescriptor(
         id: .qwen4_35BA3B,
         displayName: Qwen4Publication.displayName,
+        precisionTag: Qwen4Publication.precisionTag,
         architecture: .qwen4MoE,
         layout: .qwen4Container,
         source: .huggingFaceRepo(

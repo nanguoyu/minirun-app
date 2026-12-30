@@ -1170,4 +1170,745 @@ final class OpenAIPrefixReuseAndCoordinatorTests: XCTestCase {
             encodeContinuationSuffix: { _, _ in [88, 89] })
         XCTAssertEqual(changedSchemas, .fullPrefill(systemPrefixLength: nil))
     }
+
+    func testCoordinatorMTPHeadStaysLoadedAcrossAlternatingTemperatures() throws {
+        XCTAssertTrue(
+            OpenAIRunnerCoordinator.shouldDraftWithMTP(
+                hasMTPExpertUnits: true, sampling: .greedy))
+        XCTAssertTrue(
+            OpenAIRunnerCoordinator.shouldDraftWithMTP(
+                hasMTPExpertUnits: true,
+                sampling: SamplingParameters(temperature: 0.6, topP: 0.9, seed: 7)))
+        XCTAssertFalse(
+            OpenAIRunnerCoordinator.shouldDraftWithMTP(
+                hasMTPExpertUnits: false,
+                sampling: SamplingParameters(temperature: 0.6, topP: 0.9, seed: 7)))
+
+        let model = try makeQwen4Model()
+        try Qwen4MTPFixture.install(on: model)
+        XCTAssertNotNil(model.mtpHead)
+        XCTAssertFalse(try OpenAIRunnerCoordinator.reconcileMTPHead(on: model, targetDepth: 3))
+        XCTAssertNotNil(model.mtpHead)
+        XCTAssertTrue(try OpenAIRunnerCoordinator.reconcileMTPHead(on: model, targetDepth: 0))
+        XCTAssertNil(model.mtpHead)
+    }
+
+    // MARK: - End-to-End OpenAIRunnerCoordinator Disk Prefix Cache
+
+    /// Deterministic prompt/token codec mapping messages into fixture `"a"`'s
+    /// 1024-token vocabulary so `OpenAIRunnerCoordinator.executeChatCompletion`
+    /// runs end-to-end (authority, `Qwen4DialLadder`, `Qwen4PrefixMatcher`,
+    /// `Qwen4Model`, `LongPrefixDiskCache`) without requiring the 4.8 MB
+    /// production `tiktoken.model`.
+    private static func makeFixturePromptCodec() -> OpenAIRunnerCoordinator.Qwen4PromptCodec {
+        func encodeText(_ text: String, salt: Int) -> [Int] {
+            // Each whitespace-separated word maps deterministically into [16, 980).
+            text.split(whereSeparator: \.isWhitespace).enumerated().map { idx, word in
+                var hash = salt &+ idx &* 31
+                for byte in word.utf8 {
+                    hash = (hash &* 131 &+ Int(byte)) & 0x7FFF_FFFF
+                }
+                return 16 + (hash % 960)
+            }
+        }
+        func parseAssistantTokens(_ text: String) -> [Int]? {
+            var ids: [Int] = []
+            var idx = text.startIndex
+            while idx < text.endIndex {
+                guard text[idx] == "<" else { return nil }
+                let afterOpen = text.index(after: idx)
+                guard let close = text[afterOpen...].firstIndex(of: ">"),
+                    let id = Int(text[afterOpen..<close])
+                else { return nil }
+                ids.append(id)
+                idx = text.index(after: close)
+            }
+            return ids.isEmpty ? nil : ids
+        }
+        func encodeMessages(_ messages: [Qwen4ChatMessage]) -> [Int] {
+            var out: [Int] = []
+            for msg in messages {
+                if msg.role == .assistant, let parsed = parseAssistantTokens(msg.content) {
+                    // Continue directly from the prior generation prompt `[7]` so a follow-up
+                    // turn carrying the exact assistant reply produces a strict token-ID prefix.
+                    out.append(7)
+                    out.append(contentsOf: parsed)
+                    continue
+                }
+                let roleTag: Int
+                switch msg.role {
+                case .system: roleTag = 2
+                case .user: roleTag = 3
+                case .assistant: roleTag = 4
+                case .tool: roleTag = 5
+                }
+                out.append(roleTag)
+                out.append(contentsOf: encodeText(msg.content, salt: roleTag * 97))
+                out.append(6)
+            }
+            return out
+        }
+        return OpenAIRunnerCoordinator.Qwen4PromptCodec(
+            stopTokenIDs: [1002, 1000],
+            encodePrompt: { messages, _, _ in
+                encodeMessages(messages) + [7]
+            },
+            leadingSystemPrefixTokenCount: { messages, _, _ in
+                let leadingSystems = Array(messages.prefix { $0.role == .system })
+                guard !leadingSystems.isEmpty else { return nil }
+                return encodeMessages(leadingSystems).count
+            },
+            encodeContinuationSuffix: { remaining, _, _ in
+                encodeMessages(remaining) + [7]
+            },
+            decodeTokens: { ids in
+                ids.map { "<\($0)>" }.joined()
+            })
+    }
+
+    private func makeFixtureRegisteredModel(
+        policy: Qwen4MemoryPolicy,
+        budgetBytes: UInt64 = 4 << 30,
+        systemCheckpointMinimumTokens: Int = Qwen4PrefixMatcher.defaultSystemCheckpointMinimumTokens
+    ) throws -> OpenAIRegisteredModel {
+        let containerURL = try XCTUnwrap(Self.qwenContainerURL)
+        let source = try Qwen4AuthorityFixture.source(of: containerURL)
+        let index = try Qwen4AuthorityFixture.identity(of: containerURL, source: source)
+        let sealed = try Qwen4AuthorityFixture.sealedDigests(of: containerURL)
+        let authority = try Qwen4AuthorityFixture.authority(
+            for: containerURL, beneath: try XCTUnwrap(Self.scratch), index: index, sealed: sealed)
+        return OpenAIRegisteredModel(
+            id: "qwen4-fixture",
+            modelID: .qwen4_35BA3B,
+            artifact: ArtifactReference(root: containerURL, runtimeAuthority: authority),
+            memoryBudgetBytes: budgetBytes,
+            defaultMaxTokens: 8,
+            qwen4KVQuantMode: .bf16,
+            qwen4DefaultReasoningEffort: .off,
+            qwen4Source: source,
+            qwen4Publication: Qwen4AuthorityFixture.publication(of: authority),
+            qwen4Policy: policy,
+            residencyCeilingBytes: nil,
+            systemCheckpointMinimumTokens: systemCheckpointMinimumTokens)
+    }
+
+    private final class RecordedTurnObservations: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [OpenAIRunnerCoordinator.Qwen4TurnPlanObservation] = []
+
+        func append(_ item: OpenAIRunnerCoordinator.Qwen4TurnPlanObservation) {
+            lock.withLock { items.append(item) }
+        }
+
+        var all: [OpenAIRunnerCoordinator.Qwen4TurnPlanObservation] {
+            lock.withLock { items }
+        }
+    }
+
+    private final class DeltaAccumulator: @unchecked Sendable {
+        private let lock = NSLock()
+        private var buffer = ""
+        private var acceptedCount = 0
+        private var deltaCount = 0
+
+        func accept() {
+            lock.withLock { acceptedCount += 1 }
+        }
+
+        @discardableResult
+        func append(_ piece: String) -> Int {
+            lock.withLock {
+                buffer.append(piece)
+                deltaCount += 1
+                return deltaCount
+            }
+        }
+
+        var text: String { lock.withLock { buffer } }
+        var accepted: Int { lock.withLock { acceptedCount } }
+    }
+
+    func testCoordinatorSinglePassDiskPrefixCacheSaveColdRestoreAndCrossTurnHit() async throws {
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-disk-cache-\(UUID().uuidString)", isDirectory: true)
+        let refCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-disk-cache-ref-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: cacheDir)
+            try? FileManager.default.removeItem(at: refCacheDir)
+        }
+
+        // Default-style policy (`statedPassTokens == nil`) with generous budget so
+        // `ladder.mtpChoice` picks single-pass prefill (`plan.passLimit == .block`).
+        var policy = Qwen4MemoryPolicy(
+            name: "fixture-e2e-single-pass",
+            transientExecutionBytes: 1,
+            mlxCacheBytes: 64 << 20,
+            maximumPositions: nil,
+            statedPassTokens: nil,
+            rollbackWindow: 0)
+        policy.nativeDecode = false
+        let entry = try makeFixtureRegisteredModel(policy: policy, budgetBytes: 4 << 30)
+        let codec = Self.makeFixturePromptCodec()
+
+        // 266 words -> 268 system prefix tokens (> 256 default alignment & threshold).
+        let longSystem = (0..<266).map { "sysword\($0)" }.joined(separator: " ")
+        let shortUser = (0..<20).map { "shortu\($0)" }.joined(separator: " ")
+        let longUser = (0..<68).map { "longu\($0)" }.joined(separator: " ")
+
+        let reqTurn1 = ValidatedChatCompletionRequest(
+            model: entry.id,
+            messages: [
+                .init(role: .system, content: longSystem),
+                .init(role: .user, content: shortUser),
+            ],
+            maxTokens: 4,
+            temperature: 0.0,
+            topP: 1.0)
+        let reqTurn2LongerUser = ValidatedChatCompletionRequest(
+            model: entry.id,
+            messages: [
+                .init(role: .system, content: longSystem),
+                .init(role: .user, content: longUser),
+            ],
+            maxTokens: 7,
+            temperature: 0.0,
+            topP: 1.0)
+
+        // 1. Cold Turn 1 (single-pass prefill `plan.passLimit == .block`):
+        // MUST write one 256-aligned `.q4prefix` entry despite `plan.passTokens == promptIDs.count`.
+        let obs1 = RecordedTurnObservations()
+        let out1Acc = DeltaAccumulator()
+        let coordinator1 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs1.append($0) })
+        let res1 = try await coordinator1.executeChatCompletion(
+            reqTurn1,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: { out1Acc.accept() },
+            onTextDelta: { out1Acc.append($0) })
+
+        XCTAssertEqual(out1Acc.accepted, 1)
+        XCTAssertEqual(res1.cachedTokens, 0)
+        XCTAssertEqual(res1.completionTokens, 4)
+        let plan1 = try XCTUnwrap(obs1.all.first)
+        XCTAssertEqual(plan1.planPassLimit, .block, "Turn 1 must exercise single-pass prefill")
+        XCTAssertEqual(plan1.planPassTokens, plan1.promptTokenCount)
+        XCTAssertEqual(plan1.blockTokens, plan1.promptTokenCount)
+        XCTAssertEqual(plan1.diskCacheChunkWidth, LongPrefixDiskCache.defaultChunkAlignment)
+        XCTAssertEqual(plan1.initialPrefixPlan, .fullPrefill(systemPrefixLength: 268))
+        XCTAssertEqual(coordinator1.prefixDiskCache?.entryCount, 1)
+        let writtenFiles = try FileManager.default.contentsOfDirectory(
+            at: cacheDir, includingPropertiesForKeys: nil
+        ).filter { $0.pathExtension == "q4prefix" }
+        XCTAssertEqual(writtenFiles.count, 1)
+
+        // 2. Cold restart #1 (empty RAM, fresh coordinator): same request MUST hit
+        // `.diskPrefixCache` BEFORE `ladder.mtpChoice`, price `blockTokens == delta.count`,
+        // skip the 256-token cached prefix, and emit bit-identical tokens!
+        ActiveHeldModelStore.releaseAll()
+        let obs2 = RecordedTurnObservations()
+        let out2Acc = DeltaAccumulator()
+        let coordinator2 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs2.append($0) })
+        let res2 = try await coordinator2.executeChatCompletion(
+            reqTurn1,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: { out2Acc.accept() },
+            onTextDelta: { out2Acc.append($0) })
+
+        let plan2 = try XCTUnwrap(obs2.all.first)
+        let expectedDelta1Count = plan1.promptTokenCount - 256
+        guard case .diskPrefixCache(let cached2, let delta2) = plan2.initialPrefixPlan else {
+            return XCTFail("Expected .diskPrefixCache before ladder, got \(plan2.initialPrefixPlan)")
+        }
+        XCTAssertEqual(cached2, 256)
+        XCTAssertEqual(delta2.count, expectedDelta1Count)
+        XCTAssertEqual(
+            plan2.blockTokens, expectedDelta1Count,
+            "ladder.mtpChoice must be priced on post-hit delta.count, not full prompt length")
+        XCTAssertEqual(res2.cachedTokens, 256)
+        XCTAssertEqual(out2Acc.text, out1Acc.text, "Cold disk restore must match Turn 1 token-for-token")
+
+        // 3. Cold restart #2 with DIFFERENT user suffix length AND DIFFERENT `max_tokens`:
+        // MUST still hit the same 256-aligned `.q4prefix` entry and match a fresh cold run!
+        ActiveHeldModelStore.releaseAll()
+        let obs3 = RecordedTurnObservations()
+        let out3Acc = DeltaAccumulator()
+        let coordinator3 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs3.append($0) })
+        let res3 = try await coordinator3.executeChatCompletion(
+            reqTurn2LongerUser,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: { out3Acc.accept() },
+            onTextDelta: { out3Acc.append($0) })
+
+        let plan3 = try XCTUnwrap(obs3.all.first)
+        let expectedDelta3Count = plan3.promptTokenCount - 256
+        XCTAssertGreaterThan(plan3.promptTokenCount, plan1.promptTokenCount)
+        guard case .diskPrefixCache(let cached3, let delta3) = plan3.initialPrefixPlan else {
+            return XCTFail("Expected .diskPrefixCache across varying user length/max_tokens, got \(plan3.initialPrefixPlan)")
+        }
+        XCTAssertEqual(cached3, 256)
+        XCTAssertEqual(delta3.count, expectedDelta3Count)
+        XCTAssertEqual(plan3.blockTokens, expectedDelta3Count)
+        XCTAssertEqual(res3.cachedTokens, 256)
+        XCTAssertEqual(res3.completionTokens, 7)
+
+        // Fresh cold reference run (empty cache directory) of `reqTurn2LongerUser` matches bit-for-bit!
+        ActiveHeldModelStore.releaseAll()
+        let outRefAcc = DeltaAccumulator()
+        let coordinatorRef = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: refCacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: nil)
+        let resRef = try await coordinatorRef.executeChatCompletion(
+            reqTurn2LongerUser,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: { outRefAcc.accept() },
+            onTextDelta: { outRefAcc.append($0) })
+        XCTAssertEqual(resRef.cachedTokens, 0)
+        XCTAssertEqual(out3Acc.text, outRefAcc.text, "Varying suffix/max_tokens disk hit must match fresh run")
+
+        // 4. Corrupt `.q4prefix` on disk: `validateSnapshot` detects and unlinks it BEFORE
+        // `ladder.mtpChoice`, so Turn 4 plans `.fullPrefill(promptIDs.count)`, matches Turn 1
+        // token-for-token, AND immediately re-populates a healthy `.q4prefix` entry that a
+        // subsequent cold restart hits!
+        ActiveHeldModelStore.releaseAll()
+        let snapFile = try XCTUnwrap(writtenFiles.first)
+        try Data(repeating: 0xEE, count: 40).write(to: snapFile)
+        let obs4 = RecordedTurnObservations()
+        let outCorruptAcc = DeltaAccumulator()
+        let coordinator4 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs4.append($0) })
+        let res4 = try await coordinator4.executeChatCompletion(
+            reqTurn1,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: { outCorruptAcc.accept() },
+            onTextDelta: { outCorruptAcc.append($0) })
+        let plan4 = try XCTUnwrap(obs4.all.first)
+        XCTAssertEqual(plan4.initialPrefixPlan, .fullPrefill(systemPrefixLength: 268))
+        XCTAssertEqual(plan4.blockTokens, plan1.promptTokenCount)
+        XCTAssertEqual(plan4.planPassTokens, plan1.promptTokenCount)
+        XCTAssertEqual(res4.cachedTokens, 0)
+        XCTAssertEqual(res4.completionTokens, 4)
+        XCTAssertEqual(
+            outCorruptAcc.text, out1Acc.text,
+            "Corrupt disk fallback must prefill with full-block alignment and match Turn 1")
+        XCTAssertEqual(
+            coordinator4.prefixDiskCache?.entryCount, 1,
+            "Corrupt disk fallback must self-heal AND re-populate a valid .q4prefix entry")
+
+        // Subsequent cold restart hits the freshly re-populated `.q4prefix` entry!
+        ActiveHeldModelStore.releaseAll()
+        let outHealedAcc = DeltaAccumulator()
+        let coordinator5 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: nil)
+        let res5 = try await coordinator5.executeChatCompletion(
+            reqTurn1,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: { outHealedAcc.accept() },
+            onTextDelta: { outHealedAcc.append($0) })
+        XCTAssertEqual(res5.cachedTokens, 256)
+        XCTAssertEqual(outHealedAcc.text, out1Acc.text)
+    }
+
+    func testCoordinatorStatedPassAlignmentHitsAcrossVaryingSuffixAndMaxTokens() async throws {
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-stated-pass-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        // Policy with explicit `statedPassTokens = 64` -> `diskCacheChunkWidth == 64`.
+        var policy = Qwen4MemoryPolicy(
+            name: "fixture-e2e-stated-64",
+            transientExecutionBytes: 1,
+            mlxCacheBytes: 64 << 20,
+            maximumPositions: nil,
+            statedPassTokens: 64,
+            rollbackWindow: 0)
+        policy.nativeDecode = false
+        let entry = try makeFixtureRegisteredModel(
+            policy: policy,
+            budgetBytes: 4 << 30,
+            systemCheckpointMinimumTokens: 64)
+        let codec = Self.makeFixturePromptCodec()
+
+        // 138 words -> 140 system prefix tokens -> aligns to 128 on 64-token grid.
+        let system140 = (0..<138).map { "stsys\($0)" }.joined(separator: " ")
+        let userA = (0..<18).map { "usera\($0)" }.joined(separator: " ")
+        let userB = (0..<50).map { "userb\($0)" }.joined(separator: " ")
+
+        let reqA = ValidatedChatCompletionRequest(
+            model: entry.id,
+            messages: [.init(role: .system, content: system140), .init(role: .user, content: userA)],
+            maxTokens: 3,
+            temperature: 0.0,
+            topP: 1.0)
+        let reqB = ValidatedChatCompletionRequest(
+            model: entry.id,
+            messages: [.init(role: .system, content: system140), .init(role: .user, content: userB)],
+            maxTokens: 6,
+            temperature: 0.0,
+            topP: 1.0)
+
+        let obsA = RecordedTurnObservations()
+        let coordinatorA = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            prefixDiskCacheMinimumTokens: 64,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obsA.append($0) })
+        let resA = try await coordinatorA.executeChatCompletion(
+            reqA, cancellation: LocalAPICancellationToken(), onAccepted: {}, onTextDelta: { _ in })
+        XCTAssertEqual(resA.cachedTokens, 0)
+        let planA = try XCTUnwrap(obsA.all.first)
+        XCTAssertEqual(planA.diskCacheChunkWidth, 64)
+        XCTAssertEqual(planA.planPassLimit, .stated)
+        XCTAssertEqual(coordinatorA.prefixDiskCache?.entryCount, 1)
+
+        // Cold restart with different user length & `max_tokens`: hits 128-token prefix!
+        ActiveHeldModelStore.releaseAll()
+        let obsB = RecordedTurnObservations()
+        let outB = DeltaAccumulator()
+        let coordinatorB = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            prefixDiskCacheMinimumTokens: 64,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obsB.append($0) })
+        let resB = try await coordinatorB.executeChatCompletion(
+            reqB, cancellation: LocalAPICancellationToken(), onAccepted: {}, onTextDelta: { outB.append($0) })
+        let planB = try XCTUnwrap(obsB.all.first)
+        XCTAssertEqual(planB.diskCacheChunkWidth, 64)
+        XCTAssertEqual(planB.blockTokens, planB.promptTokenCount - 128)
+        XCTAssertEqual(resB.cachedTokens, 128)
+        XCTAssertEqual(resB.completionTokens, 6)
+        XCTAssertFalse(outB.text.isEmpty)
+    }
+
+    func testCoordinatorBudgetChunkedPrefillDiskCacheHitsAcrossPassTokenDrift() async throws {
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-budget-chunked-\(UUID().uuidString)", isDirectory: true)
+        let refCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-budget-chunked-ref-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: cacheDir)
+            try? FileManager.default.removeItem(at: refCacheDir)
+        }
+
+        var policy = Qwen4MemoryPolicy(
+            name: "fixture-e2e-budget-chunked",
+            transientExecutionBytes: 1,
+            mlxCacheBytes: 64 << 20,
+            maximumPositions: nil,
+            statedPassTokens: nil,
+            rollbackWindow: 0)
+        policy.nativeDecode = false
+
+        let container = try Qwen4Container(directory: try XCTUnwrap(Self.qwenContainerURL))
+        let census = try Qwen4ByteCensus(container: container, mapsCleanFiles: true)
+        let codec = Self.makeFixturePromptCodec()
+
+        // 266 system words -> 268 system prefix tokens; Turn 1 has 400 prompt tokens,
+        // Turn 2 has 460 prompt tokens + larger max_tokens so a full-prompt bisection
+        // yields distinct `plan.passTokens` (`plan.passLimit == .budget`).
+        let longSystem = (0..<266).map { "bcsys\($0)" }.joined(separator: " ")
+        let user1 = (0..<129).map { "bcu1_\($0)" }.joined(separator: " ")
+        let user2 = (0..<189).map { "bcu2_\($0)" }.joined(separator: " ")
+
+        let req1 = ValidatedChatCompletionRequest(
+            model: "qwen4-fixture",
+            messages: [.init(role: .system, content: longSystem), .init(role: .user, content: user1)],
+            maxTokens: 4,
+            temperature: 0.0,
+            topP: 1.0)
+        let req2 = ValidatedChatCompletionRequest(
+            model: "qwen4-fixture",
+            messages: [.init(role: .system, content: longSystem), .init(role: .user, content: user2)],
+            maxTokens: 64,
+            temperature: 0.0,
+            topP: 1.0)
+
+        let prompt1Len = try codec.encodePrompt(
+            Qwen4PrefixMatcher.convertMessages(req1.messages), .off, []).count
+        let prompt2Len = try codec.encodePrompt(
+            Qwen4PrefixMatcher.convertMessages(req2.messages), .off, []).count
+        let positions1 = prompt1Len + 4 - 1
+        let positions2 = prompt2Len + 64 - 1
+
+        // Choose a budget at `.everything` rung that fits a ~300-token pass (>= 256)
+        // but NOT the full 400-token block, forcing `plan.passLimit == .budget`!
+        let planAt300 = Qwen4MemoryPlan.priced(
+            rung: .everything, census: census, config: container.config,
+            policy: policy.withContext(positions1), passTokens: 300,
+            expertPoolSlots: nil, mtp: false, blockTokens: prompt1Len, passLimit: .budget)
+        let planAtFull = Qwen4MemoryPlan.priced(
+            rung: .everything, census: census, config: container.config,
+            policy: policy.withContext(positions1), passTokens: prompt1Len,
+            expertPoolSlots: nil, mtp: false, blockTokens: prompt1Len, passLimit: .block)
+        XCTAssertLessThan(planAt300.requiredBytes, planAtFull.requiredBytes)
+        let tightBudget = planAt300.requiredBytes
+
+        // Confirm that without disk cache, Turn 1 and Turn 2 would bisect to different
+        // `passTokens` under `tightBudget`.
+        let ladder = Qwen4DialLadder(census: census, config: container.config, policy: policy)
+        let rawPlan1 = try XCTUnwrap(
+            ladder.choice(budgetBytes: tightBudget, positions: positions1, blockTokens: prompt1Len))
+        let rawPlan2 = try XCTUnwrap(
+            ladder.choice(budgetBytes: tightBudget, positions: positions2, blockTokens: prompt2Len))
+        XCTAssertEqual(rawPlan1.passLimit, .budget)
+        XCTAssertGreaterThanOrEqual(rawPlan1.passTokens, LongPrefixDiskCache.defaultChunkAlignment)
+        XCTAssertLessThan(rawPlan1.passTokens, prompt1Len)
+        XCTAssertNotEqual(
+            rawPlan1.passTokens, rawPlan2.passTokens,
+            "Without fixed alignment, varying suffix/max_tokens drifts passTokens")
+
+        let entry = try makeFixtureRegisteredModel(policy: policy, budgetBytes: tightBudget)
+
+        // 1. Cold Turn 1 under `.budget` bisection saves at fixed 256-token alignment.
+        let obs1 = RecordedTurnObservations()
+        let coordinator1 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs1.append($0) })
+        let res1 = try await coordinator1.executeChatCompletion(
+            req1, cancellation: LocalAPICancellationToken(), onAccepted: {}, onTextDelta: { _ in })
+        XCTAssertEqual(res1.cachedTokens, 0)
+        let plan1 = try XCTUnwrap(obs1.all.first)
+        XCTAssertEqual(plan1.planPassLimit, .budget)
+        XCTAssertEqual(plan1.diskCacheChunkWidth, LongPrefixDiskCache.defaultChunkAlignment)
+        XCTAssertEqual(coordinator1.prefixDiskCache?.entryCount, 1)
+
+        // 2. Cold restart Turn 2 (longer suffix + much larger max_tokens): hits 256-token
+        // disk entry BEFORE `ladder.mtpChoice` and matches a fresh cold run token-for-token!
+        ActiveHeldModelStore.releaseAll()
+        let obs2 = RecordedTurnObservations()
+        let out2 = DeltaAccumulator()
+        let coordinator2 = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs2.append($0) })
+        let res2 = try await coordinator2.executeChatCompletion(
+            req2,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: {},
+            onTextDelta: { out2.append($0) })
+        let plan2 = try XCTUnwrap(obs2.all.first)
+        guard case .diskPrefixCache(let cached2, let delta2) = plan2.initialPrefixPlan else {
+            return XCTFail("Expected .diskPrefixCache under budget-chunked drift, got \(plan2.initialPrefixPlan)")
+        }
+        XCTAssertEqual(cached2, 256)
+        XCTAssertEqual(plan2.blockTokens, delta2.count)
+        XCTAssertEqual(res2.cachedTokens, 256)
+
+        ActiveHeldModelStore.releaseAll()
+        let outRef = DeltaAccumulator()
+        let coordinatorRef = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: refCacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: nil)
+        let resRef = try await coordinatorRef.executeChatCompletion(
+            req2,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: {},
+            onTextDelta: { outRef.append($0) })
+        XCTAssertEqual(resRef.cachedTokens, 0)
+        XCTAssertEqual(out2.text, outRef.text, "Budget-chunked cold restore must match fresh run")
+    }
+
+    func testCoordinatorRungSwitchDowngradeReplansExpandedBlockTokensForDiskFallback() async throws {
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-rung-switch-\(UUID().uuidString)", isDirectory: true)
+        let refCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-e2e-rung-switch-ref-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: cacheDir)
+            try? FileManager.default.removeItem(at: refCacheDir)
+        }
+
+        var policy = Qwen4MemoryPolicy(
+            name: "fixture-e2e-rung-switch",
+            transientExecutionBytes: 1,
+            mlxCacheBytes: 64 << 20,
+            maximumPositions: nil,
+            statedPassTokens: nil,
+            rollbackWindow: 0)
+        policy.nativeDecode = false
+
+        let container = try Qwen4Container(directory: try XCTUnwrap(Self.qwenContainerURL))
+        let census = try Qwen4ByteCensus(container: container, mapsCleanFiles: true)
+        let ladder = Qwen4DialLadder(census: census, config: container.config, policy: policy)
+        let codec = Self.makeFixturePromptCodec()
+
+        // Turn 1: 268 system tokens + 178 user tokens -> 447 prompt tokens, maxTokens = 4.
+        let longSystem = (0..<266).map { "rssys\($0)" }.joined(separator: " ")
+        let user1 = (0..<176).map { "rsu1_\($0)" }.joined(separator: " ")
+        let shortFollowUp = (0..<7).map { "rsu2_\($0)" }.joined(separator: " ")
+
+        let req1 = ValidatedChatCompletionRequest(
+            model: "qwen4-fixture",
+            messages: [
+                .init(role: .system, content: longSystem),
+                .init(role: .user, content: user1),
+            ],
+            maxTokens: 4,
+            temperature: 0.0,
+            topP: 1.0)
+        let prompt1Len = try codec.encodePrompt(
+            Qwen4PrefixMatcher.convertMessages(req1.messages), .off, []).count
+        let positions1 = prompt1Len + 4 - 1
+
+        // Turn 2: exact follow-up (`delta == 11` tokens) with `maxTokens` pushing context
+        // to `maximumPositionCount` so `.everything` exceeds budget and switches to a lower rung!
+        let turn2PromptLen = prompt1Len + 4 + 9 + 1 // assistant(4) + user2(9) + gen(1)
+        let largeMaxTokens = container.config.maximumPositionCount - turn2PromptLen + 1
+        let positions2 = turn2PromptLen + largeMaxTokens - 1
+        XCTAssertEqual(positions2, container.config.maximumPositionCount)
+
+        // Pick a budget strictly between `.everything`'s minimum-pass price at `positions1`
+        // (`passTokens == 16`) and `.everything`'s 11-token-pass price at `positions2`,
+        // forcing Turn 1 onto `.everything` and Turn 2 (`delta == 11`) onto a lower rung
+        // while the lower rung has ample room to re-plan the expanded `.diskPrefixCache` delta!
+        let everythingAtTurn1MinPass = ladder.plan(
+            .everything, positions: positions1, budgetBytes: 0, blockTokens: prompt1Len)
+        let everythingAtTurn2Delta11 = Qwen4MemoryPlan.priced(
+            rung: .everything, census: census, config: container.config,
+            policy: policy.withContext(positions2), passTokens: 11,
+            expertPoolSlots: nil, mtp: false, blockTokens: 11, passLimit: .block)
+        XCTAssertLessThan(
+            everythingAtTurn1MinPass.requiredBytes, everythingAtTurn2Delta11.requiredBytes,
+            "Growing context positions must push .everything above Turn 1's minimum-pass requiredBytes")
+
+        let switchBudget =
+            everythingAtTurn1MinPass.requiredBytes
+            + (everythingAtTurn2Delta11.requiredBytes - everythingAtTurn1MinPass.requiredBytes) / 2
+        XCTAssertLessThan(switchBudget, everythingAtTurn2Delta11.requiredBytes)
+
+        let expectedTurn1Plan = try XCTUnwrap(
+            ladder.choice(budgetBytes: switchBudget, positions: positions1, blockTokens: prompt1Len))
+        let expectedTurn2InitialPlan = try XCTUnwrap(
+            ladder.choice(budgetBytes: switchBudget, positions: positions2, blockTokens: 11))
+        XCTAssertEqual(expectedTurn1Plan.rung, .everything)
+        XCTAssertNotEqual(
+            expectedTurn2InitialPlan.rung, expectedTurn1Plan.rung,
+            "Turn 2 must switch rungs when positions grow")
+        XCTAssertEqual(expectedTurn2InitialPlan.passTokens, 11)
+
+        // 0. Pre-populate the 256-token `.q4prefix` on disk with a generous budget, then cold-restart.
+        let warmupEntry = try makeFixtureRegisteredModel(policy: policy, budgetBytes: 4 << 30)
+        let warmupCoordinator = OpenAIRunnerCoordinator(
+            models: [warmupEntry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: nil)
+        _ = try await warmupCoordinator.executeChatCompletion(
+            req1, cancellation: LocalAPICancellationToken(), onAccepted: {}, onTextDelta: { _ in })
+        XCTAssertEqual(warmupCoordinator.prefixDiskCache?.entryCount, 1)
+        ActiveHeldModelStore.releaseAll()
+
+        let entry = try makeFixtureRegisteredModel(policy: policy, budgetBytes: switchBudget)
+
+        // 1. Run Turn 1 warm on `coordinator` at `switchBudget`: holds `.everything` in RAM.
+        let obs = RecordedTurnObservations()
+        let out1 = DeltaAccumulator()
+        let coordinator = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: cacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: { obs.append($0) })
+        let res1 = try await coordinator.executeChatCompletion(
+            req1,
+            cancellation: LocalAPICancellationToken(),
+            onAccepted: {},
+            onTextDelta: { out1.append($0) })
+        XCTAssertEqual(res1.cachedTokens, 256)
+        XCTAssertEqual(res1.completionTokens, 4)
+        XCTAssertEqual(coordinator.prefixDiskCache?.entryCount, 1)
+
+        // 2. Run Turn 2 on the SAME warm `coordinator` (do NOT release `ActiveHeldModelStore`!).
+        // Initial match is `.exactTokenPrefix(..., delta.count == 11)`, rung switch drops held model
+        // and downgrades to `.diskPrefixCache(256, delta: ~205)`, and A2 re-plans `ladder.mtpChoice`
+        // for the expanded `blockTokens` (~205) so `plan.passTokens` is NOT clamped to 11!
+        let req2 = ValidatedChatCompletionRequest(
+            model: entry.id,
+            messages: [
+                .init(role: .system, content: longSystem),
+                .init(role: .user, content: user1),
+                .init(role: .assistant, content: out1.text),
+                .init(role: .user, content: shortFollowUp),
+            ],
+            maxTokens: largeMaxTokens,
+            temperature: 0.0,
+            topP: 1.0)
+        let cancelAfter4 = LocalAPICancellationToken()
+        let out2 = DeltaAccumulator()
+        let res2 = try await coordinator.executeChatCompletion(
+            req2,
+            cancellation: cancelAfter4,
+            onAccepted: {},
+            onTextDelta: { piece in
+                if out2.append(piece) >= 4 {
+                    cancelAfter4.cancel()
+                }
+            })
+
+        XCTAssertEqual(obs.all.count, 2)
+        let plan2 = obs.all[1]
+        guard case .exactTokenPrefix(_, let initialDelta) = plan2.initialPrefixPlan else {
+            return XCTFail("Expected initial .exactTokenPrefix, got \(plan2.initialPrefixPlan)")
+        }
+        XCTAssertEqual(initialDelta.count, 11)
+        guard case .diskPrefixCache(let cached2, let finalDelta) = plan2.finalPrefixPlan else {
+            return XCTFail("Expected rung-switch downgrade to .diskPrefixCache, got \(plan2.finalPrefixPlan)")
+        }
+        XCTAssertEqual(cached2, 256)
+        XCTAssertGreaterThan(finalDelta.count, 11)
+        XCTAssertEqual(
+            plan2.blockTokens, finalDelta.count,
+            "Rung-switch downgrade must re-plan ladder.mtpChoice on expanded delta.count")
+        XCTAssertGreaterThan(
+            plan2.planPassTokens, 11,
+            "plan.passTokens must NOT stay clamped to initial 11-token delta after rung switch")
+        XCTAssertEqual(res2.cachedTokens, 256)
+
+        // 3. Verify exact token parity against a fresh cold run of `req2`!
+        ActiveHeldModelStore.releaseAll()
+        let cancelRef = LocalAPICancellationToken()
+        let outRef = DeltaAccumulator()
+        let coordinatorRef = OpenAIRunnerCoordinator(
+            models: [entry],
+            prefixDiskCacheDirectory: refCacheDir,
+            qwen4PromptCodec: codec,
+            onQwen4TurnPlanned: nil)
+        _ = try await coordinatorRef.executeChatCompletion(
+            req2,
+            cancellation: cancelRef,
+            onAccepted: {},
+            onTextDelta: { piece in
+                if outRef.append(piece) >= 4 {
+                    cancelRef.cancel()
+                }
+            })
+        XCTAssertEqual(
+            out2.text, outRef.text,
+            "Rung-switch disk fallback with re-planned passTokens must match cold run token-for-token")
+    }
 }

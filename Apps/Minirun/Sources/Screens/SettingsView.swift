@@ -143,15 +143,30 @@ struct GeneralSettingsView: View {
         if choices.isEmpty {
             LabeledContent(GeneralSettingsCopy.defaultModel, value: GeneralSettingsCopy.none)
         } else {
-            Picker(GeneralSettingsCopy.defaultModel, selection: defaultModel(choices)) {
-                if !choices.contains(where: { $0.modelID == newChatModel }) {
-                    Text(GeneralSettingsCopy.none).tag(ModelID?.none)
+            let selectedTitle =
+                choices.first(where: { $0.modelID == newChatModel })?.displayName
+                ?? GeneralSettingsCopy.none
+            LabeledContent(GeneralSettingsCopy.defaultModel) {
+                Menu {
+                    Picker(GeneralSettingsCopy.defaultModel, selection: defaultModel(choices)) {
+                        if !choices.contains(where: { $0.modelID == newChatModel }) {
+                            Text(GeneralSettingsCopy.none).tag(ModelID?.none)
+                        }
+                        ForEach(choices) { choice in
+                            ModelPickerMenuItemLabel(
+                                baseName: choice.baseName, precisionTag: choice.precisionTag
+                            )
+                            .tag(choice.modelID)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                } label: {
+                    ChatSettingsMenuLabel(title: selectedTitle)
                 }
-                ForEach(choices) { choice in
-                    Text(choice.displayName).tag(choice.modelID)
-                }
+                .accessibilityLabel(GeneralSettingsCopy.defaultModel)
+                .accessibilityValue(selectedTitle)
             }
-            .pickerStyle(.menu)
         }
     }
 

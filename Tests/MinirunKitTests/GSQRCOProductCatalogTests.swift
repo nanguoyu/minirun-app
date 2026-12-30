@@ -23,7 +23,9 @@ final class GSQRCOProductCatalogTests: XCTestCase {
     func testBundledCatalogCarriesBothPinnedGSQRCOEntries() throws {
         let qwen4 = try XCTUnwrap(ModelCatalog.bundled.descriptor(.qwen4_35BA3B_GSQRCO))
         XCTAssertEqual(qwen4.id, ModelID("qwen4-35b-a3b-gsq-rco"))
-        XCTAssertEqual(qwen4.displayName, "Qwen4 35B-A3B (3-bit)")
+        XCTAssertEqual(qwen4.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(qwen4.precisionTag, "3-bit (GSQ-RCO IQ3_XXS)")
+        XCTAssertEqual(qwen4.compactName, "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)")
         XCTAssertEqual(qwen4.architecture, .qwen4MoE)
         XCTAssertEqual(qwen4.layout, .qwen4GGMLContainer)
         XCTAssertEqual(
@@ -41,7 +43,9 @@ final class GSQRCOProductCatalogTests: XCTestCase {
 
         let v41 = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash_GSQRCO))
         XCTAssertEqual(v41.id, ModelID("deepseek-v41-flash-gsq-rco"))
-        XCTAssertEqual(v41.displayName, "DeepSeek V4.1 Flash (2-bit)")
+        XCTAssertEqual(v41.displayName, "DeepSeek V4.1 Flash 1214")
+        XCTAssertEqual(v41.precisionTag, "2-bit (GSQ-RCO IQ1_M)")
+        XCTAssertEqual(v41.compactName, "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)")
         XCTAssertEqual(v41.architecture, .deepseekV41FlashMoE)
         XCTAssertEqual(v41.layout, .v41FlashGGMLContainer)
         XCTAssertEqual(

@@ -394,10 +394,17 @@ public struct Qwen4DialLadder: Sendable, Equatable {
                 let onGPU =
                     reduced.requiredBytes + terms.bytes + reduced.mappedResidentBytes
                     + census.cleanMapping.mtpDenseBytes
+                let heldBufferFits =
+                    reduced.heldExpertsPerLayer == 0
+                    || Swift.max(
+                        census.largestHeldArrayBytes(width: reduced.heldExpertsPerLayer),
+                        census.largestHeldMTPArrayBytes(width: reduced.heldExpertsPerLayer))
+                        <= reduced.maximumBufferBytes
                 let fits =
                     reduced.requiredBytes + terms.bytes <= budgetBytes
                     && onGPU <= reduced.policy.resolvedResidencyCeilingBytes
                     && reduced.passTransient.largestArrayBytes <= reduced.maximumBufferBytes
+                    && heldBufferFits
                 if fits {
                     if best == nil
                         || reduced.heldExpertsPerLayer > best!.plan.heldExpertsPerLayer

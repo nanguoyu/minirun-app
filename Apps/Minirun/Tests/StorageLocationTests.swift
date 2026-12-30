@@ -1889,12 +1889,12 @@ final class StorageLocationTests: XCTestCase {
             encoding: .utf8)
 
         // The place is named, never shown as a path; capacity is taken against
-        // the folder the download goes into, and a folder holding something
-        // else refuses.
+        // the granted folder (never stepping above a directly-registered
+        // artifact root), and a folder holding something else refuses.
         XCTAssertFalse(source.contains("previewSentence"))
-        XCTAssertTrue(source.contains("at: layout(for: directory)?.parent ?? directory"))
+        XCTAssertTrue(source.contains("spaceTarget(for: directory, layout:"))
         XCTAssertTrue(source.contains("layout?.state.allowsWriting"))
-        XCTAssertTrue(source.contains("layout(for: directory)?.state.refusal"))
+        XCTAssertTrue(source.contains("layout?.state.refusal"))
         XCTAssertFalse(source.contains("directly into the folder you confirm"))
     }
 
@@ -2522,6 +2522,46 @@ final class StorageLocationTests: XCTestCase {
             [folder.standardizedFileURL.path])
     }
 
+    /// A stopped download of the listed release inside a custom-named or nested
+    /// folder preserves its plan for `downloadPlanForPresentation` (Show Files /
+    /// Copy Report) and computes remaining bytes in `DestinationProbe`, while
+    /// `completingCopy: false` returns nil even when a stopped download exists.
+    func testStoppedCustomNamedListedDownloadPreservesPlanAndRespectsCompletingCopyFalse()
+        async throws
+    {
+        let listed = try XCTUnwrap(CatalogFixtures.snapshot.descriptor(.deepseekV41Flash))
+        let (model, _, plan, folder) = try await stoppedV41Download(
+            of: listed, as: .cancelled, in: "Models/v41-custom")
+
+        // Write one of the planned files so kept bytes > 0 and remaining < total.
+        try writePlanFile(plan.files[0], bytes: Int(plan.files[0].sizeBytes), in: folder)
+        let kept = KeptFiles.measuring(plan, in: folder).bytes
+        XCTAssertGreaterThan(kept, 0)
+        XCTAssertLessThan(kept, plan.totalBytes)
+
+        let continuation = try XCTUnwrap(
+            model.downloadContinuation(for: .deepseekV41Flash, completingCopy: true))
+        XCTAssertEqual(continuation.plan, plan)
+        XCTAssertEqual(
+            continuation.folder.standardizedFileURL.path, folder.standardizedFileURL.path)
+
+        // Presentation plan stays non-nil for Show Files / Copy Report, and
+        // DestinationProbe prices only remaining bytes.
+        XCTAssertEqual(model.downloadPlanForPresentation(.deepseekV41Flash), plan)
+        let probe = DestinationProbe(model: model, modelID: .deepseekV41Flash)
+        XCTAssertEqual(probe.remainingBytes(at: folder), plan.totalBytes - kept)
+
+        // Explicit listed-release download (`completingCopy: false`) must never
+        // be redirected to the stopped download.
+        XCTAssertNil(model.downloadContinuation(for: .deepseekV41Flash, completingCopy: false))
+
+        // Same for a stopped earlier-release (1017) download.
+        let (model1017, _, _, _) = try await stoppedV41Download(
+            of: RetainedPublications.deepseekV41Flash1017.descriptor, as: .cancelled)
+        XCTAssertNotNil(model1017.downloadContinuation(for: .deepseekV41Flash, completingCopy: true))
+        XCTAssertNil(model1017.downloadContinuation(for: .deepseekV41Flash, completingCopy: false))
+    }
+
     // MARK: - An incomplete copy with no download record
 
     /// A V4.1 copy in `<drive>/<name>` that holds its index and the first of its
@@ -2605,7 +2645,7 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(layout.state, .reusable)
         XCTAssertEqual(probe.publishedBytes, plan.totalBytes)
         XCTAssertEqual(probe.remainingBytes(at: layout.directory), 2048)
-        let left = "\(MRFormat.size(UInt64(2048))) left to download"
+        let left = "\(MRFormat.size(UInt64(2048))) left to download, 4-bit"
         XCTAssertEqual(probe.sizeLine(selected: nil), left, "said before a place is selected")
         XCTAssertEqual(probe.sizeLine(selected: place.url), left)
         XCTAssertEqual(probe.verdict(at: place.url)?.canTakeDownload, true)
@@ -2663,7 +2703,7 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertNil(probe.listedAlternative)
         XCTAssertTrue(probe.choosesPlace)
         XCTAssertEqual(probe.displayName, listed.displayName)
-        XCTAssertEqual(probe.sizeLine(selected: nil), MRFormat.size(listed.totalBytes))
+        XCTAssertEqual(probe.sizeLine(selected: nil), "\(MRFormat.size(listed.totalBytes)), 4-bit")
         let open = probe.candidates.filter { probe.verdict(at: $0.url)?.canTakeDownload == true }
         XCTAssertEqual(probe.candidates.count, 2)
         XCTAssertEqual(open.map(\.url.lastPathComponent), ["other"])
@@ -2732,6 +2772,70 @@ final class StorageLocationTests: XCTestCase {
         XCTAssertEqual(
             probe.layout(for: drive)?.directory.path, folder.standardizedFileURL.path)
         XCTAssertNil(try XCTUnwrap(model.prepareDownload(for: id)).plan)
+    }
+
+    /// A custom-named or Finder-deduplicated incomplete copy of the listed
+    /// release inside a registered parent drive resumes directly in its own
+    /// folder, prices only missing bytes, never shows "Download <same> Instead",
+    /// and never creates a sibling `<RepoSlug>-minirun` folder.
+    func testMissingFilesOfACustomNamedListedCopyInsideParentDriveResumesInPlace() async throws {
+        let id = ModelID.deepseekV41Flash
+        let listed = try XCTUnwrap(CatalogFixtures.snapshot.descriptor(id))
+        let release = DeepSeekV41Release.release1214
+        for customName in ["v41-custom", "DeepSeek-V4.1-Flash-1214-minirun 2"] {
+            let (model, manager, storage, plan, folder, drive) = try await incompleteV41Copy(
+                of: listed, sourceRepository: release.sourceRepository,
+                sourceRevision: release.sourceRevision, in: customName)
+            let onDisk = UInt64(512) + plan.files[0].sizeBytes
+
+            let continuation = try XCTUnwrap(model.downloadContinuation(for: id), customName)
+            XCTAssertEqual(continuation.publication.source.repo, listed.source.repo, customName)
+            XCTAssertEqual(
+                continuation.folder.standardizedFileURL.path,
+                folder.standardizedFileURL.path, customName)
+
+            let probe = DestinationProbe(model: model, modelID: id)
+            XCTAssertEqual(
+                probe.candidates.map { $0.url.standardizedFileURL.path },
+                [drive.standardizedFileURL.path], customName)
+            let place = try XCTUnwrap(probe.candidates.first)
+            await model.planMissingFiles(of: id)
+
+            let layout = try XCTUnwrap(probe.layout(for: place.url), customName)
+            XCTAssertEqual(
+                layout.directory.standardizedFileURL.path,
+                folder.standardizedFileURL.path, customName)
+            XCTAssertEqual(layout.state, .reusable, customName)
+            XCTAssertEqual(probe.remainingBytes(at: layout.directory), 2048, customName)
+            XCTAssertEqual(probe.verdict(at: place.url)?.canTakeDownload, true, customName)
+            XCTAssertEqual(storage.bytesAskedFor, 2048, customName)
+
+            // Even if the copy's place is read-only, never offer misleading
+            // "Download <same release> Instead".
+            storage.readOnlyPath = drive.standardizedFileURL.path
+            XCTAssertEqual(probe.verdict(at: place.url), .readOnly, customName)
+            XCTAssertNil(probe.listedAlternative, customName)
+            storage.readOnlyPath = nil
+
+            let destination = try DownloadDestinationAuthorization.authorize(
+                registered: place.key, storage: model.storage)
+            let download = try XCTUnwrap(model.prepareDownload(for: id))
+            let started = await download.start(
+                destination: destination.directory, scope: destination.scope,
+                options: DownloadOptions())
+            XCTAssertTrue(started, download.operationError ?? customName)
+            XCTAssertEqual(
+                manager.startedDestinations.map {
+                    URL(fileURLWithPath: $0).standardizedFileURL.path
+                },
+                [folder.standardizedFileURL.path], customName)
+            XCTAssertEqual(
+                KeptFiles.measuring(plan, in: folder).completeBytes, onDisk, customName)
+            XCTAssertFalse(
+                FileManager.default.fileExists(
+                    atPath: drive.appendingPathComponent("DeepSeek-V4.1-Flash-1214-minirun").path),
+                "must not create a sibling canonical folder for \(customName)")
+        }
     }
 
     // MARK: - Remove Download
@@ -3819,6 +3923,810 @@ final class DestinationAutoSelectionTests: XCTestCase {
         selection.cancel()
         XCTAssertTrue(second.scope.isReleased)
         XCTAssertEqual(coding.stops, 2)
+    }
+
+    /// A registered location whose root is itself an artifact root (for
+    /// example an artifact folder registered when a first download finished
+    /// inside an unregistered parent) must not be offered as a general "Save
+    /// to" destination for another model, while `place(of:)` still resolves it
+    /// for actions targeting that copy itself.
+    func testMountedCandidatesExcludeRegisteredArtifactRoots() throws {
+        let parentKey = StorageKey("artifact-location.parent")
+        let artifactKey = StorageKey("artifact-location.artifact")
+        let parentRoot = URL(fileURLWithPath: "/tmp/minirun-parent", isDirectory: true)
+        let artifactRoot = URL(
+            fileURLWithPath: "/tmp/minirun-docs/Qwen4-35B-A3B-oQ4e-mtp-minirun",
+            isDirectory: true)
+        let coding = DestinationScopeCoding()
+        let storage = AutoSelectTestStorage(
+            remembered: [parentKey: parentRoot, artifactKey: artifactRoot],
+            spaces: [:],
+            coding: coding)
+        let copy = DiscoveredArtifact(
+            rootPath: artifactRoot.path,
+            locationPath: artifactRoot.path,
+            index: .unreadable,
+            model: .qwen4_35BA3B,
+            displayName: "Qwen4 35B-A3B",
+            bytesOnDisk: 1_024,
+            fileCount: 1,
+            expectedFileCount: 1,
+            expectedBytes: 1_024,
+            verification: .fullyVerified,
+            verifiedAt: Date(),
+            scannedAt: Date())
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: parentRoot.path, displayName: "Models", isMounted: true,
+                    storageKey: parentKey, artifacts: [], unreadable: [:], scannedAt: Date()),
+                LocationScan(
+                    rootPath: artifactRoot.path, displayName: "Qwen4-35B-A3B-oQ4e-mtp-minirun",
+                    isMounted: true, storageKey: artifactKey, artifacts: [copy], unreadable: [:],
+                    scannedAt: Date()),
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+
+        let candidates = RegisteredDestinationCandidate.mounted(installed: installed)
+        XCTAssertEqual(
+            candidates.map(\.key), [parentKey],
+            "an artifact-root location must not be offered as a download parent")
+
+        let allCandidates = RegisteredDestinationCandidate.mounted(
+            installed: installed, includingArtifactRoots: true)
+        XCTAssertEqual(Set(allCandidates.map(\.key)), Set([parentKey, artifactKey]))
+
+        let conversationsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-place-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: conversationsDir) }
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+            catalogSnapshot: ModelCatalog.bundled,
+            store: ConversationStore(directory: conversationsDir),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(), stateStore: nil,
+                restoresPersistedJobs: false, setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+        XCTAssertEqual(
+            model.place(of: copy)?.key, artifactKey,
+            "Download Again and Download Missing Files must still find a copy's own artifact-root location")
+
+        let selection = DownloadDestinationSelection()
+        let autoPicked = try DestinationCandidateSelection.autoSelect(
+            into: selection,
+            installed: installed,
+            preferredDirectory: artifactRoot,
+            storage: storage,
+            fits: { _ in true })
+        XCTAssertEqual(autoPicked?.key, parentKey)
+        selection.cancel()
+
+        let missingSelection = DownloadDestinationSelection()
+        let missingPicked = try DestinationCandidateSelection.autoSelect(
+            into: missingSelection,
+            installed: installed,
+            preferredDirectory: artifactRoot,
+            storage: storage,
+            includingArtifactRoots: true,
+            fits: { $0.key == artifactKey })
+        XCTAssertEqual(missingPicked?.key, artifactKey)
+        missingSelection.cancel()
+    }
+
+    /// An incomplete copy of a currently listed release (no `DownloadContinuation`)
+    /// whose registered location is its own artifact root is still offered and
+    /// auto-selected when opening DestinationPicker for that same model, while
+    /// excluded when opening DestinationPicker for any other model.
+    func testListedReleaseIncompleteCopyAtArtifactRootIsOfferedForSameModelOnly() throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-listed-root-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let artifactRoot = scratch.appendingPathComponent(
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: artifactRoot, withIntermediateDirectories: true)
+        let manifest: [String: Any] = [
+            "format": "qwen4_moe_container",
+            "format_version": 3,
+            "source": [
+                "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                "revision": String(repeating: "2", count: 40),
+            ],
+            "files": ["layer00/layer00-experts.expb": ["bytes": 65_536]],
+            "metadata_files": [
+                "config.json": ["bytes": 2_048, "sha256": String(repeating: "a", count: 64)],
+                "tiktoken.model": ["bytes": 4_096, "sha256": String(repeating: "b", count: 64)],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: manifest)
+            .write(to: artifactRoot.appendingPathComponent("manifest.json"))
+
+        let artifactKey = StorageKey("artifact-location.qwen3bit")
+        let coding = DestinationScopeCoding()
+        let roomy = FreeSpace(
+            optimisticBytes: 1_000_000_000_000, dependableBytes: 1_000_000_000_000,
+            totalBytes: 1_000_000_000_000, volumeName: "iPad", isReadOnly: false,
+            isRemovable: false, isInternal: true)
+        let storage = AutoSelectTestStorage(
+            remembered: [artifactKey: artifactRoot],
+            spaces: [
+                scratch.standardizedFileURL.path: roomy,
+                artifactRoot.standardizedFileURL.path: roomy,
+            ],
+            coding: coding)
+        let descriptor = try XCTUnwrap(ModelCatalog.bundled.descriptor(.qwen4_35BA3B_GSQRCO))
+        let incompleteCopy = DiscoveredArtifact(
+            rootPath: artifactRoot.path,
+            locationPath: artifactRoot.path,
+            index: try XCTUnwrap(
+                ArtifactIndexIdentity.containerManifest(
+                    try JSONSerialization.data(withJSONObject: manifest))),
+            model: .qwen4_35BA3B_GSQRCO,
+            displayName: descriptor.displayName,
+            bytesOnDisk: 1_024,
+            fileCount: 1,
+            expectedFileCount: descriptor.totalFileCount,
+            expectedBytes: descriptor.totalBytes,
+            verification: .unverified,
+            verifiedAt: nil,
+            scannedAt: Date())
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: artifactRoot.path,
+                    displayName: artifactRoot.lastPathComponent,
+                    isMounted: true, storageKey: artifactKey,
+                    artifacts: [incompleteCopy], unreadable: [:], scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+        let conversationsDir = scratch.appendingPathComponent("Conversations", isDirectory: true)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+            catalogSnapshot: ModelCatalog.bundled,
+            store: ConversationStore(directory: conversationsDir),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(), stateStore: nil,
+                restoresPersistedJobs: false, setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        let sameProbe = DestinationProbe(model: model, modelID: .qwen4_35BA3B_GSQRCO)
+        XCTAssertNil(sameProbe.continuation, "listed release has no earlier-release continuation")
+        XCTAssertTrue(sameProbe.choosesPlace)
+        XCTAssertEqual(sameProbe.candidates.map(\.key), [artifactKey])
+        XCTAssertEqual(sameProbe.verdict(at: artifactRoot), .fits)
+
+        let sameSelection = DownloadDestinationSelection()
+        let pickedSame = try DestinationCandidateSelection.autoSelect(
+            into: sameSelection,
+            installed: installed,
+            preferredDirectory: artifactRoot,
+            storage: storage,
+            candidates: sameProbe.candidates,
+            fits: { sameProbe.verdict(at: $0.url)?.canTakeDownload == true })
+        XCTAssertEqual(pickedSame?.key, artifactKey)
+        sameSelection.cancel()
+
+        let otherProbe = DestinationProbe(model: model, modelID: .deepseekV41Flash_GSQRCO)
+        XCTAssertTrue(
+            otherProbe.candidates.isEmpty,
+            "an artifact-root location of Qwen4 3-bit must not be offered when downloading V4.1 2-bit")
+    }
+
+    /// A directly-registered custom-named or Finder-deduplicated incomplete
+    /// copy of a listed release resolves in place as `.reusable`, keeps
+    /// `spaceTarget` strictly inside the granted folder, never shows a
+    /// misleading "Download <same> Instead" switch, and auto-selects cleanly.
+    func testDirectlyRegisteredCustomNamedIncompleteArtifactRootResumesInPlace() async throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-custom-root-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        for folderName in ["qwen4-3bit", "Qwen4-35B-A3B-oQ3e-mtp-minirun 2"] {
+            let artifactRoot = scratch.appendingPathComponent(folderName, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: artifactRoot, withIntermediateDirectories: true)
+            let manifest: [String: Any] = [
+                "format": "qwen4_moe_container",
+                "format_version": 2,
+                "source": [
+                    "repo": "mlx-community/Qwen4-35B-A3B-oQ3e-mtp",
+                    "revision": String(repeating: "b", count: 40),
+                ],
+                "files": ["layer00/layer00-experts.expb": ["bytes": 65_536]],
+                "metadata_files": [
+                    "config.json": [
+                        "bytes": 2_048,
+                        "sha256": String(repeating: "c", count: 64),
+                    ],
+                    "tiktoken.model": [
+                        "bytes": 4_096,
+                        "sha256": String(repeating: "d", count: 64),
+                    ],
+                ],
+            ]
+            try JSONSerialization.data(withJSONObject: manifest, options: [.sortedKeys])
+                .write(to: artifactRoot.appendingPathComponent("manifest.json"))
+
+            let artifactKey = StorageKey("artifact-location.custom-\(UUID().uuidString)")
+            let coding = DestinationScopeCoding()
+            let roomy = FreeSpace(
+                optimisticBytes: 1_000_000_000_000, dependableBytes: 1_000_000_000_000,
+                totalBytes: 1_000_000_000_000, volumeName: "iPad", isReadOnly: false,
+                isRemovable: false, isInternal: true)
+            let storage = AutoSelectTestStorage(
+                remembered: [artifactKey: artifactRoot],
+                spaces: [
+                    artifactRoot.standardizedFileURL.path: roomy,
+                ],
+                coding: coding)
+            let descriptor = try XCTUnwrap(ModelCatalog.bundled.descriptor(.qwen4_35BA3B_oQ3e))
+            let incompleteCopy = DiscoveredArtifact(
+                rootPath: artifactRoot.path,
+                locationPath: artifactRoot.path,
+                index: try XCTUnwrap(
+                    ArtifactIndexIdentity.containerManifest(
+                        try JSONSerialization.data(withJSONObject: manifest))),
+                model: .qwen4_35BA3B_oQ3e,
+                displayName: descriptor.displayName,
+                bytesOnDisk: 1_024,
+                fileCount: 1,
+                expectedFileCount: descriptor.totalFileCount,
+                expectedBytes: descriptor.totalBytes,
+                verification: .unverified,
+                verifiedAt: nil,
+                scannedAt: Date())
+            let report = DiscoveryReport(
+                locations: [
+                    LocationScan(
+                        rootPath: artifactRoot.path,
+                        displayName: artifactRoot.lastPathComponent,
+                        isMounted: true, storageKey: artifactKey,
+                        artifacts: [incompleteCopy], unreadable: [:], scannedAt: Date())
+                ],
+                scannedAt: Date())
+            let installed = InstalledModels(
+                storage: storage, catalog: ModelCatalog.bundled,
+                ledger: InMemoryVerificationLedger(),
+                initialReport: report,
+                scanOperation: { _, _, _ in report })
+            let conversationsDir = scratch.appendingPathComponent(
+                "Conversations-\(UUID().uuidString)", isDirectory: true)
+            let model = AppModel(
+                entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+                catalogSnapshot: ModelCatalog.bundled,
+                store: ConversationStore(directory: conversationsDir),
+                userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+                storage: storage,
+                downloadServices: AppDownloadServices(
+                    manager: MockDownloadManager(), stateStore: nil,
+                    restoresPersistedJobs: false, setupError: nil),
+                installed: installed,
+                seedRecordedRuns: false, startDiscovery: false)
+
+            let probe = DestinationProbe(model: model, modelID: .qwen4_35BA3B_oQ3e)
+            let continuation = try XCTUnwrap(probe.continuation, folderName)
+            XCTAssertEqual(
+                continuation.folder.standardizedFileURL.path,
+                artifactRoot.standardizedFileURL.path, folderName)
+            XCTAssertEqual(probe.candidates.map(\.key), [artifactKey], folderName)
+
+            let layout = try XCTUnwrap(probe.layout(for: artifactRoot), folderName)
+            XCTAssertEqual(
+                layout.directory.standardizedFileURL.path,
+                artifactRoot.standardizedFileURL.path, folderName)
+            XCTAssertEqual(layout.state, .reusable, folderName)
+            XCTAssertEqual(
+                probe.spaceTarget(for: artifactRoot, layout: layout).standardizedFileURL.path,
+                artifactRoot.standardizedFileURL.path,
+                "spaceTarget must stay inside directly-registered custom artifact root")
+            XCTAssertEqual(probe.verdict(at: artifactRoot), .fits, folderName)
+            XCTAssertNil(probe.listedAlternative, folderName)
+
+            let selection = DownloadDestinationSelection()
+            let picked = try DestinationCandidateSelection.autoSelect(
+                into: selection,
+                installed: installed,
+                preferredDirectory: artifactRoot,
+                storage: storage,
+                candidates: probe.candidates,
+                fits: { probe.verdict(at: $0.url)?.canTakeDownload == true })
+            XCTAssertEqual(picked?.key, artifactKey, folderName)
+            selection.cancel()
+        }
+    }
+
+    /// Downloading Model 1 into a newly picked non-artifact parent folder
+    /// registers that parent folder on completion (no duplicate copies/scans),
+    /// and opening DestinationPicker for Model 2 offers that parent folder in
+    /// Save to and resolves Model 2 as a sibling rather than nesting.
+    func testFreshNonArtifactParentFolderIsRegisteredOnCompletionAndOfferedForSecondModel()
+        async throws
+    {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-parent-reg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let parent = scratch.appendingPathComponent("Minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        let revision = String(repeating: "a", count: 40)
+        let repo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun", revision: revision)
+        let manifestData = try JSONSerialization.data(
+            withJSONObject: [
+                "format": "qwen4_moe_container",
+                "format_version": 3,
+                "source": [
+                    "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                    "revision": String(repeating: "b", count: 40),
+                ],
+                "files": ["layer00/layer00-experts.expb": ["bytes": 16]],
+                "metadata_files": [
+                    "config.json": ["bytes": 2, "sha256": String(repeating: "c", count: 64)],
+                    "tiktoken.model": ["bytes": 2, "sha256": String(repeating: "d", count: 64)],
+                ],
+            ] as [String: Any],
+            options: [.sortedKeys])
+        let payloadData = Data(repeating: 0x33, count: 16)
+        let files: [String: Data] = [
+            "manifest.json": manifestData,
+            "layer00/layer00-experts.expb": payloadData,
+        ]
+        let transport = ParentRegistrationHubTransport(revision: revision, files: files)
+        let baseQwen = try XCTUnwrap(ModelCatalog.bundled.descriptor(.qwen4_35BA3B_GSQRCO))
+        let qwenDescriptor = ModelDescriptor(
+            id: baseQwen.id, displayName: baseQwen.displayName, architecture: baseQwen.architecture,
+            layout: baseQwen.layout, source: .huggingFaceRepo(repo),
+            payloadBytes: UInt64(payloadData.count), metadataBytes: UInt64(manifestData.count),
+            payloadFileCount: 1, metadataFileCount: 1,
+            largestFileBytes: UInt64(payloadData.count),
+            minimumBudgetBytes: baseQwen.minimumBudgetBytes, runner: baseQwen.runner,
+            licenseName: baseQwen.licenseName,
+            licenseAcknowledgementRequired: baseQwen.licenseAcknowledgementRequired,
+            notes: baseQwen.notes)
+        let v41Descriptor = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash_GSQRCO))
+        let snapshot = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live, models: [qwenDescriptor, v41Descriptor])
+
+        let storage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let stateStore = InMemoryDownloadStateStore()
+        let manager = DownloadManager(
+            transport: transport, storage: storage, stateStore: stateStore,
+            catalogEndpoint: URL(string: "https://parent-registration.invalid")!)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: snapshot),
+            catalogSnapshot: snapshot,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: stateStore,
+                restoresPersistedJobs: true, setupError: nil),
+            installed: InstalledModels(
+                storage: storage, catalog: snapshot, ledger: InMemoryVerificationLedger(),
+                treeTransport: transport),
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+        XCTAssertTrue(model.installed.locationKeys.isEmpty)
+        let controller = try XCTUnwrap(model.prepareDownload(for: .qwen4_35BA3B_GSQRCO))
+        var options = DownloadOptions()
+        options.chunkBytes = 1 << 20
+        options.freeSpaceHeadroomOverrideBytes = 1 << 20
+        let destination = try DownloadDestinationAuthorization.authorize(parent, storage: storage)
+        let started = await controller.start(
+            destination: destination.directory, scope: destination.scope, options: options)
+        XCTAssertTrue(started, controller.operationError ?? "")
+
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            if controller.state.isReady,
+                !model.installed.isScanning,
+                model.installed.isInstalled(.qwen4_35BA3B_GSQRCO)
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(controller.state.isReady, "\(controller.state)")
+        XCTAssertNil(model.artifactRegistrationError)
+        XCTAssertEqual(model.installed.locationKeys.count, 1)
+        let registeredKey = try XCTUnwrap(model.installed.locationKeys.first)
+        XCTAssertEqual(
+            URL(
+                fileURLWithPath: try XCTUnwrap(model.installed.recordedPath(of: registeredKey)),
+                isDirectory: true
+            ).standardizedFileURL.path,
+            parent.standardizedFileURL.path,
+            "the non-artifact parent folder should be registered rather than only the child artifact")
+        XCTAssertEqual(model.installed.installations(of: .qwen4_35BA3B_GSQRCO).count, 1)
+
+        let secondProbe = DestinationProbe(model: model, modelID: .deepseekV41Flash_GSQRCO)
+        XCTAssertEqual(
+            secondProbe.candidates.map { $0.url.standardizedFileURL.path },
+            [parent.standardizedFileURL.path])
+        let secondLayout = try XCTUnwrap(secondProbe.layout(for: parent))
+        XCTAssertEqual(
+            secondLayout.directory.standardizedFileURL.path,
+            parent.appendingPathComponent(
+                "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-minirun", isDirectory: true
+            ).standardizedFileURL.path)
+        XCTAssertEqual(secondLayout.state, .absent)
+        XCTAssertTrue(secondLayout.state.allowsWriting)
+    }
+
+    /// Probing a directly-registered artifact-root folder must check capacity
+    /// on the artifact root itself rather than stepping up to its ungranted
+    /// parent directory.
+    func testDestinationProbeDoesNotStepAboveArtifactRootForSpaceCheck() throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-artifact-space-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let artifactRoot = scratch.appendingPathComponent(
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: artifactRoot, withIntermediateDirectories: true)
+
+        let artifactKey = StorageKey("artifact-location.qwen3bit-direct")
+        let coding = DestinationScopeCoding()
+        let roomy = FreeSpace(
+            optimisticBytes: 1_000_000_000_000, dependableBytes: 1_000_000_000_000,
+            totalBytes: 1_000_000_000_000, volumeName: "User", isReadOnly: false,
+            isRemovable: false, isInternal: true)
+        let unknown = FreeSpace(
+            optimisticBytes: nil, dependableBytes: nil, totalBytes: nil,
+            volumeName: nil, isReadOnly: false, isRemovable: false, isInternal: nil)
+        // Parent `scratch` is NOT granted (returns unknown space); only
+        // `artifactRoot` itself has a grant and reports free space.
+        let storage = AutoSelectTestStorage(
+            remembered: [artifactKey: artifactRoot],
+            spaces: [
+                scratch.standardizedFileURL.path: unknown,
+                artifactRoot.standardizedFileURL.path: roomy,
+            ],
+            coding: coding)
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: artifactRoot.path, displayName: artifactRoot.lastPathComponent,
+                    isMounted: true, storageKey: artifactKey, artifacts: [], unreadable: [:],
+                    scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+            catalogSnapshot: ModelCatalog.bundled,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(), stateStore: nil,
+                restoresPersistedJobs: false, setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        let probe = DestinationProbe(model: model, modelID: .qwen4_35BA3B_GSQRCO)
+        XCTAssertEqual(probe.space(at: artifactRoot)?.downloadBytes, 1_000_000_000_000)
+        XCTAssertEqual(probe.verdict(at: artifactRoot), .fits)
+    }
+
+    /// Probing a registered candidate must resolve and briefly hold its
+    /// security scope (releasing it immediately afterwards) so sandboxed
+    /// folders report their real space and folder state instead of failing
+    /// unscoped with EPERM/.occupied. Caching the probe avoids re-opening the
+    /// scope on subsequent renders.
+    func testDestinationProbeOpensAndReleasesSecurityScopeForRegisteredCandidate() throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-scoped-probe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let userDir = scratch.appendingPathComponent("User", isDirectory: true)
+        try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+
+        let key = StorageKey("artifact-location.user-scoped")
+        let coding = DestinationScopeCoding()
+        let roomy = FreeSpace(
+            optimisticBytes: 800_000_000_000, dependableBytes: 800_000_000_000,
+            totalBytes: 1_000_000_000_000, volumeName: "User", isReadOnly: false,
+            isRemovable: false, isInternal: true)
+        let storage = ScopeRequiringTestStorage(
+            remembered: [key: userDir],
+            spaces: [userDir.standardizedFileURL.path: roomy],
+            coding: coding)
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: userDir.path, displayName: "User", isMounted: true,
+                    storageKey: key, artifacts: [], unreadable: [:], scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+            catalogSnapshot: ModelCatalog.bundled,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(), stateStore: nil,
+                restoresPersistedJobs: false, setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        let probe = DestinationProbe(model: model, modelID: .qwen4_35BA3B_GSQRCO)
+        let candidate = try XCTUnwrap(probe.candidates.first)
+
+        // Unscoped probing of the raw URL fails because the scope is closed.
+        XCTAssertEqual(probe.verdict(at: candidate.url), .unknownSpace)
+        XCTAssertEqual(storage.resolveCount, 0)
+
+        // Scoped candidate probing resolves the bookmark, sees the live scope,
+        // reports `.fits`, and releases the scope before returning.
+        let result = probe.probe(candidate)
+        XCTAssertEqual(result.space?.downloadBytes, 800_000_000_000)
+        XCTAssertEqual(result.verdict, .fits)
+        XCTAssertTrue(result.canTakeDownload)
+        XCTAssertEqual(storage.resolveCount, 1)
+        XCTAssertEqual(coding.starts, 1)
+        XCTAssertEqual(coding.stops, 1)
+        XCTAssertFalse(storage.hasActiveScope, "scope must be released immediately after probe")
+
+        // Using a cached snapshot serves repeated reads without re-resolving.
+        let cachedProbe = DestinationProbe(
+            model: model, modelID: .qwen4_35BA3B_GSQRCO,
+            candidateProbes: [candidate.key: result])
+        XCTAssertEqual(cachedProbe.cachedOrProbed(candidate), result)
+        XCTAssertEqual(cachedProbe.cachedOrProbed(candidate), result)
+        XCTAssertEqual(storage.resolveCount, 1)
+
+        // A candidate whose bookmark cannot be resolved reports `.unusable`.
+        storage.forget(key)
+        let unreadable = probe.probe(candidate)
+        XCTAssertNil(unreadable.space)
+        XCTAssertEqual(unreadable.verdict, .unusable)
+        XCTAssertFalse(unreadable.canTakeDownload)
+    }
+
+    /// `probe(directory:)` refreshes the verdict and free space for an already-
+    /// authorized directory (without calling `storage.resolve`) so cached
+    /// candidate rows stay synchronized after `selectRegisteredLocation` or
+    /// `acceptPickedFolder`.
+    func testDestinationProbeDirectoryUpdatesCachedRowWithoutReResolving() throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-dir-probe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let userDir = scratch.appendingPathComponent("User", isDirectory: true)
+        try FileManager.default.createDirectory(at: userDir, withIntermediateDirectories: true)
+
+        let key = StorageKey("artifact-location.user-sync")
+        let coding = DestinationScopeCoding()
+        let roomy = FreeSpace(
+            optimisticBytes: 800_000_000_000, dependableBytes: 800_000_000_000,
+            totalBytes: 1_000_000_000_000, volumeName: "User", isReadOnly: false,
+            isRemovable: false, isInternal: true)
+        let storage = ScopeRequiringTestStorage(
+            remembered: [key: userDir],
+            spaces: [userDir.standardizedFileURL.path: roomy],
+            coding: coding)
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: userDir.path, displayName: "User", isMounted: true,
+                    storageKey: key, artifacts: [], unreadable: [:], scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+            catalogSnapshot: ModelCatalog.bundled,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(), stateStore: nil,
+                restoresPersistedJobs: false, setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        let probe = DestinationProbe(model: model, modelID: .qwen4_35BA3B_GSQRCO)
+        let candidate = try XCTUnwrap(probe.candidates.first)
+        let destination = try DownloadDestinationAuthorization.authorize(
+            userDir, storage: storage)
+        defer { destination.scope.release() }
+
+        // Authorizing the picked directory opens the scope directly; probing
+        // it refreshes the cached result without calling `storage.resolve`.
+        let refreshed = probe.probe(directory: destination.directory)
+        XCTAssertEqual(refreshed.space?.downloadBytes, 800_000_000_000)
+        XCTAssertEqual(refreshed.verdict, .fits)
+        XCTAssertEqual(storage.resolveCount, 0)
+
+        let staleCache: [StorageKey: DestinationCandidateProbe] = [
+            key: DestinationCandidateProbe(space: nil, verdict: .unusable, remainingBytes: nil)
+        ]
+        var syncedCache = staleCache
+        syncedCache[key] = refreshed
+        let syncedProbe = DestinationProbe(
+            model: model, modelID: .qwen4_35BA3B_GSQRCO, candidateProbes: syncedCache)
+        XCTAssertEqual(syncedProbe.cachedOrProbed(candidate)?.verdict, .fits)
+        XCTAssertEqual(syncedProbe.cachedOrProbed(candidate)?.space?.downloadBytes, 800_000_000_000)
+
+        // And when an existing file occupies the model's subfolder, re-probing
+        // the authorized directory immediately flips the cached row to `.occupied`.
+        let subfolder = userDir.appendingPathComponent(
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: subfolder, withIntermediateDirectories: true)
+        try Data("stranger".utf8).write(to: subfolder.appendingPathComponent("notes.txt"))
+
+        let occupied = probe.probe(directory: destination.directory)
+        XCTAssertEqual(occupied.verdict, .occupied)
+        XCTAssertFalse(occupied.canTakeDownload)
+        XCTAssertEqual(storage.resolveCount, 0)
+    }
+}
+
+private final class ScopeRequiringTestStorage: StorageManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var remembered: [StorageKey: URL]
+    private let spaces: [String: FreeSpace]
+    private let coding: DestinationScopeCoding
+    private(set) var resolveCount = 0
+
+    init(
+        remembered: [StorageKey: URL],
+        spaces: [String: FreeSpace],
+        coding: DestinationScopeCoding
+    ) {
+        self.remembered = remembered
+        self.spaces = spaces
+        self.coding = coding
+    }
+
+    var hasActiveScope: Bool { coding.starts > coding.stops }
+
+    func volumes() throws -> [VolumeDescriptor] { [] }
+    func describe(_ url: URL) -> StorageInfo { StorageInfo.describing(path: url.path) }
+
+    func freeSpace(at url: URL) -> FreeSpace {
+        guard hasActiveScope else {
+            return FreeSpace(
+                optimisticBytes: nil, dependableBytes: nil, totalBytes: nil,
+                volumeName: nil, isReadOnly: false, isRemovable: false, isInternal: nil)
+        }
+        return spaces[url.standardizedFileURL.path] ?? FreeSpace(describe(url))
+    }
+
+    func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
+        StorageManager.verdict(
+            bytes: bytes, headroomBytes: headroomBytes, space: freeSpace(at: url), path: url.path)
+    }
+
+    func scope(for url: URL) throws -> StorageScope { StorageScope(url: url, coding: coding) }
+
+    @discardableResult
+    func remember(_ url: URL, as key: StorageKey) throws -> StorageBookmark {
+        lock.lock()
+        remembered[key] = url.standardizedFileURL
+        lock.unlock()
+        return StorageBookmark(
+            key: key, createdAt: Date(), recordedPath: url.standardizedFileURL.path, byteCount: 1)
+    }
+
+    func resolve(_ key: StorageKey) throws -> StorageScope {
+        let url: URL? = lock.withLock {
+            resolveCount += 1
+            return remembered[key]
+        }
+        guard let url else { throw StorageError.noBookmark(key) }
+        return StorageScope(url: url, coding: coding)
+    }
+
+    func bookmark(_ key: StorageKey) -> StorageBookmark? {
+        lock.withLock({ remembered[key] }).map {
+            StorageBookmark(key: key, createdAt: Date(), recordedPath: $0.path, byteCount: 1)
+        }
+    }
+
+    func forget(_ key: StorageKey) {
+        lock.withLock { _ = remembered.removeValue(forKey: key) }
+    }
+
+    func knownLocations() -> [StorageKey] {
+        lock.withLock { remembered.keys.sorted { $0.rawValue < $1.rawValue } }
+    }
+
+    func bookmarkData(for url: URL) throws -> Data { Data(url.standardizedFileURL.path.utf8) }
+}
+
+private final class ParentRegistrationHubTransport: HTTPTransport, @unchecked Sendable {
+    private let revision: String
+    private let files: [String: Data]
+
+    init(revision: String, files: [String: Data]) {
+        self.revision = revision
+        self.files = files
+    }
+
+    func data(for request: HTTPRequest) async throws -> HTTPResponse {
+        if request.url.path.contains("/revision/") {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "sha": revision, "siblings": files.keys.sorted().map { ["rfilename": $0] },
+            ] as [String: Any])
+            return HTTPResponse(statusCode: 200, headers: [:], body: body)
+        }
+        let entries: [[String: Any]] = files.keys.sorted().map { path in
+            let data = files[path]!
+            var entry: [String: Any] = [
+                "type": "file", "path": path, "size": NSNumber(value: data.count),
+            ]
+            if RepoFileClassification.isPayload(path: path) {
+                entry["lfs"] = [
+                    "oid": FileDigestComputer.sha256(of: data), "size": NSNumber(value: data.count),
+                ]
+            } else {
+                entry["oid"] = FileDigestComputer.gitBlobSHA1(of: data)
+            }
+            return entry
+        }
+        return HTTPResponse(
+            statusCode: 200, headers: [:],
+            body: try JSONSerialization.data(withJSONObject: entries, options: [.sortedKeys]))
+    }
+
+    func download(_ request: HTTPRequest, into sink: HTTPDownloadSink) async throws
+        -> HTTPResponse
+    {
+        let asked = request.url.path.removingPercentEncoding ?? request.url.path
+        guard let path = files.keys.first(where: { asked.hasSuffix("/" + $0) }),
+            let bytes = files[path]
+        else { throw HTTPTransportError.notHTTP(url: request.url.absoluteString) }
+        let range = request.byteRange ?? 0...UInt64(bytes.count - 1)
+        let lower = Int(range.lowerBound)
+        let upper = min(Int(range.upperBound), bytes.count - 1)
+        let chunk = bytes.subdata(in: lower..<(upper + 1))
+        let response = HTTPResponse(
+            statusCode: 206,
+            headers: [
+                "x-repo-commit": revision, "x-linked-size": String(bytes.count),
+                "content-range": "bytes \(lower)-\(upper)/\(bytes.count)",
+                "content-length": String(chunk.count),
+            ], body: nil)
+        try sink.admit(response)
+        try sink.write(chunk)
+        try sink.seal()
+        return response
     }
 }
 

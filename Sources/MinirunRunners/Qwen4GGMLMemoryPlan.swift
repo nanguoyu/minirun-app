@@ -837,6 +837,17 @@ public struct Qwen4GGMLMemoryPolicy: Codable, Equatable, Sendable {
     public var maxVerifyTokens: Int
     /// Optional margin gate for early stopping of MTP draft chains (default `.calibrated`).
     public var mtpGate: Qwen4MTPGate?
+    /// Live process footprint held before the model was opened (`0` when unknown,
+    /// e.g. in standalone dial previews). Deducted from the `3/4` device-memory
+    /// working-set ceiling whenever `processLimitBytes != nil`.
+    public var entryFootprintBytes: UInt64
+    /// Whether a plan under an OS per-process memory limit (`processLimitBytes != nil`)
+    /// may wire streamed expert slabs with best-effort `mlock` for the duration of each
+    /// reply (``Qwen4GGMLMemoryPlan/locksExpertSlabs``).
+    ///
+    /// Capability-driven default (`DECISIONS.md` entry 3): `true` when
+    /// `processLimitBytes != nil`, `false` on macOS (`processLimitBytes == nil`).
+    public var locksExpertSlabs: Bool
 
     public init(
         name: String = "Device",
@@ -856,7 +867,9 @@ public struct Qwen4GGMLMemoryPolicy: Codable, Equatable, Sendable {
         verifiesExpertDigests: Bool = false,
         enableMTP: Bool? = nil,
         maxVerifyTokens: Int = Qwen4GGMLPass.Configuration.defaultMaxVerifyTokens,
-        mtpGate: Qwen4MTPGate? = .calibrated
+        mtpGate: Qwen4MTPGate? = .calibrated,
+        entryFootprintBytes: UInt64 = 0,
+        locksExpertSlabs: Bool? = nil
     ) {
         self.name = name
         self.deviceCeilingBytes = deviceCeilingBytes
@@ -876,6 +889,8 @@ public struct Qwen4GGMLMemoryPolicy: Codable, Equatable, Sendable {
         self.enableMTP = enableMTP
         self.maxVerifyTokens = maxVerifyTokens
         self.mtpGate = mtpGate
+        self.entryFootprintBytes = entryFootprintBytes
+        self.locksExpertSlabs = locksExpertSlabs ?? (processLimitBytes != nil)
     }
 
     public var resolvedCeilingBytes: UInt64 {
@@ -907,7 +922,9 @@ public struct Qwen4GGMLMemoryPolicy: Codable, Equatable, Sendable {
         processLimitBytes: UInt64?,
         residencyCeilingBytes: UInt64? = nil,
         maximumBufferBytes: UInt64? = nil,
-        name: String? = nil
+        name: String? = nil,
+        entryFootprintBytes: UInt64 = 0,
+        locksExpertSlabs: Bool? = nil
     ) -> Qwen4GGMLMemoryPolicy {
         let resolvedName = name ?? (processLimitBytes != nil ? "iOS" : "Mac")
         let ceiling: UInt64?
@@ -922,7 +939,9 @@ public struct Qwen4GGMLMemoryPolicy: Codable, Equatable, Sendable {
             physicalMemoryBytes: physicalMemoryBytes,
             processLimitBytes: processLimitBytes,
             residencyCeilingBytes: residencyCeilingBytes,
-            maximumBufferBytes: maximumBufferBytes)
+            maximumBufferBytes: maximumBufferBytes,
+            entryFootprintBytes: entryFootprintBytes,
+            locksExpertSlabs: locksExpertSlabs)
     }
 
     public static func forIOS(
@@ -930,14 +949,18 @@ public struct Qwen4GGMLMemoryPolicy: Codable, Equatable, Sendable {
         physicalMemoryBytes: UInt64? = nil,
         residencyCeilingBytes: UInt64? = nil,
         maximumBufferBytes: UInt64? = nil,
-        name: String = "iOS"
+        name: String = "iOS",
+        entryFootprintBytes: UInt64 = 0,
+        locksExpertSlabs: Bool? = nil
     ) -> Qwen4GGMLMemoryPolicy {
         forDevice(
             physicalMemoryBytes: physicalMemoryBytes,
             processLimitBytes: processLimitBytes,
             residencyCeilingBytes: residencyCeilingBytes,
             maximumBufferBytes: maximumBufferBytes,
-            name: name)
+            name: name,
+            entryFootprintBytes: entryFootprintBytes,
+            locksExpertSlabs: locksExpertSlabs)
     }
 
     public static func forMac(
@@ -1006,6 +1029,9 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
     public let maxVerifyTokens: Int
     /// Margin gate configured for MTP draft chains (`nil` when MTP disabled or ungated).
     public let mtpGate: Qwen4MTPGate?
+    /// Whether the pass wires streamed expert slabs with best-effort `mlock` for each reply
+    /// (``Qwen4GGMLPass/Configuration/locksExpertSlabs``). Slabs are priced either way.
+    public let locksExpertSlabs: Bool
 
     // MARK: Exact Byte Breakdown (Overflow-Checked UInt64)
 
@@ -1090,7 +1116,8 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             pipelineCacheDirectory: pipelineCacheDirectory,
             enableMTP: enableMTP,
             maxVerifyTokens: enableMTP ? maxVerifyTokens : Qwen4GGMLPass.Configuration.defaultMaxVerifyTokens,
-            mtpGate: enableMTP ? mtpGate : nil)
+            mtpGate: enableMTP ? mtpGate : nil,
+            locksExpertSlabs: locksExpertSlabs)
     }
 
     // MARK: Planning Entry Points
@@ -1403,26 +1430,61 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
 
     // MARK: - Private Pricing & Selection Helpers
 
+    /// `3/4` device-memory ceiling under an OS per-process memory limit
+    /// (`Qwen4HeldExpertRule` convention): `deviceBytes = min(processLimitBytes, phys)`,
+    /// minus `deviceBytes / 4` and `policy.entryFootprintBytes` (saturating at `0`).
+    /// Returns `nil` when `policy.processLimitBytes == nil`.
+    static func processLimitCeilingBytes(policy: Qwen4GGMLMemoryPolicy) -> UInt64? {
+        guard let processLimit = policy.processLimitBytes else { return nil }
+        let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
+        let deviceBytes = Swift.min(processLimit, phys)
+        let margin = deviceBytes / 4
+        let (taken, overflow) = policy.entryFootprintBytes.addingReportingOverflow(margin)
+        return (!overflow && deviceBytes > taken) ? (deviceBytes - taken) : 0
+    }
+
     /// Combined ceiling on `totalWorkingSetBytes` (`requiredBytes + cleanMappedResidentBytes`):
-    /// always enforces `policy.residencyCeilingBytes`, and when clean-mapped bytes are credited
-    /// outside dirty `phys_footprint`, also caps total working set below resolved physical memory
-    /// (`policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory`) minus OS headroom
-    /// (`1/8` under a per-process limit, `1/16` otherwise) so clean pages cannot thrash physical RAM.
+    /// - Always enforces `policy.residencyCeilingBytes`.
+    /// - Whenever `policy.processLimitBytes != nil` (iOS / iPadOS), caps total working set to
+    ///   `deviceBytes - deviceBytes / 4 - policy.entryFootprintBytes`
+    ///   (`deviceBytes = min(processLimitBytes, phys)`, `Qwen4HeldExpertRule` convention) so the
+    ///   working set leaves `1/4` uncompressed headroom against VM-compressor thrashing and Jetsam.
+    /// - On macOS (`policy.processLimitBytes == nil`), when clean-mapped bytes are credited
+    ///   outside dirty `phys_footprint`, caps total working set below `phys - phys / 16`.
     static func workingSetCeilingBytes(
         policy: Qwen4GGMLMemoryPolicy,
         cleanMappedBytes: UInt64
     ) -> UInt64? {
         var ceiling = policy.residencyCeilingBytes
-        if cleanMappedBytes > 0 {
+        if let processCeiling = processLimitCeilingBytes(policy: policy) {
+            ceiling = ceiling.map { (existing: UInt64) -> UInt64 in
+                Swift.min(existing, processCeiling)
+            } ?? processCeiling
+        } else if cleanMappedBytes > 0 {
             let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
-            let divisor: UInt64 = policy.processLimitBytes != nil ? 8 : 16
-            let osHeadroom = phys / divisor
+            let osHeadroom = phys / 16
             let physCeiling = phys > osHeadroom ? phys - osHeadroom : 0
             ceiling = ceiling.map { (existing: UInt64) -> UInt64 in
                 Swift.min(existing, physCeiling)
             } ?? physCeiling
         }
         return ceiling
+    }
+
+    /// Whether streamed expert slabs may be wired with best-effort `mlock` for the duration of
+    /// each reply (unwired immediately on reply end, failure, cancellation, shutdown, or OS
+    /// memory pressure). Enabled on `processLimitBytes != nil` devices when
+    /// `policy.locksExpertSlabs` is `true` and `totalWorkingSetBytes` fits within the `3/4`
+    /// device-memory ceiling (`processLimitCeilingBytes(policy:)`). Never wires on macOS
+    /// (`policy.processLimitBytes == nil`).
+    static func mayLockExpertSlabs(
+        totalWorkingSetBytes: UInt64,
+        policy: Qwen4GGMLMemoryPolicy
+    ) -> Bool {
+        guard policy.locksExpertSlabs,
+            let processCeiling = processLimitCeilingBytes(policy: policy)
+        else { return false }
+        return totalWorkingSetBytes <= processCeiling
     }
 
     static func cleanMappedBytes(
@@ -1563,6 +1625,9 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             enableMTP: enableMTP,
             maxVerifyTokens: enableMTP ? maxVerifyTokens : 1,
             mtpGate: enableMTP ? policy.mtpGate : nil,
+            locksExpertSlabs: !isFull
+                && mayLockExpertSlabs(
+                    totalWorkingSetBytes: breakdown.totalWorkingSetBytes, policy: policy),
             denseStreamBytes: breakdown.denseStreamBytes,
             expertSlabBytes: breakdown.expertSlabBytes,
             headBufferBytes: breakdown.headBufferBytes,

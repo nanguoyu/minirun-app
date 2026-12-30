@@ -34,6 +34,7 @@ struct MRIdentityHeader<Mark: View>: View {
             Text(title)
                 .mrTextStyle(.title)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if let subtitle {
                 Text(subtitle)

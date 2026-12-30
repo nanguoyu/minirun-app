@@ -127,4 +127,31 @@ final class OpenAISamplingTests: XCTestCase {
         XCTAssertEqual(sampledA.generatedTokenIDs, sampledB.generatedTokenIDs)
         XCTAssertEqual(sampledA.generatedTokenIDs.count, 6)
     }
+
+    func testPositionKeyedSplitMixMatchesSequentialAndVerifyDrafts() {
+        let baseSeed: UInt64 = 0xDEAD_BEEF_CAFE_BABE
+        var seq = SplitMix64(seed: baseSeed)
+        for pos in 0..<32 {
+            var keyed = SplitMix64.keyed(seed: baseSeed, position: pos)
+            XCTAssertEqual(keyed.next(), seq.next(), "Position \(pos) must match sequential SplitMix64")
+        }
+
+        let logits: [Float] = [0.2, 1.1, 0.7, -0.5, 0.4]
+        let params = SamplingParameters(temperature: 0.8, topP: 0.9, seed: baseSeed)
+        var sequential = HostTokenSampler(parameters: params)
+        let positional = HostTokenSampler(parameters: params)
+        for pos in 0..<16 {
+            let a = sequential.sample(logits: logits, greedyFallback: 1)
+            let b = positional.sample(atPosition: pos, logits: logits, greedyFallback: 1)
+            XCTAssertEqual(a, b, "Position \(pos) mismatch between sequential and keyed draw")
+        }
+
+        // Nil seed resolves a single baseSeed per turn so position-keyed draws remain repeatable
+        // for the same sampler instance and position.
+        let randomSampler = HostTokenSampler(
+            parameters: SamplingParameters(temperature: 0.8, topP: 0.9, seed: nil))
+        XCTAssertEqual(
+            randomSampler.sample(atPosition: 4, logits: logits, greedyFallback: 1),
+            randomSampler.sample(atPosition: 4, logits: logits, greedyFallback: 1))
+    }
 }

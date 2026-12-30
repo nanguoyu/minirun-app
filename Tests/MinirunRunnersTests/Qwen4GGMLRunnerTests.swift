@@ -39,11 +39,15 @@ final class Qwen4GGMLRunnerTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func repoRoot() -> URL {
+    static func repoRoot() -> URL {
         URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()  // Tests/MinirunRunnersTests
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // repo root
+    }
+
+    private func repoRoot() -> URL {
+        Self.repoRoot()
     }
 
     private func makeTempDir(_ tag: String) throws -> URL {
@@ -107,6 +111,16 @@ final class Qwen4GGMLRunnerTests: XCTestCase {
     /// `Tools/gsq_rco/build_qwen4_gsq_artifact.py`. Skips cleanly when `Tools/gsq_rco`
     /// is absent (e.g. in a public-release export).
     private func buildSyntheticV3Container(
+        in workDir: URL,
+        ngramType: String = "Q8_0",
+        contextLength: Int = 4096,
+        includeMTP: Bool = false
+    ) throws -> URL {
+        try Self.buildSyntheticV3Container(
+            in: workDir, ngramType: ngramType, contextLength: contextLength, includeMTP: includeMTP)
+    }
+
+    static func buildSyntheticV3Container(
         in workDir: URL,
         ngramType: String = "Q8_0",
         contextLength: Int = 4096,
@@ -2160,9 +2174,9 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         XCTAssertLessThanOrEqual(resCapped.totalWorkingSetBytes, 5_000_000_000)
         XCTAssertFalse(resCapped.isFullResidency)
 
-        // 5. Physical RAM safety margin caps total working set (dirty + clean) on 8 GiB iOS device
-        //    via `forIOS(processLimitBytes:physicalMemoryBytes:residencyCeilingBytes:)` AND when
-        //    `policy.physicalMemoryBytes == nil` (`.current`, `.forMac(memoryBytes: nil, residencyCeilingBytes: nil)`).
+        // 5. Physical RAM / process-limit safety margin caps total working set (dirty + clean)
+        //    on 8 GiB iOS device via `forIOS(...)` (`3/4` of `min(processLimit, phys)`) AND
+        //    keeps macOS (`processLimitBytes == nil`) at `15/16` of physical RAM.
         let giB: UInt64 = 1 << 30
         let ios8GiBPolicy = Qwen4GGMLMemoryPolicy.forIOS(
             processLimitBytes: 6_442_450_944,
@@ -2173,7 +2187,7 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             census: internalCensus, budgetBytes: 5_800_000_000,
             plannedPositions: positions, policy: ios8GiBPolicy)
         XCTAssertLessThanOrEqual(ios58GB.requiredBytes, 5_800_000_000)
-        XCTAssertLessThanOrEqual(ios58GB.totalWorkingSetBytes, 7 * giB)
+        XCTAssertLessThanOrEqual(ios58GB.totalWorkingSetBytes, 6_442_450_944 - (6_442_450_944 / 4))
         XCTAssertGreaterThan(ios58GB.cleanMappedResidentBytes, 0)
 
         let hostPhys = ProcessInfo.processInfo.physicalMemory
@@ -2191,9 +2205,218 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         let currentCeiling = try XCTUnwrap(
             Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: currentPolicy, cleanMappedBytes: expectedClean))
-        let expectedCurrentPhysCeiling =
-            hostPhys - (hostPhys / (currentPolicy.processLimitBytes != nil ? 8 : 16))
+        let expectedCurrentPhysCeiling: UInt64
+        if let limit = currentPolicy.processLimitBytes {
+            let deviceBytes = Swift.min(limit, hostPhys)
+            expectedCurrentPhysCeiling = deviceBytes - (deviceBytes / 4)
+        } else {
+            expectedCurrentPhysCeiling = hostPhys - (hostPhys / 16)
+        }
         XCTAssertLessThanOrEqual(currentCeiling, expectedCurrentPhysCeiling)
+    }
+
+    func testIOSProcessLimitWorkingSetMarginCapsQwen4_35B_IQ3XXSOn8GBIPhone() throws {
+        var strides = Array(repeating: UInt64(1_179_648), count: 40)
+        strides.append(1_769_472)
+        func makeCensus(clean: Bool) -> Qwen4GGMLMemoryCensus {
+            Qwen4GGMLMemoryCensus(
+                numberOfLayers: 40,
+                gdnLayerCount: 30,
+                qsaLayerCount: 10,
+                hiddenSize: 2_048,
+                vocabularySize: 248_320,
+                maximumPositionCount: 1_048_576,
+                hyperConnectionCount: 4,
+                hyperConnectionLowRank: 256,
+                linearKeyHeadCount: 16,
+                linearValueHeadCount: 32,
+                linearKeyHeadDimension: 128,
+                linearValueHeadDimension: 128,
+                linearConvolutionKernel: 4,
+                attentionHeadCount: 16,
+                keyValueHeadCount: 2,
+                attentionHeadDimension: 256,
+                rotaryDimension: 64,
+                indexerHeadCount: 4,
+                indexerHeadDimension: 128,
+                indexerCompressRatio: 16,
+                routedExpertCount: 256,
+                expertsPerToken: 8,
+                expertIntermediateSize: 512,
+                sharedExpertIntermediateSize: 512,
+                pleEmbedDimension: 2_048,
+                pleConvolutionKernel: 4,
+                ngramSize: 3,
+                ngramHeadCount: 16,
+                layerDenseStreamBytes: 1_490_000_000,
+                maxDenseStreamBufferBytes: 76_218_368,
+                finalMixerBytes: 8_421_376,
+                headBufferBytes: 417_177_600,
+                headRowBytes: 1_680,
+                embeddingRowBytes: 4_096,
+                engramPageBytes: 4_096,
+                engramFileBytes: 21_845_839_872,
+                expertBundleStridesByLayer: strides,
+                hasPLE: true,
+                hasMTP: true,
+                mtpDenseStreamBytes: 45_088_768,
+                mapsCleanResidentWeights: clean)
+        }
+        let internalCensus = makeCensus(clean: true)
+        let externalCensus = makeCensus(clean: false)
+
+        let phys: UInt64 = 8_016_183_296
+        let processLimit: UInt64 = 6_442_450_944
+        let residencyCeiling: UInt64 = 5_726_633_984
+        let budget: UInt64 = 3_480_000_000
+        let expectedCeiling = processLimit - (processLimit / 4)  // 4_831_838_208 B
+
+        let iphonePolicy = Qwen4GGMLMemoryPolicy.forIOS(
+            processLimitBytes: processLimit,
+            physicalMemoryBytes: phys,
+            residencyCeilingBytes: residencyCeiling,
+            maximumBufferBytes: 4 << 30)
+        XCTAssertTrue(iphonePolicy.locksExpertSlabs)
+
+        // Applies both when clean-mapped and when unmapped (external drive).
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iphonePolicy, cleanMappedBytes: 1_960_687_744),
+            expectedCeiling)
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iphonePolicy, cleanMappedBytes: 0),
+            expectedCeiling)
+
+        let plan = try Qwen4GGMLMemoryPlan.plan(
+            census: internalCensus,
+            budgetBytes: budget,
+            plannedPositions: 4_096,
+            policy: iphonePolicy)
+        XCTAssertLessThanOrEqual(
+            plan.totalWorkingSetBytes, expectedCeiling,
+            "8 GB iPhone totalWorkingSetBytes=\(plan.totalWorkingSetBytes) width=\(plan.expertSlabWidth) must stay <= \(expectedCeiling)")
+        XCTAssertLessThanOrEqual(plan.requiredBytes, budget)
+        XCTAssertGreaterThan(plan.expertSlabWidth, 8)
+        XCTAssertLessThan(plan.expertSlabWidth, 56)
+        XCTAssertTrue(plan.locksExpertSlabs)
+        XCTAssertTrue(plan.passConfiguration().locksExpertSlabs)
+
+        // External drive (`cleanMapped == 0`) at high declared budget is also bounded to 3/4 limit.
+        let externalPlan = try Qwen4GGMLMemoryPlan.plan(
+            census: externalCensus,
+            budgetBytes: 5_800_000_000,
+            plannedPositions: 4_096,
+            policy: iphonePolicy)
+        XCTAssertEqual(externalPlan.cleanMappedResidentBytes, 0)
+        XCTAssertLessThanOrEqual(externalPlan.totalWorkingSetBytes, expectedCeiling)
+        XCTAssertTrue(externalPlan.locksExpertSlabs)
+
+        // Live `entryFootprintBytes` (e.g. 90 MB) deducts directly from the 3/4 ceiling.
+        let entryBytes: UInt64 = 90_000_000
+        let expectedWithEntry = expectedCeiling - entryBytes
+        let iphoneWithEntry = Qwen4GGMLMemoryPolicy.forIOS(
+            processLimitBytes: processLimit,
+            physicalMemoryBytes: phys,
+            residencyCeilingBytes: residencyCeiling - entryBytes,
+            maximumBufferBytes: 4 << 30,
+            entryFootprintBytes: entryBytes)
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iphoneWithEntry, cleanMappedBytes: 1_960_687_744),
+            expectedWithEntry)
+        let planWithEntry = try Qwen4GGMLMemoryPlan.plan(
+            census: internalCensus,
+            budgetBytes: budget,
+            plannedPositions: 4_096,
+            policy: iphoneWithEntry)
+        XCTAssertLessThanOrEqual(planWithEntry.totalWorkingSetBytes, expectedWithEntry)
+        XCTAssertLessThan(planWithEntry.expertSlabWidth, plan.expertSlabWidth)
+        XCTAssertGreaterThan(planWithEntry.expertSlabWidth, 8)
+        XCTAssertTrue(planWithEntry.locksExpertSlabs)
+
+        // Overflow / huge entry footprint saturates safely to 0 and refuses cleanly.
+        var saturatedPolicy = iphonePolicy
+        saturatedPolicy.entryFootprintBytes = UInt64.max
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(policy: saturatedPolicy, cleanMappedBytes: 0),
+            0)
+        XCTAssertThrowsError(
+            try Qwen4GGMLMemoryPlan.plan(
+                census: internalCensus, budgetBytes: budget,
+                plannedPositions: 4_096, policy: saturatedPolicy)
+        ) { err in
+            guard case RunError.budgetBelowMinimum(let declared, let minimum, _) = err else {
+                return XCTFail("expected RunError.budgetBelowMinimum, got \(err)")
+            }
+            XCTAssertEqual(declared, 0)
+            XCTAssertGreaterThan(minimum, 0)
+        }
+
+        // iPad where processLimit > phys uses deviceBytes = min(processLimit, phys) = phys;
+        // tighter residencyCeiling still wins via min(residencyCeiling, processCeiling).
+        let iPadPhys: UInt64 = 12_380_192_768
+        let iPadLimit: UInt64 = 12_884_901_888
+        let iPadResidency: UInt64 = 8_590_000_000
+        let iPadNoRes = Qwen4GGMLMemoryPolicy.forIOS(
+            processLimitBytes: iPadLimit,
+            physicalMemoryBytes: iPadPhys,
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 8 << 30)
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(policy: iPadNoRes, cleanMappedBytes: 0),
+            iPadPhys - (iPadPhys / 4))
+        let iPadWithRes = Qwen4GGMLMemoryPolicy.forIOS(
+            processLimitBytes: iPadLimit,
+            physicalMemoryBytes: iPadPhys,
+            residencyCeilingBytes: iPadResidency,
+            maximumBufferBytes: 8 << 30)
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(policy: iPadWithRes, cleanMappedBytes: 0),
+            iPadResidency)
+
+        // macOS (`processLimitBytes == nil`) is completely unchanged and never wires slabs.
+        let macPolicy = Qwen4GGMLMemoryPolicy.forMac(
+            memoryBytes: 64 << 30, residencyCeilingBytes: nil, maximumBufferBytes: 4 << 30)
+        XCTAssertFalse(macPolicy.locksExpertSlabs)
+        XCTAssertNil(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(policy: macPolicy, cleanMappedBytes: 0))
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: macPolicy, cleanMappedBytes: 1_960_687_744),
+            (64 << 30) - ((64 << 30) / 16))
+        var macForcedLock = macPolicy
+        macForcedLock.locksExpertSlabs = true
+        XCTAssertFalse(
+            Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
+                totalWorkingSetBytes: 4_000_000_000, policy: macForcedLock))
+        let macPlan = try Qwen4GGMLMemoryPlan.plan(
+            census: internalCensus, budgetBytes: 4_000_000_000,
+            plannedPositions: 4_096, policy: macForcedLock)
+        XCTAssertFalse(macPlan.locksExpertSlabs)
+
+        // Exact `mayLockExpertSlabs` boundary on iOS: `<= processCeiling` true, `+1` false, opt-out false.
+        XCTAssertTrue(
+            Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
+                totalWorkingSetBytes: expectedWithEntry, policy: iphoneWithEntry))
+        XCTAssertFalse(
+            Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
+                totalWorkingSetBytes: expectedWithEntry + 1, policy: iphoneWithEntry))
+        let optedOut = Qwen4GGMLMemoryPolicy.forIOS(
+            processLimitBytes: processLimit,
+            physicalMemoryBytes: phys,
+            residencyCeilingBytes: residencyCeiling,
+            maximumBufferBytes: 4 << 30,
+            locksExpertSlabs: false)
+        XCTAssertFalse(
+            Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
+                totalWorkingSetBytes: expectedCeiling, policy: optedOut))
+        let optOutPlan = try Qwen4GGMLMemoryPlan.plan(
+            census: internalCensus, budgetBytes: budget,
+            plannedPositions: 4_096, policy: optedOut)
+        XCTAssertFalse(optOutPlan.locksExpertSlabs)
+        XCTAssertEqual(optOutPlan.expertSlabWidth, plan.expertSlabWidth)
+        XCTAssertEqual(optOutPlan.requiredBytes, plan.requiredBytes)
     }
 
     func testQwen4GGMLRunnerFilesHaveZeroMLXImports() throws {
@@ -2422,14 +2645,20 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         var mostQueued = 0
         for overlap in ["1", "0"] {
             setenv("MINIRUN_GGML_OVERLAP", overlap, 1)
-            // Width 2 cannot hold the experts of a verify at once, width 3 mostly can. A sampled
-            // turn decodes token by token and feeds the draft head all the same.
-            for (width, streamedHead, mtp, samples) in [
-                (2, false, true, false), (3, false, true, false), (2, true, true, false),
-                (2, false, false, false), (2, true, false, false), (2, false, true, true),
+            // Width 2 cannot hold the experts of a verify at once, width 3 mostly can. Cover
+            // both sampled speculative MTP (`mtpDepthOverride: nil`) and sampled single-token
+            // decode with an active draft head (`mtpDepthOverride: 0`).
+            for (width, streamedHead, mtp, samples, mtpDepthOverride) in [
+                (2, false, true, false, nil as Int?),
+                (3, false, true, false, nil as Int?),
+                (2, true, true, false, nil as Int?),
+                (2, false, false, false, nil as Int?),
+                (2, true, false, false, nil as Int?),
+                (2, false, true, true, nil as Int?),
+                (2, false, true, true, 0 as Int?),
             ] {
                 let label = "overlap \(overlap), width \(width), streamed head \(streamedHead), "
-                    + "drafts \(mtp), sampled \(samples)"
+                    + "drafts \(mtp), sampled \(samples), depthOverride \(String(describing: mtpDepthOverride))"
                 let session = try gapSession(
                     container, device: device, width: width, streamedHead: streamedHead, mtp: mtp)
                 defer { session.shutdown() }
@@ -2439,7 +2668,7 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
                 let result = try session.generate(
                     inputTokenIDs: prompt, maxNewTokens: newTokens,
                     sampling: samples ? SamplingParameters(temperature: 1, topP: 1, seed: 7) : .greedy,
-                    stopTokenIDs: [], useSAM: false,
+                    stopTokenIDs: [], mtpDepth: mtpDepthOverride, useSAM: false,
                     onToken: { index, _, _ in
                         guard index == 0 else { return }
                         XCTAssertEqual(filler.segments.committed, 0, "\(label): prefill")
@@ -2463,7 +2692,7 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
                     XCTAssertTrue(cycles.contains { $0.drafted > 1 }, "\(label): no draft chain")
                     XCTAssertTrue(cycles.contains { $0.emitted < $0.drafted + 1 }, "\(label): no rollback")
                 } else {
-                    XCTAssertTrue(!mtp || samples, label)
+                    XCTAssertTrue(!mtp || mtpDepthOverride == 0, label)
                 }
                 XCTAssertEqual(result.generatedTokenIDs.count, newTokens, label)
                 if !samples {
@@ -2797,6 +3026,339 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         XCTAssertEqual(on.warmEmbReads, 0)
         XCTAssertGreaterThan(off.warmNgramReads, 0)
         XCTAssertGreaterThan(off.warmEmbReads, 0)
+    }
+
+    /// Counts what is wired; refuses from call `refusingFrom` on.
+    private final class SlabWiring: @unchecked Sendable {
+        private let mutex = NSLock()
+        private var calls = 0
+        private var _locked = 0
+        private var _peak = 0
+        private let refusingFrom: Int
+        init(refusingFrom: Int = .max) { self.refusingFrom = refusingFrom }
+        var locked: Int { mutex.withLock { _locked } }
+        var peak: Int { mutex.withLock { _peak } }
+        var asked: Int { mutex.withLock { calls } }
+        var memoryLockCalls: MemoryLockCalls {
+            MemoryLockCalls(
+                lock: { _, count in
+                    self.mutex.withLock {
+                        self.calls += 1
+                        guard self.calls < self.refusingFrom else { return ENOMEM }
+                        self._locked += count
+                        self._peak = Swift.max(self._peak, self._locked)
+                        return 0
+                    }
+                },
+                unlock: { _, count in
+                    self.mutex.withLock { self._locked -= count }
+                    return 0
+                })
+        }
+    }
+
+    /// On process-limited (`processLimitBytes != nil`) devices, streamed Qwen4 GGML expert slabs
+    /// are wired with best-effort `mlock` only during an active reply, unwired immediately when
+    /// idle, on reply end, failure, cancellation, shutdown, or OS memory pressure, and fall back
+    /// cleanly with zero partial locks on refusal without changing a single generated token.
+    func testIOSReplyScopedExpertSlabLockLifecycleMemoryPressureCancellationRefusalAndRunner() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let workDir = try makeTempDir("qwen4-ios-slab-lock")
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let containerURL = try buildSyntheticV3Container(in: workDir, includeMTP: false)
+        let container = try Qwen4GGMLContainer(directory: containerURL)
+        let slruWidth = container.config.expertsPerToken  // < routedExpertCount -> SLRU streaming
+        XCTAssertLessThan(slruWidth, container.config.routedExpertCount)
+
+        func iosPolicy(locks: Bool? = nil) -> Qwen4GGMLMemoryPolicy {
+            Qwen4GGMLMemoryPolicy(
+                name: "iPhone-SLRU",
+                physicalMemoryBytes: 8 << 30,
+                processLimitBytes: 6 << 30,
+                residencyCeilingBytes: nil,
+                maximumBufferBytes: UInt64(device.maxBufferLength),
+                nonWeightGPUReserveBytes: 64 << 20,
+                defaultPrefillPassTokens: 4,
+                statedExpertSlabWidth: slruWidth,
+                enableMTP: false,
+                locksExpertSlabs: locks)
+        }
+
+        let shipped = try Qwen4GGMLMemoryPlan.plan(
+            container: container, budgetBytes: 1 << 30, plannedPositions: 64, policy: iosPolicy())
+        let unlocked = try Qwen4GGMLMemoryPlan.plan(
+            container: container, budgetBytes: 1 << 30, plannedPositions: 64,
+            policy: iosPolicy(locks: false))
+        let macPolicy = Qwen4GGMLMemoryPolicy(
+            name: "Mac-SLRU",
+            physicalMemoryBytes: 64 << 30,
+            processLimitBytes: nil,
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: UInt64(device.maxBufferLength),
+            nonWeightGPUReserveBytes: 64 << 20,
+            defaultPrefillPassTokens: 4,
+            statedExpertSlabWidth: slruWidth,
+            enableMTP: false)
+        let macPlan = try Qwen4GGMLMemoryPlan.plan(
+            container: container, budgetBytes: 1 << 30, plannedPositions: 64, policy: macPolicy)
+        let fullResPlan = try Qwen4GGMLMemoryPlan.plan(
+            container: container, budgetBytes: 1 << 30, plannedPositions: 64,
+            policy: Qwen4GGMLMemoryPolicy(
+                name: "iPhone-Full",
+                physicalMemoryBytes: 8 << 30,
+                processLimitBytes: 6 << 30,
+                residencyCeilingBytes: nil,
+                maximumBufferBytes: UInt64(device.maxBufferLength),
+                nonWeightGPUReserveBytes: 64 << 20,
+                defaultPrefillPassTokens: 4,
+                enableMTP: false))
+
+        XCTAssertTrue(shipped.locksExpertSlabs)
+        XCTAssertTrue(shipped.passConfiguration().locksExpertSlabs)
+        XCTAssertFalse(unlocked.locksExpertSlabs)
+        XCTAssertFalse(macPlan.locksExpertSlabs)
+        XCTAssertTrue(fullResPlan.isFullResidency)
+        XCTAssertFalse(fullResPlan.locksExpertSlabs)
+        XCTAssertFalse(
+            Qwen4GGMLDecodeRunner.canReuseHeldPlan(
+                shipped, for: unlocked, liveStateBufferBytes: shipped.stateBufferBytes))
+        XCTAssertTrue(
+            Qwen4GGMLDecodeRunner.canReuseHeldPlan(
+                shipped, for: shipped, liveStateBufferBytes: shipped.stateBufferBytes))
+
+        let prompt = [65, 66, 67, 68]
+        func answer(_ plan: Qwen4GGMLMemoryPlan, _ wiring: SlabWiring, wired: Bool) throws -> [Int] {
+            let session = try Qwen4GGMLSession(
+                container: container, plan: plan, device: device, stopTokenIDs: [],
+                expertSlabLockCalls: wiring.memoryLockCalls)
+            defer { session.shutdown() }
+            let expected = wired ? Int(plan.expertSlabBytes) : 0
+            // Idle right after load: zero bytes wired.
+            XCTAssertEqual(wiring.locked, 0, "idle after load")
+            XCTAssertFalse(session.pass.isExpertSlabLockActive, "idle after load")
+            var tokens = [Int]()
+            for turnIdx in 0..<2 {
+                session.reset()
+                var lockedDuringReply = -1
+                var activeDuringReply = false
+                tokens += try session.generate(
+                    inputTokenIDs: prompt, maxNewTokens: 8, stopTokenIDs: [],
+                    onToken: { idx, _, _ in
+                        if idx == 0 {
+                            lockedDuringReply = wiring.locked
+                            activeDuringReply = session.pass.isExpertSlabLockActive
+                        }
+                    }
+                ).generatedTokenIDs
+                XCTAssertEqual(lockedDuringReply, expected, "during reply \(turnIdx)")
+                XCTAssertEqual(activeDuringReply, wired, "active during reply \(turnIdx)")
+                XCTAssertEqual(wiring.locked, 0, "idle after reply \(turnIdx)")
+                XCTAssertFalse(session.pass.isExpertSlabLockActive, "idle after reply \(turnIdx)")
+            }
+            session.shutdown()
+            XCTAssertEqual(wiring.locked, 0, "after shutdown")
+            return tokens
+        }
+
+        // 1. Wired reply locks all layer slabs during reply and unlocks immediately on completion.
+        let granted = SlabWiring()
+        let tokens = try answer(shipped, granted, wired: true)
+        XCTAssertEqual(tokens.count, 16)
+        XCTAssertEqual(granted.asked, container.routedExpertUnits.count * 2)
+
+        // 2. Cancellation mid-reply immediately unwires slabs via `defer`.
+        let cancelledWiring = SlabWiring()
+        let cancelledSession = try Qwen4GGMLSession(
+            container: container, plan: shipped, device: device, stopTokenIDs: [],
+            expertSlabLockCalls: cancelledWiring.memoryLockCalls)
+        defer { cancelledSession.shutdown() }
+        let latch = RunCancellationLatch()
+        var lockedBeforeCancel = 0
+        XCTAssertThrowsError(
+            try cancelledSession.generate(
+                inputTokenIDs: prompt, maxNewTokens: 8, stopTokenIDs: [],
+                cancellation: latch,
+                onToken: { idx, _, _ in
+                    if idx == 0 {
+                        lockedBeforeCancel = cancelledWiring.locked
+                        latch.cancel()
+                    }
+                }))
+        XCTAssertEqual(lockedBeforeCancel, Int(shipped.expertSlabBytes))
+        XCTAssertEqual(cancelledWiring.locked, 0, "unwired immediately on cancellation")
+        XCTAssertFalse(cancelledSession.pass.isExpertSlabLockActive)
+
+        // 3. Failure mid-reply (throwing checkpoint) immediately unwires slabs via `defer`.
+        let failedWiring = SlabWiring()
+        let failedSession = try Qwen4GGMLSession(
+            container: container, plan: shipped, device: device, stopTokenIDs: [],
+            expertSlabLockCalls: failedWiring.memoryLockCalls)
+        defer { failedSession.shutdown() }
+        var checkpoints = 0
+        var lockedBeforeFailure = 0
+        XCTAssertThrowsError(
+            try failedSession.generate(
+                inputTokenIDs: prompt, maxNewTokens: 8, stopTokenIDs: [],
+                checkpoint: {
+                    checkpoints += 1
+                    if checkpoints == 2 {
+                        lockedBeforeFailure = failedWiring.locked
+                        throw RunError.underlying("synthetic checkpoint failure")
+                    }
+                }))
+        XCTAssertEqual(lockedBeforeFailure, Int(shipped.expertSlabBytes))
+        XCTAssertEqual(failedWiring.locked, 0, "unwired immediately on reply failure")
+        XCTAssertFalse(failedSession.pass.isExpertSlabLockActive)
+
+        // 4. Memory pressure mid-reply immediately unwires slabs without changing generated tokens.
+        let pressureWiring = SlabWiring()
+        let pressureSession = try Qwen4GGMLSession(
+            container: container, plan: shipped, device: device, stopTokenIDs: [],
+            expertSlabLockCalls: pressureWiring.memoryLockCalls)
+        defer { pressureSession.shutdown() }
+        var lockedBeforePressure = 0
+        var lockedAfterPressure = -1
+        let pressureTokens = try pressureSession.generate(
+            inputTokenIDs: prompt, maxNewTokens: 8, stopTokenIDs: [],
+            onToken: { idx, _, _ in
+                if idx == 0 {
+                    lockedBeforePressure = pressureWiring.locked
+                    pressureSession.pass.simulateMemoryPressureForTesting()
+                    lockedAfterPressure = pressureWiring.locked
+                }
+            }
+        ).generatedTokenIDs
+        XCTAssertEqual(lockedBeforePressure, Int(shipped.expertSlabBytes))
+        XCTAssertEqual(lockedAfterPressure, 0, "unwired immediately on memory pressure")
+        XCTAssertTrue(pressureSession.pass.slabLockReleasedForMemoryPressure)
+        XCTAssertFalse(pressureSession.pass.isExpertSlabLockActive)
+        XCTAssertEqual(pressureWiring.locked, 0)
+        XCTAssertEqual(pressureTokens, Array(tokens.prefix(8)))
+
+        // 5. Stale memory-pressure callback from Reply 1 does not unwire Reply 2.
+        let staleWiring = SlabWiring()
+        let staleSession = try Qwen4GGMLSession(
+            container: container, plan: shipped, device: device, stopTokenIDs: [],
+            expertSlabLockCalls: staleWiring.memoryLockCalls)
+        defer { staleSession.shutdown() }
+        var reply1Generation: UInt64 = 0
+        _ = try staleSession.generate(
+            inputTokenIDs: prompt, maxNewTokens: 2, stopTokenIDs: [],
+            onToken: { idx, _, _ in
+                if idx == 0 {
+                    reply1Generation = staleSession.pass.slabLockGenerationForTesting
+                }
+            })
+        XCTAssertEqual(staleWiring.locked, 0)
+        staleSession.reset()
+        var lockedAfterStalePressure = 0
+        var activeAfterStalePressure = false
+        _ = try staleSession.generate(
+            inputTokenIDs: prompt, maxNewTokens: 2, stopTokenIDs: [],
+            onToken: { idx, _, _ in
+                if idx == 0 {
+                    staleSession.pass.simulateMemoryPressureForTesting(generation: reply1Generation)
+                    lockedAfterStalePressure = staleWiring.locked
+                    activeAfterStalePressure = staleSession.pass.isExpertSlabLockActive
+                }
+            })
+        XCTAssertEqual(lockedAfterStalePressure, Int(shipped.expertSlabBytes))
+        XCTAssertTrue(activeAfterStalePressure)
+        XCTAssertFalse(staleSession.pass.slabLockReleasedForMemoryPressure)
+        XCTAssertEqual(staleWiring.locked, 0)
+
+        // 6. Partial refusal (on slab 2) unwinds slab 1 cleanly; full refusal falls back gracefully
+        //    with bit-identical tokens.
+        let partialRefused = SlabWiring(refusingFrom: 2)
+        XCTAssertEqual(try answer(shipped, partialRefused, wired: false), tokens)
+        XCTAssertGreaterThan(partialRefused.peak, 0)
+        XCTAssertEqual(partialRefused.locked, 0)
+
+        let fullRefusedSession = try Qwen4GGMLSession(
+            container: container, plan: shipped, device: device, stopTokenIDs: [],
+            expertSlabLockCalls: SlabWiring(refusingFrom: 1).memoryLockCalls)
+        defer { fullRefusedSession.shutdown() }
+        _ = try fullRefusedSession.generate(inputTokenIDs: prompt, maxNewTokens: 2, stopTokenIDs: [])
+        XCTAssertEqual(fullRefusedSession.pass.expertSlabLock?.isComplete, false)
+        XCTAssertEqual(fullRefusedSession.pass.expertSlabLock?.error?.hasPrefix("ENOMEM"), true)
+
+        // 7. Opt-out and macOS plans never call `mlock` and produce bit-identical tokens.
+        let never = SlabWiring()
+        XCTAssertEqual(try answer(unlocked, never, wired: false), tokens)
+        XCTAssertEqual(try answer(macPlan, never, wired: false), tokens)
+        XCTAssertEqual(never.asked, 0)
+
+        // 8. End-to-end `Qwen4GGMLDecodeRunner` wires reply-scoped slab locks on iOS policy,
+        //    unwires on completion, and forwards live `entryFootprintBytes` into the policy.
+        let runnerWiring = SlabWiring()
+        let runner = Qwen4GGMLDecodeRunner(
+            policy: iosPolicy(),
+            stopTokenIDs: [],
+            device: device,
+            expertSlabLockCalls: runnerWiring.memoryLockCalls)
+        let request = RunRequest(
+            model: .qwen4_35BA3B,
+            artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(prompt),
+            memoryBudgetBytes: 1 << 30,
+            maximumNewTokens: 4,
+            workingDirectory: workDir)
+        let outcome = await collect(try runner.start(request))
+        XCTAssertNil(outcome.error)
+        XCTAssertEqual(outcome.tokens.map(\.tokenID), Array(tokens.prefix(4)))
+        XCTAssertEqual(runnerWiring.asked, container.routedExpertUnits.count)
+        XCTAssertEqual(runnerWiring.peak, Int(shipped.expertSlabBytes))
+        XCTAssertEqual(runnerWiring.locked, 0, "runner must unwire slabs when reply completes")
+        XCTAssertTrue(outcome.logs.contains { $0.contains("slabs wired-per-reply") })
+
+        // Verify runner passes live `entryFootprintBytes`: choose a processLimit whose 3/4 ceiling
+        // fits the synthetic container without entry footprint, but falls below the floor once the
+        // live process footprint is deducted.
+        if let liveEntry = ProcessFootprint.current()?.footprintBytes, liveEntry > 1 << 20 {
+            let floorRequired = try Qwen4GGMLMemoryPlan.minimumFloorBytes(
+                census: try Qwen4GGMLMemoryCensus(container: container),
+                plannedPositions: prompt.count + 3,
+                policy: macPolicy)
+            // Pick processLimit so: floorRequired < 3/4 * processLimit < floorRequired + liveEntry
+            let targetThreeQuarters = floorRequired + Swift.min(liveEntry / 2, 16 << 20)
+            let tightProcessLimit = (targetThreeQuarters * 4) / 3 + 4
+            let tightIOSPolicy = Qwen4GGMLMemoryPolicy(
+                name: "iPhone-EntryDeducted",
+                physicalMemoryBytes: Swift.max(tightProcessLimit, 8 << 30),
+                processLimitBytes: tightProcessLimit,
+                residencyCeilingBytes: nil,
+                maximumBufferBytes: UInt64(device.maxBufferLength),
+                nonWeightGPUReserveBytes: 64 << 20,
+                defaultPrefillPassTokens: 4,
+                statedExpertSlabWidth: slruWidth,
+                enableMTP: false)
+            // Without live entry footprint, standalone plan succeeds.
+            XCTAssertNoThrow(
+                try Qwen4GGMLMemoryPlan.plan(
+                    container: container,
+                    budgetBytes: floorRequired + (32 << 20),
+                    plannedPositions: prompt.count + 3,
+                    policy: tightIOSPolicy))
+            // Through Qwen4GGMLDecodeRunner, live `entryFootprintBytes` is deducted so it refuses cleanly.
+            let tightRunner = Qwen4GGMLDecodeRunner(
+                policy: tightIOSPolicy,
+                stopTokenIDs: [],
+                device: device)
+            let tightReq = RunRequest(
+                model: .qwen4_35BA3B,
+                artifact: ArtifactReference(root: containerURL),
+                prompt: .tokenIDs(prompt),
+                memoryBudgetBytes: floorRequired + (32 << 20),
+                maximumNewTokens: 4,
+                workingDirectory: workDir)
+            let tightOutcome = await collect(try tightRunner.start(tightReq))
+            guard case RunError.budgetBelowMinimum? = tightOutcome.error else {
+                return XCTFail(
+                    "expected live entryFootprintBytes deduction to refuse tight processLimit, got \(String(describing: tightOutcome.error))")
+            }
+        }
     }
     #endif
 }

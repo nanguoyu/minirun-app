@@ -281,7 +281,11 @@ final class DownloadController {
                 return false
             }
         }
+        let picked = destination.standardizedFileURL
         let destination = layout.directory
+        let parentDirectory =
+            continuation == nil && destination.standardizedFileURL != picked
+            ? layout.parent : nil
         Self.excludeFromBackup(destination)
         destinationPath = destination.path
         volumeName = StorageManager().describe(destination).volumeName
@@ -294,7 +298,9 @@ final class DownloadController {
             // call. A paused or restored job re-resolves its persisted per-job
             // bookmark instead of retaining a stale scope in the UI layer.
             let id = try await manager.start(
-                plan, into: DownloadDestination(directory: destination, scope: scope),
+                plan,
+                into: DownloadDestination(
+                    directory: destination, scope: scope, parentDirectory: parentDirectory),
                 options: options)
             jobID = id
             createdAt = Date()
@@ -619,11 +625,15 @@ final class DownloadController {
         /// are lists *of*: Downloads and Download details both key on it, and
         /// Forget is offered only for a record that has one.
         func markStateForPreview(
-            _ state: DownloadState, destinationPath: String? = nil,
+            _ state: DownloadState, plan: DownloadPlan? = nil, destinationPath: String? = nil,
             volumeName: String? = nil, keptFiles: KeptFiles? = nil,
             job: DownloadJobID? = nil, failureReason: TransferFailureReason? = nil
         ) {
-            self.plan = self.plan ?? PlanBuilder.plan(for: entry)
+            if let plan {
+                self.plan = plan
+            } else {
+                self.plan = self.plan ?? PlanBuilder.plan(for: entry)
+            }
             if let destinationPath { self.destinationPath = destinationPath }
             if let volumeName { self.volumeName = volumeName }
             if let keptFiles { self.keptFiles = keptFiles }
@@ -1200,7 +1210,10 @@ struct DownloadContinuation: Equatable {
     func isInside(_ directory: URL) -> Bool {
         let own = folder.standardizedFileURL.pathComponents
         let outer = directory.standardizedFileURL.pathComponents
-        return own.starts(with: outer)
+        if own.starts(with: outer) { return true }
+        let resolvedOwn = folder.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        let resolvedOuter = directory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        return resolvedOwn.starts(with: resolvedOuter)
     }
 
     /// The layout of a download confirmed at `directory`: the folder itself

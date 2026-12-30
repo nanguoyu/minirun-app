@@ -115,7 +115,7 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
         };
 
         // Dequantizes `rows` affine rows of `values` elements into `[rows, streams * values]`
-        // bfloat16, matching MLX `dequantize(..., mode=.affine)` bit-for-bit for 4, 6, and 8 bits.
+        // bfloat16, matching MLX `dequantize(..., mode=.affine)` bit-for-bit for 2, 3, 4, 5, 6, and 8 bits.
         kernel void q4ne_dequant_rows(
             const device uint8_t* packed [[buffer(0)]],
             const device bfloat* scales [[buffer(1)]],
@@ -142,6 +142,20 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                 const uint lo = uint(rowPacked[byteIdx]);
                 const uint hi = (shift > 2) ? uint(rowPacked[byteIdx + 1]) : 0u;
                 q = ((lo | (hi << 8)) >> shift) & 0x3fu;
+            } else if (p.bits == 5) {
+                const int bitOffset = col * 5;
+                const int byteIdx = bitOffset >> 3;
+                const int shift = bitOffset & 7;
+                const uint lo = uint(rowPacked[byteIdx]);
+                const uint hi = (shift > 3) ? uint(rowPacked[byteIdx + 1]) : 0u;
+                q = ((lo | (hi << 8)) >> shift) & 0x1fu;
+            } else if (p.bits == 3) {
+                const int bitOffset = col * 3;
+                const int byteIdx = bitOffset >> 3;
+                const int shift = bitOffset & 7;
+                const uint lo = uint(rowPacked[byteIdx]);
+                const uint hi = (shift > 5) ? uint(rowPacked[byteIdx + 1]) : 0u;
+                q = ((lo | (hi << 8)) >> shift) & 0x07u;
             } else if (p.bits == 2) {
                 const uint byteVal = uint(rowPacked[col >> 2]);
                 q = (byteVal >> ((col & 3) * 2)) & 0x03u;
@@ -222,7 +236,7 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                     x_thread[i + 2] = x[i + 2] / 16.0f;
                     x_thread[i + 3] = x[i + 3] / 4.0f;
                 }
-            } else if (bits == 8) {
+            } else if (bits == 3 || bits == 5 || bits == 8) {
                 for (int i = 0; i < values_per_thread; ++i) {
                     sum += x[i];
                     x_thread[i] = x[i];
@@ -250,7 +264,7 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                     x_thread[i + 2] = x[i + 2] / 16.0f;
                     x_thread[i + 3] = x[i + 3] / 4.0f;
                 }
-            } else if (bits == 8) {
+            } else if (bits == 3 || bits == 5 || bits == 8) {
                 for (int i = 0; i < N; ++i) {
                     sum += x[i];
                     x_thread[i] = x[i];
@@ -267,7 +281,20 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
             const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum)
         {
             U accum = 0;
-            if (bits == 4) {
+            if (bits == 3) {
+                for (int i = 0; i < (values_per_thread / 8); ++i) {
+                    const device uint8_t* wi = w + 3 * i;
+                    const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
+                    accum += x_thread[8 * i]     * U(u & 7u);
+                    accum += x_thread[8 * i + 1] * U((u >> 3) & 7u);
+                    accum += x_thread[8 * i + 2] * U((u >> 6) & 7u);
+                    accum += x_thread[8 * i + 3] * U((u >> 9) & 7u);
+                    accum += x_thread[8 * i + 4] * U((u >> 12) & 7u);
+                    accum += x_thread[8 * i + 5] * U((u >> 15) & 7u);
+                    accum += x_thread[8 * i + 6] * U((u >> 18) & 7u);
+                    accum += x_thread[8 * i + 7] * U((u >> 21) & 7u);
+                }
+            } else if (bits == 4) {
                 const device ushort2* ws = (const device ushort2*)w;
                 for (int i = 0; i < (values_per_thread / 8); ++i) {
                     const ushort2 d = ws[i];
@@ -279,6 +306,21 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                               x_thread[8 * i + 5] * U(d.y & 0x00f0) +
                               x_thread[8 * i + 6] * U(d.y & 0x0f00) +
                               x_thread[8 * i + 7] * U(d.y & 0xf000));
+                }
+            } else if (bits == 5) {
+                for (int i = 0; i < (values_per_thread / 8); ++i) {
+                    const device uint8_t* wi = w + 5 * i;
+                    const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
+                        | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
+                    const uint32_t hi = uint32_t(wi[4]);
+                    accum += x_thread[8 * i]     * U(lo & 0x1fu);
+                    accum += x_thread[8 * i + 1] * U((lo >> 5) & 0x1fu);
+                    accum += x_thread[8 * i + 2] * U((lo >> 10) & 0x1fu);
+                    accum += x_thread[8 * i + 3] * U((lo >> 15) & 0x1fu);
+                    accum += x_thread[8 * i + 4] * U((lo >> 20) & 0x1fu);
+                    accum += x_thread[8 * i + 5] * U((lo >> 25) & 0x1fu);
+                    accum += x_thread[8 * i + 6] * U(((lo >> 30) | (hi << 2)) & 0x1fu);
+                    accum += x_thread[8 * i + 7] * U((hi >> 3) & 0x1fu);
                 }
             } else if (bits == 6) {
                 for (int i = 0; i < (values_per_thread / 4); ++i) {
@@ -309,7 +351,20 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
             const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum, int N)
         {
             U accum = 0;
-            if (bits == 4) {
+            if (bits == 3) {
+                for (int i = 0; i < (N / 8); ++i) {
+                    const device uint8_t* wi = w + 3 * i;
+                    const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
+                    accum += x_thread[8 * i]     * U(u & 7u);
+                    accum += x_thread[8 * i + 1] * U((u >> 3) & 7u);
+                    accum += x_thread[8 * i + 2] * U((u >> 6) & 7u);
+                    accum += x_thread[8 * i + 3] * U((u >> 9) & 7u);
+                    accum += x_thread[8 * i + 4] * U((u >> 12) & 7u);
+                    accum += x_thread[8 * i + 5] * U((u >> 15) & 7u);
+                    accum += x_thread[8 * i + 6] * U((u >> 18) & 7u);
+                    accum += x_thread[8 * i + 7] * U((u >> 21) & 7u);
+                }
+            } else if (bits == 4) {
                 const device uint16_t* ws = (const device uint16_t*)w;
                 for (int i = 0; i < (N / 4); ++i) {
                     const uint16_t d = ws[i];
@@ -317,6 +372,21 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                               x_thread[4 * i + 1] * U(d & 0x00f0) +
                               x_thread[4 * i + 2] * U(d & 0x0f00) +
                               x_thread[4 * i + 3] * U(d & 0xf000));
+                }
+            } else if (bits == 5) {
+                for (int i = 0; i < (N / 8); ++i) {
+                    const device uint8_t* wi = w + 5 * i;
+                    const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
+                        | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
+                    const uint32_t hi = uint32_t(wi[4]);
+                    accum += x_thread[8 * i]     * U(lo & 0x1fu);
+                    accum += x_thread[8 * i + 1] * U((lo >> 5) & 0x1fu);
+                    accum += x_thread[8 * i + 2] * U((lo >> 10) & 0x1fu);
+                    accum += x_thread[8 * i + 3] * U((lo >> 15) & 0x1fu);
+                    accum += x_thread[8 * i + 4] * U((lo >> 20) & 0x1fu);
+                    accum += x_thread[8 * i + 5] * U((lo >> 25) & 0x1fu);
+                    accum += x_thread[8 * i + 6] * U(((lo >> 30) | (hi << 2)) & 0x1fu);
+                    accum += x_thread[8 * i + 7] * U((hi >> 3) & 0x1fu);
                 }
             } else if (bits == 6) {
                 for (int i = 0; i < (N / 4); ++i) {
@@ -439,6 +509,8 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                 if (Q4NP_FAST) { Q4NP_CALL(B, true); } else { Q4NP_CALL(B, false); }
             if (Q4NP_BITS == 4) { Q4NP_F(4); }
             else if (Q4NP_BITS == 6) { Q4NP_F(6); }
+            else if (Q4NP_BITS == 5) { Q4NP_F(5); }
+            else if (Q4NP_BITS == 3) { Q4NP_F(3); }
             else { Q4NP_F(8); }
             #undef Q4NP_F
             #undef Q4NP_CALL
@@ -729,7 +801,7 @@ final class Qwen4NativeEmbedding {
         streams: Int,
         mode: Qwen4RowDequantization
     ) throws -> Staged {
-        guard [2, 4, 6, 8].contains(raw.bits), raw.values % raw.groupSize == 0 else {
+        guard [2, 3, 4, 5, 6, 8].contains(raw.bits), raw.values % raw.groupSize == 0 else {
             throw Qwen4Error.unsupportedArchitecture(
                 "native embedding: unsupported \(raw.bits)-bit g\(raw.groupSize)")
         }
@@ -931,7 +1003,7 @@ final class Qwen4NativePLE {
             weights.mergedKeyValue.map { [$0] } ?? [weights.keyProjection, weights.valueProjection]
         for m in mats {
             guard m.experts == nil,
-                [4, 6, 8].contains(m.bits),
+                [3, 4, 5, 6, 8].contains(m.bits),
                 [32, 64, 128].contains(m.groupSize),
                 m.inFeatures % m.groupSize == 0,
                 (m.inFeatures * m.bits) % 32 == 0,

@@ -98,7 +98,7 @@ public struct VolumeAssessor: Sendable {
             catalog.models
             .map { descriptor -> ModelVerdict in
                 let fit = FitCheck.check(
-                    model: descriptor.id, displayName: descriptor.displayName,
+                    model: descriptor.id, displayName: descriptor.compactName,
                     catalogBytes: descriptor.totalBytes, bytesOnDisk: onDisk[descriptor.id],
                     availableBytes: space.downloadBytes, marginBytes: margin)
                 let projection = workloads[descriptor.id].flatMap {

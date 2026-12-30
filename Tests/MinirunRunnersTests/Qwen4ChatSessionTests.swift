@@ -237,4 +237,62 @@ final class Qwen4ChatSessionTests: XCTestCase {
             }
         }
     }
+
+    /// A stop between speculative cycles at `temperature > 0` leaves a clean
+    /// session state that continues turn 2 identically to `mtpDepth = 0`.
+    func testTempGt0SpeculativeStopBetweenCyclesContinuesIdentically() throws {
+        let reference = try Qwen4ModelFixture.reference("a")
+        struct Stop: Error {}
+        let sampling1 = SamplingParameters(temperature: 0.7, topP: 0.9, seed: 31415)
+        let sampling2 = SamplingParameters(temperature: 0.7, topP: 0.9, seed: 27182)
+
+        var specOptions = Qwen4ModelOptions()
+        specOptions.activationDType = .float32
+        specOptions.rowDequantization = .float32
+        specOptions.verifyRows = 5
+        specOptions.expertPoolSlots = 3 * 2 * 5
+        let specModel = try Qwen4Model(
+            container: Qwen4Container(directory: try XCTUnwrap(Self.containers["a"])),
+            options: specOptions)
+        try Qwen4MTPFixture.install(on: specModel)
+        let specSession = try Qwen4ChatSession(model: specModel, stopTokenIDs: stops)
+        var emitted = [Int]()
+        var cyclesSeen = 0
+        let observer = Qwen4ChatSession.Observer(
+            checkpoint: { if cyclesSeen >= 1 { throw Stop() } },
+            token: { _, id, _ in emitted.append(id) },
+            cycle: { _, _, _ in cyclesSeen += 1 })
+        XCTAssertThrowsError(
+            try specSession.respond(
+                model: specModel, to: reference.prompt, maxNewTokens: 12, passTokens: 4,
+                mtpDepth: 3, sampling: sampling1, observer: observer)
+        ) { error in
+            let stopped = error as? Qwen4ChatSession.Stopped
+            XCTAssertTrue(stopped?.underlying is Stop)
+            XCTAssertEqual(stopped?.prefillCompleted, true)
+            XCTAssertEqual(stopped?.generatedTokenIDs, emitted)
+        }
+        XCTAssertTrue(specSession.isUsable)
+        XCTAssertGreaterThanOrEqual(emitted.count, 2)
+
+        // Compare against depth=0 stopped at the exact same token count, then continue turn 2.
+        let baseModel = try model("a")
+        let baseSession = try Qwen4ChatSession(model: baseModel, stopTokenIDs: stops)
+        let baseTurn1 = try baseSession.respond(
+            model: baseModel, to: reference.prompt, maxNewTokens: emitted.count, passTokens: 4,
+            mtpDepth: 0, sampling: sampling1)
+        XCTAssertEqual(emitted, baseTurn1.generatedTokenIDs)
+        XCTAssertEqual(specSession.consumedTokenIDs, baseSession.consumedTokenIDs)
+        XCTAssertEqual(specSession.pendingTokenID, baseSession.pendingTokenID)
+
+        let baseTurn2 = try baseSession.respond(
+            model: baseModel, to: [5, 6, 7], maxNewTokens: 6, passTokens: 4,
+            mtpDepth: 0, sampling: sampling2)
+        let specTurn2 = try specSession.respond(
+            model: specModel, to: [5, 6, 7], maxNewTokens: 6, passTokens: 4,
+            mtpDepth: 3, sampling: sampling2)
+        XCTAssertNotNil(specTurn2.mtp)
+        XCTAssertEqual(specTurn2.generatedTokenIDs, baseTurn2.generatedTokenIDs)
+        XCTAssertEqual(specSession.consumedTokenIDs, baseSession.consumedTokenIDs)
+    }
 }

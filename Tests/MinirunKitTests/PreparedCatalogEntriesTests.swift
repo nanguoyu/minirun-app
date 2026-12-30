@@ -11,14 +11,15 @@ final class PreparedCatalogEntriesTests: XCTestCase {
 
     /// `model-catalog.json` as pinned for the promoted releases, including both
     /// verbatim GSQ-RCO containers (`qwen4-35b-a3b-gsq-rco` and
-    /// `deepseek-v41-flash-gsq-rco`). Any change to it is a catalogue change
-    /// and moves this digest in the same commit.
+    /// `deepseek-v41-flash-gsq-rco`) and 3-bit affine `qwen4-35b-a3b-oq3e`.
+    /// Any change to it is a catalogue change and moves this digest in the same
+    /// commit.
     func testTheShippedCatalogueIsByteForByteTheReviewedOne() throws {
         let url = try XCTUnwrap(BundledCatalog.resourceURL())
         XCTAssertEqual(
             FileDigestComputer.sha256(of: try Data(contentsOf: url)),
-            "80bb93792143a8f6e23bb1b78238534612e42695c6a7e0f612b57f235cedabe6")
-        XCTAssertEqual(ModelCatalog.bundled.models.count, 6)
+            "f8facc862f778a88aedfe1ecf0eaf683225125847779e88c956da8402e0a6f23")
+        XCTAssertEqual(ModelCatalog.bundled.models.count, 7)
     }
 
     /// The commit `docs/experiments/2026-12-15-v41-1214-publish.md` records as
@@ -36,7 +37,8 @@ final class PreparedCatalogEntriesTests: XCTestCase {
     /// ones of the digest table written from the published tree.
     func testTheShippedV41EntryIs1214sPublishedTreeWithTheEarlierReleasesModel() throws {
         let shipped = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
-        XCTAssertEqual(shipped.displayName, "DeepSeek V4.1 Flash (4-bit)")
+        XCTAssertEqual(shipped.displayName, "DeepSeek V4.1 Flash 1214")
+        XCTAssertEqual(shipped.precisionTag, "4-bit")
         for retained in RetainedPublications.all.map(\.descriptor) {
             XCTAssertEqual(shipped.architecture, retained.architecture)
             XCTAssertEqual(shipped.layout, retained.layout)

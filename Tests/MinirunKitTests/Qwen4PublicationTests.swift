@@ -213,7 +213,9 @@ final class Qwen4PublicationTests: XCTestCase {
         XCTAssertEqual(entry.architecture, .qwen4MoE)
         XCTAssertEqual(entry.layout, .qwen4Container)
         XCTAssertEqual(entry.runner, .decodeRunner)
-        XCTAssertEqual(entry.displayName, "Qwen4 35B-A3B (4-bit)")
+        XCTAssertEqual(entry.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(entry.precisionTag, "4-bit (oQ4e-mtp)")
+        XCTAssertEqual(entry.compactName, "Qwen4 35B-A3B (oQ4e-mtp)")
         XCTAssertEqual(entry.payloadFileCount, 4)
         XCTAssertEqual(entry.payloadBytes, 160)
         XCTAssertEqual(entry.source.repo, published)
@@ -252,6 +254,65 @@ final class Qwen4PublicationTests: XCTestCase {
             repository: try XCTUnwrap(Qwen4Publication.published), files: try publishedTree())
         let carrying = ModelCatalogSnapshot(generatedAt: Date(), origin: .bundled, models: [entry])
         XCTAssertEqual(ArtifactIdentityMatcher(catalog: carrying).match(index), .qwen4_35BA3B)
+    }
+
+    /// Qwen4 `oQ3e-mtp` ships in the bundled catalogue at its promoted `main`
+    /// commit (`3e853d8b...`), is recognized offline and online, and stays
+    /// strictly distinct from 4-bit `oQ4e-mtp` and 3-bit `IQ3_XXS`.
+    func testQwen4OQ3EIsPinnedInBundledCatalogAndMatchesUpstreamCleanly() throws {
+        XCTAssertTrue(Qwen4OQ3EPublication.pinsPromotedMain)
+        XCTAssertEqual(
+            Qwen4OQ3EPublication.repository, "nanguoyu/Qwen4-35B-A3B-oQ3e-mtp-minirun")
+        XCTAssertEqual(
+            Qwen4OQ3EPublication.promotedRevision, "3e853d8b6746b9ffc7a52a17e38bfb318e193aca")
+        XCTAssertEqual(
+            Qwen4OQ3EPublication.candidateRevision, "3750aa4487c74d1716d8bcc431992b271755fe19")
+        XCTAssertEqual(
+            Qwen4OQ3EPublication.sourceRepository, "mlx-community/Qwen4-35B-A3B-oQ3e-mtp")
+        XCTAssertEqual(
+            Qwen4OQ3EPublication.sourceRevision, "1aec04a401ea582d5d6cd50a91e8b4acfe51516e")
+        XCTAssertEqual(Qwen4OQ3EPublication.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(Qwen4OQ3EPublication.precisionTag, "3-bit (oQ3e-mtp)")
+        XCTAssertEqual(Qwen4OQ3EPublication.compactName, "Qwen4 35B-A3B (oQ3e-mtp)")
+
+        let shipped = try XCTUnwrap(ModelCatalog.bundled.descriptor(.qwen4_35BA3B_oQ3e))
+        XCTAssertEqual(shipped.id, ModelID("qwen4-35b-a3b-oq3e"))
+        XCTAssertEqual(shipped.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(shipped.precisionTag, "3-bit (oQ3e-mtp)")
+        XCTAssertEqual(shipped.compactName, "Qwen4 35B-A3B (oQ3e-mtp)")
+        XCTAssertEqual(shipped.architecture, .qwen4MoE)
+        XCTAssertEqual(shipped.layout, .qwen4Container)
+        XCTAssertEqual(shipped.source.repo, Qwen4OQ3EPublication.published)
+        XCTAssertEqual(shipped.payloadFileCount, 85)
+        XCTAssertEqual(shipped.payloadBytes, 30_022_475_776)
+        XCTAssertEqual(shipped.metadataFileCount, 8)
+        XCTAssertEqual(shipped.metadataBytes, 7_321_312)
+        XCTAssertEqual(shipped.largestFileBytes, 12_850_503_680)
+        XCTAssertEqual(shipped.runner, .decodeRunner)
+        XCTAssertEqual(
+            HuggingFaceCatalogSource.recognizedRepos[Qwen4OQ3EPublication.repository],
+            .qwen4_35BA3B_oQ3e)
+        XCTAssertFalse(Qwen4Publication.isQwen4Repository(Qwen4OQ3EPublication.repository))
+        XCTAssertFalse(Qwen4OQ3EPublication.isRepository(Qwen4Publication.repository))
+
+        let oq3eIdentity = ArtifactIndexIdentity(
+            shape: .singleSourceUnits,
+            repositories: [
+                ArtifactSourceRepo(
+                    repoID: Qwen4OQ3EPublication.sourceRepository,
+                    revision: Qwen4OQ3EPublication.sourceRevision)
+            ],
+            format: "qwen4_moe_container", relationship: "byte-preserving repack",
+            declaredFileCount: 85, declaredBytes: 30_022_475_776, topLevelKeys: [],
+            containerFormatVersion: 2)
+        let matcher = ArtifactIdentityMatcher(catalog: ModelCatalog.bundled)
+        XCTAssertEqual(matcher.match(oq3eIdentity), .qwen4_35BA3B_oQ3e)
+
+        // 4-bit oQ4e manifest must never misidentify as oQ3e.
+        let oq4eIdentity = try XCTUnwrap(
+            ArtifactIndexIdentity.containerManifest(
+                try Data(contentsOf: container.appendingPathComponent("manifest.json"))))
+        XCTAssertNil(matcher.match(oq4eIdentity))
     }
 
     // MARK: Container v2 (EXPB co-located expert bundles)

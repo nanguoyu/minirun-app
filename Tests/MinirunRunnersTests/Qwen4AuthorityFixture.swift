@@ -90,7 +90,8 @@ enum Qwen4AuthorityFixture {
     /// fixture's own (``fixtureRepository``).
     static func authority(
         for container: URL, beneath location: URL, index: ArtifactIndexIdentity,
-        sealed: [String: String] = [:], repository: HuggingFaceRepoRef? = nil
+        sealed: [String: String] = [:], repository: HuggingFaceRepoRef? = nil,
+        model: ModelID = .qwen4_35BA3B
     ) throws -> ArtifactRuntimeAuthority {
         let root = try ArtifactVerificationRoot.open(
             relativeComponents: [container.lastPathComponent], beneath: location)
@@ -130,7 +131,7 @@ enum Qwen4AuthorityFixture {
             $0 + $1.expectedSizeBytes
         }
         let evidence = ArtifactVerificationEvidence(
-            model: .qwen4_35BA3B,
+            model: model,
             repository: repository
                 ?? HuggingFaceRepoRef(
                     repoID: fixtureRepository,

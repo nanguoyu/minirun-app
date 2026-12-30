@@ -68,6 +68,86 @@ final class EnvironmentReportTests: XCTestCase {
         XCTAssertNotNil(info.filesystemType)
     }
 
+    func testStorageInfoDoesNotWalkAcrossPermissionDeniedDirectoryToParentVolume() throws {
+        try XCTSkipIf(geteuid() == 0, "root bypasses chmod 000 directory permissions")
+        let locked =
+            URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("minirun-locked-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: locked)
+        }
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: locked.path)
+
+        let inside = locked.appendingPathComponent("probe-target")
+        let info = StorageInfo.describing(path: inside.path)
+
+        XCTAssertNil(
+            info.volumeName,
+            "permission denial must not walk up and report the parent volume")
+        XCTAssertNil(info.volumeMountPath)
+        XCTAssertNil(info.volumeAvailableBytes)
+        XCTAssertNil(info.volumeAvailableBytesForImportantUsage)
+    }
+
+    func testStorageInfoResourceValuesStopsOnPermissionErrorsAndWalksOnlyOnNotFound() throws {
+        let leaf = URL(fileURLWithPath: "/Volumes/ExternalSSD/User/Qwen4", isDirectory: true)
+        let parent = URL(fileURLWithPath: "/Volumes/ExternalSSD/User", isDirectory: true)
+        let existingValues = try URL(fileURLWithPath: NSTemporaryDirectory())
+            .resourceValues(forKeys: [.volumeNameKey, .volumeURLKey])
+
+        let blockingErrors: [(String, Error)] = [
+            ("NSFileReadNoPermissionError", CocoaError(.fileReadNoPermission)),
+            ("POSIX EPERM", POSIXError(.EPERM)),
+            ("POSIX EACCES", POSIXError(.EACCES)),
+            (
+                "wrapped POSIX EPERM",
+                NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadUnknownError,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))])
+            ),
+        ]
+
+        for (label, error) in blockingErrors {
+            var visited: [String] = []
+            let values = StorageInfo.resourceValues(forNearestExistingAncestorOf: leaf) { url in
+                visited.append(url.path)
+                if url.path == leaf.path { throw error }
+                return existingValues
+            }
+            XCTAssertNil(values, "\(label) must return nil instead of crossing to parent")
+            XCTAssertEqual(visited, [leaf.path], "\(label) must not walk up to parent mount")
+        }
+
+        let notFoundErrors: [(String, Error)] = [
+            ("NSFileReadNoSuchFileError", CocoaError(.fileReadNoSuchFile)),
+            ("NSFileNoSuchFileError", CocoaError(.fileNoSuchFile)),
+            ("POSIX ENOENT", POSIXError(.ENOENT)),
+            (
+                "wrapped POSIX ENOENT",
+                NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileReadUnknownError,
+                    userInfo: [NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ENOENT))])
+            ),
+        ]
+
+        for (label, error) in notFoundErrors {
+            var visited: [String] = []
+            let values = StorageInfo.resourceValues(forNearestExistingAncestorOf: leaf) { url in
+                visited.append(url.path)
+                if url.path == leaf.path { throw error }
+                return existingValues
+            }
+            XCTAssertNotNil(values, "\(label) must still walk up to nearest existing ancestor")
+            XCTAssertEqual(visited, [leaf.path, parent.path], label)
+        }
+    }
+
     func testStorageInfoReportsFileSize() throws {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("minirun-size-\(UUID().uuidString).bin")

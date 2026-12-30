@@ -572,6 +572,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             nonWeightReserveBytes: nonWeightGPUWorkingSetReserveBytes)
     }
 
+    public let model: ModelID
     public let chat: Qwen4ChatContext?
     /// The most of a plan's pinned weights this device's GPU keeps resident;
     /// nil when it states none.
@@ -664,10 +665,11 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     var forceNativeFallbackForTesting = false
 
     public init(
+        model: ModelID = .qwen4_35BA3B,
         chat: Qwen4ChatContext? = nil,
         residencyCeilingBytes: UInt64? = GPUResidencyLimits.current().residencyCeilingBytes,
-        policy: Qwen4MemoryPolicy = .current, source: Qwen4ContainerSource = .artifactA,
-        publication: HuggingFaceRepoRef = Qwen4ProductArtifact.pinnedPublication,
+        policy: Qwen4MemoryPolicy = .current, source: Qwen4ContainerSource? = nil,
+        publication: HuggingFaceRepoRef? = nil,
         stopTokenIDs: [Int] = Qwen4Conversation.endOfTurnTokenIDs,
         holdsRoutedExperts: Bool = Qwen4ExpertPoolSetting.isEnabled(),
         draftsWithMTP: Bool = Qwen4MTPSetting.isEnabled(),
@@ -686,6 +688,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
             Qwen4MTPEvidence.forHead(sourceRevision: $0, thinking: $1)
         }
     ) {
+        self.model = model
         self.nativeDecode = nativeDecode
         self.nativeHitWhileMiss = nativeHitWhileMiss
         self.nativePrefetch = nativePrefetch
@@ -705,15 +708,15 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         if nativeDecode && nativePrefetch { policy.nativePrefetch = true }
         self.policy = policy
         self.kvQuantMode = policy.resolvedKVQuantMode
-        self.source = source
-        self.publication = publication
+        self.source = source ?? Qwen4ProductArtifact.defaultSource(for: model)
+        self.publication = publication ?? Qwen4ProductArtifact.defaultPublication(for: model)
         self.stopTokenIDs = stopTokenIDs
         self.holdsRoutedExperts = holdsRoutedExperts
     }
 
     public var capabilities: RunnerCapabilities {
         RunnerCapabilities(
-            model: .qwen4_35BA3B,
+            model: model,
             layout: .qwen4Container,
             supportedKnobs: [],
             // The stated terms no plan goes below; the plan of the run's own
@@ -750,7 +753,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
     public func validate(_ request: RunRequest) throws {
         #if !arch(arm64)
             throw RunError.runnerUnavailable(
-                .qwen4_35BA3B, reason: "the MLX Qwen4 runtime requires Apple silicon")
+                model, reason: "the MLX Qwen4 runtime requires Apple silicon")
         #else
             try validateCommon(request)
             if request.artifact.scope?.isReleased == true {
@@ -767,7 +770,7 @@ public struct Qwen4DecodeRunner: RunnerFacade {
                     "the rooted runtime authority does not name the requested Qwen4 artifact")
             }
             try Qwen4ProductArtifact.validateExecutionEvidence(
-                authority, source: source, publication: publication)
+                authority, source: source, publication: publication, model: model)
             try authority.validateCurrentBinding()
         #endif
     }
@@ -782,8 +785,8 @@ public struct Qwen4DecodeRunner: RunnerFacade {
         // the readers keep anyway: the meter reads them on its own queue.
         let payloadFlow = RunPayloadFlowMeter(cumulative: { reads.cumulative })
         let engine = Qwen4RunEngine(
-            request: request, handle: handle, chat: chat, policy: policy, source: source,
-            publication: publication, stopTokenIDs: stopTokenIDs,
+            modelID: model, request: request, handle: handle, chat: chat, policy: policy,
+            source: source, publication: publication, stopTokenIDs: stopTokenIDs,
             residencyCeilingBytes: residencyCeilingBytes,
             holdsRoutedExperts: holdsRoutedExperts, draftsWithMTP: draftsWithMTP,
             locksResidentWeights: locksResidentWeights, locksHeldExperts: locksHeldExperts,
@@ -836,6 +839,7 @@ final class Qwen4RunReads: @unchecked Sendable {
 
 /// One Qwen4 run on its own thread.
 final class Qwen4RunEngine: @unchecked Sendable {
+    let modelID: ModelID
     let request: RunRequest
     let handle: RunHandleID
     let chat: Qwen4ChatContext?
@@ -907,6 +911,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
     private var aggregateWalkGaps: RunWalkGaps?
 
     init(
+        modelID: ModelID = .qwen4_35BA3B,
         request: RunRequest, handle: RunHandleID, chat: Qwen4ChatContext?,
         policy: Qwen4MemoryPolicy, source: Qwen4ContainerSource,
         publication: HuggingFaceRepoRef, stopTokenIDs: [Int],
@@ -924,6 +929,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
         reads: Qwen4RunReads = Qwen4RunReads(), payloadFlow: RunPayloadFlowMeter? = nil,
         continuation: AsyncThrowingStream<RunEvent, Error>.Continuation
     ) {
+        self.modelID = modelID
         self.runReads = reads
         self.payloadFlow = payloadFlow
         self.request = request
@@ -1173,7 +1179,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             held?.entryGPUAllocatedBytes ?? Qwen4GPUResidencyAccounting.currentGPUAllocatedBytes()
         let container = try held?.container
             ?? Qwen4ProductArtifact.openContainer(
-                authority, source: source, publication: publication)
+                authority, source: source, publication: publication, model: modelID)
         let sessionBinding = Qwen4SessionBinding(
             sourceRepository: container.manifest.sourceRepository,
             sourceRevision: container.manifest.sourceRevision,
@@ -1311,7 +1317,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
                         + "\(container.config.maximumPositionCount)")
             }
             throw RunError.budgetBelowMinimum(
-                declared: budget, minimum: floor.requiredBytes, model: .qwen4_35BA3B)
+                declared: budget, minimum: floor.requiredBytes, model: modelID)
         }
         let plan = chosen.plan
         // The pass where the plan holds it; where it does not, this turn
@@ -1534,7 +1540,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             else {
                 throw RunError.budgetBelowMinimum(
                     declared: budget, minimum: plan.requiredBytes + mtp.bytes + shortfall,
-                    model: .qwen4_35BA3B)
+                    model: modelID)
             }
             if width != plan.heldExpertsPerLayer {
                 MLX.Memory.clearCache()
@@ -1606,7 +1612,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
         continuation.yield(
             .accepted(
                 RunAcceptance(
-                    handle: handle, model: .qwen4_35BA3B,
+                    handle: handle, model: modelID,
                     declaredBudgetBytes: request.memoryBudgetBytes,
                     effectiveKnobs: Self.effectiveKnobs(
                         request.knobs, plan: plan, schedule: model.streamSchedule,
@@ -2212,7 +2218,7 @@ final class Qwen4RunEngine: @unchecked Sendable {
             ? RunLogitsDigest(tokenIndex: generated.count - 1, hex: Self.logitsDigest(finalLogits))
             : nil
         var summary = RunSummary(
-            handle: handle, model: .qwen4_35BA3B, tokenIDs: generated, text: nil,
+            handle: handle, model: modelID, tokenIDs: generated, text: nil,
             wallSeconds: wall,
             tokensPerSecond: decodeTokens > 0 && decodeSeconds > 0
                 ? Double(decodeTokens) / decodeSeconds : nil,

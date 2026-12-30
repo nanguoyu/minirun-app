@@ -303,8 +303,11 @@ final class InstalledModels {
         for key in locationKeys where storage.bookmark(key)?.recordedPath == url.path {
             do {
                 let replay = try storage.resolve(key)
-                replay.release()
+                defer { replay.release() }
+                let retired = retireCoveredChildArtifactRootBookmarks(
+                    under: replay.url, excluding: key)
                 lastAddOutcome = .alreadyRegistered(path: url.path)
+                if retired { refresh() }
                 return
             } catch {
                 // A dead bookmark must not permanently block a fresh picker
@@ -328,7 +331,8 @@ final class InstalledModels {
             // successful add; discovering that only after relaunch produced
             // the old "sandbox refused" surprise.
             let replay = try storage.resolve(key)
-            replay.release()
+            defer { replay.release() }
+            retireCoveredChildArtifactRootBookmarks(under: replay.url, excluding: key)
             locationObservationToken = UUID()
             locationError = nil
             lastAddOutcome = .added(path: url.path)
@@ -342,6 +346,84 @@ final class InstalledModels {
             locationError = "\(error)"
             lastAddOutcome = .failed("\(error)")
         }
+    }
+
+    private static func normalizedPathComponents(of url: URL) -> [String] {
+        url.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+    }
+
+    /// Retires strictly-nested child artifact-root bookmarks that
+    /// `ArtifactLocator.scan(parentURL)` can actually discover under a newly
+    /// registered non-artifact parent folder.
+    ///
+    /// Called while the parent folder's security scope is active so both the
+    /// parent and any strictly-nested child directories can be inspected safely.
+    @discardableResult
+    private func retireCoveredChildArtifactRootBookmarks(
+        under parentURL: URL, excluding keepingKey: StorageKey
+    ) -> Bool {
+        guard !ArtifactFolderPolicy.isArtifactRoot(parentURL),
+            !FileManager.default.fileExists(
+                atPath: parentURL.appendingPathComponent(ArtifactLocator.indexFilename).path)
+        else { return false }
+        let parentComponents = Self.normalizedPathComponents(of: parentURL)
+        let maximumDepth = ArtifactLocator(catalog: catalog).maximumDepth
+        var retiredAny = false
+        for existingKey in locationKeys where existingKey != keepingKey {
+            guard let bookmark = storage.bookmark(existingKey) else { continue }
+            let currentPath = bookmark.lastResolvedPath ?? bookmark.recordedPath
+            let childComponents = Self.normalizedPathComponents(
+                of: URL(fileURLWithPath: currentPath, isDirectory: true))
+            guard childComponents.count > parentComponents.count,
+                Array(childComponents.prefix(parentComponents.count)) == parentComponents
+            else { continue }
+            let relative = Array(childComponents.dropFirst(parentComponents.count))
+            guard let scopedChildURL = Self.reachableArtifactRoot(
+                atRelativeComponents: relative, under: parentURL, maximumDepth: maximumDepth)
+            else { continue }
+            if ArtifactFolderPolicy.isArtifactRoot(scopedChildURL) {
+                storage.forget(existingKey)
+                retiredAny = true
+            }
+        }
+        if retiredAny {
+            locationObservationToken = UUID()
+        }
+        return retiredAny
+    }
+
+    /// Walks `relative` beneath `parentURL` using the same visibility, depth,
+    /// directory, and leaf-stopping rules as `ArtifactLocator.collectArtifactRoots`,
+    /// returning the target directory URL only when a scan of `parentURL` would
+    /// actually reach it.
+    private static func reachableArtifactRoot(
+        atRelativeComponents relative: [String],
+        under parentURL: URL,
+        maximumDepth: Int
+    ) -> URL? {
+        guard !relative.isEmpty, relative.count <= maximumDepth else { return nil }
+        var current = parentURL
+        for (index, component) in relative.enumerated() {
+            guard !component.hasPrefix("."),
+                !ArtifactLocator.ignoredDirectories.contains(component)
+            else { return nil }
+            current = current.appendingPathComponent(component, isDirectory: true)
+            var metadata = stat()
+            guard lstat(current.path, &metadata) == 0,
+                (metadata.st_mode & S_IFMT) == S_IFDIR
+            else { return nil }
+            if index < relative.count - 1 {
+                // `ArtifactLocator` stops at depth-1 artifact roots as leaves
+                // and will not descend into a child nested beneath one.
+                if ArtifactFolderPolicy.isArtifactRoot(current)
+                    || FileManager.default.fileExists(
+                        atPath: current.appendingPathComponent(ArtifactLocator.indexFilename).path)
+                {
+                    return nil
+                }
+            }
+        }
+        return current
     }
 
     /// Remember a folder a finished transfer wrote into — but only if nothing
@@ -371,8 +453,18 @@ final class InstalledModels {
     /// Compared as whole path components after standardising, for the reason
     /// ``relativeComponents(of:from:)`` gives: `/Volumes/Model` is a string
     /// prefix of `/Volumes/Models` and is not a parent of it.
+    ///
+    /// A registered location whose root is itself an artifact root only covers
+    /// that exact folder, never a strictly deeper child: ``ArtifactLocator``
+    /// stops at depth 0 on an artifact root and would never discover a child
+    /// underneath it.
     func coveringLocationPath(of url: URL) -> String? {
         let target = url.standardizedFileURL.pathComponents
+        let scansByKey = Dictionary(
+            report.locations.compactMap { scan in
+                scan.storageKey.map { ($0, scan) }
+            },
+            uniquingKeysWith: { first, _ in first })
         for key in locationKeys {
             guard let recorded = storage.bookmark(key)?.recordedPath else { continue }
             let location = URL(fileURLWithPath: recorded, isDirectory: true)
@@ -380,6 +472,13 @@ final class InstalledModels {
             guard target.count >= location.count,
                 Array(target.prefix(location.count)) == location
             else { continue }
+            if target.count > location.count {
+                let scan = scansByKey[key] ?? report.locations.first {
+                    URL(fileURLWithPath: $0.rootPath, isDirectory: true).standardizedFileURL
+                        .pathComponents == location
+                }
+                if scan?.isArtifactRoot == true { continue }
+            }
             return recorded
         }
         return nil
@@ -876,17 +975,42 @@ final class InstalledModels {
             }
             let scope = try storage.resolve(key)
             defer { scope.release() }
-            let remapped = try Self.remappedArtifactAndAuthority(
-                artifact, from: location, to: scope.url)
-            let operation: InstalledArtifactRemovalOperation = removalOperation ?? { authority in
-                try await Task.detached(priority: .utility) {
-                    try authority.removeRecursively()
-                }.value
+            let remappedRootURL: URL
+            let isDirectlyRegisteredArtifactRoot: Bool
+            let receipt: ArtifactRemovalReceipt
+            do {
+                let remapped = try Self.remappedArtifactAndAuthority(
+                    artifact, from: location, to: scope.url)
+                remappedRootURL = remapped.artifact.url
+                isDirectlyRegisteredArtifactRoot =
+                    location.isArtifactRoot && remapped.authority.isRegisteredRoot
+                let operation: InstalledArtifactRemovalOperation = removalOperation ?? { authority in
+                    try await Task.detached(priority: .utility) {
+                        if isDirectlyRegisteredArtifactRoot {
+                            return try authority.removeRegisteredArtifactRootContents()
+                        }
+                        return try authority.removeRecursively()
+                    }.value
+                }
+                receipt = try await operation(remapped.authority)
             }
-            let receipt = try await operation(remapped.authority)
-            ledger.forget(rootPath: remapped.artifact.rootPath)
-            checkpoints?.discard(rootPath: remapped.artifact.rootPath, kind: nil)
-            if remapped.artifact.rootPath != artifact.rootPath {
+            if isDirectlyRegisteredArtifactRoot {
+                // Best-effort cleanup of the now-empty root directory itself;
+                // `rmdir` only succeeds if completely empty and is ignored if
+                // the sandbox denies writing to the parent directory.
+                _ = remappedRootURL.withUnsafeFileSystemRepresentation { path in
+                    path.map { rmdir($0) }
+                }
+                storage.forget(key)
+                locationObservationToken = UUID()
+            }
+            forgetBookmarksWithinDeletedArtifact(
+                remappedRootURL: remappedRootURL,
+                scannedRootPath: artifact.rootPath,
+                excluding: isDirectlyRegisteredArtifactRoot ? nil : key)
+            ledger.forget(rootPath: remappedRootURL.path)
+            checkpoints?.discard(rootPath: remappedRootURL.path, kind: nil)
+            if remappedRootURL.path != artifact.rootPath {
                 ledger.forget(rootPath: artifact.rootPath)
                 checkpoints?.discard(rootPath: artifact.rootPath, kind: nil)
             }
@@ -900,6 +1024,38 @@ final class InstalledModels {
         } catch {
             removalOutcome[artifact.rootPath] = String(describing: error)
             throw error
+        }
+    }
+
+    /// Forgets any remaining registered location bookmarks pointing at or
+    /// nested inside a just-deleted artifact root so Storage never retains an
+    /// orphaned unopenable bookmark after removal through a covering parent.
+    private func forgetBookmarksWithinDeletedArtifact(
+        remappedRootURL: URL, scannedRootPath: String, excluding owningKey: StorageKey?
+    ) {
+        var targetComponentSets: [[String]] = [Self.normalizedPathComponents(of: remappedRootURL)]
+        let scannedComponents = Self.normalizedPathComponents(
+            of: URL(fileURLWithPath: scannedRootPath, isDirectory: true))
+        if scannedComponents != targetComponentSets[0] {
+            targetComponentSets.append(scannedComponents)
+        }
+        var forgotAny = false
+        for candidateKey in locationKeys where candidateKey != owningKey {
+            guard let bookmark = storage.bookmark(candidateKey) else { continue }
+            let currentPath = bookmark.lastResolvedPath ?? bookmark.recordedPath
+            let candidateComponents = Self.normalizedPathComponents(
+                of: URL(fileURLWithPath: currentPath, isDirectory: true))
+            let matchesDeleted = targetComponentSets.contains { target in
+                candidateComponents.count >= target.count
+                    && Array(candidateComponents.prefix(target.count)) == target
+            }
+            if matchesDeleted {
+                storage.forget(candidateKey)
+                forgotAny = true
+            }
+        }
+        if forgotAny {
+            locationObservationToken = UUID()
         }
     }
 

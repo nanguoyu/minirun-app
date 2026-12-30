@@ -652,11 +652,19 @@ enum ConversationDeletionWording {
         @Environment(AppModel.self) private var model
 
         var body: some View {
-            let ready = readyModels
+            let ready = model.readyModelChoices
             if ready.count > 1 {
                 Menu {
-                    ForEach(ready, id: \.self) { id in
-                        Button(name(id)) { _ = model.newConversation(modelID: id) }
+                    ForEach(ready) { choice in
+                        if let id = choice.modelID {
+                            Button {
+                                _ = model.newConversation(modelID: id)
+                            } label: {
+                                ModelPickerMenuItemLabel(
+                                    baseName: choice.baseName,
+                                    precisionTag: choice.precisionTag)
+                            }
+                        }
                     }
                 } label: {
                     Label("New Chat", systemImage: "square.and.pencil")
@@ -676,17 +684,6 @@ enum ConversationDeletionWording {
                 .disabled(!model.canCreateConversation)
                 .accessibilityIdentifier("new-chat")
             }
-        }
-
-        private var readyModels: [ModelID] {
-            let current = model.newChatModel ?? model.defaults.model
-            return model.modelPickerChoices(current: current)
-                .compactMap(\.modelID)
-                .filter { model.modelAvailability(for: $0).isAvailable }
-        }
-
-        private func name(_ id: ModelID) -> String {
-            model.displayName(of: id)
         }
     }
 

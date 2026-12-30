@@ -1,5 +1,6 @@
 import MinirunKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if canImport(AppKit)
     import AppKit
@@ -13,21 +14,39 @@ import SwiftUI
 /// More menu.
 struct ModelDetailView: View {
     let modelID: ModelID
+    /// When opened from Available while this device holds only an earlier
+    /// retained release (such as 1017 when 1214 is published), describe and
+    /// offer the listed release instead of the earlier copy.
+    var showingListedRelease: Bool = false
 
     @Environment(AppModel.self) private var model
     @State private var showingDestination = false
+    @State private var destinationCompletesCopy = true
     @State private var showingFiles = false
     @State private var pendingCheck: DiscoveredArtifact?
     @State private var pendingRemoval: DownloadRemovalTarget?
     @State private var showsTitle = false
+    @State private var isAddingFolder = false
 
-    private var name: String { model.entry(modelID)?.descriptor.displayName ?? modelID.rawValue }
+    private var showsDescribedCopy: Bool {
+        ModelPagePresentation.describedCopy(
+            of: modelID, in: model, showingListedRelease: showingListedRelease) != nil
+    }
+
+    private var name: String {
+        guard let entry = model.entry(modelID) else { return modelID.rawValue }
+        return ModelPagePresentation.presentedDescriptor(
+            for: entry, in: model, showingListedRelease: showingListedRelease
+        ).compactName
+    }
 
     var body: some View {
         ModelDetailPage(
-            modelID: modelID, showingDestination: $showingDestination,
+            modelID: modelID, showingListedRelease: showingListedRelease,
+            showingDestination: $showingDestination,
+            destinationCompletesCopy: $destinationCompletesCopy,
             showingFiles: $showingFiles, pendingCheck: $pendingCheck,
-            pendingRemoval: $pendingRemoval
+            pendingRemoval: $pendingRemoval, addFolder: addExistingFolder
         )
         .onScrollGeometryChange(for: Bool.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top > ModelDetailPage.titleThreshold
@@ -41,11 +60,14 @@ struct ModelDetailView: View {
             .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if ModelDetailPage.hasMoreMenu(modelID: modelID, in: model) {
+            if ModelDetailPage.hasMoreMenu(
+                modelID: modelID, in: model, showingListedRelease: showingListedRelease)
+            {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         ModelPageMenuItems(
-                            modelID: modelID, showingFiles: $showingFiles,
+                            modelID: modelID, showingListedRelease: showingListedRelease,
+                            showingFiles: $showingFiles,
                             pendingCheck: $pendingCheck, pendingRemoval: $pendingRemoval)
                     } label: {
                         Label("More", systemImage: "ellipsis")
@@ -57,7 +79,8 @@ struct ModelDetailView: View {
         .sheet(isPresented: $showingDestination) {
             DestinationPicker(
                 modelID: modelID,
-                preferredStartingDirectory: startingDirectory,
+                preferredStartingDirectory: destinationCompletesCopy ? startingDirectory : nil,
+                initialCompletesCopy: destinationCompletesCopy,
                 onStarted: { showingDestination = false })
         }
         .navigationDestination(isPresented: $showingFiles) {
@@ -65,11 +88,20 @@ struct ModelDetailView: View {
         }
         .removeDownloadConfirmation($pendingRemoval, modelName: name)
         .checkFilesConfirmation($pendingCheck, modelName: name)
+        #if os(iOS)
+            .fileImporter(isPresented: $isAddingFolder, allowedContentTypes: [.folder]) { result in
+                switch result {
+                case .success(let url): model.installed.addLocation(url)
+                case .failure(let error):
+                    model.installed.noteAddFailed((error as NSError).localizedDescription)
+                }
+            }
+        #endif
         // The update check of the copy a chat reads, asked from the page
         // itself, which is always drawn, and asked again when anything its
         // answer depends on changes (`updateCheckKey`).
         .task(id: model.installed.preferredArtifact(for: modelID).map(model.updateCheckKey(of:))) {
-            if let copy = model.installed.preferredArtifact(for: modelID) {
+            if showsDescribedCopy, let copy = model.installed.preferredArtifact(for: modelID) {
                 await model.checkForUpdate(of: copy)
             }
         }
@@ -85,16 +117,32 @@ struct ModelDetailView: View {
             URL(fileURLWithPath: $0.locationPath, isDirectory: true)
         }
     }
+
+    private func addExistingFolder() {
+        #if os(macOS)
+            StorageLocationActionPolicy.perform(isReviewPreview: model.visualReviewNotice != nil) {
+                switch FolderChooser.run(startingAt: nil) {
+                case .chose(let url): model.installed.addLocation(url)
+                case .cancelled: model.installed.noteAddCancelled()
+                }
+            }
+        #else
+            isAddingFolder = true
+        #endif
+    }
 }
 
 /// Everything under the bar, without the toolbar and the dialogs, so a render
 /// test can draw it.
 struct ModelDetailPage: View {
     let modelID: ModelID
+    var showingListedRelease: Bool = false
     @Binding var showingDestination: Bool
+    var destinationCompletesCopy: Binding<Bool> = .constant(true)
     @Binding var showingFiles: Bool
     @Binding var pendingCheck: DiscoveredArtifact?
     @Binding var pendingRemoval: DownloadRemovalTarget?
+    var addFolder: () -> Void = {}
 
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
@@ -115,7 +163,8 @@ struct ModelDetailPage: View {
     }
 
     private func page(_ entry: CatalogEntry) -> some View {
-        let state = ModelPagePresentation.state(of: modelID, in: model)
+        let state = ModelPagePresentation.state(
+            of: modelID, in: model, showingListedRelease: showingListedRelease)
         return Form {
             Section {
                 details(entry)
@@ -125,7 +174,8 @@ struct ModelDetailPage: View {
             }
             Section {
                 NavigationLink {
-                    ModelTechnicalDetailsView(modelID: modelID)
+                    ModelTechnicalDetailsView(
+                        modelID: modelID, showingListedRelease: showingListedRelease)
                 } label: {
                     Text("Technical Details")
                 }
@@ -145,37 +195,44 @@ struct ModelDetailPage: View {
     // MARK: - Header
 
     private func header(_ entry: CatalogEntry, state: ModelPageState) -> some View {
-        VStack(spacing: MRSpace.s4) {
+        let presented = presentedDescriptor(entry)
+        return VStack(spacing: MRSpace.s4) {
             VStack(spacing: MRSpace.s2) {
                 ModelPublisherMark(
-                    identity: identity(entry), fallbackSystemName: "cube",
+                    identity: identity(presented), fallbackSystemName: "cube",
                     fallbackColor: .secondary, size: MRLayout.pageMarkSize)
-                Text(entry.descriptor.displayName)
+                Text(presented.baseName)
                     .font(MRTextStyle.title.font)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 Text(
                     ModelPagePresentation.subtitle(
-                        publisher: identity(entry).publisherName, size: size(entry),
-                        architecture: entry.descriptor.architecture)
+                        publisher: identity(presented).publisherName, size: size(entry),
+                        precisionTag: presented.precisionTag,
+                        architecture: presented.architecture)
                 )
                 .font(MRTextStyle.secondary.font)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+                .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
             // A section header draws its text in the secondary colour; the name
             // and the figures are the page's primary text.
             .foregroundStyle(Color.primary)
             ModelPageStateBlock(
-                modelID: modelID, state: state, pendingCheck: $pendingCheck
+                modelID: modelID, state: state, showsDescribedCopy: showsDescribedCopy,
+                pendingCheck: $pendingCheck, addFolder: addFolder
             )
             .foregroundStyle(Color.primary)
             // The button keeps the system's label colour: in light, primary
             // text on the accent fill was black on blue.
             ModelPagePrimaryButton(
-                modelID: modelID, state: state, showingDestination: $showingDestination,
+                modelID: modelID, state: state,
+                showingDestination: $showingDestination,
+                destinationCompletesCopy: destinationCompletesCopy,
                 pendingCheck: $pendingCheck)
         }
         .padding(.top, MRSpace.s2)
@@ -183,20 +240,26 @@ struct ModelDetailPage: View {
         .frame(maxWidth: .infinity)
     }
 
-    private func identity(_ entry: CatalogEntry) -> ModelPublisherIdentity {
-        .resolve(
-            modelID: entry.id, displayName: entry.descriptor.displayName,
-            repositoryID: entry.descriptor.source.repo?.repoID)
+    private func presentedDescriptor(_ entry: CatalogEntry) -> ModelDescriptor {
+        ModelPagePresentation.presentedDescriptor(
+            for: entry, in: model, showingListedRelease: showingListedRelease)
     }
 
-    /// What the copy measured, or the published size.
+    private func identity(_ descriptor: ModelDescriptor) -> ModelPublisherIdentity {
+        .resolve(
+            modelID: descriptor.id, displayName: descriptor.displayName,
+            repositoryID: descriptor.source.repo?.repoID)
+    }
+
+    /// What the copy measured, or the published size of the shown publication.
     private func size(_ entry: CatalogEntry) -> UInt64 {
-        described?.bytesOnDisk ?? entry.descriptor.totalBytes
+        described?.bytesOnDisk ?? presentedDescriptor(entry).totalBytes
     }
 
     // MARK: - Details
 
     @ViewBuilder private func details(_ entry: CatalogEntry) -> some View {
+        let presented = presentedDescriptor(entry)
         if model.hasVerifiedRuntime(for: modelID), model.capabilities(for: modelID) != nil,
             let plan = model.defaultBudgetPlan(for: modelID)
         {
@@ -210,13 +273,13 @@ struct ModelDetailPage: View {
             .accessibilityIdentifier("model-page-memory")
         }
         location
-        if let license = ModelLicensePresentation.shortName(entry.descriptor.licenseName) {
+        if let license = ModelLicensePresentation.shortName(presented.licenseName) {
             MRValueRow("License", value: license)
         }
-        // The copy's own repository, where there is a copy: one of an earlier
-        // release came from another repository than the one offered now.
+        // The copy's own repository when the page describes that copy, else
+        // the shown publication's repository.
         if let repo = described.flatMap({ model.installed.repository(of: $0) })
-            ?? entry.descriptor.source.repo
+            ?? presented.source.repo
         {
             Button {
                 openURL(ModelSourceLink.url(for: repo))
@@ -242,7 +305,7 @@ struct ModelDetailPage: View {
     }
 
     @ViewBuilder private var location: some View {
-        let installations = model.installed.installations(of: modelID)
+        let installations = described != nil ? model.installed.installations(of: modelID) : []
         if installations.count > 1 {
             NavigationLink {
                 ModelLocationsView(modelID: modelID)
@@ -251,14 +314,22 @@ struct ModelDetailPage: View {
             }
         } else if let copy = installations.first {
             MRValueRow("Location", value: placeName(copy))
-        } else if model.downloadPhase(of: modelID) != nil,
+        } else if ModelPagePresentation.effectiveDownloadPhase(
+            of: modelID, in: model, showingListedRelease: showingListedRelease) != nil,
             let drive = model.downloadDriveName(for: modelID)
         {
             MRValueRow("Location", value: drive)
         }
     }
 
-    private var described: DiscoveredArtifact? { model.installed.describedCopy(of: modelID) }
+    private var showsDescribedCopy: Bool {
+        described != nil
+    }
+
+    private var described: DiscoveredArtifact? {
+        ModelPagePresentation.describedCopy(
+            of: modelID, in: model, showingListedRelease: showingListedRelease)
+    }
 
     private func placeName(_ copy: DiscoveredArtifact) -> String {
         model.installed.report.locations.first { $0.rootPath == copy.locationPath }?.displayName
@@ -267,11 +338,18 @@ struct ModelDetailPage: View {
 
     // MARK: - The More menu
 
-    static func hasMoreMenu(modelID: ModelID, in model: AppModel) -> Bool {
+    static func hasMoreMenu(
+        modelID: ModelID, in model: AppModel, showingListedRelease: Bool = false
+    ) -> Bool {
+        let state = ModelPagePresentation.state(
+            of: modelID, in: model, showingListedRelease: showingListedRelease)
+        let phase = ModelPagePresentation.effectiveDownloadPhase(
+            of: modelID, in: model, showingListedRelease: showingListedRelease)
         let items = ModelPagePresentation.menuItems(
-            for: ModelPagePresentation.state(of: modelID, in: model),
-            offersShowFiles: DownloadWords.offersShowFiles(model.downloadPhase(of: modelID)),
-            canRemove: model.downloadRemovalTarget(for: modelID) != nil)
+            for: state,
+            offersShowFiles: DownloadWords.offersShowFiles(phase),
+            canRemove: ModelPagePresentation.canRemove(
+                of: modelID, in: model, showingListedRelease: showingListedRelease))
         return !ModelPageMenuItems.shown(items).isEmpty
     }
 }
@@ -283,7 +361,9 @@ struct ModelDetailPage: View {
 struct ModelPageStateBlock: View {
     let modelID: ModelID
     let state: ModelPageState
+    var showsDescribedCopy: Bool = true
     @Binding var pendingCheck: DiscoveredArtifact?
+    var addFolder: () -> Void = {}
 
     @Environment(AppModel.self) private var model
 
@@ -302,6 +382,7 @@ struct ModelPageStateBlock: View {
                             let copy = model.installed.preferredArtifact(for: modelID)
                         else { return }
                         Task { await model.checkForUpdate(of: copy) }
+                    case .addFolder: addFolder()
                     default: break
                     }
                 }
@@ -379,8 +460,12 @@ struct ModelPageStateBlock: View {
     /// The state's notice, then what the last check or removal of the copy
     /// left to say.
     private var notice: UserNotice? {
-        let name = model.displayName(of: modelID)
+        let name =
+            showsDescribedCopy
+            ? model.displayName(of: modelID)
+            : (model.entry(modelID)?.descriptor.compactName ?? modelID.rawValue)
         if let notice = ModelPagePresentation.notice(for: state, model: name) { return notice }
+        guard showsDescribedCopy else { return nil }
         let copies = model.installed.installations(of: modelID)
         if let removal = copies.lazy.compactMap(model.localCopyRemovalNotice).first {
             return removal
@@ -399,6 +484,7 @@ struct ModelPagePrimaryButton: View {
     let modelID: ModelID
     let state: ModelPageState
     @Binding var showingDestination: Bool
+    var destinationCompletesCopy: Binding<Bool> = .constant(true)
     @Binding var pendingCheck: DiscoveredArtifact?
 
     @Environment(AppModel.self) private var model
@@ -408,13 +494,29 @@ struct ModelPagePrimaryButton: View {
             VStack(spacing: MRSpace.s3) {
                 button(action)
                 if let secondary = ModelPagePresentation.secondary(for: state) {
-                    // The copy chats as it is; the update waits under New Chat.
-                    MRActionButton(secondary.title, prominence: .secondary) { update() }
-                        .disabled(copy == nil || model.installed.verificationInFlight != nil)
-                        .accessibilityIdentifier("model-page-update")
+                    secondaryButton(secondary)
                 }
             }
             .animation(MRMotion.quick, value: action)
+        }
+    }
+
+    @ViewBuilder private func secondaryButton(_ secondary: ModelPagePrimaryAction) -> some View {
+        switch secondary {
+        case .downloadLatest:
+            // The retained copy chats as it is; the newer listed release can
+            // be downloaded beside it without removing the retained copy.
+            MRActionButton(secondary.title, prominence: .secondary) {
+                destinationCompletesCopy.wrappedValue = false
+                showingDestination = true
+            }
+            .disabled(model.downloadStartRefusal(for: modelID) != nil)
+            .accessibilityIdentifier("model-page-download-latest")
+        default:
+            // The copy chats as it is; the update waits under New Chat.
+            MRActionButton(secondary.title, prominence: .secondary) { update() }
+                .disabled(copy == nil || model.installed.verificationInFlight != nil)
+                .accessibilityIdentifier("model-page-update")
         }
     }
 
@@ -426,11 +528,19 @@ struct ModelPagePrimaryButton: View {
     @ViewBuilder private func button(_ action: ModelPagePrimaryAction) -> some View {
         switch action {
         case .download(let prominent):
-            DownloadPrimaryButton(
-                modelID: modelID, chooseDestination: { showingDestination = true },
-                prominence: prominent ? .primary : .secondary)
+            MRActionButton(action.title, prominence: prominent ? .primary : .secondary) {
+                destinationCompletesCopy.wrappedValue = false
+                showingDestination = true
+            }
+            .disabled(model.downloadStartRefusal(for: modelID) != nil)
+            .accessibilityIdentifier("model-page-download")
         case .downloadControl:
-            DownloadPrimaryButton(modelID: modelID, chooseDestination: { showingDestination = true })
+            DownloadPrimaryButton(
+                modelID: modelID,
+                chooseDestination: {
+                    destinationCompletesCopy.wrappedValue = true
+                    showingDestination = true
+                })
         case .newChat(let isEnabled):
             MRActionButton(action.title) { _ = model.newConversation(modelID: modelID) }
                 .disabled(!isEnabled || !model.modelAvailability(for: modelID).isAvailable)
@@ -453,9 +563,19 @@ struct ModelPagePrimaryButton: View {
                 .disabled(copy == nil || model.installed.verificationInFlight != nil)
                 .accessibilityIdentifier("model-page-check-files")
         case .downloadMissing:
-            MRActionButton(action.title) { showingDestination = true }
-                .disabled(model.downloadStartRefusal(for: modelID) != nil)
-                .accessibilityIdentifier("model-page-download")
+            MRActionButton(action.title) {
+                destinationCompletesCopy.wrappedValue = true
+                showingDestination = true
+            }
+            .disabled(model.downloadStartRefusal(for: modelID) != nil)
+            .accessibilityIdentifier("model-page-download")
+        case .downloadLatest:
+            MRActionButton(action.title) {
+                destinationCompletesCopy.wrappedValue = false
+                showingDestination = true
+            }
+            .disabled(model.downloadStartRefusal(for: modelID) != nil)
+            .accessibilityIdentifier("model-page-download-latest")
         }
     }
 
@@ -467,6 +587,7 @@ struct ModelPagePrimaryButton: View {
 /// The More menu's items for the page's state.
 struct ModelPageMenuItems: View {
     let modelID: ModelID
+    var showingListedRelease: Bool = false
     @Binding var showingFiles: Bool
     @Binding var pendingCheck: DiscoveredArtifact?
     @Binding var pendingRemoval: DownloadRemovalTarget?
@@ -483,7 +604,8 @@ struct ModelPageMenuItems: View {
     }
 
     var body: some View {
-        let state = ModelPagePresentation.state(of: modelID, in: model)
+        let state = ModelPagePresentation.state(
+            of: modelID, in: model, showingListedRelease: showingListedRelease)
         if case .downloading = state {
             DownloadMenuItems(
                 modelID: modelID, showFiles: { showingFiles = true },
@@ -497,7 +619,8 @@ struct ModelPageMenuItems: View {
         let items = Self.shown(
             ModelPagePresentation.menuItems(
                 for: state, offersShowFiles: false,
-                canRemove: model.downloadRemovalTarget(for: modelID) != nil))
+                canRemove: ModelPagePresentation.canRemove(
+                    of: modelID, in: model, showingListedRelease: showingListedRelease)))
         return ForEach(items, id: \.self) { item in
             switch item {
             case .newChat:
@@ -575,6 +698,7 @@ struct ModelLocationsView: View {
 /// model's page on Hugging Face and its version.
 struct ModelTechnicalDetailsView: View {
     let modelID: ModelID
+    var showingListedRelease: Bool = false
 
     @Environment(AppModel.self) private var model
 
@@ -593,9 +717,13 @@ struct ModelTechnicalDetailsView: View {
     }
 
     @ViewBuilder private func rows(_ entry: CatalogEntry) -> some View {
-        let descriptor = entry.descriptor
-        // The copy the page describes, so Source and these rows name one copy.
-        let copy = model.installed.describedCopy(of: modelID)
+        let descriptor = ModelPagePresentation.presentedDescriptor(
+            for: entry, in: model, showingListedRelease: showingListedRelease)
+        // The copy the page describes, so Source and these rows name one copy
+        // (nil while transferring a different publication or viewing the listed
+        // release from Available before it is installed).
+        let copy = ModelPagePresentation.describedCopy(
+            of: modelID, in: model, showingListedRelease: showingListedRelease)
         let files = copy?.fileCount ?? descriptor.totalFileCount
         if files > 0 {
             MRValueRow("Files", value: MRFormat.grouped(files))
@@ -608,7 +736,7 @@ struct ModelTechnicalDetailsView: View {
                 }
                 .accessibilityIdentifier("model-technical-files")
         }
-        if let format = ArtifactPrecisionPresentation.sentence(for: descriptor.layout) {
+        if let format = ArtifactPrecisionPresentation.sentence(for: descriptor) {
             MRValueRow("Format", value: format)
         }
         if let layers = entry.index.layers {
@@ -737,6 +865,9 @@ enum ModelPageState: Equatable {
     case checking
     case needsCheck
     case ready
+    /// A retained earlier release chats as it is, and the catalog lists a
+    /// newer release that can be downloaded beside it.
+    case readyNewerRelease
     /// On the device and checked, but this device or this version cannot
     /// chat with it.
     case readyCannotChat(UserNotice)
@@ -762,6 +893,8 @@ enum ModelPagePrimaryAction: Equatable {
     case checkFiles
     case newChat(isEnabled: Bool)
     case downloadMissing
+    /// Download the listed newer release beside a retained earlier release.
+    case downloadLatest
 
     var title: String {
         switch self {
@@ -776,6 +909,7 @@ enum ModelPagePrimaryAction: Equatable {
         case .checkFiles: return FullVerificationConfirmation.actionTitle
         case .newChat: return "New Chat"
         case .downloadMissing: return "Download Missing Files"
+        case .downloadLatest: return "Download Latest"
         }
     }
 }
@@ -815,6 +949,11 @@ enum ModelPagePresentation {
         var copy: ModelCopyState?
         /// The download finished and the scan has not found its folder yet.
         var downloadFinished = false
+        /// Whether a scan for the finished download is still running.
+        var isScanningForCopy = false
+        /// The registration notice when the finished download's folder could
+        /// not be opened or registered.
+        var registrationNotice: UserNotice?
         /// Why this device or version cannot chat with the model, when it
         /// cannot.
         var cannotChat: UserNotice?
@@ -824,6 +963,9 @@ enum ModelPagePresentation {
         var versionCannotChat = false
         /// Why the model cannot be downloaded, when it cannot.
         var cannotDownload: UserNotice?
+        /// Whether the described copy is a retained earlier release and the
+        /// catalog lists a downloadable newer release not yet installed.
+        var hasNewerListedRelease = false
     }
 
     static func state(_ facts: Facts) -> ModelPageState {
@@ -840,9 +982,13 @@ enum ModelPagePresentation {
         case .needsCheck?: return .needsCheck
         case .ready?:
             if let notice = facts.cannotChat { return .readyCannotChat(notice) }
+            if facts.hasNewerListedRelease { return .readyNewerRelease }
             return .ready
         case nil:
-            if facts.downloadFinished { return .ready }
+            if let notice = facts.registrationNotice {
+                return .notDownloaded(notice: notice)
+            }
+            if facts.downloadFinished, facts.isScanningForCopy { return .ready }
             if facts.versionCannotChat, let notice = facts.cannotChat {
                 return .notSupported(notice)
             }
@@ -875,20 +1021,93 @@ enum ModelPagePresentation {
         }
     }
 
+    /// The publication descriptor the page and Technical Details describe.
+    @MainActor
+    static func presentedDescriptor(
+        for entry: CatalogEntry, in model: AppModel, showingListedRelease: Bool = false
+    ) -> ModelDescriptor {
+        let hasListedCopy = model.installed.installations(of: entry.id).contains {
+            model.installed.earlierRelease(of: $0) == nil
+        }
+        if showingListedRelease && !hasListedCopy {
+            return entry.descriptor
+        }
+        return model.presentedDescriptor(for: entry.id) ?? entry.descriptor
+    }
+
+    /// The local copy whose metadata (size, Location, Source, Last checked,
+    /// Technical Details) belongs on this page. Nil when viewing the listed
+    /// release from Available without a listed copy, or when an active transfer
+    /// belongs to a different publication than the installed copy.
+    @MainActor
+    static func describedCopy(
+        of id: ModelID, in model: AppModel, showingListedRelease: Bool = false
+    ) -> DiscoveredArtifact? {
+        let hasListedCopy = model.installed.installations(of: id).contains {
+            model.installed.earlierRelease(of: $0) == nil
+        }
+        guard !showingListedRelease || hasListedCopy else { return nil }
+        guard !model.activeDownloadDiffersFromDescribedCopy(of: id) else { return nil }
+        return model.installed.describedCopy(of: id)
+    }
+
+    /// The transfer phase that belongs on this page. When viewing the listed
+    /// release from Available (`showingListedRelease == true`) while a transfer
+    /// of an earlier retained release is active, return nil so the earlier
+    /// transfer is never attached to the listed release's page.
+    @MainActor
+    static func effectiveDownloadPhase(
+        of id: ModelID, in model: AppModel, showingListedRelease: Bool = false
+    ) -> DownloadPhase? {
+        let hasListedCopy = model.installed.installations(of: id).contains {
+            model.installed.earlierRelease(of: $0) == nil
+        }
+        if showingListedRelease && !hasListedCopy
+            && model.activeDownloadIsForEarlierRelease(of: id)
+        {
+            return nil
+        }
+        return model.downloadPhase(of: id)
+    }
+
+    /// Whether Remove Download… applies to the publication shown on this page.
+    @MainActor
+    static func canRemove(
+        of id: ModelID, in model: AppModel, showingListedRelease: Bool = false
+    ) -> Bool {
+        let hasListedCopy = model.installed.installations(of: id).contains {
+            model.installed.earlierRelease(of: $0) == nil
+        }
+        if showingListedRelease && !hasListedCopy {
+            return effectiveDownloadPhase(of: id, in: model, showingListedRelease: true) != nil
+                && model.downloadRemovalTarget(for: id) != nil
+        }
+        return model.downloadRemovalTarget(for: id) != nil
+    }
+
     /// The facts of one model, read from the app model.
     @MainActor
-    static func facts(of id: ModelID, in model: AppModel) -> Facts {
+    static func facts(
+        of id: ModelID, in model: AppModel, showingListedRelease: Bool = false
+    ) -> Facts {
         guard let entry = model.entry(id) else { return Facts() }
         let installations = model.installed.installations(of: id)
+        let hasListedCopy = installations.contains { model.installed.earlierRelease(of: $0) == nil }
+        let showsCopy = !showingListedRelease || hasListedCopy
         let places = ModelCatalogPresentation.places(model.installed.report)
-        let preferred = model.installed.preferredArtifact(for: id)
-        let name = entry.descriptor.displayName
+        let preferred = showsCopy ? model.installed.preferredArtifact(for: id) : nil
+        let described = describedCopy(of: id, in: model, showingListedRelease: showingListedRelease)
+        let phase = effectiveDownloadPhase(
+            of: id, in: model, showingListedRelease: showingListedRelease)
+        let name = presentedDescriptor(
+            for: entry, in: model, showingListedRelease: showingListedRelease
+        ).compactName
         let fitness = model.effectiveProductFitness(for: entry)
         var cannotChat: UserNotice?
         switch fitness.verdict {
         case .noRunner, .refused: cannotChat = UserNotice(fitness.reason)
         case .runnable, .runnableWithCaveats:
-            if model.modelAvailability(for: id) == .runtimeFilesUnavailable {
+            if showsCopy, model.modelAvailability(for: id) == .runtimeFilesUnavailable {
                 cannotChat = UserNotice(outOfDate(model: name))
             }
         }
@@ -896,23 +1115,36 @@ enum ModelPagePresentation {
         if let repo = entry.descriptor.source.repo, !repo.isPinnedCommit {
             cannotDownload = .cannotDownloadYet
         }
+        let hasNewerListedRelease =
+            showsCopy
+            && !hasListedCopy
+            && preferred.flatMap(model.installed.earlierRelease(of:)) != nil
+            && cannotDownload == nil
+            && fitness.verdict != .noRunner
         return Facts(
             isUnsupported: entry.descriptor.layout == .unrecognized,
-            phase: model.downloadPhase(of: id),
-            isRemovingCopy: installations.contains { model.localCopyRemovalInFlight?.rootPath == $0.rootPath },
+            phase: phase,
+            isRemovingCopy: showsCopy
+                && installations.contains { model.localCopyRemovalInFlight?.rootPath == $0.rootPath },
             update: preferred.flatMap { model.updateState(of: $0) },
             updateStarted: preferred.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
-            isCheckingCopy: installations.contains { model.installed.verificationInFlight == $0.rootPath },
-            copy: ModelCopyState.resolve(model.installed.describedCopy(of: id), places: places),
+            isCheckingCopy: showsCopy
+                && installations.contains { model.installed.verificationInFlight == $0.rootPath },
+            copy: ModelCopyState.resolve(described, places: places),
             downloadFinished: model.state(of: id).isReady,
+            isScanningForCopy: model.installed.isScanning,
+            registrationNotice: model.artifactRegistrationNotice(for: id),
             cannotChat: cannotChat,
             versionCannotChat: fitness.verdict == .noRunner,
-            cannotDownload: cannotDownload)
+            cannotDownload: cannotDownload,
+            hasNewerListedRelease: hasNewerListedRelease)
     }
 
     @MainActor
-    static func state(of id: ModelID, in model: AppModel) -> ModelPageState {
-        state(facts(of: id, in: model))
+    static func state(
+        of id: ModelID, in model: AppModel, showingListedRelease: Bool = false
+    ) -> ModelPageState {
+        state(facts(of: id, in: model, showingListedRelease: showingListedRelease))
     }
 
     /// The notice under the header, when the state has one.
@@ -931,7 +1163,7 @@ enum ModelPagePresentation {
         case .updateCheckFailed: return UserNotice(checkFailedSentence, action: .tryAgain)
         case .unsupported: return .cannotUse(model: model)
         case .downloading, .removing, .updateAvailable, .readyUpdateAvailable, .updating,
-            .updatePaused, .checkingUpdate, .checking, .ready:
+            .updatePaused, .checkingUpdate, .checking, .ready, .readyNewerRelease:
             return nil
         }
     }
@@ -972,17 +1204,21 @@ enum ModelPagePresentation {
         // The notice's Try Again asks again.
         case .updateCheckFailed(let canChat): return canChat ? .newChat(isEnabled: true) : nil
         case .needsCheck: return .checkFiles
-        case .ready: return .newChat(isEnabled: true)
+        case .ready, .readyNewerRelease: return .newChat(isEnabled: true)
         case .driveAway: return .newChat(isEnabled: false)
         case .incomplete: return .downloadMissing
         }
     }
 
     /// The button under the primary one, in the secondary style: the update
-    /// of a copy that chats as it is. Nil for every other state.
+    /// of a copy that chats as it is, or downloading a newer listed release
+    /// beside a retained earlier copy. Nil for every other state.
     static func secondary(for state: ModelPageState) -> ModelPagePrimaryAction? {
-        guard case .readyUpdateAvailable(let bytes) = state else { return nil }
-        return .update(bytes: bytes)
+        switch state {
+        case .readyUpdateAvailable(let bytes): return .update(bytes: bytes)
+        case .readyNewerRelease: return .downloadLatest
+        default: return nil
+        }
     }
 
     /// The More menu's items, in order. `offersShowFiles` and `canRemove`
@@ -995,8 +1231,8 @@ enum ModelPagePresentation {
         switch state {
         case .downloading:
             items = offersShowFiles ? [.showFiles, .removeDownload] : [.removeDownload]
-        case .ready, .readyCannotChat, .readyUpdateAvailable, .updateAvailable,
-            .updateCheckFailed:
+        case .ready, .readyNewerRelease, .readyCannotChat, .readyUpdateAvailable,
+            .updateAvailable, .updateCheckFailed:
             items = [.checkFiles, .showInFinder, .removeDownload]
         case .needsCheck, .updateUnfinished:
             items = [.showInFinder, .removeDownload]
@@ -1012,12 +1248,14 @@ enum ModelPagePresentation {
         return items
     }
 
-    /// The line under the name: "Qwen, 34.4 GB". A model that is not for
-    /// chat says what it makes.
+    /// The line under the name: "Qwen, 34.4 GB, 4-bit (oQ4e-mtp)". A model
+    /// that is not for chat says what it makes.
     static func subtitle(
-        publisher: String?, size: UInt64, architecture: ModelArchitecture
+        publisher: String?, size: UInt64, precisionTag: String? = nil,
+        architecture: ModelArchitecture
     ) -> String {
-        var parts = [publisher, MRFormat.size(size)].compactMap { $0 }
+        var parts = [publisher, MRFormat.size(size), precisionTag].compactMap { $0 }
+            .filter { !$0.isEmpty }
         if case .minimaxH3Video = architecture { parts.append("text to video") }
         return parts.joined(separator: ", ")
     }
@@ -1052,6 +1290,13 @@ enum ModelLicensePresentation {
 
 /// How the published layout stores the weights, in plain bit widths.
 enum ArtifactPrecisionPresentation {
+    static func sentence(for descriptor: ModelDescriptor) -> String? {
+        if descriptor.id == .qwen4_35BA3B_oQ3e {
+            return "3-bit experts, mixed-bit layers, 6-bit output head"
+        }
+        return sentence(for: descriptor.layout)
+    }
+
     static func sentence(for layout: ArtifactLayout) -> String? {
         switch layout {
         case .k3FlagshipLayerStreams:

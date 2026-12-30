@@ -28,6 +28,84 @@ final class Qwen4AppTests: XCTestCase {
         XCTAssertTrue(
             !ships || Qwen4Publication.pinsPromotedMain,
             "Qwen4 is in the shipped registry while its entry pins the candidate commit")
+        #if arch(arm64)
+            XCTAssertTrue(shipped.contains(.qwen4_35BA3B_oQ3e))
+        #endif
+        let shipsOQ3E = ProductRuntimeProviders.all.contains { $0.model == .qwen4_35BA3B_oQ3e }
+        XCTAssertTrue(
+            !shipsOQ3E || Qwen4OQ3EPublication.pinsPromotedMain,
+            "Qwen4 oQ3e-mtp is in the shipped registry while its entry pins the candidate commit")
+    }
+
+    /// Qwen4 `oQ3e-mtp` shares thinking, Draft ahead, KV cache, `.qwen4session`
+    /// persistence, and runner feature parity with 4-bit `oQ4e-mtp`, while
+    /// reporting 3-bit format text and refusing `oQ4e-mtp` artifacts.
+    func testQwen4OQ3ERuntimeParityAndCrossModelIsolation() throws {
+        #if arch(arm64)
+            let oq3Runtime = try XCTUnwrap(
+                ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B_oQ3e))
+            let oq4Runtime = try XCTUnwrap(
+                ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B))
+            XCTAssertEqual(oq3Runtime.capabilities.model, .qwen4_35BA3B_oQ3e)
+            XCTAssertEqual(oq3Runtime.capabilities.layout, .qwen4Container)
+            XCTAssertTrue(oq3Runtime.capabilities.hasDraftHead)
+            XCTAssertTrue(oq3Runtime.capabilities.supportsKVQuantization)
+            XCTAssertEqual(
+                oq3Runtime.capabilities.thinkingLevels, oq4Runtime.capabilities.thinkingLevels)
+            XCTAssertEqual(
+                oq3Runtime.capabilities.thinkingMarkers, oq4Runtime.capabilities.thinkingMarkers)
+
+            func discovered(sourceRepo: String, sourceRev: String) -> DiscoveredArtifact {
+                let index = ArtifactIndexIdentity(
+                    shape: .singleSourceUnits,
+                    repositories: [ArtifactSourceRepo(repoID: sourceRepo, revision: sourceRev)],
+                    format: "qwen4_moe_container", relationship: "byte-preserving repack",
+                    declaredFileCount: 85, declaredBytes: 30_022_475_776,
+                    tokenizer: ArtifactTokenizerIdentity(
+                        file: "tiktoken.model",
+                        bytes: UInt64(Qwen4Tokenizer.tiktokenModelBytes),
+                        sha256: Qwen4Tokenizer.tiktokenModelSHA256,
+                        sourceRepo: sourceRepo, sourceRevision: sourceRev, license: "LICENSE"),
+                    configuration: ArtifactConfigurationIdentity(
+                        file: "config.json", bytes: 2_048,
+                        sha256: String(repeating: "a", count: 64),
+                        sourceRepo: sourceRepo, sourceRevision: sourceRev),
+                    topLevelKeys: ["files", "format", "metadata_files", "source"],
+                    containerFormatVersion: 2)
+                return DiscoveredArtifact(
+                    rootPath: "/tmp/model", locationPath: "/tmp", index: index, model: nil,
+                    displayName: "Qwen4 35B-A3B", bytesOnDisk: 30_022_475_776, fileCount: 93,
+                    expectedFileCount: 93, expectedBytes: 30_022_475_776,
+                    verification: .fullyVerified, verifiedAt: Date(), scannedAt: Date())
+            }
+            let oq3Copy = discovered(
+                sourceRepo: Qwen4OQ3EPublication.sourceRepository,
+                sourceRev: Qwen4OQ3EPublication.sourceRevision)
+            let oq4Copy = discovered(
+                sourceRepo: Qwen4Publication.sourceRepository,
+                sourceRev: Qwen4Publication.sourceRevision)
+            XCTAssertTrue(oq3Runtime.accepts(oq3Copy))
+            XCTAssertFalse(oq3Runtime.accepts(oq4Copy))
+            XCTAssertTrue(oq4Runtime.accepts(oq4Copy))
+            XCTAssertFalse(oq4Runtime.accepts(oq3Copy))
+        #endif
+
+        var settings = ConversationSettings(
+            model: .qwen4_35BA3B_oQ3e, memoryBudgetBytes: 4_000_000_000)
+        settings.kvQuantMode = Qwen4KVQuantMode.q8.rawValue
+        let conversation = Conversation(settings: settings)
+        let runner = Qwen4ProductRuntimeProvider.runner(for: conversation, chat: nil)
+        XCTAssertEqual(runner.model, .qwen4_35BA3B_oQ3e)
+        XCTAssertEqual(runner.kvQuantMode, .q8)
+        XCTAssertEqual(
+            ConversationSessionStore.fileExtension(for: .qwen4_35BA3B_oQ3e),
+            ConversationSessionStore.qwen4FileExtension)
+        XCTAssertEqual(
+            ArtifactPrecisionPresentation.sentence(for: CatalogFixtures.qwen4OQ3E.descriptor),
+            "3-bit experts, mixed-bit layers, 6-bit output head")
+        XCTAssertEqual(
+            ArtifactPrecisionPresentation.sentence(for: CatalogFixtures.qwen4.descriptor),
+            "4-bit experts, 8-bit layers, 6-bit output head")
     }
 
     /// Until the Development page sets them, the expert pool, the lock of

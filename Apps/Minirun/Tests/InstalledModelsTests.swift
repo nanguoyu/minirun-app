@@ -17,8 +17,15 @@ import XCTest
 private final class FixtureStorage: StorageManaging, @unchecked Sendable {
     private let lock = NSLock()
     private var remembered: [StorageKey: URL] = [:]
+    private var lastResolved: [StorageKey: URL] = [:]
     private let scopeCoding = VerificationScopeCoding()
     private var resolvedScopes: [StorageScope] = []
+
+    func setLastResolved(_ url: URL, for key: StorageKey) {
+        lock.lock()
+        lastResolved[key] = url
+        lock.unlock()
+    }
 
     var lastResolvedScope: StorageScope? {
         lock.lock()
@@ -53,7 +60,7 @@ private final class FixtureStorage: StorageManaging, @unchecked Sendable {
 
     func resolve(_ key: StorageKey) throws -> StorageScope {
         lock.lock()
-        let url = remembered[key]
+        let url = lastResolved[key] ?? remembered[key]
         lock.unlock()
         guard let url else { throw StorageError.noBookmark(key) }
         let scope = StorageScope(url: url, coding: scopeCoding)
@@ -66,15 +73,19 @@ private final class FixtureStorage: StorageManaging, @unchecked Sendable {
     func bookmark(_ key: StorageKey) -> StorageBookmark? {
         lock.lock()
         let url = remembered[key]
+        let moved = lastResolved[key]
         lock.unlock()
         return url.map {
-            StorageBookmark(key: key, createdAt: Date(), recordedPath: $0.path, byteCount: 0)
+            StorageBookmark(
+                key: key, createdAt: Date(), recordedPath: $0.path, byteCount: 0,
+                lastResolvedPath: moved?.path)
         }
     }
 
     func forget(_ key: StorageKey) {
         lock.lock()
         remembered.removeValue(forKey: key)
+        lastResolved.removeValue(forKey: key)
         lock.unlock()
     }
 
@@ -241,6 +252,96 @@ final class InstalledModelsTests: XCTestCase {
         XCTAssertEqual(installed.installations(of: .kimiK3).count, 1)
     }
 
+    /// A registered location whose root itself is an artifact root only covers
+    /// that exact root, never a strictly deeper child path — because
+    /// `ArtifactLocator` stops at depth 0 on an artifact root and would never
+    /// discover a child nested underneath it.
+    func testArtifactRootLocationDoesNotCoverDeeperChildDestination() async throws {
+        try makeK3Artifact()
+        let outer = root.appendingPathComponent("k3-artifact", isDirectory: true)
+        installed.registerDownloadDestination(outer)
+        try await scan()
+        XCTAssertEqual(installed.locationKeys.count, 1)
+        XCTAssertEqual(installed.coveringLocationPath(of: outer), outer.path)
+
+        let child = outer.appendingPathComponent(
+            "DeepSeek-V4.1-Flash-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        try Data(
+            #"{"source_repo":"deepseek-ai/DeepSeek-V4.1-Flash","source_revision":"1111111111111111111111111111111111111111","units":[],"total_bytes":1}"#
+                .utf8
+        ).write(to: child.appendingPathComponent("index.json"))
+
+        XCTAssertNil(
+            installed.coveringLocationPath(of: child),
+            "an artifact-root location must not claim to cover a deeper child")
+
+        installed.registerDownloadDestination(child)
+        try await scan()
+
+        XCTAssertEqual(installed.locationKeys.count, 2)
+        XCTAssertEqual(installed.lastAddOutcome, .added(path: child.path))
+        XCTAssertTrue(installed.isInstalled(.kimiK3))
+        XCTAssertTrue(installed.isInstalled(.deepseekV41Flash))
+    }
+
+    /// The exact iPad 0.8.0 manifest-rooted case: a `manifest.json`-rooted
+    /// Qwen4 4-bit folder registered as a location must not cover a nested
+    /// Qwen4 3-bit child directory.
+    func testManifestRootedArtifactLocationDoesNotCoverNestedChildDestination() async throws {
+        let outer = root.appendingPathComponent(
+            "Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: outer, withIntermediateDirectories: true)
+        let qwen4BitManifest: [String: Any] = [
+            "format": "qwen4_moe_container",
+            "format_version": 2,
+            "source": [
+                "repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+                "revision": String(repeating: "1", count: 40),
+            ],
+            "files": ["layer00/layer00-experts.expb": ["bytes": 65_536]],
+            "metadata_files": [
+                "config.json": ["bytes": 2_048, "sha256": String(repeating: "a", count: 64)],
+                "tiktoken.model": ["bytes": 4_096, "sha256": String(repeating: "b", count: 64)],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: qwen4BitManifest)
+            .write(to: outer.appendingPathComponent("manifest.json"))
+
+        installed.registerDownloadDestination(outer)
+        try await scan()
+        XCTAssertEqual(installed.locationKeys.count, 1)
+        XCTAssertEqual(installed.coveringLocationPath(of: outer), outer.path)
+
+        let child = outer.appendingPathComponent(
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+        let qwen3BitManifest: [String: Any] = [
+            "format": "qwen4_moe_container",
+            "format_version": 3,
+            "source": [
+                "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                "revision": String(repeating: "2", count: 40),
+            ],
+            "files": ["layer00/layer00-experts.expb": ["bytes": 65_536]],
+            "metadata_files": [
+                "config.json": ["bytes": 2_048, "sha256": String(repeating: "c", count: 64)],
+                "tiktoken.model": ["bytes": 4_096, "sha256": String(repeating: "d", count: 64)],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: qwen3BitManifest)
+            .write(to: child.appendingPathComponent("manifest.json"))
+
+        XCTAssertNil(installed.coveringLocationPath(of: child))
+
+        installed.registerDownloadDestination(child)
+        try await scan()
+
+        XCTAssertEqual(installed.locationKeys.count, 2)
+        XCTAssertEqual(installed.lastAddOutcome, .added(path: child.path))
+        XCTAssertTrue(installed.isInstalled(.qwen4_35BA3B_GSQRCO))
+    }
+
     /// And where two nested locations are already registered — the shape an
     /// operator can reach by hand, and the shape older builds left behind — the
     /// page still sees one copy, through the location that covers it.
@@ -256,6 +357,155 @@ final class InstalledModelsTests: XCTestCase {
         XCTAssertEqual(copies.first?.locationPath, root.path)
         XCTAssertEqual(installed.installedCount, 1)
         XCTAssertNotNil(installed.preferredArtifact(for: .kimiK3))
+    }
+
+    /// Registering a non-artifact parent folder (such as `.../User`) while a
+    /// strictly-nested child artifact-root bookmark (`.../User/Qwen4-...`) is
+    /// already registered must retire the now-redundant child bookmark so
+    /// Storage holds one covering location rather than two overlapping grants.
+    func testRegisteringParentFolderRetiresCoveredChildArtifactRootBookmark() async throws {
+        let userFolder = root.appendingPathComponent("User", isDirectory: true)
+        let qwenRoot = userFolder.appendingPathComponent(
+            "Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        let siblingFolder = root.appendingPathComponent("Other", isDirectory: true)
+        let siblingArtifact = siblingFolder.appendingPathComponent(
+            "Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        let nonArtifactChild = userFolder.appendingPathComponent("Notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: qwenRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: siblingArtifact, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: nonArtifactChild, withIntermediateDirectories: true)
+        let qwenManifest: [String: Any] = [
+            "format": "qwen4_moe_container",
+            "format_version": 2,
+            "source": [
+                "repo": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+                "revision": String(repeating: "1", count: 40),
+            ],
+            "files": ["layer00/layer00-experts.expb": ["bytes": 65_536]],
+            "metadata_files": [
+                "config.json": ["bytes": 2_048, "sha256": String(repeating: "a", count: 64)],
+                "tiktoken.model": ["bytes": 4_096, "sha256": String(repeating: "b", count: 64)],
+            ],
+        ]
+        let manifestData = try JSONSerialization.data(withJSONObject: qwenManifest)
+        try manifestData.write(to: qwenRoot.appendingPathComponent("manifest.json"))
+        try manifestData.write(to: siblingArtifact.appendingPathComponent("manifest.json"))
+
+        installed.registerDownloadDestination(qwenRoot)
+        installed.addLocation(siblingArtifact)
+        installed.addLocation(nonArtifactChild)
+        try await scan()
+        XCTAssertEqual(installed.locationKeys.count, 3)
+
+        installed.registerDownloadDestination(userFolder)
+        try await scan()
+
+        let remainingPaths = Set(
+            installed.locationKeys.compactMap { installed.recordedPath(of: $0) }
+                .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path })
+        XCTAssertFalse(
+            remainingPaths.contains(qwenRoot.standardizedFileURL.path),
+            "covered child artifact-root bookmark must be retired when parent is registered")
+        XCTAssertTrue(remainingPaths.contains(userFolder.standardizedFileURL.path))
+        XCTAssertTrue(
+            remainingPaths.contains(siblingArtifact.standardizedFileURL.path),
+            "artifact root outside the newly registered parent must stay")
+        XCTAssertTrue(
+            remainingPaths.contains(nonArtifactChild.standardizedFileURL.path),
+            "non-artifact child folder bookmark must not be retired")
+        XCTAssertEqual(installed.locationKeys.count, 3)
+    }
+
+    /// Child artifact-root bookmarks that `ArtifactLocator.scan(parentURL)`
+    /// cannot reach — deeper than `maximumDepth` (depth 3), inside a hidden
+    /// directory (`.models/...`), or nested beneath another artifact root —
+    /// must NOT be retired when registering `parentURL`.
+    func testRegisteringParentFolderKeepsUnreachableDepth3AndHiddenChildBookmarks() async throws {
+        let userFolder = root.appendingPathComponent("User", isDirectory: true)
+        let depth3Root = userFolder
+            .appendingPathComponent("Archive", isDirectory: true)
+            .appendingPathComponent("Nested", isDirectory: true)
+            .appendingPathComponent("Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        let hiddenRoot = userFolder
+            .appendingPathComponent(".models", isDirectory: true)
+            .appendingPathComponent("Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        let outerArtifact = userFolder.appendingPathComponent("OuterArtifact", isDirectory: true)
+        let nestedInsideArtifact = outerArtifact.appendingPathComponent(
+            "InnerArtifact", isDirectory: true)
+        for dir in [depth3Root, hiddenRoot, outerArtifact, nestedInsideArtifact] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data(k3Index.utf8).write(to: dir.appendingPathComponent("index.json"))
+        }
+
+        installed.addLocation(depth3Root)
+        installed.addLocation(hiddenRoot)
+        installed.addLocation(nestedInsideArtifact)
+        try await scan()
+        XCTAssertEqual(installed.locationKeys.count, 3)
+
+        installed.addLocation(userFolder)
+        try await scan()
+
+        let remainingPaths = Set(
+            installed.locationKeys.compactMap { installed.recordedPath(of: $0) }
+                .map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.path })
+        XCTAssertTrue(
+            remainingPaths.contains(depth3Root.standardizedFileURL.path),
+            "depth-3 artifact root cannot be scanned from parent and must be kept")
+        XCTAssertTrue(
+            remainingPaths.contains(hiddenRoot.standardizedFileURL.path),
+            "hidden-directory artifact root cannot be scanned from parent and must be kept")
+        XCTAssertTrue(
+            remainingPaths.contains(nestedInsideArtifact.standardizedFileURL.path),
+            "artifact nested under a depth-1 artifact root cannot be scanned from parent and must be kept")
+        XCTAssertTrue(remainingPaths.contains(userFolder.standardizedFileURL.path))
+        XCTAssertEqual(installed.locationKeys.count, 4)
+    }
+
+    /// A bookmark whose `recordedPath` was originally under `.../User/Qwen4`
+    /// but whose current `lastResolvedPath` moved elsewhere (`.../Archive/Qwen4`
+    /// or `.../User/Qwen4-kept`) must NOT be retired when registering `.../User`
+    /// or forgotten when deleting a new `.../User/Qwen4`.
+    func testMovedBookmarkUsesLastResolvedPathInsteadOfStaleRecordedPath() async throws {
+        let userFolder = root.appendingPathComponent("User", isDirectory: true)
+        let originalPath = userFolder.appendingPathComponent("Qwen4", isDirectory: true)
+        let movedOutside = root.appendingPathComponent("Archive/Qwen4", isDirectory: true)
+        try FileManager.default.createDirectory(at: originalPath, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: movedOutside, withIntermediateDirectories: true)
+        try Data(k3Index.utf8).write(to: originalPath.appendingPathComponent("index.json"))
+        try Data(k3Index.utf8).write(to: movedOutside.appendingPathComponent("index.json"))
+
+        installed.addLocation(originalPath)
+        let movedKey = try XCTUnwrap(installed.locationKeys.first)
+        // Simulate the bookmarked directory having been moved outside `User`:
+        // `recordedPath` is still `.../User/Qwen4`, while `lastResolvedPath` is
+        // `.../Archive/Qwen4`.
+        storage.setLastResolved(movedOutside, for: movedKey)
+        try await scan()
+
+        installed.addLocation(userFolder)
+        try await scan()
+        XCTAssertTrue(
+            installed.locationKeys.contains(movedKey),
+            "bookmark moved outside parent must not be retired based on stale recordedPath")
+
+        // Now delete the new `.../User/Qwen4` via `userFolder`: the bookmark
+        // pointing at `.../Archive/Qwen4` must NOT be forgotten.
+        let artifactInUser = try XCTUnwrap(
+            installed.installations(of: .kimiK3).first {
+                URL(fileURLWithPath: $0.rootPath, isDirectory: true).standardizedFileURL.path
+                    == originalPath.standardizedFileURL.path
+            })
+        _ = try await installed.remove(artifactInUser)
+        try await scan()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originalPath.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movedOutside.path))
+        XCTAssertTrue(
+            installed.locationKeys.contains(movedKey),
+            "bookmark moved to Archive/Qwen4 must not be forgotten when deleting User/Qwen4")
     }
 
     /// The hand-off, from the app's side: a finished transfer's proof turns the
@@ -788,6 +1038,144 @@ final class InstalledModelsTests: XCTestCase {
         XCTAssertNil(
             model.localCopyRemovalNotice(for: artifact),
             "the row leaving the list is the whole confirmation")
+    }
+
+    func testRemovingDirectlyRegisteredArtifactRootDeletesContentsAndForgetsBookmark()
+        async throws
+    {
+        let artifactDir = root.appendingPathComponent("DirectK3Artifact", isDirectory: true)
+        let nestedDir = artifactDir.appendingPathComponent("layer00", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let indexData = Data(k3Index.utf8)
+        let payloadData = Data(repeating: 0x5A, count: 128)
+        try indexData.write(to: artifactDir.appendingPathComponent("index.json"))
+        try payloadData.write(to: nestedDir.appendingPathComponent("weights.bin"))
+
+        installed.addLocation(artifactDir)
+        try await scan()
+
+        let location = try XCTUnwrap(installed.report.locations.first)
+        XCTAssertTrue(location.isArtifactRoot)
+        let artifact = try XCTUnwrap(installed.preferredArtifact(for: .kimiK3))
+        XCTAssertEqual(
+            URL(fileURLWithPath: location.rootPath).standardizedFileURL.path,
+            URL(fileURLWithPath: artifact.rootPath).standardizedFileURL.path)
+
+        let receipt = try await installed.remove(artifact)
+
+        XCTAssertEqual(receipt.removedRegularFileBytes, UInt64(indexData.count + payloadData.count))
+        XCTAssertGreaterThanOrEqual(receipt.removedEntryCount, 3)
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: nestedDir.appendingPathComponent("weights.bin").path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: artifactDir.appendingPathComponent("index.json").path))
+        XCTAssertTrue(installed.locationKeys.isEmpty, "retired artifact-root bookmark must be forgotten")
+    }
+
+    func testAppRemovalOfDirectlyRegisteredContainerManifestRootForgetsBookmarkAndJobRecord()
+        async throws
+    {
+        let artifactDir = root.appendingPathComponent("DirectQwen4OQ3e", isDirectory: true)
+        let globalDir = artifactDir.appendingPathComponent("global00", isDirectory: true)
+        try FileManager.default.createDirectory(at: globalDir, withIntermediateDirectories: true)
+        let digest = String(repeating: "d", count: 64)
+        let manifest = Data(
+            """
+            {
+              "format": "qwen4_moe_container",
+              "format_version": 2,
+              "source": {
+                "repo": "\(Qwen4OQ3EPublication.sourceRepository)",
+                "revision": "\(Qwen4OQ3EPublication.sourceRevision)"
+              },
+              "files": {"global00/weights.bin": {"bytes": 32}},
+              "metadata_files": {
+                "config.json": {"bytes": 4, "sha256": "\(digest)"},
+                "tiktoken.model": {"bytes": 4, "sha256": "\(digest)"}
+              }
+            }
+            """.utf8)
+        try manifest.write(to: artifactDir.appendingPathComponent("manifest.json"))
+        try Data(repeating: 0x11, count: 32).write(
+            to: globalDir.appendingPathComponent("weights.bin"))
+
+        installed.addLocation(artifactDir)
+        try await scan()
+
+        let artifact = try XCTUnwrap(installed.preferredArtifact(for: .qwen4_35BA3B_oQ3e))
+        let oq3eEntry = try XCTUnwrap(CatalogFixtures.entry(.qwen4_35BA3B_oQ3e))
+        let plan = try XCTUnwrap(PlanBuilder.plan(for: oq3eEntry))
+        let stateStore = InMemoryDownloadStateStore()
+        let job = DownloadJobID()
+        try stateStore.save(
+            DownloadJobState(
+                job: job, plan: plan, destinationPath: artifact.rootPath,
+                destinationBookmark: Data("bookmark".utf8),
+                artifactRootPath: artifact.rootPath,
+                artifactRootDevice: nil, artifactRootInode: nil,
+                options: DownloadOptions(), fileStates: [:], runState: .finished,
+                createdAt: Date(), updatedAt: Date()))
+        let conversations = root.appendingPathComponent(
+            "DirectRemovalConversations", isDirectory: true)
+        let model = AppModel(
+            entries: CatalogFixtures.all,
+            catalogSnapshot: CatalogFixtures.snapshot,
+            store: ConversationStore(directory: conversations),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(entries: CatalogFixtures.all),
+                stateStore: stateStore, restoresPersistedJobs: false, setupError: nil),
+            installed: installed, startDiscovery: false)
+
+        let removed = await model.removeLocalCopy(artifact)
+
+        XCTAssertTrue(removed)
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: globalDir.appendingPathComponent("weights.bin").path))
+        XCTAssertTrue(installed.locationKeys.isEmpty)
+        XCTAssertNil(try stateStore.load(job))
+        XCTAssertNil(model.localCopyRemovalNotice(for: artifact))
+    }
+
+    /// When a covering parent location and a redundant child bookmark pointing
+    /// to the same artifact root both exist, removing the artifact through the
+    /// parent must also forget the now-dead child bookmark so Storage does not
+    /// show an orphaned "Can't open" location after rescanning.
+    func testRemovingArtifactViaParentLocationForgetsRedundantChildBookmark() async throws {
+        try makeK3Artifact(payloadBytes: 64)
+        let artifactURL = root.appendingPathComponent("k3-artifact", isDirectory: true)
+        installed.addLocation(root)
+        installed.addLocation(artifactURL)
+        try await scan()
+        XCTAssertEqual(installed.locationKeys.count, 2)
+
+        let artifact = try XCTUnwrap(installed.preferredArtifact(for: .kimiK3))
+        XCTAssertEqual(
+            URL(fileURLWithPath: artifact.locationPath, isDirectory: true)
+                .standardizedFileURL.path,
+            root.standardizedFileURL.path)
+
+        _ = try await installed.remove(artifact)
+        try await scan()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: artifactURL.path))
+        XCTAssertEqual(
+            installed.locationKeys.count, 1,
+            "redundant child bookmark for deleted artifact must be forgotten")
+        XCTAssertEqual(
+            URL(
+                fileURLWithPath: try XCTUnwrap(
+                    installed.recordedPath(of: try XCTUnwrap(installed.locationKeys.first))),
+                isDirectory: true
+            ).standardizedFileURL.path,
+            root.standardizedFileURL.path)
+        XCTAssertTrue(
+            installed.report.locations.allSatisfy(\.isMounted),
+            "no orphaned unopenable bookmark may remain after removal")
     }
 
     func testVerificationResolvesTheOwningLocationAndRemapsTheArtifact() async throws {
@@ -1586,12 +1974,12 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
 
     func testAVerifiedOriginalCopyKeepsItsEvidenceChatsAndVerifiesAfterTheMove() async throws {
         try await assertAVerifiedCopyOutlivesTheMove(
-            .original, named: "DeepSeek V4.1 Flash (4-bit, original release)")
+            .original, named: "DeepSeek V4.1 Flash")
     }
 
     func testAVerified1017CopyKeepsItsEvidenceChatsAndVerifiesAfterTheMove() async throws {
         try await assertAVerifiedCopyOutlivesTheMove(
-            .release1017, named: "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+            .release1017, named: "DeepSeek V4.1 Flash 1017")
     }
 
     private func assertAVerifiedCopyOutlivesTheMove(
@@ -1788,10 +2176,10 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         copies = installed.installations(of: .deepseekV41Flash)
         XCTAssertEqual(
             ModelLocationsView.release(of: try row(earlier, in: installed), among: copies),
-            "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+            "DeepSeek V4.1 Flash 1017")
         XCTAssertEqual(
             ModelLocationsView.release(of: try row(listed, in: installed), among: copies),
-            "DeepSeek V4.1 Flash (4-bit)")
+            "DeepSeek V4.1 Flash 1214")
     }
 
     /// A 1017 download that was started before the move and finishes after it:
@@ -1823,7 +2211,7 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         XCTAssertEqual(
             finished.verification, .fullyVerified,
             installed.verificationOutcome[copy] ?? "the proof was never spent")
-        XCTAssertEqual(finished.displayName, "DeepSeek V4.1 Flash (4-bit, 1017 release)")
+        XCTAssertEqual(finished.displayName, "DeepSeek V4.1 Flash 1017")
         XCTAssertEqual(
             installed.runnableArtifact(for: .deepseekV41Flash)?.rootPath, finished.rootPath)
         XCTAssertEqual(transport.servedTrees, [key(publication(.release1017))])
@@ -1855,7 +2243,7 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         XCTAssertEqual(entries.count, 1)
         let entry = try XCTUnwrap(entries.first)
         XCTAssertEqual(entry.id, .deepseekV41Flash)
-        XCTAssertEqual(entry.descriptor.displayName, "DeepSeek V4.1 Flash (4-bit)")
+        XCTAssertEqual(entry.descriptor.displayName, "DeepSeek V4.1 Flash 1214")
         XCTAssertEqual(entry.provenanceSubtitle, DeepSeekV41Release.release1214.publicationRepository)
         XCTAssertNotNil(entry.memory.deepSeekLadder, "1214 has the original's block ladder")
         XCTAssertEqual(entry.memory.census, CatalogFixtures.deepseekV41Flash.memory.census)
@@ -1880,7 +2268,7 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
             let artifact = DiscoveredArtifact(
                 rootPath: location.appendingPathComponent(folderName(release)).path,
                 locationPath: location.path, index: index, model: .deepseekV41Flash,
-                displayName: "DeepSeek V4.1 Flash (4-bit)", bytesOnDisk: bytes, fileCount: held.count,
+                displayName: "DeepSeek V4.1 Flash 1214", bytesOnDisk: bytes, fileCount: held.count,
                 expectedFileCount: held.count, expectedBytes: bytes,
                 verification: .fullyVerified, verifiedAt: Date(), scannedAt: Date())
             let report = DiscoveryReport(
@@ -2022,7 +2410,7 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
     {
         ModelCatalogSnapshot(
             generatedAt: Date(), origin: .live,
-            models: [try descriptor(repository, files, displayName: "DeepSeek V4.1 Flash (4-bit)")],
+            models: [try descriptor(repository, files, displayName: "DeepSeek V4.1 Flash 1214")],
             retained: [])
     }
 
@@ -2034,15 +2422,14 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
             models: [
                 try descriptor(
                     publication(.release1214), files(.release1214),
-                    displayName: "DeepSeek V4.1 Flash (4-bit)")
+                    displayName: "DeepSeek V4.1 Flash 1214")
             ],
             retained: try releases.map { release in
                 RetainedPublication(
                     descriptor: try descriptor(
                         publication(release), files(release),
-                        displayName: "DeepSeek V4.1 Flash (4-bit, "
-                            + (release == .original
-                                ? "original release)" : "\(release.name) release)")),
+                        displayName: release == .original
+                            ? "DeepSeek V4.1 Flash" : "DeepSeek V4.1 Flash \(release.name)"),
                     sourceRepository: release.sourceRepository,
                     sourceRevision: release.sourceRevision)
             })

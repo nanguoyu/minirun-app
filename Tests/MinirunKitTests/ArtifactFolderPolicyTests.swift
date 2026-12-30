@@ -275,4 +275,208 @@ final class ArtifactFolderPolicyTests: XCTestCase {
         XCTAssertEqual(layout.state, .absent)
         XCTAssertTrue(layout.state.allowsWriting)
     }
+
+    // MARK: - Container manifests and nested artifact refusal
+
+    private func writeContainerManifest(
+        in directory: URL, format: String, formatVersion: Int, layout: String? = nil,
+        sourceRepo: String, sourceRevision: String = String(repeating: "2", count: 40),
+        tokenizerFilename: String = "tiktoken.model"
+    ) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var document: [String: Any] = [
+            "format": format,
+            "format_version": formatVersion,
+            "source": [
+                "repo": sourceRepo,
+                "revision": sourceRevision,
+            ],
+            "files": [
+                "layer00/layer00-experts.expb": ["bytes": 65_536]
+            ],
+            "metadata_files": [
+                "config.json": [
+                    "bytes": 2_048,
+                    "sha256": String(repeating: "a", count: 64),
+                ],
+                tokenizerFilename: [
+                    "bytes": 4_096,
+                    "sha256": String(repeating: "b", count: 64),
+                ],
+            ],
+        ]
+        if let layout { document["layout"] = layout }
+        let data = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys])
+        try data.write(to: directory.appendingPathComponent("manifest.json"))
+    }
+
+    func testManifestRootedContainersAreClassifiedAsReusableForTheirOwnModel() throws {
+        let cases: [(model: ModelID, repoID: String, format: String, version: Int, layout: String?, sourceRepo: String, tokenizer: String)] = [
+            (
+                .qwen4_35BA3B, "nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun",
+                "qwen4_moe_container", 2, nil,
+                "mlx-community/Qwen4-35B-A3B-oQ4e-mtp", "tiktoken.model"
+            ),
+            (
+                .qwen4_35BA3B_GSQRCO, "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+                "qwen4_moe_container", 3, nil,
+                "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "tiktoken.model"
+            ),
+            (
+                .deepseekV41Flash_GSQRCO, "nanguoyu/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-minirun",
+                "v41_flash_layer_streams", 2, "gguf",
+                "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF", "tokenizer.json"
+            ),
+        ]
+
+        for entry in cases {
+            let folderName = try XCTUnwrap(
+                ArtifactFolderPolicy.subfolderName(forRepositoryID: entry.repoID))
+            let folder = root.appendingPathComponent(folderName, isDirectory: true)
+            try writeContainerManifest(
+                in: folder, format: entry.format, formatVersion: entry.version,
+                layout: entry.layout, sourceRepo: entry.sourceRepo,
+                tokenizerFilename: entry.tokenizer)
+            let repo = HuggingFaceRepoRef(
+                repoID: entry.repoID, revision: String(repeating: "c", count: 40))
+
+            XCTAssertEqual(
+                ArtifactFolderPolicy.classify(folder, repository: repo, model: entry.model),
+                .reusable,
+                "manifest.json-rooted \(entry.model.rawValue) folder should be reusable")
+            let resolved = try XCTUnwrap(
+                ArtifactFolderPolicy.resolve(picked: folder, repository: repo, model: entry.model))
+            XCTAssertEqual(resolved.directory.path, folder.standardizedFileURL.path)
+            XCTAssertEqual(resolved.state, .reusable)
+        }
+    }
+
+    func testManifestRootedFolderHoldingAnotherModelIsRefusedByName() throws {
+        let folder = root.appendingPathComponent(
+            "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun", isDirectory: true)
+        try writeContainerManifest(
+            in: folder, format: "qwen4_moe_container", formatVersion: 2,
+            sourceRepo: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+        let repo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+            revision: String(repeating: "c", count: 40))
+
+        let refusal = try XCTUnwrap(
+            ArtifactFolderPolicy.classify(
+                folder, repository: repo, model: .qwen4_35BA3B_GSQRCO
+            ).refusal)
+        XCTAssertTrue(refusal.contains("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"))
+    }
+
+    func testResolveRefusesNestingAnotherModelInsideAnExistingManifestRootedArtifact() throws {
+        let qwen4Bit = root.appendingPathComponent(
+            "Qwen4-35B-A3B-oQ4e-mtp-minirun", isDirectory: true)
+        try writeContainerManifest(
+            in: qwen4Bit, format: "qwen4_moe_container", formatVersion: 2,
+            sourceRepo: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+
+        let qwen3BitRepo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+            revision: String(repeating: "d", count: 40))
+        let layout = try XCTUnwrap(
+            ArtifactFolderPolicy.resolve(
+                picked: qwen4Bit, repository: qwen3BitRepo, model: .qwen4_35BA3B_GSQRCO))
+
+        XCTAssertFalse(layout.state.allowsWriting)
+        let refusal = try XCTUnwrap(layout.state.refusal)
+        XCTAssertTrue(refusal.contains(qwen4Bit.standardizedFileURL.path))
+        XCTAssertTrue(refusal.contains("mlx-community/Qwen4-35B-A3B-oQ4e-mtp"))
+    }
+
+    func testResolveRefusesNestingAnotherModelInsideAnExistingIndexRootedArtifact() throws {
+        let kimi = root.appendingPathComponent("Kimi-K3-minirun", isDirectory: true)
+        try writeIndex(in: kimi, sourceRepo: "moonshotai/Kimi-K3")
+
+        let v41Repo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/DeepSeek-V4.1-Flash-minirun",
+            revision: String(repeating: "e", count: 40))
+        let layout = try XCTUnwrap(
+            ArtifactFolderPolicy.resolve(
+                picked: kimi, repository: v41Repo, model: .deepseekV41Flash))
+
+        XCTAssertFalse(layout.state.allowsWriting)
+        let refusal = try XCTUnwrap(layout.state.refusal)
+        XCTAssertTrue(refusal.contains(kimi.standardizedFileURL.path))
+        XCTAssertTrue(refusal.contains("moonshotai/Kimi-K3"))
+    }
+
+    func testResolveAllowsNonContainerManifestInPickedParentFolder() throws {
+        let parent = root.appendingPathComponent("Downloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try Data(#"{"name":"unrelated-web-app"}"#.utf8)
+            .write(to: parent.appendingPathComponent("manifest.json"))
+
+        let qwen3BitRepo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-minirun",
+            revision: String(repeating: "d", count: 40))
+        let layout = try XCTUnwrap(
+            ArtifactFolderPolicy.resolve(
+                picked: parent, repository: qwen3BitRepo, model: .qwen4_35BA3B_GSQRCO))
+
+        XCTAssertEqual(layout.state, .absent)
+        XCTAssertTrue(layout.state.allowsWriting)
+    }
+
+    func testResolveResumesCustomNamedAndFinderDeduplicatedSameModelArtifactRootInPlace() throws {
+        let custom = root.appendingPathComponent("my-qwen4", isDirectory: true)
+        try writeContainerManifest(
+            in: custom, format: "qwen4_moe_container", formatVersion: 2,
+            sourceRepo: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+
+        let qwen4BitRepo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/Qwen4-35B-A3B-oQ4e-mtp-minirun",
+            revision: String(repeating: "f", count: 40))
+        let customLayout = try XCTUnwrap(
+            ArtifactFolderPolicy.resolve(
+                picked: custom, repository: qwen4BitRepo, model: .qwen4_35BA3B))
+
+        XCTAssertEqual(customLayout.directory.path, custom.standardizedFileURL.path)
+        XCTAssertEqual(customLayout.parent.path, root.standardizedFileURL.path)
+        XCTAssertEqual(customLayout.subfolderName, "my-qwen4")
+        XCTAssertEqual(customLayout.state, .reusable)
+        XCTAssertTrue(customLayout.state.allowsWriting)
+
+        let deduplicated = root.appendingPathComponent(
+            "Qwen4-35B-A3B-oQ3e-mtp-minirun 2", isDirectory: true)
+        try writeContainerManifest(
+            in: deduplicated, format: "qwen4_moe_container", formatVersion: 2,
+            sourceRepo: "mlx-community/Qwen4-35B-A3B-oQ3e-mtp")
+        let qwen3BitRepo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/Qwen4-35B-A3B-oQ3e-mtp-minirun",
+            revision: String(repeating: "e", count: 40))
+        let dedupLayout = try XCTUnwrap(
+            ArtifactFolderPolicy.resolve(
+                picked: deduplicated, repository: qwen3BitRepo, model: .qwen4_35BA3B_oQ3e))
+
+        XCTAssertEqual(dedupLayout.directory.path, deduplicated.standardizedFileURL.path)
+        XCTAssertEqual(dedupLayout.parent.path, root.standardizedFileURL.path)
+        XCTAssertEqual(dedupLayout.subfolderName, "Qwen4-35B-A3B-oQ3e-mtp-minirun 2")
+        XCTAssertEqual(dedupLayout.state, .reusable)
+        XCTAssertTrue(dedupLayout.state.allowsWriting)
+    }
+
+    func testResolveStillRefusesCustomNamedArtifactRootHoldingIncompatibleRelease() throws {
+        let oldCopy = root.appendingPathComponent("v41-1017-copy", isDirectory: true)
+        let earlier = RetainedPublications.deepseekV41Flash1017
+        try writeIndex(
+            in: oldCopy, sourceRepo: earlier.sourceRepository,
+            sourceRevision: earlier.sourceRevision)
+
+        let v411214Repo = HuggingFaceRepoRef(
+            repoID: "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun",
+            revision: String(repeating: "a", count: 40))
+        let layout = try XCTUnwrap(
+            ArtifactFolderPolicy.resolve(
+                picked: oldCopy, repository: v411214Repo, model: .deepseekV41Flash))
+
+        XCTAssertFalse(layout.state.allowsWriting)
+        let refusal = try XCTUnwrap(layout.state.refusal)
+        XCTAssertTrue(refusal.contains(oldCopy.standardizedFileURL.path))
+        XCTAssertTrue(refusal.contains(earlier.sourceRepository))
+    }
 }

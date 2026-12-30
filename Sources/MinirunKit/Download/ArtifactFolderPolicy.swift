@@ -95,6 +95,11 @@ public enum ArtifactFolderPolicy {
     /// classification must not become a several-gigabyte read.
     static let maximumIndexBytes: Int64 = 8 << 20
 
+    /// The largest container `manifest.json` this policy will read, matching
+    /// ``ArtifactLocator/maximumContainerManifestBytes``.
+    static let maximumContainerManifestBytes: Int64 = Int64(
+        ArtifactLocator.maximumContainerManifestBytes)
+
     // MARK: - The name
 
     /// `owner/Name-minirun` → `Name-minirun`. Nil when the id is not the
@@ -115,6 +120,15 @@ public enum ArtifactFolderPolicy {
     /// The sentence a refusal shows when the folder holds something else.
     public static func occupiedRefusal(_ url: URL) -> String {
         "\(url.standardizedFileURL.path) already exists and holds something else"
+    }
+
+    /// Whether `directory` itself is already an artifact root (carries an
+    /// `index.json` or container `manifest.json`).
+    public static func isArtifactRoot(_ directory: URL) -> Bool {
+        if case .parsed = identityDocument(in: directory.standardizedFileURL) {
+            return true
+        }
+        return false
     }
 
     // MARK: - Where the bytes go
@@ -139,6 +153,34 @@ public enum ArtifactFolderPolicy {
         if standardized.lastPathComponent == name {
             parent = standardized.deletingLastPathComponent()
             directory = standardized
+        } else if case .parsed(let filename, let identity) = identityDocument(in: standardized) {
+            if verdict(for: identity, repository: repository, model: model) == .matches {
+                // The operator pointed directly at a custom-named or
+                // Finder-deduplicated folder (e.g. `qwen4-3bit` or
+                // `Qwen4-35B-A3B-oQ3e-mtp-minirun 2`) that already belongs to
+                // this model and release: resume in place rather than refusing
+                // or nesting a second copy underneath it.
+                return DownloadDestinationLayout(
+                    parent: standardized.deletingLastPathComponent(),
+                    directory: standardized,
+                    subfolderName: standardized.lastPathComponent,
+                    state: classify(
+                        standardized, repository: repository, model: model,
+                        plannedPaths: plannedPaths))
+            }
+            // Never nest a second model or incompatible release inside an
+            // existing artifact root: `ArtifactLocator` stops descending at
+            // depth 0 once it finds an `index.json` or container
+            // `manifest.json`, so anything written underneath `picked` would
+            // both corrupt `picked` and go undiscovered.
+            let named = identity.repositories.map(\.repoID).joined(separator: ", ")
+            return DownloadDestinationLayout(
+                parent: standardized,
+                directory: standardized.appendingPathComponent(name, isDirectory: true),
+                subfolderName: name,
+                state: .occupied(
+                    reason: "\(standardized.path) already holds another artifact "
+                        + "(its \(filename) names \(named))"))
         } else {
             parent = standardized
             directory = standardized.appendingPathComponent(name, isDirectory: true)
@@ -171,9 +213,10 @@ public enum ArtifactFolderPolicy {
     /// - Parameters:
     ///   - plannedPaths: every repository-relative path the transfer will
     ///     write, when they are known. Nil before a plan has been fetched; the
-    ///     folder is then recognised by its `index.json` alone, plus the
-    ///     narrower rule that a folder of nothing but this app's own part files
-    ///     is this app's own interrupted work.
+    ///     folder is then recognised by its `index.json` or container
+    ///     `manifest.json` alone, plus the narrower rule that a folder of
+    ///     nothing but this app's own part files is this app's own interrupted
+    ///     work.
     public static func classify(
         _ url: URL, repository: HuggingFaceRepoRef, model: ModelID? = nil,
         plannedPaths: [String]? = nil
@@ -203,12 +246,16 @@ public enum ArtifactFolderPolicy {
         let content = entries.filter { !ignoredEntries.contains($0) }
         if content.isEmpty { return .empty }
 
-        switch indexVerdict(in: directory, repository: repository, model: model) {
-        case .matches: return .reusable
-        case .names(let other):
-            return .occupied(
-                reason: "\(path) already exists and holds another artifact "
-                    + "(its index.json names \(other))")
+        switch identityDocument(in: directory) {
+        case .parsed(let filename, let identity):
+            switch verdict(for: identity, repository: repository, model: model) {
+            case .matches: return .reusable
+            case .names(let other):
+                return .occupied(
+                    reason: "\(path) already exists and holds another artifact "
+                        + "(its \(filename) names \(other))")
+            case .absent, .unreadable: break
+            }
         case .absent, .unreadable: break
         }
 
@@ -232,19 +279,56 @@ public enum ArtifactFolderPolicy {
         case names(String)
     }
 
+    enum IdentityDocument {
+        case absent
+        case unreadable
+        case parsed(filename: String, identity: ArtifactIndexIdentity)
+    }
+
+    static func identityDocument(in directory: URL) -> IdentityDocument {
+        let indexURL = directory.appendingPathComponent("index.json", isDirectory: false)
+        var metadata = stat()
+        if lstat(indexURL.path, &metadata) == 0 {
+            guard metadata.st_mode & S_IFMT == S_IFREG,
+                metadata.st_size > 0, metadata.st_size <= maximumIndexBytes,
+                let data = try? Data(contentsOf: indexURL)
+            else { return .unreadable }
+            let identity = ArtifactIndexIdentity.parse(data)
+            guard !identity.repositories.isEmpty else { return .unreadable }
+            return .parsed(filename: "index.json", identity: identity)
+        }
+        guard errno == ENOENT else { return .unreadable }
+
+        let manifestFilename = ArtifactIndexIdentity.containerManifestFilename
+        let manifestURL = directory.appendingPathComponent(manifestFilename, isDirectory: false)
+        var manifestMeta = stat()
+        guard lstat(manifestURL.path, &manifestMeta) == 0 else {
+            return errno == ENOENT ? .absent : .unreadable
+        }
+        guard manifestMeta.st_mode & S_IFMT == S_IFREG,
+            manifestMeta.st_size > 0, manifestMeta.st_size <= maximumContainerManifestBytes,
+            let data = try? Data(contentsOf: manifestURL)
+        else { return .unreadable }
+        guard let identity = ArtifactIndexIdentity.containerManifest(data),
+            !identity.repositories.isEmpty
+        else { return .absent }
+        return .parsed(filename: manifestFilename, identity: identity)
+    }
+
     static func indexVerdict(
         in directory: URL, repository: HuggingFaceRepoRef, model: ModelID?
     ) -> IndexVerdict {
-        let indexURL = directory.appendingPathComponent("index.json", isDirectory: false)
-        var metadata = stat()
-        guard lstat(indexURL.path, &metadata) == 0 else { return .absent }
-        guard metadata.st_mode & S_IFMT == S_IFREG,
-            metadata.st_size > 0, metadata.st_size <= maximumIndexBytes,
-            let data = try? Data(contentsOf: indexURL)
-        else { return .unreadable }
+        switch identityDocument(in: directory) {
+        case .absent: return .absent
+        case .unreadable: return .unreadable
+        case .parsed(_, let identity):
+            return verdict(for: identity, repository: repository, model: model)
+        }
+    }
 
-        let identity = ArtifactIndexIdentity.parse(data)
-        guard !identity.repositories.isEmpty else { return .unreadable }
+    private static func verdict(
+        for identity: ArtifactIndexIdentity, repository: HuggingFaceRepoRef, model: ModelID?
+    ) -> IndexVerdict {
         let wanted = repository.repoID.lowercased()
         for source in identity.repositories {
             let named = source.repoID.lowercased()
@@ -252,11 +336,16 @@ public enum ArtifactFolderPolicy {
             if named == wanted { return .matches }
             // Otherwise the upstream the repack was made from: a directory
             // fetched from `nanguoyu/Kimi-K3-minirun` carries an index that
-            // says `moonshotai/Kimi-K3` and nothing else.
+            // says `moonshotai/Kimi-K3` and nothing else, and a container's
+            // `manifest.json` names its upstream in `upstreamRepositories` or
+            // `catalogGatedUpstreamRepositories`.
             // Not when the folder holds one release and the plan is another
             // publication of the same model: a 1214 transfer must not adopt
             // a 1017 container's folder as its own.
-            if let model, ArtifactIdentityMatcher.upstreamRepositories[named] == model,
+            let upstreamModel =
+                ArtifactIdentityMatcher.upstreamRepositories[named]
+                ?? ArtifactIdentityMatcher.catalogGatedUpstreamRepositories[named]
+            if let model, upstreamModel == model,
                 !RetainedPublications.contradicts(
                     identity, plannedRepository: repository.repoID)
             {

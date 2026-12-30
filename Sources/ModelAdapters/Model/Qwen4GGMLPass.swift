@@ -78,8 +78,9 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
             return false
             #endif
         }
-        /// Default value for ``fillsGPUGaps``: on for macOS, off elsewhere, where the energy it
-        /// takes counts for more than the speed.
+        /// Default value for ``fillsGPUGaps``: on for macOS, off elsewhere (regressed Qwen4 3-bit
+        /// streaming decode by 13.8% on iPad19,1 / A20 Pro; see
+        /// `docs/experiments/2026-12-29-ipad-a20pro-qwen4-3bit-gap-filler.md`).
         public static var defaultFillsGPUGaps: Bool {
             #if os(macOS)
             return true
@@ -139,6 +140,13 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         /// 47 tok/s at 8 GB and 52 against 42 at 4 GB on an M1 Max, for 23% more energy a token
         /// (`docs/experiments/2026-12-28-qwen4-streaming-clock.md`). No effect at full residency.
         public var fillsGPUGaps: Bool
+        /// Whether the pass wires the slabs of streamed experts with best-effort `mlock` for the
+        /// duration of each reply (``beginReplySlabLock()`` / ``endReplySlabLock()``) and releases
+        /// them immediately when the reply ends, fails, cancels, shuts down, or the OS signals
+        /// `.warning`/`.critical` memory pressure. Zero bytes stay wired while idle. If the system
+        /// refuses any slab, every slab is unwired before returning so no partial lock leaks and
+        /// generation continues unchanged (`DECISIONS.md` entry 4). No effect at full residency.
+        public var locksExpertSlabs: Bool
 
         public init(
             expertSlabWidth: Int? = nil,
@@ -155,7 +163,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
             enableSLRUOverlap: Bool = Configuration.defaultEnableSLRUOverlap,
             enableConcurrentEncoder: Bool = Configuration.defaultEnableConcurrentEncoder,
             pollsRouterSignal: Bool = Configuration.defaultPollsRouterSignal,
-            fillsGPUGaps: Bool = Configuration.defaultFillsGPUGaps
+            fillsGPUGaps: Bool = Configuration.defaultFillsGPUGaps,
+            locksExpertSlabs: Bool = false
         ) {
             self.expertSlabWidth = expertSlabWidth
             self.headMode = headMode
@@ -172,6 +181,7 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
             self.enableConcurrentEncoder = enableConcurrentEncoder
             self.pollsRouterSignal = pollsRouterSignal
             self.fillsGPUGaps = fillsGPUGaps
+            self.locksExpertSlabs = locksExpertSlabs
         }
     }
 
@@ -904,6 +914,33 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
     public let device: MTLDevice
     public let quantKernels: GGMLQuantMetalKernels
     public let expertPool: GGMLExpertSlabPool
+    /// Most recent outcome from ``beginReplySlabLock()``; `nil` when slab locking has not been
+    /// requested. Unless it is complete, no slab is wired.
+    public var expertSlabLock: MemoryLockOutcome? {
+        slabLockMutex.withLock { _expertSlabLock }
+    }
+    /// Whether streamed expert slabs are currently wired for an active reply.
+    public var isExpertSlabLockActive: Bool {
+        slabLockMutex.withLock { slabLockActive }
+    }
+    /// Whether the active reply's slab lock was released early by OS memory pressure.
+    public var slabLockReleasedForMemoryPressure: Bool {
+        slabLockMutex.withLock { _slabLockReleasedForMemoryPressure }
+    }
+    /// Wall seconds spent in the most recent ``beginReplySlabLock()`` call (for diagnostics).
+    internal var lastReplySlabLockSeconds: Double {
+        slabLockMutex.withLock { _lastReplySlabLockSeconds }
+    }
+    private let expertSlabLockCalls: MemoryLockCalls
+    private let slabLockMutex = NSLock()
+    private let slabLockPressureQueue = DispatchQueue(
+        label: "minirun.qwen4ggml.slab_lock_pressure", qos: .utility)
+    private var slabLockActive = false
+    private var slabLockGeneration: UInt64 = 0
+    private var slabLockPressureSource: DispatchSourceMemoryPressure?
+    private var _expertSlabLock: MemoryLockOutcome?
+    private var _slabLockReleasedForMemoryPressure = false
+    private var _lastReplySlabLockSeconds: Double = 0
     public var config: Qwen4Config { container.config }
     public var behaviour: Qwen4ArtifactBehaviour { container.behaviour }
 
@@ -1057,7 +1094,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         container: Qwen4GGMLContainer,
         configuration: Configuration = Configuration(),
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
-        ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil
+        ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil,
+        expertSlabLockCalls: MemoryLockCalls = .system
     ) throws {
         let c = container.config
         guard c.linearKeyHeadDimension <= 256, c.attentionHeadDimension <= 256 else {
@@ -1367,6 +1405,7 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         self.device = resolvedDevice
         self.quantKernels = quantKernels
         self.expertPool = expertPool
+        self.expertSlabLockCalls = expertSlabLockCalls
         self.qwen4Runtime = qwen4Runtime
         self.pipelines = pipelines
         self.hasher = Qwen4NGramHasher(geometry: container.ngramGeometry)
@@ -1497,11 +1536,115 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         }
     }
 
+    /// Wires streamed expert slabs with best-effort `mlock` for the duration of one reply when
+    /// ``Configuration/locksExpertSlabs`` is enabled and the pass is not full residency.
+    ///
+    /// Arms an OS memory-pressure listener (`.warning` / `.critical`) that immediately unwires
+    /// all slabs if the system runs low on memory mid-reply. If `mlock` refuses any slab, every
+    /// slab is unwired before returning so no partial lock leaks and generation continues cleanly.
+    /// Pair with ``endReplySlabLock()`` (e.g. via `defer`) so zero bytes stay wired while idle.
+    @discardableResult
+    public func beginReplySlabLock() throws -> MemoryLockOutcome? {
+        guard configuration.locksExpertSlabs, !expertPool.isFullResidency else { return nil }
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        return try slabLockMutex.withLock {
+            guard !isShutDown else { return nil }
+            if slabLockActive { return _expertSlabLock }
+            let outcome: MemoryLockOutcome?
+            do {
+                outcome = try expertPool.setLocksSlabs(true, calls: expertSlabLockCalls)
+            } catch {
+                _ = try? expertPool.setLocksSlabs(false)
+                slabLockActive = false
+                throw error
+            }
+            let endNs = DispatchTime.now().uptimeNanoseconds
+            _lastReplySlabLockSeconds =
+                endNs >= startNs ? Double(endNs - startNs) / 1_000_000_000.0 : 0
+            if outcome?.isComplete != true {
+                _ = try? expertPool.setLocksSlabs(false)
+                _expertSlabLock = outcome
+                _slabLockReleasedForMemoryPressure = false
+                slabLockActive = false
+                return outcome
+            }
+            slabLockGeneration &+= 1
+            let generation = slabLockGeneration
+            _expertSlabLock = outcome
+            _slabLockReleasedForMemoryPressure = false
+            slabLockActive = true
+            let source = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.warning, .critical], queue: slabLockPressureQueue)
+            source.setEventHandler { [weak self] in
+                self?.releaseSlabLockForMemoryPressure(generation: generation)
+            }
+            slabLockPressureSource = source
+            source.resume()
+            return outcome
+        }
+    }
+
+    /// Unwires streamed expert slabs and disarms the memory-pressure listener at the end of a
+    /// reply. Safe to call repeatedly and from ``shutdown()``.
+    public func endReplySlabLock() {
+        slabLockMutex.withLock {
+            slabLockGeneration &+= 1
+            if let source = slabLockPressureSource {
+                source.cancel()
+                slabLockPressureSource = nil
+            }
+            let wasActive = slabLockActive
+            slabLockActive = false
+            if wasActive || expertPool.lockOutcome != nil {
+                _ = try? expertPool.setLocksSlabs(false)
+            }
+        }
+    }
+
+    private func releaseSlabLockForMemoryPressure(generation: UInt64) {
+        slabLockMutex.withLock {
+            guard slabLockActive, slabLockGeneration == generation else { return }
+            slabLockGeneration &+= 1
+            if let source = slabLockPressureSource {
+                source.cancel()
+                slabLockPressureSource = nil
+            }
+            slabLockActive = false
+            _slabLockReleasedForMemoryPressure = true
+            _ = try? expertPool.setLocksSlabs(false)
+        }
+    }
+
+    /// Monotonic reply-lock generation token (for unit tests verifying stale pressure events).
+    internal var slabLockGenerationForTesting: UInt64 {
+        slabLockMutex.withLock { slabLockGeneration }
+    }
+
+    /// Exercises the exact memory-pressure auto-release handler deterministically in unit tests.
+    internal func simulateMemoryPressureForTesting(generation: UInt64? = nil) {
+        let target = generation ?? slabLockMutex.withLock { slabLockGeneration }
+        releaseSlabLockForMemoryPressure(generation: target)
+    }
+
     /// Releases all GPU weight/state/slab resources and shuts down the expert pool.
     /// Idempotent. Subsequent `forward`/`decode`/`verify`/`mtpStep` calls throw ``Qwen4GGMLPassError/shutDown``.
     public func shutdown() {
-        guard !isShutDown else { return }
-        isShutDown = true
+        let shouldShutDown: Bool = slabLockMutex.withLock {
+            guard !isShutDown else { return false }
+            isShutDown = true
+            slabLockGeneration &+= 1
+            if let source = slabLockPressureSource {
+                source.cancel()
+                slabLockPressureSource = nil
+            }
+            let wasActive = slabLockActive
+            slabLockActive = false
+            if wasActive || expertPool.lockOutcome != nil {
+                _ = try? expertPool.setLocksSlabs(false)
+            }
+            return true
+        }
+        guard shouldShutDown else { return }
         endDecodeTurn()
         gapFiller = nil
         qwen4Runtime.residency?.teardown(from: qwen4Runtime.queue)

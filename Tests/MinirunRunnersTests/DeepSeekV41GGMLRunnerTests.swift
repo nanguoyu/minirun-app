@@ -586,16 +586,24 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             XCTAssertEqual(model, .deepseekV41Flash)
         }
 
-        // 2. Rung 4 — tight 3.41 GB mobile/laptop budget: single-layer streamed dense + streamed head + SLRU.
+        // 2. Rung 4 — tight 3.41 GB mobile/laptop budget: ping-pong streamed dense + streamed head + SLRU.
         let plan341GB = try DeepSeekV41GGMLMemoryPlan.plan(
             census: census, budgetBytes: 3_410_000_000,
             plannedPositions: positions, policy: policy)
         XCTAssertEqual(plan341GB.rung, .streamedDenseStreamedHeadSLRU)
         XCTAssertFalse(plan341GB.residentDenseStreams)
-        XCTAssertEqual(plan341GB.denseStreamBytes, census.globalNormStreamBytes)
-        XCTAssertEqual(plan341GB.headBufferBytes, 0)
+        XCTAssertEqual(plan341GB.streamedDenseReadAheadDepth, 2)
+        XCTAssertEqual(plan341GB.streamedHeadReadAheadDepth, 2)
+        XCTAssertEqual(
+            plan341GB.denseStreamBytes,
+            census.globalNormStreamBytes + 2 * census.maxLayerDenseStreamBytes)
         if case .streamed(let rows) = plan341GB.headMode {
             XCTAssertGreaterThanOrEqual(rows, 1)
+            XCTAssertEqual(
+                plan341GB.headBufferBytes,
+                try census.headBufferBytes(
+                    headMode: .streamed(windowRows: rows),
+                    streamedHeadReadAheadDepth: plan341GB.streamedHeadReadAheadDepth))
         } else {
             XCTFail("expected streamed head on 3.41 GB budget")
         }
@@ -611,12 +619,17 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             plannedPositions: positions, policy: policy)
         XCTAssertEqual(plan76GB.rung, .residentDenseStreamedHeadSLRU)
         XCTAssertTrue(plan76GB.residentDenseStreams)
+        XCTAssertEqual(plan76GB.streamedDenseReadAheadDepth, 0)
         XCTAssertEqual(
             plan76GB.denseStreamBytes,
             census.layerDenseStreamBytes + census.globalNormStreamBytes)
-        XCTAssertEqual(plan76GB.headBufferBytes, 0)
         if case .streamed(let rows) = plan76GB.headMode {
             XCTAssertGreaterThanOrEqual(rows, 1)
+            XCTAssertEqual(
+                plan76GB.headBufferBytes,
+                try census.headBufferBytes(
+                    headMode: .streamed(windowRows: rows),
+                    streamedHeadReadAheadDepth: plan76GB.streamedHeadReadAheadDepth))
         } else {
             XCTFail("expected streamed head on 7.6 GB budget")
         }
@@ -702,9 +715,14 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             plannedPositions: 1_024, policy: cap300MBPolicy)
         XCTAssertEqual(cappedStreamed.rung, .residentDenseStreamedHeadSLRU)
         XCTAssertTrue(cappedStreamed.residentDenseStreams)
-        XCTAssertEqual(cappedStreamed.headBufferBytes, 0)
         if case .streamed(let rows) = cappedStreamed.headMode {
             XCTAssertLessThanOrEqual(UInt64(rows) * census.headRowBytes, 300_000_000)
+            XCTAssertEqual(
+                cappedStreamed.headBufferBytes,
+                try census.headBufferBytes(
+                    headMode: .streamed(windowRows: rows),
+                    streamedHeadReadAheadDepth: cappedStreamed.streamedHeadReadAheadDepth))
+            XCTAssertLessThan(cappedStreamed.headBufferBytes, census.headBufferBytes)
         } else {
             XCTFail("expected streamed head when maxBufferBytes < headBufferBytes")
         }
@@ -812,11 +830,58 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             prefillPassTokens: 64, plannedPositions: 65_536,
             residentDenseStreams: true, headMode: .resident)
         XCTAssertGreaterThan(longTransient, shortTransient)
-        // Streamed-dense transient adds exact `maxLayerDenseStreamBytes`.
-        let streamedDenseTransient = try census.transientStepBytes(
-            prefillPassTokens: 64, plannedPositions: 128,
-            residentDenseStreams: false, headMode: .resident)
-        XCTAssertEqual(streamedDenseTransient - shortTransient, census.maxLayerDenseStreamBytes)
+        // Streamed-dense reusable slots price exact `depth * maxLayerDenseStreamBytes` in denseStreamBytes,
+        // and streamed-head reusable slots price exact `depth * pageAligned(rows * headRowBytes)` in headBufferBytes.
+        let denseDepth1 = try census.denseStreamBytes(
+            residentDenseStreams: false, streamedDenseReadAheadDepth: 1)
+        let denseDepth2 = try census.denseStreamBytes(
+            residentDenseStreams: false, streamedDenseReadAheadDepth: 2)
+        XCTAssertEqual(denseDepth1, census.globalNormStreamBytes + census.maxLayerDenseStreamBytes)
+        XCTAssertEqual(denseDepth2 - denseDepth1, census.maxLayerDenseStreamBytes)
+        let headDepth1 = try census.headBufferBytes(
+            headMode: .streamed(windowRows: 16_384), streamedHeadReadAheadDepth: 1)
+        let headDepth2 = try census.headBufferBytes(
+            headMode: .streamed(windowRows: 16_384), streamedHeadReadAheadDepth: 2)
+        XCTAssertEqual(headDepth2, 2 * headDepth1)
+        // When windowRows >= vocabularySize there is only 1 window, so depth stays 1.
+        XCTAssertEqual(
+            try census.headBufferBytes(
+                headMode: .streamed(windowRows: census.vocabularySize),
+                streamedHeadReadAheadDepth: 2),
+            try census.headBufferBytes(
+                headMode: .streamed(windowRows: census.vocabularySize),
+                streamedHeadReadAheadDepth: 1))
+
+        // Depth-2 pricing and clean depth-1 fallback on tighter budgets (`<= 3.41 GB` vs near-floor).
+        let floorBudget = try DeepSeekV41GGMLMemoryPlan.minimumFloorBytes(
+            census: census, plannedPositions: 4_096,
+            policy: DeepSeekV41GGMLMemoryPolicy(residencyCeilingBytes: nil, maximumBufferBytes: 4 * (1 << 30)))
+        let floorPlan = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: census, budgetBytes: floorBudget, plannedPositions: 4_096,
+            policy: DeepSeekV41GGMLMemoryPolicy(residencyCeilingBytes: nil, maximumBufferBytes: 4 * (1 << 30)))
+        XCTAssertEqual(floorPlan.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(floorPlan.streamedDenseReadAheadDepth, 1)
+        XCTAssertEqual(floorPlan.streamedHeadReadAheadDepth, 1)
+        XCTAssertLessThanOrEqual(floorPlan.requiredBytes, floorBudget)
+
+        // Budget that fits depth-1 dense (above floor, below depth-2 dense).
+        let midTightBudget = floorBudget + 100_000_000
+        let midTightPlan = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: census, budgetBytes: midTightBudget, plannedPositions: 4_096,
+            policy: DeepSeekV41GGMLMemoryPolicy(residencyCeilingBytes: nil, maximumBufferBytes: 4 * (1 << 30)))
+        XCTAssertEqual(midTightPlan.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(midTightPlan.streamedDenseReadAheadDepth, 1)
+        XCTAssertLessThanOrEqual(midTightPlan.requiredBytes, midTightBudget)
+
+        // 3.41 GB budget fits depth-2 dense AND depth-2 head with >= 6 expert slots.
+        let plan341 = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: census, budgetBytes: 3_410_000_000, plannedPositions: 4_096,
+            policy: DeepSeekV41GGMLMemoryPolicy(residencyCeilingBytes: nil, maximumBufferBytes: 4 * (1 << 30)))
+        XCTAssertEqual(plan341.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(plan341.streamedDenseReadAheadDepth, 2)
+        XCTAssertEqual(plan341.streamedHeadReadAheadDepth, 2)
+        XCTAssertGreaterThanOrEqual(plan341.expertSlabWidth, 6)
+        XCTAssertLessThanOrEqual(plan341.requiredBytes, 3_410_000_000)
 
         // 8b. Single-token (`prefillPassTokens == 1`) transient pricing covers ALL `engramLayerCount`
         //     Engram layers simultaneously preloaded by `forwardSingleTokenFullResidency`.
@@ -929,7 +994,11 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
         XCTAssertEqual(streamedPlan.rung, .streamedDenseStreamedHeadSLRU)
         XCTAssertFalse(streamedPlan.residentDenseStreams)
         XCTAssertEqual(streamedPlan.headMode, .streamed(windowRows: 64))
-        XCTAssertEqual(streamedPlan.headBufferBytes, 0)
+        XCTAssertEqual(streamedPlan.streamedDenseReadAheadDepth, 2)
+        XCTAssertEqual(streamedPlan.streamedHeadReadAheadDepth, 2)
+        XCTAssertEqual(
+            streamedPlan.headBufferBytes,
+            UInt64(try container.headWindowByteCount(windowRows: 64) * 2))
         XCTAssertEqual(streamedPlan.expertSlabWidth, container.config.expertsPerToken)
         XCTAssertLessThan(streamedPlan.denseStreamBytes, residentPlan.denseStreamBytes)
 
@@ -1176,9 +1245,34 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
         XCTAssertFalse(tightPlan.residentDenseStreams)
         XCTAssertFalse(tightPlan.isFullResidency)
         XCTAssertEqual(tightPlan.expertSlabWidth, container.config.expertsPerToken)
-        XCTAssertEqual(tightPlan.headBufferBytes, 0)
+        XCTAssertEqual(tightPlan.streamedDenseReadAheadDepth, 2)
+        XCTAssertEqual(tightPlan.streamedHeadReadAheadDepth, 2)
+        XCTAssertEqual(
+            tightPlan.headBufferBytes,
+            UInt64(try container.headWindowByteCount(windowRows: 64) * 2))
         XCTAssertEqual(tightPlan.headMode, .streamed(windowRows: 64))
         XCTAssertEqual(tightPlan.prefillPassTokens, fullPlan.prefillPassTokens)
+
+        // Also verify depth-1 fallback budget matches live pass accounting and full-residency bits!
+        let floorBudget = try DeepSeekV41GGMLMemoryPlan.minimumFloorBytes(
+            census: try DeepSeekV41GGMLMemoryCensus(container: container),
+            plannedPositions: positions,
+            policy: probePolicy)
+        let depth1Plan = try DeepSeekV41GGMLMemoryPlan.plan(
+            container: container, budgetBytes: floorBudget,
+            plannedPositions: positions, policy: probePolicy)
+        XCTAssertEqual(depth1Plan.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(depth1Plan.streamedDenseReadAheadDepth, 1)
+        XCTAssertEqual(depth1Plan.streamedHeadReadAheadDepth, 1)
+        XCTAssertLessThanOrEqual(depth1Plan.requiredBytes, floorBudget)
+        let depth1Session = try DeepSeekV41GGMLSession(
+            container: container, plan: depth1Plan, device: device, stopTokenIDs: [1])
+        defer { depth1Session.shutdown() }
+        let depth1Turn = try depth1Session.generate(
+            inputTokenIDs: prompt, maxNewTokens: maxNew, sampling: .greedy)
+        XCTAssertEqual(
+            UInt64(depth1Session.pass.memoryAccounting.totalResidentBytes),
+            depth1Plan.totalResidentMetalBytes)
 
         // Direct session comparison: bit-identical tokens AND bit-identical float32 logits!
         let fullSession = try DeepSeekV41GGMLSession(
@@ -1199,6 +1293,12 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             tightTurn.lastTokenLogits.map(\.bitPattern),
             fullTurn.lastTokenLogits.map(\.bitPattern),
             "DECISIONS.md #4: tight streamed-dense + streamed-head + floor SLRU must match full residency bit-for-bit")
+        XCTAssertEqual(depth1Turn.generatedTokenIDs, fullTurn.generatedTokenIDs)
+        XCTAssertEqual(depth1Turn.lastLogitsDigest, fullTurn.lastLogitsDigest)
+        XCTAssertEqual(
+            depth1Turn.lastTokenLogits.map(\.bitPattern),
+            fullTurn.lastTokenLogits.map(\.bitPattern),
+            "DECISIONS.md #4: depth-1 fallback streamed-dense + streamed-head must match full residency bit-for-bit")
 
         // Also verify through `RunnerFacade` end-to-end.
         let fullRunner = DeepSeekV41GGMLDecodeRunner(
@@ -2002,8 +2102,8 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
         XCTAssertEqual(tightRes.cleanMappedResidentBytes, internalCensus.globalNormStreamBytes)
         XCTAssertLessThanOrEqual(tightRes.totalWorkingSetBytes, 3_410_000_000)
 
-        // 4. Physical RAM guardrail bounds `totalWorkingSetBytes <= 15/16 * physicalMemoryBytes` on Mac
-        //    and `<= 7/8 * physicalMemoryBytes` on iOS, including when `physicalMemoryBytes == nil`
+        // 4. Physical RAM / process-limit guardrail bounds `totalWorkingSetBytes <= 15/16 * physicalMemoryBytes`
+        //    on Mac and `<= 3/4 * min(processLimit, phys)` on iOS, including when `physicalMemoryBytes == nil`
         //    (`.current`, `.forMac(memoryBytes: nil, residencyCeilingBytes: nil)`).
         let mac24Policy = DeepSeekV41GGMLMemoryPolicy(
             name: "Mac24",
@@ -2027,7 +2127,7 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             census: internalCensus, budgetBytes: 5_800_000_000,
             plannedPositions: positions, policy: ios8GiBPolicy)
         XCTAssertLessThanOrEqual(iosPlan.requiredBytes, 5_800_000_000)
-        XCTAssertLessThanOrEqual(iosPlan.totalWorkingSetBytes, 7 * giB)
+        XCTAssertLessThanOrEqual(iosPlan.totalWorkingSetBytes, 6_442_450_944 - (6_442_450_944 / 4))
 
         let hostPhys = ProcessInfo.processInfo.physicalMemory
         let expectedHostMacCeiling = hostPhys - (hostPhys / 16)
@@ -2044,9 +2144,132 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
         let currentCeiling = try XCTUnwrap(
             DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: currentPolicy, cleanMappedBytes: expectedClean))
-        let expectedCurrentPhysCeiling =
-            hostPhys - (hostPhys / (currentPolicy.processLimitBytes != nil ? 8 : 16))
+        let expectedCurrentPhysCeiling: UInt64
+        if let limit = currentPolicy.processLimitBytes {
+            let deviceBytes = Swift.min(limit, hostPhys)
+            expectedCurrentPhysCeiling = deviceBytes - (deviceBytes / 4)
+        } else {
+            expectedCurrentPhysCeiling = hostPhys - (hostPhys / 16)
+        }
         XCTAssertLessThanOrEqual(currentCeiling, expectedCurrentPhysCeiling)
+    }
+
+    func testIOSProcessLimitWorkingSetMarginCapsDeepSeekV41On8GBIPhone() throws {
+        let externalCensus = realV41_40L_IQ1M_Census()
+        let internalCensus = DeepSeekV41GGMLMemoryCensus(
+            numberOfLayers: externalCensus.numberOfLayers,
+            hiddenSize: externalCensus.hiddenSize,
+            vocabularySize: externalCensus.vocabularySize,
+            maximumPositionCount: externalCensus.maximumPositionCount,
+            hyperConnectionMultiplicity: externalCensus.hyperConnectionMultiplicity,
+            numberOfAttentionHeads: externalCensus.numberOfAttentionHeads,
+            attentionHeadDimension: externalCensus.attentionHeadDimension,
+            ropeHeadDimension: externalCensus.ropeHeadDimension,
+            queryLowRank: externalCensus.queryLowRank,
+            outputGroups: externalCensus.outputGroups,
+            outputLowRank: externalCensus.outputLowRank,
+            slidingWindow: externalCensus.slidingWindow,
+            kvSourceRatios: externalCensus.kvSourceRatios,
+            indexSourceRatios: externalCensus.indexSourceRatios,
+            indexHeadCount: externalCensus.indexHeadCount,
+            indexHeadDimension: externalCensus.indexHeadDimension,
+            indexTopK: externalCensus.indexTopK,
+            routedExpertCount: externalCensus.routedExpertCount,
+            expertsPerToken: externalCensus.expertsPerToken,
+            expertIntermediateSize: externalCensus.expertIntermediateSize,
+            engramLayerCount: externalCensus.engramLayerCount,
+            engramMaximumNGramSize: externalCensus.engramMaximumNGramSize,
+            engramHeadCount: externalCensus.engramHeadCount,
+            engramHeadDimension: externalCensus.engramHeadDimension,
+            layerDenseStreamBytes: externalCensus.layerDenseStreamBytes,
+            maxLayerDenseStreamBytes: externalCensus.maxLayerDenseStreamBytes,
+            globalNormStreamBytes: externalCensus.globalNormStreamBytes,
+            headBufferBytes: externalCensus.headBufferBytes,
+            headRowBytes: externalCensus.headRowBytes,
+            embeddingRowBytes: externalCensus.embeddingRowBytes,
+            engramPageBytes: externalCensus.engramPageBytes,
+            engramFileBytes: externalCensus.engramFileBytes,
+            expertBundleStridesByLayer: externalCensus.expertBundleStridesByLayer,
+            mapsCleanResidentWeights: true)
+
+        let phys: UInt64 = 8_016_183_296
+        let processLimit: UInt64 = 6_442_450_944
+        let expectedCeiling = processLimit - (processLimit / 4)  // 4_831_838_208 B
+
+        let iphonePolicy = DeepSeekV41GGMLMemoryPolicy.forIOS(
+            processLimitBytes: processLimit,
+            physicalMemoryBytes: phys,
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 4 << 30)
+
+        XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iphonePolicy, cleanMappedBytes: 5_000_000_000),
+            expectedCeiling)
+        XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iphonePolicy, cleanMappedBytes: 0),
+            expectedCeiling)
+
+        for census in [internalCensus, externalCensus] {
+            let plan = try DeepSeekV41GGMLMemoryPlan.plan(
+                census: census,
+                budgetBytes: 5_800_000_000,
+                plannedPositions: 4_096,
+                policy: iphonePolicy)
+            XCTAssertEqual(plan.rung, .streamedDenseStreamedHeadSLRU)
+            XCTAssertLessThanOrEqual(plan.totalWorkingSetBytes, expectedCeiling)
+            XCTAssertLessThanOrEqual(plan.requiredBytes, 5_800_000_000)
+        }
+
+        // Entry footprint deduction and overflow saturation.
+        let entryBytes: UInt64 = 90_000_000
+        let iphoneWithEntry = DeepSeekV41GGMLMemoryPolicy.forIOS(
+            processLimitBytes: processLimit,
+            physicalMemoryBytes: phys,
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 4 << 30,
+            entryFootprintBytes: entryBytes)
+        XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iphoneWithEntry, cleanMappedBytes: 0),
+            expectedCeiling - entryBytes)
+        let planWithEntry = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: internalCensus,
+            budgetBytes: 5_800_000_000,
+            plannedPositions: 4_096,
+            policy: iphoneWithEntry)
+        XCTAssertLessThanOrEqual(planWithEntry.totalWorkingSetBytes, expectedCeiling - entryBytes)
+
+        var saturated = iphonePolicy
+        saturated.entryFootprintBytes = UInt64.max
+        XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(policy: saturated, cleanMappedBytes: 0),
+            0)
+
+        // When processLimit > phys (e.g. 12 GB iPad mini), deviceBytes = min(processLimit, phys) = phys.
+        let iPadPhys: UInt64 = 12_380_192_768
+        let iPadLimit: UInt64 = 12_884_901_888
+        let iPadPolicy = DeepSeekV41GGMLMemoryPolicy.forIOS(
+            processLimitBytes: iPadLimit,
+            physicalMemoryBytes: iPadPhys,
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 8 << 30)
+        XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: iPadPolicy, cleanMappedBytes: 0),
+            iPadPhys - (iPadPhys / 4))
+
+        // macOS (`processLimitBytes == nil`) remains completely unchanged.
+        let macPolicy = DeepSeekV41GGMLMemoryPolicy.forMac(
+            memoryBytes: 64 << 30, residencyCeilingBytes: nil, maximumBufferBytes: 8 << 30)
+        XCTAssertNil(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: macPolicy, cleanMappedBytes: 0))
+        XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
+                policy: macPolicy, cleanMappedBytes: 5_000_000_000),
+            (64 << 30) - ((64 << 30) / 16))
     }
 
     // MARK: - 3. Zero MLX / MLXBridge Import Assertion
@@ -2493,6 +2716,297 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
         let iPad = DeepSeekV41GGMLMemoryPolicy.forIOS(
             processLimitBytes: 12 << 30, physicalMemoryBytes: 16 << 30, maximumBufferBytes: 8 << 30)
         XCTAssertFalse(try plan(8_000_000_000, iPad).locksExpertSlabs)
+    }
+
+    func testEngramHostCacheExactPricingInMemoryPlanAndReal40LCensus() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let workDir = try makeTempDir("engram-cache-plan-pricing")
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let containerURL = try buildSyntheticV41Container(in: workDir)
+
+        let uncached = try DeepSeekV41GGMLContainer(
+            directory: containerURL, enableEngramCache: false)
+        let cached = try DeepSeekV41GGMLContainer(
+            directory: containerURL, enableEngramCache: true)
+
+        XCTAssertEqual(uncached.engramHostCacheBudgetBytes, 0)
+        XCTAssertGreaterThan(cached.engramHostCacheBudgetBytes, 0)
+        XCTAssertLessThanOrEqual(
+            cached.engramCacheMeasuredAllocatedBytes, cached.engramHostCacheBudgetBytes)
+
+        let policy = DeepSeekV41GGMLMemoryPolicy(
+            name: "PricingTest",
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 4 * (1 << 30),
+            statedPrefillPassTokens: 4,
+            mapsCleanResidentWeights: false)
+        let uncachedPlan = try DeepSeekV41GGMLMemoryPlan.plan(
+            container: uncached, budgetBytes: 1 << 30, plannedPositions: 16, policy: policy)
+        let cachedPlan = try DeepSeekV41GGMLMemoryPlan.plan(
+            container: cached, budgetBytes: 1 << 30, plannedPositions: 16, policy: policy)
+
+        XCTAssertEqual(uncachedPlan.engramHostCacheBytes, 0)
+        XCTAssertEqual(cachedPlan.engramHostCacheBytes, UInt64(cached.engramHostCacheBudgetBytes))
+        XCTAssertLessThanOrEqual(
+            UInt64(cached.engramCacheMeasuredAllocatedBytes), cachedPlan.engramHostCacheBytes)
+        XCTAssertEqual(cachedPlan.totalResidentMetalBytes, uncachedPlan.totalResidentMetalBytes)
+        XCTAssertEqual(
+            cachedPlan.requiredBytes,
+            uncachedPlan.requiredBytes + cachedPlan.engramHostCacheBytes)
+        XCTAssertEqual(
+            cachedPlan.totalWorkingSetBytes,
+            uncachedPlan.totalWorkingSetBytes + cachedPlan.engramHostCacheBytes)
+
+        // Live pass Metal accounting matches planned Metal bytes exactly (`worstOvershootBytes == 0`).
+        let pass = try DeepSeekV41GGMLPass(
+            container: cached, configuration: cachedPlan.passConfiguration(), device: device)
+        defer { pass.shutdown() }
+        _ = try pass.forward(tokens: [0, 35, 68, 101], allTokenLogits: false)
+        _ = try pass.decode(token: 35)
+        XCTAssertEqual(
+            UInt64(pass.memoryAccounting.totalResidentBytes), cachedPlan.totalResidentMetalBytes)
+
+        // Real 40-layer V4.1 IQ1_M census with ~9.0 MiB host Engram + embedding LRU cache still fits
+        // the 3.41 GB Rung 4 budget cleanly and raises `minimumFloorBytes` by the exact cache size.
+        var censusUncached = realV41_40L_IQ1M_Census()
+        censusUncached.engramHostCacheBytes = 0
+        var censusCached = censusUncached
+        let realHostCacheBytes: UInt64 =
+            2 * UInt64(ByteBlockLRUCache<UInt64>.allocatedBytes(capacity: 1_024, blockBytes: 4_096))
+            + UInt64(ByteBlockLRUCache<Int>.allocatedBytes(capacity: 256, blockBytes: 3_520))
+        censusCached.engramHostCacheBytes = realHostCacheBytes
+        XCTAssertGreaterThan(realHostCacheBytes, 8 << 20)
+        XCTAssertLessThan(realHostCacheBytes, 15 << 20)
+
+        let macPolicy = DeepSeekV41GGMLMemoryPolicy(
+            name: "RealV41HostCache",
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 8 * (1 << 30))
+        let floorOff = try DeepSeekV41GGMLMemoryPlan.minimumFloorBytes(
+            census: censusUncached, plannedPositions: 4_096, policy: macPolicy)
+        let floorOn = try DeepSeekV41GGMLMemoryPlan.minimumFloorBytes(
+            census: censusCached, plannedPositions: 4_096, policy: macPolicy)
+        XCTAssertEqual(floorOn, floorOff + realHostCacheBytes)
+
+        let plan341 = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: censusCached, budgetBytes: 3_410_000_000, plannedPositions: 4_096, policy: macPolicy)
+        XCTAssertEqual(plan341.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(plan341.engramHostCacheBytes, realHostCacheBytes)
+        XCTAssertGreaterThanOrEqual(plan341.expertSlabWidth, 6)
+        XCTAssertEqual(plan341.streamedDenseReadAheadDepth, 2)
+        XCTAssertEqual(plan341.streamedHeadReadAheadDepth, 2)
+        XCTAssertLessThanOrEqual(plan341.requiredBytes, 3_410_000_000)
+    }
+
+    /// Unit test for `DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan`: stepping
+    /// down ping-pong `denseStreamBytes` or `headBufferBytes` (depth 2 -> 1),
+    /// or changing `locksExpertSlabs`, must refuse warm held-session reuse so
+    /// the runner rebuilds inside the new turn's budget.
+    func testCanReuseHeldPlanChecksDenseStreamHeadBufferAndSlabLock() throws {
+        let census = realV41_40L_IQ1M_Census()
+        let basePolicy = DeepSeekV41GGMLMemoryPolicy(
+            name: "ReuseHelper",
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 8 * (1 << 30),
+            nonWeightGPUReserveBytes: NativeGPUResidencyAccounting.nonWeightWorkingSetReserveBytes,
+            locksExpertSlabs: true)
+
+        // Rung 4 ping-pong (depth 2 for both dense & head) vs floor depth 1.
+        let floorBytes = try DeepSeekV41GGMLMemoryPlan.minimumFloorBytes(
+            census: census, plannedPositions: 4_096, policy: basePolicy)
+        let depth1Plan = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: census, budgetBytes: floorBytes, plannedPositions: 4_096, policy: basePolicy)
+        XCTAssertEqual(depth1Plan.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(depth1Plan.streamedDenseReadAheadDepth, 1)
+        XCTAssertEqual(depth1Plan.streamedHeadReadAheadDepth, 1)
+
+        let depth2Plan = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: census, budgetBytes: 3_410_000_000, plannedPositions: 4_096, policy: basePolicy)
+        XCTAssertEqual(depth2Plan.rung, .streamedDenseStreamedHeadSLRU)
+        XCTAssertEqual(depth2Plan.streamedDenseReadAheadDepth, 2)
+        XCTAssertEqual(depth2Plan.streamedHeadReadAheadDepth, 2)
+        XCTAssertGreaterThan(depth2Plan.denseStreamBytes, depth1Plan.denseStreamBytes)
+        XCTAssertGreaterThan(depth2Plan.headBufferBytes, depth1Plan.headBufferBytes)
+
+        // Helper to vary one plan axis at a time while keeping slab width & head mode identical.
+        func copyPlan(
+            _ p: DeepSeekV41GGMLMemoryPlan,
+            denseStreamBytes: UInt64? = nil,
+            headBufferBytes: UInt64? = nil,
+            locksExpertSlabs: Bool? = nil
+        ) -> DeepSeekV41GGMLMemoryPlan {
+            DeepSeekV41GGMLMemoryPlan(
+                rung: p.rung, budgetBytes: p.budgetBytes,
+                effectiveBudgetBytes: p.effectiveBudgetBytes,
+                plannedPositions: p.plannedPositions,
+                initialKVCapacity: p.initialKVCapacity,
+                prefillPassTokens: p.prefillPassTokens,
+                expertSlabWidth: p.expertSlabWidth,
+                routedExpertCount: p.routedExpertCount,
+                residentDenseStreams: p.residentDenseStreams,
+                isFullResidency: p.isFullResidency,
+                headMode: p.headMode,
+                streamedDenseReadAheadDepth: p.streamedDenseReadAheadDepth,
+                streamedHeadReadAheadDepth: p.streamedHeadReadAheadDepth,
+                bypassesFileCache: p.bypassesFileCache,
+                verifiesExpertDigests: p.verifiesExpertDigests,
+                expertGuessesPerLayer: p.expertGuessesPerLayer,
+                locksExpertSlabs: locksExpertSlabs ?? p.locksExpertSlabs,
+                denseStreamBytes: denseStreamBytes ?? p.denseStreamBytes,
+                expertSlabBytes: p.expertSlabBytes,
+                headBufferBytes: headBufferBytes ?? p.headBufferBytes,
+                stateBufferBytes: p.stateBufferBytes,
+                residentWorkspaceBytes: p.residentWorkspaceBytes,
+                quantKernelResidentBytes: p.quantKernelResidentBytes,
+                engramHostCacheBytes: p.engramHostCacheBytes,
+                transientStepBytes: p.transientStepBytes,
+                nonWeightGPUReserveBytes: p.nonWeightGPUReserveBytes,
+                cleanMappedResidentBytes: p.cleanMappedResidentBytes)
+        }
+
+        // Same plan -> reuse allowed.
+        XCTAssertTrue(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                depth2Plan, for: depth2Plan,
+                liveWorkspaceBytes: depth2Plan.residentWorkspaceBytes,
+                liveStateBufferBytes: depth2Plan.stateBufferBytes))
+
+        // Depth 1 held -> Depth 2 candidate (same slab width & head mode, step up within budget) -> reuse allowed.
+        let sameShapeDepth1Held = copyPlan(
+            depth2Plan,
+            denseStreamBytes: depth1Plan.denseStreamBytes,
+            headBufferBytes: depth2Plan.headBufferBytes / 2)
+        XCTAssertLessThan(sameShapeDepth1Held.denseStreamBytes, depth2Plan.denseStreamBytes)
+        XCTAssertLessThan(sameShapeDepth1Held.headBufferBytes, depth2Plan.headBufferBytes)
+        XCTAssertTrue(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                sameShapeDepth1Held, for: depth2Plan,
+                liveWorkspaceBytes: sameShapeDepth1Held.residentWorkspaceBytes,
+                liveStateBufferBytes: sameShapeDepth1Held.stateBufferBytes))
+
+        // Real Rung 4 depth-2 plan -> depth-1 floor candidate -> refused.
+        XCTAssertFalse(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                depth2Plan, for: depth1Plan,
+                liveWorkspaceBytes: depth2Plan.residentWorkspaceBytes,
+                liveStateBufferBytes: depth2Plan.stateBufferBytes))
+
+        // Isolated denseStreamBytes step-down -> refused.
+        let smallerDenseCandidate = copyPlan(
+            depth2Plan, denseStreamBytes: depth1Plan.denseStreamBytes)
+        XCTAssertLessThan(smallerDenseCandidate.denseStreamBytes, depth2Plan.denseStreamBytes)
+        XCTAssertFalse(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                depth2Plan, for: smallerDenseCandidate,
+                liveWorkspaceBytes: depth2Plan.residentWorkspaceBytes,
+                liveStateBufferBytes: depth2Plan.stateBufferBytes))
+
+        // Isolated headBufferBytes step-down -> refused.
+        let smallerHeadCandidate = copyPlan(
+            depth2Plan, headBufferBytes: depth2Plan.headBufferBytes / 2)
+        XCTAssertLessThan(smallerHeadCandidate.headBufferBytes, depth2Plan.headBufferBytes)
+        XCTAssertFalse(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                depth2Plan, for: smallerHeadCandidate,
+                liveWorkspaceBytes: depth2Plan.residentWorkspaceBytes,
+                liveStateBufferBytes: depth2Plan.stateBufferBytes))
+
+        // Isolated locksExpertSlabs flip (true -> false and false -> true) -> refused.
+        let unlockedCandidate = copyPlan(depth2Plan, locksExpertSlabs: !depth2Plan.locksExpertSlabs)
+        XCTAssertFalse(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                depth2Plan, for: unlockedCandidate,
+                liveWorkspaceBytes: depth2Plan.residentWorkspaceBytes,
+                liveStateBufferBytes: depth2Plan.stateBufferBytes))
+        XCTAssertFalse(
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                unlockedCandidate, for: depth2Plan,
+                liveWorkspaceBytes: depth2Plan.residentWorkspaceBytes,
+                liveStateBufferBytes: depth2Plan.stateBufferBytes))
+    }
+
+    /// Warm held-session reuse must refuse when `locksExpertSlabs` changes
+    /// between turns, forcing a rebuild within the new turn's candidate plan.
+    func testWarmHeldSessionReuseRefusesLockChangeEndToEnd() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let workDir = try makeTempDir("reuse-lock-change")
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let containerURL = try buildSyntheticV41Container(in: workDir, contextLength: 256, expertCount: 6)
+        let container = try DeepSeekV41GGMLContainer(directory: containerURL)
+        let census = try DeepSeekV41GGMLMemoryCensus(container: container)
+
+        // Pick a budget that yields partial SLRU (`!isFullResidency`) with `locksExpertSlabs == true`
+        // for up to 24 positions so Turn 2 fits comfortably inside Turn 1's `initialKVCapacity`.
+        let basePolicy = DeepSeekV41GGMLMemoryPolicy(
+            name: "LockReuse",
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: UInt64(device.maxBufferLength),
+            nonWeightGPUReserveBytes: 32 << 20,
+            mapsCleanResidentWeights: false,
+            locksExpertSlabs: true)
+        let floor = try DeepSeekV41GGMLMemoryPlan.minimumFloorBytes(
+            census: census, plannedPositions: 24, policy: basePolicy)
+        let chosen = try DeepSeekV41GGMLMemoryPlan.plan(
+            census: census, budgetBytes: floor, plannedPositions: 24, policy: basePolicy)
+        XCTAssertFalse(chosen.isFullResidency)
+        XCTAssertTrue(chosen.locksExpertSlabs)
+
+        // Compute Turn 1's first generated token so Turn 1 stops at 2 tokens (well under kvCap=24).
+        let ref = try DeepSeekV41GGMLReference(container: container)
+        var refState = ref.makeState()
+        let turn1Prompt = [0, 35, 68, 101]
+        let ref1 = try ref.forward(tokens: turn1Prompt, state: &refState, allTokenLogits: false)
+        let ref2 = try ref.decode(token: ref1.lastTokenArgmax, state: &refState)
+        let closingID = ref2.lastTokenArgmax
+
+        let key0 = DeepSeekV41GGMLChatHistory.start(template: "v41-reuse-lock")
+        let key1User = DeepSeekV41GGMLChatHistory.adding(role: "user", text: "u1", to: key0)
+        let decodeAnswer: @Sendable ([Int]) -> String = { $0.map(String.init).joined(separator: ",") }
+
+        // Turn 1: `plannedPositions = 4 + 21 - 1 = 24`, stops on `closingID` after <= 2 tokens.
+        let chat1 = DeepSeekV41GGMLChatContext(
+            conversationID: "conv-v41-reuse-lock",
+            historyKeyBeforeUser: key0,
+            historyKeyThroughUser: key1User,
+            continuationTokenIDs: [],
+            decodeAnswer: decodeAnswer)
+        let runner1 = DeepSeekV41GGMLDecodeRunner(
+            chat: chat1, policy: basePolicy, stopTokenIDs: [closingID], device: device)
+        let out1 = await collect(try runner1.start(RunRequest(
+            model: .deepseekV41Flash, artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(turn1Prompt), memoryBudgetBytes: chosen.budgetBytes,
+            maximumNewTokens: 21, workingDirectory: workDir)))
+        XCTAssertNil(out1.error)
+        let gen1 = try XCTUnwrap(out1.summary?.tokenIDs)
+        XCTAssertLessThanOrEqual(gen1.count, 2)
+
+        // Turn 2: same budget and `plannedPositions <= 24`, but `locksExpertSlabs = false`.
+        var unlockedPolicy = basePolicy
+        unlockedPolicy.locksExpertSlabs = false
+        let key1Assistant = DeepSeekV41GGMLChatHistory.adding(
+            role: "assistant", text: decodeAnswer(gen1), to: key1User)
+        let key2User = DeepSeekV41GGMLChatHistory.adding(role: "user", text: "u2", to: key1Assistant)
+        let chat2 = DeepSeekV41GGMLChatContext(
+            conversationID: "conv-v41-reuse-lock",
+            historyKeyBeforeUser: key1Assistant,
+            historyKeyThroughUser: key2User,
+            continuationTokenIDs: [42, 43],
+            decodeAnswer: decodeAnswer)
+        let runner2 = DeepSeekV41GGMLDecodeRunner(
+            chat: chat2, policy: unlockedPolicy, stopTokenIDs: [1], device: device)
+        let out2 = await collect(try runner2.start(RunRequest(
+            model: .deepseekV41Flash, artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(turn1Prompt + gen1 + [42, 43]),
+            memoryBudgetBytes: chosen.budgetBytes,
+            maximumNewTokens: 2, workingDirectory: workDir)))
+        XCTAssertNil(out2.error)
+        XCTAssertTrue(
+            out2.logs.contains { $0.contains("prefilled from scratch") },
+            "Turn 2 with changed locksExpertSlabs must rebuild instead of reusing held session: \(out2.logs)")
     }
     #endif
 }

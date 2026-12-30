@@ -117,6 +117,8 @@ public final class Qwen4NativeLayer {
             let scales: Ref
             let biases: Ref
             let rows: Int
+            let bits: Int
+            let groupSize: Int
         }
         /// In row order.
         let parts: [Part]
@@ -135,6 +137,13 @@ public final class Qwen4NativeLayer {
         var packed: Ref { parts[0].packed }
         var scales: Ref { parts[0].scales }
         var biases: Ref { parts[0].biases }
+
+        /// Part `index`'s `(bits, groupSize)`, falling back to part 0 where
+        /// there is no such part.
+        func partQuant(_ index: Int) -> (Int, Int) {
+            let part = index < parts.count ? parts[index] : parts[0]
+            return (part.bits, part.groupSize)
+        }
 
         /// The first row of the second, third and fourth part; `rows` for a
         /// part there is not.
@@ -364,7 +373,7 @@ public final class Qwen4NativeLayer {
             } else {
                 compileOptions.fastMathEnabled = false
             }
-            let signature = "v=3.1|math=safe-precise|embed-ple|rowsMax=\(Qwen4NativeLayerRowsKernels.maximumRows)"
+            let signature = "v=3.1|math=safe-precise|embed-ple|rowsMax=\(Qwen4NativeLayerRowsKernels.maximumRows)|qbits=356m"
             let cache = Qwen4NativePipelineCache(
                 device: device, label: "qwen4-embed-ple",
                 source: Qwen4NativeEmbeddingAndPLEKernels.source,
@@ -382,15 +391,20 @@ public final class Qwen4NativeLayer {
             return (library, cache)
         }
 
-        /// `a`, `b`: the bits and group of the kernel's first and second
-        /// matrix (unused ones any value).
-        func specialized(_ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64)) throws
-            -> MTLComputePipelineState
-        {
-            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)"
+        /// `a`, `b`, `c`, `d`: the bits and group of up to four matrix parts
+        /// (unused ones any value).
+        func specialized(
+            _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64),
+            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64)
+        ) throws -> MTLComputePipelineState {
+            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)"
             if let pipeline = cache[key] { return pipeline }
             let values = MTLFunctionConstantValues()
-            for (index, value) in [a.0, a.1, b.0, b.1].enumerated() {
+            let bindings: [(Int, Int)] = [
+                (0, a.0), (1, a.1), (2, b.0), (3, b.1),
+                (5, c.0), (6, c.1), (7, d.0), (8, d.1),
+            ]
+            for (index, value) in bindings {
                 var v = Int32(value)
                 values.setConstantValue(&v, type: .int, index: index)
             }
@@ -401,11 +415,12 @@ public final class Qwen4NativeLayer {
         }
 
         /// A rows kernel for `rows` rows (function constant 4), as
-        /// ``specialized(_:_:_:)``.
-        func specializedRows(_ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64), rows: Int) throws
-            -> MTLComputePipelineState
-        {
-            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/rows \(rows)"
+        /// ``specialized(_:_:_:_:_:)``.
+        func specializedRows(
+            _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64),
+            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64), rows: Int
+        ) throws -> MTLComputePipelineState {
+            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)/rows \(rows)"
             if let pipeline = cache[key] { return pipeline }
             let library: MTLLibrary
             let rowsCache: Qwen4NativePipelineCache
@@ -428,7 +443,11 @@ public final class Qwen4NativeLayer {
                 rowsCache = madeCache
             }
             let values = MTLFunctionConstantValues()
-            for (index, value) in [a.0, a.1, b.0, b.1, rows].enumerated() {
+            let bindings: [(Int, Int)] = [
+                (0, a.0), (1, a.1), (2, b.0), (3, b.1), (4, rows),
+                (5, c.0), (6, c.1), (7, d.0), (8, d.1),
+            ]
+            for (index, value) in bindings {
                 var v = Int32(value)
                 values.setConstantValue(&v, type: .int, index: index)
             }
@@ -442,13 +461,14 @@ public final class Qwen4NativeLayer {
         /// for `rows` in `5...8`, compiled lazily only on macOS 26+ / iOS 26+
         /// (gated at runtime on `.apple10` unless explicitly requested via
         /// `driverConfig.rowsMatmulMode == .nax`).
-        func specializedRowsNAX(_ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64), rows: Int) throws
-            -> MTLComputePipelineState
-        {
+        func specializedRowsNAX(
+            _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64),
+            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64), rows: Int
+        ) throws -> MTLComputePipelineState {
             guard #available(macOS 26.0, iOS 26.0, *) else {
                 throw Qwen4Error.unsupportedArchitecture("native layer NAX: requires macOS 26 / iOS 26")
             }
-            let key = "\(name)/nax/\(a.0)/\(a.1)/\(b.0)/\(b.1)/rows \(rows)"
+            let key = "\(name)/nax/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)/rows \(rows)"
             if let pipeline = cache[key] { return pipeline }
             let library: MTLLibrary
             let naxCache: Qwen4NativePipelineCache
@@ -482,7 +502,11 @@ public final class Qwen4NativeLayer {
                 naxCache = madeCache
             }
             let values = MTLFunctionConstantValues()
-            for (index, value) in [a.0, a.1, b.0, b.1, rows].enumerated() {
+            let bindings: [(Int, Int)] = [
+                (0, a.0), (1, a.1), (2, b.0), (3, b.1), (4, rows),
+                (5, c.0), (6, c.1), (7, d.0), (8, d.1),
+            ]
+            for (index, value) in bindings {
                 var v = Int32(value)
                 values.setConstantValue(&v, type: .int, index: index)
             }
@@ -583,7 +607,7 @@ public final class Qwen4NativeLayer {
             } else {
                 options.fastMathEnabled = false
             }
-            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe"
+            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe|qbits=356m2"
             let library: MTLLibrary
             do {
                 library = try device.makeLibrary(source: Qwen4NativeLayerKernels.source, options: options)
@@ -1208,7 +1232,8 @@ public final class Qwen4NativeLayer {
         func check(_ condition: Bool, _ what: @autoclosure () -> String) throws {
             if !condition { throw Qwen4Error.unsupportedArchitecture("native layer: \(what())") }
         }
-        func block(_ bits: Int) -> Int { bits == 4 ? 512 : 256 }
+        func block(_ bits: Int) -> Int { 256 }
+        func expertBlock(_ bits: Int) -> Int { bits == 4 ? 512 : 256 }
         try check(f.streams == streams && f.hidden == hidden && f.lowRank == lowRank,
             "the two mixers differ in shape")
         try check([1, 2, 4, 8].contains(streams),
@@ -1242,14 +1267,14 @@ public final class Qwen4NativeLayer {
         }
         /// Matrices that share an input, read in row order where each is:
         /// a kernel takes four rows at a time from one matrix, so every one
-        /// but the last has a multiple of four rows.
+        /// but the last has a multiple of four rows. Parts may differ in
+        /// bit width and group size.
         func matrix(_ parts: [AffineWeights], _ name: String) throws -> Matrix {
             let first = parts[0]
             try check(parts.count <= 4, "\(name) has \(parts.count) parts")
             for (index, part) in parts.enumerated() {
-                try check(part.bits == first.bits && part.groupSize == first.groupSize
-                    && part.inFeatures == first.inFeatures && part.experts == nil,
-                    "\(name)'s parts differ in width, group or input")
+                try check(part.inFeatures == first.inFeatures && part.experts == nil,
+                    "\(name)'s parts differ in input or expert stack")
                 try check(index == parts.count - 1 || part.outFeatures % 4 == 0,
                     "\(name)'s part \(index) has \(part.outFeatures) rows, not a multiple of four")
             }
@@ -1260,19 +1285,22 @@ public final class Qwen4NativeLayer {
         }
         func upload(_ parts: [AffineWeights], name: String) throws -> Matrix {
             let first = parts[0]
-            try check([4, 8].contains(first.bits) && [32, 64, 128].contains(first.groupSize),
-                "\(name) is \(first.bits)-bit, group \(first.groupSize)")
-            try check(first.inFeatures % block(first.bits) == 0,
-                "\(name)'s input \(first.inFeatures) is not whole blocks of \(block(first.bits))")
             var bound = [Matrix.Part]()
             var bytes = 0
-            for part in parts {
+            for (index, part) in parts.enumerated() {
+                try check([3, 4, 5, 6, 8].contains(part.bits) && [32, 64, 128].contains(part.groupSize),
+                    "\(name)[\(index)] is \(part.bits)-bit, group \(part.groupSize)")
+                try check(part.inFeatures % part.groupSize == 0 && (part.inFeatures * part.bits) % 32 == 0,
+                    "\(name)[\(index)]'s input \(part.inFeatures) is not aligned for \(part.bits)-bit g\(part.groupSize)")
+                try check(part.inFeatures % block(part.bits) == 0,
+                    "\(name)[\(index)]'s input \(part.inFeatures) is not whole blocks of \(block(part.bits))")
                 weightBytes += part.packed.nbytes
                 bound.append(
                     Matrix.Part(
                         packed: try binder.bind(part.packed, "\(name) weights"),
                         scales: try plain(part.scales, "\(name) scales"),
-                        biases: try plain(part.biases, "\(name) biases"), rows: part.outFeatures))
+                        biases: try plain(part.biases, "\(name) biases"),
+                        rows: part.outFeatures, bits: part.bits, groupSize: part.groupSize))
                 bytes += part.packed.nbytes + part.scales.nbytes + part.biases.nbytes
             }
             return Matrix(
@@ -1332,34 +1360,35 @@ public final class Qwen4NativeLayer {
         expertDown = try stack(experts.down, "routed down")
         ownExperts = (expertGate, expertUp, expertDown)
         ownExpertsKey = ObjectIdentifier(experts.gate.packed)
-        try check(expertGate.bits == expertUp.bits && expertGate.groupSize == expertUp.groupSize,
-            "routed gate and up differ in width or group")
         try check(attentionDown.rows == lowRank + streams && feedForwardDown.rows == lowRank + streams,
             "a mixer's down and inject have \(attentionDown.rows) rows")
         try check(lowRank % block(attentionUp.bits) == 0 && lowRank % block(feedForwardUp.bits) == 0,
             "rank \(lowRank) is not whole blocks of the up projections")
-        try check((streams * hidden / 8) % block(attentionDown.bits) == 0
-            && (streams * hidden / 8) % block(feedForwardDown.bits) == 0,
+        try check(
+            attentionDown.parts.allSatisfy { (streams * hidden / 8) % block($0.bits) == 0 }
+                && feedForwardDown.parts.allSatisfy { (streams * hidden / 8) % block($0.bits) == 0 },
             "the mixer down's split of S * D over eight simdgroups")
-        try check(hidden % block(expertGate.bits) == 0
-            && experts.intermediate % block(expertDown.bits) == 0
+        try check(hidden % expertBlock(expertGate.bits) == 0
+            && hidden % expertBlock(expertUp.bits) == 0
+            && experts.intermediate % expertBlock(expertDown.bits) == 0
             && sharedIntermediate % block(sharedDown.bits) == 0,
             "the experts' inputs are not whole blocks")
-        try check(sharedGate.bits == sharedUp.bits && sharedGate.groupSize == sharedUp.groupSize,
-            "the shared gate and up differ in width or group")
 
         func bg(_ m: Matrix) -> (Int, Int) { (m.bits, m.groupSize) }
         var pipelines = [String: MTLComputePipelineState]()
         for name in Qwen4NativeLayerKernels.names { pipelines[name] = try kernels.specialized(name, (8, 64)) }
-        pipelines["q4n_mixer_down/attention"] = try kernels.specialized("q4n_mixer_down", bg(attentionDown))
+        pipelines["q4n_mixer_down/attention"] = try kernels.specialized(
+            "q4n_mixer_down", attentionDown.partQuant(0), attentionDown.partQuant(1))
         pipelines["q4n_mixer_up/attention"] = try kernels.specialized("q4n_mixer_up", bg(attentionUp))
-        pipelines["q4n_mixer_down/feedForward"] = try kernels.specialized("q4n_mixer_down", bg(feedForwardDown))
+        pipelines["q4n_mixer_down/feedForward"] = try kernels.specialized(
+            "q4n_mixer_down", feedForwardDown.partQuant(0), feedForwardDown.partQuant(1))
         pipelines["q4n_mixer_up/feedForward"] = try kernels.specialized("q4n_mixer_up", bg(feedForwardUp))
         pipelines["q4n_router_shared"] = try kernels.specialized(
-            "q4n_router_shared", bg(sharedGate), bg(sharedExpertGate))
-        pipelines["q4n_experts_gate_up"] = try kernels.specialized("q4n_experts_gate_up", bg(expertGate))
-        let useDown512 = expertDown.bits == 4 && shape.expertIntermediate == 512
-            && shape.sharedIntermediate == 512 && [4, 8].contains(sharedDown.bits)
+            "q4n_router_shared", bg(sharedGate), bg(sharedExpertGate), bg(sharedUp))
+        pipelines["q4n_experts_gate_up"] = try kernels.specialized(
+            "q4n_experts_gate_up", bg(expertGate), bg(expertUp))
+        let useDown512 = [3, 4].contains(expertDown.bits) && shape.expertIntermediate == 512
+            && shape.sharedIntermediate == 512 && [3, 4, 5, 6, 8].contains(sharedDown.bits)
         self.useDown512 = useDown512
         pipelines["q4n_experts_down_update"] = try kernels.specialized(
             useDown512 ? "q4n_experts_down_update_512" : "q4n_experts_down_update",
@@ -1374,7 +1403,9 @@ public final class Qwen4NativeLayer {
             try check(pipelines[name]!.maxTotalThreadsPerThreadgroup >= (topK + 1) * 32,
                 "the down kernel needs \((topK + 1) * 32) threads a threadgroup")
         }
-        try check(pipelines["q4n_mixer_down"]!.maxTotalThreadsPerThreadgroup >= 256,
+        try check(
+            pipelines["q4n_mixer_down/attention"]!.maxTotalThreadsPerThreadgroup >= 256
+                && pipelines["q4n_mixer_down/feedForward"]!.maxTotalThreadsPerThreadgroup >= 256,
             "the mixer down needs 256 threads a threadgroup")
         expertRowGroups = Swift.max(1, Swift.min(4, pipelines["q4n_experts_gate_up"]!.maxTotalThreadsPerThreadgroup / 64))
 
@@ -1420,7 +1451,9 @@ public final class Qwen4NativeLayer {
             let inProjection = try gdn.mergedInputProjection.map { try matrix([$0], "in_proj") }
                 ?? matrix([gdn.inProjQKV, gdn.inProjZ, gdn.inProjB, gdn.inProjA], "in_proj")
             let outProjection = try matrix([gdn.outProj], "out_proj")
-            pipelines["q4n_gdn_in"] = try kernels.specialized("q4n_gdn_in", bg(inProjection))
+            pipelines["q4n_gdn_in"] = try kernels.specialized(
+                "q4n_gdn_in", inProjection.partQuant(0), inProjection.partQuant(1),
+                inProjection.partQuant(2), inProjection.partQuant(3))
             pipelines["q4n_out_update"] = try kernels.specialized("q4n_out_update", bg(outProjection))
             let inRows = g.convChannels + g.valueDim + 2 * g.valueHeads
             try check(inProjection.rows == inRows, "in_proj has \(inProjection.rows) rows, not \(inRows)")
@@ -1485,7 +1518,9 @@ public final class Qwen4NativeLayer {
             let inProjection = try w.mergedInputProjection.map { try matrix([$0], "QSA in") }
                 ?? matrix([w.queryAndGate, w.key, w.value, w.indexerProjection], "QSA in")
             let outProjection = try matrix([w.output], "o_proj")
-            pipelines["q4n_qsa_in"] = try kernels.specialized("q4n_qsa_in", bg(inProjection))
+            pipelines["q4n_qsa_in"] = try kernels.specialized(
+                "q4n_qsa_in", inProjection.partQuant(0), inProjection.partQuant(1),
+                inProjection.partQuant(2), inProjection.partQuant(3))
             pipelines["q4n_out_update"] = try kernels.specialized("q4n_out_update", bg(outProjection))
             let width = ag.heads * ag.headDimension
             try check(inProjection.rows == Workspace.inRows(ag),
@@ -2054,7 +2089,8 @@ public final class Qwen4NativeLayer {
                 parts: [
                     Matrix.Part(
                         packed: try binder.bind(w.packed, name), scales: try binder.bind(w.scales, name),
-                        biases: try binder.bind(w.biases, name), rows: own.rows)
+                        biases: try binder.bind(w.biases, name), rows: own.rows,
+                        bits: own.bits, groupSize: own.groupSize)
                 ], rows: own.rows, inFeatures: own.inFeatures, bits: own.bits, groupSize: own.groupSize,
                 bytes: w.packed.nbytes + w.scales.nbytes + w.biases.nbytes, experts: w.experts ?? 1)
             guard binder.copiedBytes == 0 else {

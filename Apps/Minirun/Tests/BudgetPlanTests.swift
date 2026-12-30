@@ -1527,4 +1527,641 @@ final class BudgetPlanTests: XCTestCase {
             }
         }
     }
+
+    // MARK: GGML GSQ-RCO Balanced budget (Qwen4 3-bit & DeepSeek V4.1 2-bit)
+
+    private func makeQwen4GGMLCensus(mapsClean: Bool) -> Qwen4GGMLMemoryCensus {
+        var strides = Array(repeating: UInt64(1_179_648), count: 40)
+        strides.append(1_769_472)
+        return Qwen4GGMLMemoryCensus(
+            numberOfLayers: 40,
+            gdnLayerCount: 30,
+            qsaLayerCount: 10,
+            hiddenSize: 2_048,
+            vocabularySize: 248_320,
+            maximumPositionCount: 1_048_576,
+            hyperConnectionCount: 4,
+            hyperConnectionLowRank: 256,
+            linearKeyHeadCount: 16,
+            linearValueHeadCount: 32,
+            linearKeyHeadDimension: 128,
+            linearValueHeadDimension: 128,
+            linearConvolutionKernel: 4,
+            attentionHeadCount: 16,
+            keyValueHeadCount: 2,
+            attentionHeadDimension: 256,
+            rotaryDimension: 64,
+            indexerHeadCount: 4,
+            indexerHeadDimension: 128,
+            indexerCompressRatio: 16,
+            routedExpertCount: 256,
+            expertsPerToken: 8,
+            expertIntermediateSize: 512,
+            sharedExpertIntermediateSize: 512,
+            pleEmbedDimension: 2_048,
+            pleConvolutionKernel: 4,
+            ngramSize: 3,
+            ngramHeadCount: 16,
+            layerDenseStreamBytes: 1_490_000_000,
+            maxDenseStreamBufferBytes: 76_218_368,
+            finalMixerBytes: 8_421_376,
+            headBufferBytes: 417_177_600,
+            headRowBytes: 1_680,
+            embeddingRowBytes: 4_096,
+            engramPageBytes: 4_096,
+            engramFileBytes: 21_845_839_872,
+            expertBundleStridesByLayer: strides,
+            hasPLE: true,
+            hasMTP: true,
+            mtpDenseStreamBytes: 45_088_768,
+            mapsCleanResidentWeights: mapsClean)
+    }
+
+    private func makeV41GGMLCensus(mapsClean: Bool) -> DeepSeekV41GGMLMemoryCensus {
+        var layerStreams = Array(repeating: UInt64(122_896_384), count: 40)
+        layerStreams[1] = 231_112_704
+        layerStreams[2] = 144_359_424
+        layerStreams[8] = 144_359_424
+        layerStreams[14] = 252_575_744
+        layerStreams[20] = 139_116_544
+        let layerTotal = layerStreams.reduce(UInt64(0)) { (acc: UInt64, val: UInt64) -> UInt64 in
+            acc + val
+        }
+        return DeepSeekV41GGMLMemoryCensus(
+            numberOfLayers: 40,
+            hiddenSize: 5_120,
+            vocabularySize: 129_280,
+            maximumPositionCount: 1_048_576,
+            hyperConnectionMultiplicity: 4,
+            numberOfAttentionHeads: 64,
+            attentionHeadDimension: 512,
+            ropeHeadDimension: 128,
+            queryLowRank: 1_536,
+            outputGroups: 8,
+            outputLowRank: 1_024,
+            slidingWindow: 128,
+            kvSourceRatios: [2, 2, 2, 1],
+            indexSourceRatios: [2, 2, 2, 1, 1, 1, 1, 1],
+            indexHeadCount: 16,
+            indexHeadDimension: 128,
+            indexTopK: 2_048,
+            routedExpertCount: 384,
+            expertsPerToken: 6,
+            expertIntermediateSize: 2_304,
+            engramLayerCount: 2,
+            engramMaximumNGramSize: 4,
+            engramHeadCount: 8,
+            engramHeadDimension: 256,
+            layerDenseStreamBytes: layerTotal,
+            maxLayerDenseStreamBytes: layerStreams.max() ?? 0,
+            globalNormStreamBytes: 32_768,
+            headBufferBytes: 455_065_600,
+            headRowBytes: 3_520,
+            embeddingRowBytes: 3_520,
+            engramPageBytes: 4_096,
+            engramFileBytes: 112_352_346_112,
+            expertBundleStridesByLayer: Array(repeating: UInt64(7_481_344), count: 40),
+            mapsCleanResidentWeights: mapsClean)
+    }
+
+    /// Qwen4 3-bit (`GSQ-RCO`):
+    /// - 8 GB iPhone (`5.80 GB`, share `3.48 GB`): spends `3.48 GB` on SLRU expert pool.
+    /// - 11.6 GB iPad (`11.60 GB`, share `6.96 GB`, GPU ceiling `8.59 GB`): defaults to `6.96 GB`,
+    ///   distinct from Minimum (`~934 MB` clean-mapped).
+    /// - 64 GB Mac (`64 GB`, share `38.4 GB`, GPU ceiling `48 GB`): caps at `fullExpertResidency`
+    ///   (`<= 38.4 GB`), never overspending past full residency.
+    @MainActor
+    func testQwen4GGMLBalancedSpendsShareOnSLRUAndCapsAtFullResidency() throws {
+        let positions = 4_096
+
+        // 1. 8 GB iPhone (clean-mapped internal storage and unmapped external storage).
+        for mapsClean in [true, false] {
+            let ceiling = StatedDeviceCeiling.iPhone8GBBytes
+            let residency: UInt64 = 5_330_000_000
+            let policy = Qwen4GGMLMemoryPolicy(
+                name: "iPhone 8 GB",
+                deviceCeilingBytes: ceiling,
+                physicalMemoryBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                residencyCeilingBytes: residency,
+                maximumBufferBytes: 4_294_967_296)
+            let ladder = GGMLDialLadder(
+                census: makeQwen4GGMLCensus(mapsClean: mapsClean),
+                policy: policy,
+                residencyCeilingBytes: residency)
+            let dial = GGMLDialProfile(ladder: ladder, plannedPositions: positions)
+            let base = BudgetPlan(
+                model: .qwen4_35BA3B_GSQRCO,
+                modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
+                profile: .forGGML(dial),
+                budgetBytes: dial.floorBytes,
+                maximumNewTokens: positions,
+                deviceCeilingBytes: ceiling,
+                residencyCeilingBytes: residency,
+                readAheadDepth: 0)
+
+            let floor = base.budget(for: .floor)
+            let balanced = base.budget(for: .balanced)
+            let maxPreset = base.budget(for: .generous)
+
+            XCTAssertEqual(base.balancedShareBytes, 3_480_000_000)
+            XCTAssertLessThan(floor, 3_480_000_000, "mapsClean=\(mapsClean)")
+            XCTAssertEqual(balanced, 3_480_000_000, "mapsClean=\(mapsClean)")
+            XCTAssertGreaterThan(balanced, floor, "mapsClean=\(mapsClean)")
+            XCTAssertLessThanOrEqual(balanced, maxPreset, "mapsClean=\(mapsClean)")
+            XCTAssertNil(base.presetDeficit(.balanced), "mapsClean=\(mapsClean)")
+            XCTAssertEqual(
+                AppModel.newChatPreset(
+                    for: .qwen4_35BA3B_GSQRCO,
+                    processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                    plan: base),
+                .balanced)
+
+            let atBalanced = base.with(budgetBytes: balanced)
+            XCTAssertTrue(atBalanced.isRunnable, "mapsClean=\(mapsClean)")
+            XCTAssertTrue(atBalanced.tiersAccountForBudget, "mapsClean=\(mapsClean)")
+            XCTAssertGreaterThan(
+                try XCTUnwrap(atBalanced.ggmlPlan).expertSlabWidth, 8,
+                "Balanced on 8 GB iPhone must widen the SLRU expert pool (mapsClean=\(mapsClean))")
+        }
+
+        // 2. 11.6 GB iPad (clean-mapped internal storage: floor ~934 MB, Balanced = 6.96 GB).
+        let iPadCeiling = StatedDeviceCeiling.iPadMiniBytes
+        let iPadResidency: UInt64 = 8_590_000_000
+        let iPadPolicy = Qwen4GGMLMemoryPolicy(
+            name: "iPad 11.6 GB",
+            deviceCeilingBytes: iPadCeiling,
+            physicalMemoryBytes: 12_380_192_768,
+            processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+            residencyCeilingBytes: iPadResidency,
+            maximumBufferBytes: 8_589_934_592)
+        let iPadLadder = GGMLDialLadder(
+            census: makeQwen4GGMLCensus(mapsClean: true),
+            policy: iPadPolicy,
+            residencyCeilingBytes: iPadResidency)
+        let iPadDial = GGMLDialProfile(ladder: iPadLadder, plannedPositions: positions)
+        let iPadBase = BudgetPlan(
+            model: .qwen4_35BA3B_GSQRCO,
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
+            profile: .forGGML(iPadDial),
+            budgetBytes: iPadDial.floorBytes,
+            maximumNewTokens: positions,
+            deviceCeilingBytes: iPadCeiling,
+            residencyCeilingBytes: iPadResidency,
+            readAheadDepth: 0)
+
+        let iPadFloor = iPadBase.budget(for: .floor)
+        let iPadBalanced = iPadBase.budget(for: .balanced)
+        XCTAssertLessThan(iPadFloor, 1_200_000_000, "clean-mapped iPad floor is ~934 MB")
+        XCTAssertEqual(iPadBase.balancedShareBytes, 6_960_000_000)
+        XCTAssertEqual(iPadBalanced, 6_960_000_000)
+        XCTAssertNotEqual(iPadBalanced, iPadFloor)
+        XCTAssertNil(iPadBase.presetDeficit(.balanced))
+        XCTAssertEqual(
+            AppModel.newChatPreset(
+                for: .qwen4_35BA3B_GSQRCO,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+                plan: iPadBase),
+            .balanced)
+        let iPadAtBalanced = iPadBase.with(budgetBytes: iPadBalanced)
+        XCTAssertTrue(iPadAtBalanced.isRunnable)
+        XCTAssertTrue(iPadAtBalanced.tiersAccountForBudget)
+        XCTAssertGreaterThan(try XCTUnwrap(iPadAtBalanced.ggmlPlan).expertSlabWidth, 8)
+        XCTAssertGreaterThan(iPadAtBalanced.ggmlHeldExpertsPerLayer, 8)
+
+        // 3. 64 GB Mac: caps at fullExpertResidency (<= balancedShareBytes), never overspends.
+        for mapsClean in [true, false] {
+            let macCeiling: UInt64 = 64_000_000_000
+            let macResidency: UInt64 = 48_000_000_000
+            let macPolicy = Qwen4GGMLMemoryPolicy(
+                name: "Mac 64 GB",
+                deviceCeilingBytes: macCeiling,
+                physicalMemoryBytes: macCeiling,
+                processLimitBytes: nil,
+                residencyCeilingBytes: macResidency,
+                maximumBufferBytes: 32_000_000_000)
+            let macLadder = GGMLDialLadder(
+                census: makeQwen4GGMLCensus(mapsClean: mapsClean),
+                policy: macPolicy,
+                residencyCeilingBytes: macResidency)
+            let macDial = GGMLDialProfile(ladder: macLadder, plannedPositions: positions)
+            let macBase = BudgetPlan(
+                model: .qwen4_35BA3B_GSQRCO,
+                modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
+                profile: .forGGML(macDial),
+                budgetBytes: macDial.floorBytes,
+                maximumNewTokens: positions,
+                deviceCeilingBytes: macCeiling,
+                residencyCeilingBytes: macResidency,
+                readAheadDepth: 0)
+
+            let full = try XCTUnwrap(macBase.fullExpertResidency.budgetBytes, "mapsClean=\(mapsClean)")
+            XCTAssertLessThan(full, macBase.balancedShareBytes, "mapsClean=\(mapsClean)")
+            let balanced = macBase.budget(for: .balanced)
+            XCTAssertEqual(balanced, full, "64 GB Mac must cap at full residency (mapsClean=\(mapsClean))")
+            let atBalanced = macBase.with(budgetBytes: balanced)
+            XCTAssertTrue(atBalanced.isRunnable)
+            XCTAssertTrue(atBalanced.tiersAccountForBudget)
+            XCTAssertTrue(try XCTUnwrap(atBalanced.ggmlPlan).holdsAllExperts)
+            XCTAssertEqual(atBalanced.freeBytes, 0)
+        }
+    }
+
+    /// DeepSeek V4.1 2-bit (`GSQ-RCO`):
+    /// - 8 GB iPhone (`5.80 GB`, share `3.48 GB`): stays `>= floor` when floor exceeds share,
+    ///   never dipping below refusal threshold.
+    /// - 11.6 GB iPad (`11.60 GB`, share `6.96 GB`, GPU ceiling `8.59 GB`): spends `6.96 GB`
+    ///   on the SLRU expert pool.
+    /// - 64 GB Mac (`64 GB`, share `38.4 GB`, GPU ceiling `48 GB`) and 48 GB Mac (share `28.8 GB`):
+    ///   spends `balancedShareBytes` on SLRU experts rather than stopping at the resident-head rung.
+    @MainActor
+    func testDeepSeekV41GGMLBalancedSpendsShareAcrossPhoneIPadAndMac() throws {
+        let positions = 4_096
+
+        // 1. 8 GB iPhone: stays at floor when balancedShareBytes <= floor, or spends share when > floor.
+        for mapsClean in [true, false] {
+            let ceiling = StatedDeviceCeiling.iPhone8GBBytes
+            let residency: UInt64 = 5_330_000_000
+            let policy = DeepSeekV41GGMLMemoryPolicy(
+                name: "iPhone 8 GB",
+                deviceCeilingBytes: ceiling,
+                physicalMemoryBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                residencyCeilingBytes: residency,
+                maximumBufferBytes: 4_294_967_296)
+            let ladder = GGMLDialLadder(
+                census: makeV41GGMLCensus(mapsClean: mapsClean),
+                policy: policy,
+                residencyCeilingBytes: residency)
+            let dial = GGMLDialProfile(ladder: ladder, plannedPositions: positions)
+            let base = BudgetPlan(
+                model: .deepseekV41Flash_GSQRCO,
+                modelName: "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)",
+                profile: .forGGML(dial),
+                budgetBytes: dial.floorBytes,
+                maximumNewTokens: positions,
+                deviceCeilingBytes: ceiling,
+                residencyCeilingBytes: residency,
+                readAheadDepth: 0)
+
+            let floor = base.budget(for: .floor)
+            let balanced = base.budget(for: .balanced)
+            let maxPreset = base.budget(for: .generous)
+            let expected = max(floor, base.balancedShareBytes)
+            XCTAssertEqual(balanced, expected, "mapsClean=\(mapsClean)")
+            XCTAssertGreaterThanOrEqual(balanced, base.profile.refusalThresholdBytes)
+            XCTAssertLessThanOrEqual(floor, balanced)
+            XCTAssertLessThanOrEqual(balanced, maxPreset)
+            let atBalanced = base.with(budgetBytes: balanced)
+            XCTAssertTrue(atBalanced.isRunnable, "mapsClean=\(mapsClean)")
+            XCTAssertTrue(atBalanced.tiersAccountForBudget, "mapsClean=\(mapsClean)")
+        }
+
+        // 2. 11.6 GB iPad: spends 6.96 GB share on SLRU experts.
+        for mapsClean in [true, false] {
+            let ceiling = StatedDeviceCeiling.iPadMiniBytes
+            let residency: UInt64 = 8_590_000_000
+            let policy = DeepSeekV41GGMLMemoryPolicy(
+                name: "iPad 11.6 GB",
+                deviceCeilingBytes: ceiling,
+                physicalMemoryBytes: 12_380_192_768,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+                residencyCeilingBytes: residency,
+                maximumBufferBytes: 8_589_934_592)
+            let ladder = GGMLDialLadder(
+                census: makeV41GGMLCensus(mapsClean: mapsClean),
+                policy: policy,
+                residencyCeilingBytes: residency)
+            let dial = GGMLDialProfile(ladder: ladder, plannedPositions: positions)
+            let base = BudgetPlan(
+                model: .deepseekV41Flash_GSQRCO,
+                modelName: "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)",
+                profile: .forGGML(dial),
+                budgetBytes: dial.floorBytes,
+                maximumNewTokens: positions,
+                deviceCeilingBytes: ceiling,
+                residencyCeilingBytes: residency,
+                readAheadDepth: 0)
+
+            let floor = base.budget(for: .floor)
+            let balanced = base.budget(for: .balanced)
+            XCTAssertLessThan(floor, 6_960_000_000, "mapsClean=\(mapsClean)")
+            XCTAssertEqual(balanced, 6_960_000_000, "mapsClean=\(mapsClean)")
+            XCTAssertEqual(
+                AppModel.newChatPreset(
+                    for: .deepseekV41Flash_GSQRCO,
+                    processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+                    plan: base),
+                .balanced)
+            let atBalanced = base.with(budgetBytes: balanced)
+            XCTAssertTrue(atBalanced.isRunnable, "mapsClean=\(mapsClean)")
+            XCTAssertTrue(atBalanced.tiersAccountForBudget, "mapsClean=\(mapsClean)")
+            XCTAssertGreaterThan(
+                try XCTUnwrap(atBalanced.ggmlPlan).expertSlabWidth, 6,
+                "Balanced on 11.6 GB iPad must widen the SLRU expert pool (mapsClean=\(mapsClean))")
+        }
+
+        // 3. 64 GB Mac (share 38.4 GB) & 48 GB Mac (share 28.8 GB):
+        //    spends balancedShareBytes on SLRU experts instead of stopping at resident-head (~3.4 GB / ~9.0 GB).
+        for (ceiling, residency) in [
+            (UInt64(64_000_000_000), UInt64(48_000_000_000)),
+            (UInt64(48_000_000_000), UInt64(36_000_000_000)),
+        ] {
+            for mapsClean in [true, false] {
+                let policy = DeepSeekV41GGMLMemoryPolicy(
+                    name: "Mac \(ceiling / 1_000_000_000) GB",
+                    deviceCeilingBytes: ceiling,
+                    physicalMemoryBytes: ceiling,
+                    processLimitBytes: nil,
+                    residencyCeilingBytes: residency,
+                    maximumBufferBytes: 32_000_000_000)
+                let ladder = GGMLDialLadder(
+                    census: makeV41GGMLCensus(mapsClean: mapsClean),
+                    policy: policy,
+                    residencyCeilingBytes: residency)
+                let dial = GGMLDialProfile(ladder: ladder, plannedPositions: positions)
+                let base = BudgetPlan(
+                    model: .deepseekV41Flash_GSQRCO,
+                    modelName: "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)",
+                    profile: .forGGML(dial),
+                    budgetBytes: dial.floorBytes,
+                    maximumNewTokens: positions,
+                    deviceCeilingBytes: ceiling,
+                    residencyCeilingBytes: residency,
+                    readAheadDepth: 0)
+
+                XCTAssertNil(base.fullExpertResidency.budgetBytes)
+                let balanced = base.budget(for: .balanced)
+                XCTAssertEqual(
+                    balanced, base.balancedShareBytes,
+                    "ceiling=\(ceiling), mapsClean=\(mapsClean)")
+                XCTAssertGreaterThan(
+                    balanced, base.deterministicSnapPoints.last ?? 0,
+                    "Balanced must spend past the resident-head rung onto SLRU experts")
+                XCTAssertEqual(
+                    AppModel.newChatPreset(
+                        for: .deepseekV41Flash_GSQRCO, processLimitBytes: nil, plan: base),
+                    .balanced)
+                let atBalanced = base.with(budgetBytes: balanced)
+                XCTAssertTrue(atBalanced.isRunnable)
+                XCTAssertTrue(atBalanced.tiersAccountForBudget)
+                XCTAssertEqual(atBalanced.pinnedLayerCount, 40)
+                XCTAssertTrue(atBalanced.pinsOutputHead)
+                XCTAssertGreaterThan(try XCTUnwrap(atBalanced.ggmlPlan).expertSlabWidth, 6)
+                XCTAssertGreaterThan(atBalanced.ggmlHeldExpertsPerLayer, 6)
+            }
+        }
+    }
+
+    /// When a device's GPU residency ceiling sits below `balancedShareBytes` (or
+    /// blocks `fullExpertResidency` via `.aboveResidencyCeiling`), GGML Balanced
+    /// respects the GPU residency ceiling without dipping below floor.
+    func testGGMLBalancedRespectsResidencyCeilingBelowBalancedShare() throws {
+        let positions = 4_096
+        let ceiling: UInt64 = 16_000_000_000
+        let tightResidency: UInt64 = 6_000_000_000
+
+        // Tight GPU ceiling below 60% share (6 GB < 9.6 GB): caps at 6 GB.
+        let policy = Qwen4GGMLMemoryPolicy(
+            name: "TightGPU",
+            deviceCeilingBytes: ceiling,
+            physicalMemoryBytes: ceiling,
+            processLimitBytes: nil,
+            residencyCeilingBytes: tightResidency,
+            maximumBufferBytes: 32_000_000_000)
+        let ladder = GGMLDialLadder(
+            census: makeQwen4GGMLCensus(mapsClean: false),
+            policy: policy,
+            residencyCeilingBytes: tightResidency)
+        let dial = GGMLDialProfile(ladder: ladder, plannedPositions: positions)
+        let base = BudgetPlan(
+            model: .qwen4_35BA3B_GSQRCO,
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
+            profile: .forGGML(dial),
+            budgetBytes: dial.floorBytes,
+            maximumNewTokens: positions,
+            deviceCeilingBytes: ceiling,
+            residencyCeilingBytes: tightResidency,
+            readAheadDepth: 0)
+        XCTAssertEqual(base.balancedShareBytes, 9_600_000_000)
+        XCTAssertEqual(base.budget(for: .balanced), tightResidency)
+        XCTAssertGreaterThan(base.budget(for: .balanced), base.budget(for: .floor))
+        XCTAssertTrue(base.with(budgetBytes: base.budget(for: .balanced)).isRunnable)
+
+        // Unbounded ladder (full residency snap point exists ~15 GB) paired with a
+        // BudgetPlan residencyCeilingBytes of 10 GB on a 64 GB Mac (share 38.4 GB):
+        // fullExpertResidency is `.aboveResidencyCeiling`, so Balanced caps at 10 GB.
+        let macCeiling: UInt64 = 64_000_000_000
+        let macPolicy = Qwen4GGMLMemoryPolicy(
+            name: "Mac",
+            deviceCeilingBytes: macCeiling,
+            physicalMemoryBytes: macCeiling,
+            processLimitBytes: nil,
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: 32_000_000_000)
+        let unboundedLadder = GGMLDialLadder(
+            census: makeQwen4GGMLCensus(mapsClean: false),
+            policy: macPolicy,
+            residencyCeilingBytes: nil)
+        let macDial = GGMLDialProfile(ladder: unboundedLadder, plannedPositions: positions)
+        let cappedPlan = BudgetPlan(
+            model: .qwen4_35BA3B_GSQRCO,
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
+            profile: .forGGML(macDial),
+            budgetBytes: macDial.floorBytes,
+            maximumNewTokens: positions,
+            deviceCeilingBytes: macCeiling,
+            residencyCeilingBytes: 10_000_000_000,
+            readAheadDepth: 0)
+        if case .aboveResidencyCeiling = cappedPlan.fullExpertResidency {
+            // expected
+        } else {
+            XCTFail("expected .aboveResidencyCeiling, got \(cappedPlan.fullExpertResidency)")
+        }
+        XCTAssertEqual(cappedPlan.budget(for: .balanced), 10_000_000_000)
+
+        // When balancedShareBytes <= floor (Case c), Balanced stays at floor (>= refusalThresholdBytes).
+        let smallCeiling: UInt64 = 3_500_000_000
+        let smallPolicy = DeepSeekV41GGMLMemoryPolicy(
+            name: "SmallDevice",
+            deviceCeilingBytes: smallCeiling,
+            physicalMemoryBytes: 4_000_000_000,
+            processLimitBytes: nil,
+            residencyCeilingBytes: smallCeiling,
+            maximumBufferBytes: 4_294_967_296)
+        let smallLadder = GGMLDialLadder(
+            census: makeV41GGMLCensus(mapsClean: false),
+            policy: smallPolicy,
+            residencyCeilingBytes: smallCeiling)
+        let smallDial = GGMLDialProfile(ladder: smallLadder, plannedPositions: positions)
+        let smallBase = BudgetPlan(
+            model: .deepseekV41Flash_GSQRCO,
+            modelName: "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)",
+            profile: .forGGML(smallDial),
+            budgetBytes: smallDial.floorBytes,
+            maximumNewTokens: positions,
+            deviceCeilingBytes: smallCeiling,
+            residencyCeilingBytes: smallCeiling,
+            readAheadDepth: 0)
+        XCTAssertLessThan(smallBase.balancedShareBytes, smallDial.floorBytes)
+        XCTAssertEqual(smallBase.budget(for: .balanced), smallDial.floorBytes)
+        XCTAssertGreaterThanOrEqual(
+            smallBase.budget(for: .balanced), smallBase.profile.refusalThresholdBytes)
+        XCTAssertTrue(smallBase.with(budgetBytes: smallBase.budget(for: .balanced)).isRunnable)
+
+        // When residencyCeilingBytes < floor, Balanced stays at floor (Minimum <= Balanced <= Maximum).
+        let belowFloorGPU = BudgetPlan(
+            model: .qwen4_35BA3B_GSQRCO,
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
+            profile: .forGGML(dial),
+            budgetBytes: dial.floorBytes,
+            maximumNewTokens: positions,
+            deviceCeilingBytes: ceiling,
+            residencyCeilingBytes: 1_000_000_000,
+            readAheadDepth: 0)
+        XCTAssertEqual(belowFloorGPU.budget(for: .balanced), dial.floorBytes)
+        XCTAssertLessThanOrEqual(belowFloorGPU.budget(for: .floor), belowFloorGPU.budget(for: .balanced))
+        XCTAssertLessThanOrEqual(belowFloorGPU.budget(for: .balanced), belowFloorGPU.budget(for: .generous))
+    }
+
+    /// End-to-end through `AppModel` on an 11.6 GB iPad: before download (catalog-only),
+    /// `defaultBudgetPlan` reports the published `2.30 GB` minimum; once the GGML ladder
+    /// is loaded from the verified copy, `defaultBudgetPlan` switches cleanly to `6.96 GB`
+    /// (distinct from Minimum `~934 MB`).
+    @MainActor
+    func testAppModelQwen4GGMLDefaultBudgetCatalogOnlyVsDownloadedOnIPad() throws {
+        let iPadCeiling = StatedDeviceCeiling.iPadMiniBytes
+        let device = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS,
+                processMemoryBudgetBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes - 6_669_960,
+                hasMLXGPU: true,
+                hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes))
+        let app = AppModel.freshForTests(
+            installedModels: [.qwen4_35BA3B_GSQRCO], device: device)
+
+        // Catalog-only (no container ladder loaded yet): coherent published minimum (2.30 GB).
+        let catalogPlan = try XCTUnwrap(app.defaultBudgetPlan(for: .qwen4_35BA3B_GSQRCO))
+        XCTAssertNil(catalogPlan.profile.ggml)
+        XCTAssertEqual(catalogPlan.budgetBytes, 2_300_000_000)
+        XCTAssertTrue(catalogPlan.isRunnable)
+        XCTAssertTrue(catalogPlan.tiersAccountForBudget)
+
+        // After container verification loads the GGML ladder: defaults to 6.96 GB Balanced.
+        let iPadResidency: UInt64 = 8_590_000_000
+        let iPadPolicy = Qwen4GGMLMemoryPolicy(
+            name: "iPad 11.6 GB",
+            deviceCeilingBytes: iPadCeiling,
+            physicalMemoryBytes: 12_380_192_768,
+            processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes,
+            residencyCeilingBytes: iPadResidency,
+            maximumBufferBytes: 8_589_934_592)
+        let ladder = GGMLDialLadder(
+            census: makeQwen4GGMLCensus(mapsClean: true),
+            policy: iPadPolicy,
+            residencyCeilingBytes: iPadResidency)
+        app.previewGGMLLadder(ladder, for: .qwen4_35BA3B_GSQRCO)
+
+        let downloadedPlan = try XCTUnwrap(app.defaultBudgetPlan(for: .qwen4_35BA3B_GSQRCO))
+        XCTAssertNotNil(downloadedPlan.profile.ggml)
+        XCTAssertEqual(downloadedPlan.deviceCeilingBytes, iPadCeiling)
+        XCTAssertLessThan(downloadedPlan.budget(for: .floor), 1_200_000_000)
+        XCTAssertEqual(downloadedPlan.budgetBytes, 6_960_000_000)
+        XCTAssertEqual(downloadedPlan.budgetBytes, downloadedPlan.budget(for: .balanced))
+        XCTAssertTrue(downloadedPlan.isRunnable)
+        XCTAssertTrue(downloadedPlan.tiersAccountForBudget)
+        XCTAssertGreaterThan(try XCTUnwrap(downloadedPlan.ggmlPlan).expertSlabWidth, 8)
+    }
+
+    /// Qwen4 `oQ3e-mtp` (3-bit affine routed experts, mixed-bit dense layers)
+    /// derives accurate 3-bit memory dial rungs and Balanced defaults through
+    /// `Qwen4DialLadder` and `AppModel`: `3.48 GB` on 8 GB iPhone and
+    /// `6.96 GB` on 12 GB iPad, with lower full-residency cost than 4-bit
+    /// `oQ4e-mtp`.
+    @MainActor
+    func testQwen4OQ3EMemoryDialDefaultsOnIPhoneIPadAndMac() throws {
+        let positions = Qwen4DecodeRunner.defaultNewTokens
+        let config = try CatalogFixtures.qwen4PreviewConfig()
+        let oq3Census = CatalogFixtures.qwen4OQ3EPreviewCensus
+        let oq4Census = CatalogFixtures.qwen4PreviewCensus
+
+        // 1. 8 GB iPhone: Balanced lands at 3.48 GB (3/5 of 5.80 GB ceiling)
+        //    and already holds routed experts at layerDenseAndHead.
+        let phoneCeiling = StatedDeviceCeiling.iPhone8GBBytes
+        let phoneDevice = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS,
+                processMemoryBudgetBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes))
+        var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
+        phonePolicy.maximumBufferBytes = .max
+        let phoneLadder = Qwen4DialLadder(
+            census: oq3Census, config: config, policy: phonePolicy,
+            residencyCeilingBytes: phoneCeiling,
+            heldExpertRule: Qwen4HeldExpertRule(
+                physicalMemoryBytes: 8_016_297_984,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                entryFootprintBytes: 96_290_872))
+        let phonePlan = BudgetPlan(
+            model: .qwen4_35BA3B_oQ3e,
+            modelName: Qwen4OQ3EPublication.compactName,
+            profile: .forQwen4(
+                Qwen4DialProfile(ladder: phoneLadder, positions: positions, holdsExperts: true)),
+            budgetBytes: 0, maximumNewTokens: positions,
+            deviceCeilingBytes: phoneCeiling, residencyCeilingBytes: phoneCeiling,
+            readAheadDepth: 0)
+        XCTAssertEqual(phonePlan.balancedShareBytes, 3_480_000_000)
+        XCTAssertEqual(phonePlan.budget(for: .balanced), 3_480_000_000)
+        XCTAssertEqual(
+            MRFormat.bytesDecimal(phonePlan.budget(for: .balanced)), "3.48 GB")
+        XCTAssertEqual(
+            AppModel.newChatPreset(
+                for: .qwen4_35BA3B_oQ3e,
+                processLimitBytes: StatedDeviceCeiling.evidencedProcessLimitBytes,
+                plan: phonePlan),
+            .balanced)
+        let phoneAtBalanced = phonePlan.with(budgetBytes: phonePlan.budget(for: .balanced))
+        XCTAssertEqual(phoneAtBalanced.qwen4Plan?.rung, .layerDenseAndHead)
+        XCTAssertGreaterThan(phoneAtBalanced.qwen4HeldExpertsPerLayer, 0)
+        XCTAssertTrue(phoneAtBalanced.isRunnable)
+        XCTAssertTrue(phoneAtBalanced.tiersAccountForBudget)
+
+        // End-to-end through AppModel.preview for oQ3e on 8 GB iPhone.
+        let phoneApp = AppModel.preview(
+            model: .qwen4_35BA3B_oQ3e, device: phoneDevice, opensAChat: true)
+        let phoneDefault = try XCTUnwrap(phoneApp.defaultBudgetPlan(for: .qwen4_35BA3B_oQ3e))
+        XCTAssertEqual(phoneDefault.model, .qwen4_35BA3B_oQ3e)
+        XCTAssertEqual(phoneDefault.budgetBytes, 3_480_000_000)
+
+        // 2. 12 GB iPad mini: Balanced lands at 6.96 GB (3/5 of 11.60 GB ceiling).
+        let iPadCeiling = StatedDeviceCeiling.iPadMiniBytes
+        let iPadDevice = MinirunDeviceProfile.resolve(
+            base: DeviceProfile(
+                platform: .iOS,
+                processMemoryBudgetBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes
+                    - 6_669_960,
+                hasMLXGPU: true, hasIncreasedMemoryLimitEntitlement: true,
+                processLimitBytes: StatedDeviceCeiling.measuredIPadMiniProcessLimitBytes))
+        let iPadApp = AppModel.preview(
+            model: .qwen4_35BA3B_oQ3e, device: iPadDevice, opensAChat: true)
+        let iPadDefault = try XCTUnwrap(iPadApp.defaultBudgetPlan(for: .qwen4_35BA3B_oQ3e))
+        XCTAssertEqual(iPadDefault.balancedShareBytes, 6_960_000_000)
+        XCTAssertEqual(iPadDefault.budgetBytes, 6_960_000_000)
+        XCTAssertEqual(MRFormat.bytesDecimal(iPadDefault.budgetBytes), "6.96 GB")
+        XCTAssertEqual(iPadDefault.qwen4Plan?.rung, .layerDenseAndHead)
+        XCTAssertGreaterThan(iPadDefault.qwen4HeldExpertsPerLayer, 0)
+        XCTAssertTrue(iPadDefault.isRunnable)
+        XCTAssertTrue(iPadDefault.tiersAccountForBudget)
+
+        // 3. 3-bit oQ3e full residency is strictly smaller than 4-bit oQ4e (~4.3 GB less).
+        let macPolicy = Qwen4MemoryPolicy.forMac(memoryBytes: 64_000_000_000)
+        let oq3Mac = Qwen4DialLadder(census: oq3Census, config: config, policy: macPolicy)
+        let oq4Mac = Qwen4DialLadder(census: oq4Census, config: config, policy: macPolicy)
+        let oq3All = oq3Mac.plan(.everything, positions: positions).requiredBytes
+        let oq4All = oq4Mac.plan(.everything, positions: positions).requiredBytes
+        XCTAssertLessThan(oq3All, oq4All)
+        XCTAssertGreaterThan(oq4All - oq3All, 4_000_000_000)
+    }
 }

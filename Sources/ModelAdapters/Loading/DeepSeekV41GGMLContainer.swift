@@ -21,6 +21,24 @@ public final class DeepSeekV41GGMLReadCounter: @unchecked Sendable {
         public func bytes(_ category: Category) -> UInt64 { bytes[category.rawValue] ?? 0 }
         public func reads(_ category: Category) -> Int { reads[category.rawValue] ?? 0 }
         public var totalBytes: UInt64 { bytes.values.reduce(0, +) }
+
+        /// Delta between `self` and an earlier snapshot `earlier`.
+        public func since(_ earlier: Snapshot) -> Snapshot {
+            var delta = Snapshot()
+            for cat in Category.allCases {
+                let k = cat.rawValue
+                let bNow = bytes[k] ?? 0
+                let bOld = earlier.bytes[k] ?? 0
+                delta.bytes[k] = bNow >= bOld ? bNow - bOld : 0
+                let rNow = reads[k] ?? 0
+                let rOld = earlier.reads[k] ?? 0
+                delta.reads[k] = rNow >= rOld ? rNow - rOld : 0
+                let sNow = seconds[k] ?? 0
+                let sOld = earlier.seconds[k] ?? 0
+                delta.seconds[k] = sNow >= sOld ? sNow - sOld : 0
+            }
+            return delta
+        }
     }
 
     private let lock = NSLock()
@@ -163,11 +181,32 @@ public struct DeepSeekV41GGMLMemoryBudget: Sendable, Equatable {
 public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
     /// Required byte alignment of every tensor in a v2 deterministic stream.
     public static let streamAlignment = DeepSeekV41GGMLManifest.streamAlignment
+    /// Default value for ``isEngramCacheEnabled`` (`MINIRUN_V41_GGML_ENGRAM_CACHE=0|1`, default `1`).
+    public static var defaultEnableEngramCache: Bool {
+        ProcessInfo.processInfo.environment["MINIRUN_V41_GGML_ENGRAM_CACHE"] != "0"
+    }
+    /// Default total host-memory byte cap across all per-layer split Engram page LRU caches (`8 MiB`).
+    /// Split evenly across declared Engram layers (`4 MiB` = `1,024` 4 KiB pages each for `engram01` and `engram14`).
+    public static let maxEngramCacheBytes = 8 * 1024 * 1024
+    /// Maximum cached pages per Engram layer (`2,048` 4 KiB pages = `8 MiB`).
+    public static let maxEngramCachePagesPerLayer = 2_048
+    /// Maximum host-memory byte cap for the bounded token-embedding row LRU cache (`1 MiB`).
+    public static let maxEmbeddingCacheBytes = 1 * 1024 * 1024
+    /// Maximum cached embedding rows (`256` rows, `<= 1 MiB`).
+    public static let maxEmbeddingCacheRows = 256
 
     public let config: DeepSeekV41Config
     public let manifest: DeepSeekV41GGMLManifest
     public let fileAccess: ModelFileAccess
     public let isOnInternalNonRemovableStorage: Bool
+    /// Whether bounded LRU host caching is active for split Engram pages (`<= 8 MiB`)
+    /// and token embedding rows (`<= 1 MiB`).
+    public let isEngramCacheEnabled: Bool
+    /// Exact host bytes allocated by the split Engram page and embedding row
+    /// ``ByteBlockLRUCache`` instances, slab page-rounding and index included
+    /// (`0` when ``isEngramCacheEnabled`` is `false`). Both caches allocate once
+    /// in `init`, so this is also their strict upper bound.
+    public let engramHostCacheBudgetBytes: Int
     public let reads = DeepSeekV41GGMLReadCounter()
 
     /// Validated `EXPB` v3 layouts keyed by unit (`"layer00"`, ...).
@@ -214,6 +253,20 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
     private let prefix: String
     private let engramLock = NSLock()
     private var engramDescriptors: [Int: Int32]
+    private let engramPageCaches: [Int: ByteBlockLRUCache<UInt64>]
+    private let embeddingLock = NSLock()
+    private var embeddingDescriptor: Int32
+    private let embeddingRowCache: ByteBlockLRUCache<Int>
+
+    /// Optional test seam invoked right before reading a deterministic unit stream
+    /// into a reusable buffer (for deterministic stagger, error, and cancellation tests).
+    internal var readStreamHook: ((_ unit: String) throws -> Void)?
+    /// Optional test seam invoked right before reading an output head window into a
+    /// reusable buffer (for deterministic stagger, error, and cancellation tests).
+    internal var readHeadHook: ((_ rowStart: Int, _ rowCount: Int) throws -> Void)?
+    /// Optional test seam invoked right before reading split Engram pages for `layer`
+    /// (for deterministic async prefetch overlap, error, and cancellation tests).
+    internal var readEngramHook: ((_ layer: Int) throws -> Void)?
 
     public static func isInternalNonRemovableStorage(_ directory: URL) -> Bool {
         CleanFileMapping.isInternalNonRemovableStorage(directory)
@@ -221,14 +274,20 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
 
     /// Opens a `format_version: 2` (`layout: "gguf"`) V4.1 container on a local
     /// filesystem directory.
-    public convenience init(directory: URL) throws {
+    public convenience init(
+        directory: URL,
+        enableEngramCache: Bool = DeepSeekV41GGMLContainer.defaultEnableEngramCache,
+        maxEngramCacheBytes: Int = DeepSeekV41GGMLContainer.maxEngramCacheBytes
+    ) throws {
         let root = directory.standardizedFileURL.path
         try self.init(
             config: try Data(contentsOf: directory.appendingPathComponent("config.json")),
             manifest: try Data(contentsOf: directory.appendingPathComponent("manifest.json")),
             fileAccess: .filesystem,
             referencePrefix: root.hasSuffix("/") ? root : root + "/",
-            storageDirectory: directory)
+            storageDirectory: directory,
+            enableEngramCache: enableEngramCache,
+            maxEngramCacheBytes: maxEngramCacheBytes)
     }
 
     /// Opens and validates a `format_version: 2` (`layout: "gguf"`) V4.1
@@ -238,7 +297,9 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
         manifest manifestData: Data,
         fileAccess: ModelFileAccess,
         referencePrefix: String,
-        storageDirectory: URL? = nil
+        storageDirectory: URL? = nil,
+        enableEngramCache: Bool = DeepSeekV41GGMLContainer.defaultEnableEngramCache,
+        maxEngramCacheBytes: Int = DeepSeekV41GGMLContainer.maxEngramCacheBytes
     ) throws {
         let config = try DeepSeekV41Config(ggufConfigJSON: configData)
         let manifest = try DeepSeekV41GGMLManifest(json: manifestData)
@@ -381,17 +442,60 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             throw error
         }
 
+        let embeddingFD: Int32
+        do {
+            embeddingFD = try fileAccess.open(referencePrefix + embFilePath)
+        } catch {
+            for fd in openedEngramFDs.values where fd >= 0 {
+                _ = Darwin.close(fd)
+            }
+            throw error
+        }
+
+        var totalHostCacheBudget = 0
+        var engramCaches = [Int: ByteBlockLRUCache<UInt64>]()
+        let effectiveEngramBudget = enableEngramCache ? Swift.max(0, maxEngramCacheBytes) : 0
+        let perLayerEngramBudget =
+            !openedEngramLayouts.isEmpty
+            ? effectiveEngramBudget / openedEngramLayouts.count
+            : 0
+        for (layer, layout) in openedEngramLayouts {
+            let maxPagesInFile = Int(Swift.min(layout.pageCount, UInt64(Int.max)))
+            let cap = enableEngramCache
+                ? Swift.min(
+                    Self.maxEngramCachePagesPerLayer,
+                    Swift.min(maxPagesInFile, perLayerEngramBudget / Swift.max(1, layout.pageBytes)))
+                : 0
+            totalHostCacheBudget += ByteBlockLRUCache<UInt64>.allocatedBytes(
+                capacity: cap, blockBytes: layout.pageBytes)
+            engramCaches[layer] = ByteBlockLRUCache<UInt64>(
+                capacity: cap, blockBytes: layout.pageBytes)
+        }
+        let embRows = embTensor.ggmlDims[1]
+        let embeddingCacheCapacity = enableEngramCache
+            ? Swift.min(
+                Self.maxEmbeddingCacheRows,
+                Swift.min(embRows, Self.maxEmbeddingCacheBytes / Swift.max(1, embRowBytes)))
+            : 0
+        totalHostCacheBudget += ByteBlockLRUCache<Int>.allocatedBytes(
+            capacity: embeddingCacheCapacity, blockBytes: embRowBytes)
+        let embCache = ByteBlockLRUCache<Int>(
+            capacity: embeddingCacheCapacity, blockBytes: embRowBytes)
+
         self.config = config
         self.manifest = manifest
         self.fileAccess = fileAccess
         self.isOnInternalNonRemovableStorage =
             storageDirectory.map(Self.isInternalNonRemovableStorage) ?? false
+        self.isEngramCacheEnabled = enableEngramCache
+        self.engramHostCacheBudgetBytes = totalHostCacheBudget
         self.prefix = referencePrefix
         self.expertBundles = bundles
         self.engramLayouts = openedEngramLayouts
         self.engramFilePaths = openedEngramPaths
         self.engramSlices = openedEngramSlices
         self.engramDescriptors = openedEngramFDs
+        self.engramPageCaches = engramCaches
         self.headTensor = headTensor
         self.headFilePath = headFilePath
         self.headOffset = headOffset
@@ -403,9 +507,11 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
         self.embeddingFilePath = embFilePath
         self.embeddingOffset = embOffset
         self.embeddingType = embTensor.ggmlType
-        self.embeddingRows = embTensor.ggmlDims[1]
+        self.embeddingRows = embRows
         self.embeddingCols = embTensor.ggmlDims[0]
         self.embeddingRowBytes = embRowBytes
+        self.embeddingDescriptor = embeddingFD
+        self.embeddingRowCache = embCache
     }
 
     deinit {
@@ -416,6 +522,48 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
         for fd in descriptors where fd >= 0 {
             _ = Darwin.close(fd)
         }
+        embeddingLock.lock()
+        let embFD = embeddingDescriptor
+        embeddingDescriptor = -1
+        embeddingLock.unlock()
+        if embFD >= 0 {
+            _ = Darwin.close(embFD)
+        }
+    }
+
+    /// Live entry counts, resident payload bytes, and capacities of the bounded
+    /// split Engram page and embedding row LRU caches (for tests and diagnostics).
+    internal var engramCacheStats: (
+        engramPages: Int, engramBytes: Int, engramCapacity: Int,
+        embeddingRows: Int, embeddingBytes: Int, embeddingCapacity: Int
+    ) {
+        let (ep, eb, ec) = engramLock.withLock {
+            var pages = 0
+            var bytes = 0
+            var cap = 0
+            for cache in engramPageCaches.values {
+                pages += cache.count
+                bytes += cache.residentBytes
+                cap += cache.capacity
+            }
+            return (pages, bytes, cap)
+        }
+        let (er, erb, erc) = embeddingLock.withLock {
+            (embeddingRowCache.count, embeddingRowCache.residentBytes, embeddingRowCache.capacity)
+        }
+        return (ep, eb, ec, er, erb, erc)
+    }
+
+    /// Measured allocated bytes across all host ``ByteBlockLRUCache`` instances
+    /// (`<= engramHostCacheBudgetBytes`).
+    internal var engramCacheMeasuredAllocatedBytes: Int {
+        let engramBytes = engramLock.withLock {
+            engramPageCaches.values.reduce(0) { $0 + $1.measuredAllocatedBytes }
+        }
+        let embBytes = embeddingLock.withLock {
+            embeddingRowCache.measuredAllocatedBytes
+        }
+        return engramBytes + embBytes
     }
 
     /// The reference ``fileAccess`` opens for a container-relative manifest path.
@@ -835,6 +983,116 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
                 seconds: MonotonicClock.seconds(since: started))
         }
 
+        return try makeUnitStreamBuffer(
+            unit: unit,
+            file: file,
+            length: length,
+            buffer: buffer,
+            region: region,
+            isCleanMapped: isCleanMapped)
+    }
+
+    /// Allocates one page-aligned anonymous `MTLBuffer` + ``LockableRegion`` pair
+    /// sized to hold at least `byteCount` bytes, suitable for repeated reuse across
+    /// ``loadUnitStream(unit:into:region:category:uncached:)`` or
+    /// ``loadHeadWindow(rowStart:rowCount:into:region:uncached:)`` calls.
+    public static func allocateReusableMetalBuffer(
+        device: MTLDevice,
+        byteCount: Int,
+        kind: String,
+        label: String
+    ) throws -> (buffer: MTLBuffer, region: LockableRegion) {
+        try allocateMetalBuffer(device: device, byteCount: byteCount, kind: kind, label: label)
+    }
+
+    /// Exact page-aligned byte capacity needed to hold any single decoder layer's
+    /// deterministic stream (`max(layer00..<L)`).
+    public func maxLayerDenseStreamByteCount() throws -> Int {
+        var worst: UInt64 = 0
+        for layer in 0..<config.numberOfLayers {
+            let file = try manifest.streamFile(unit: DeepSeekV41GGMLManifest.layerUnit(layer))
+            let aligned = Self.pageAlignedByteCount(file.bytes)
+            if aligned > worst { worst = aligned }
+        }
+        guard let result = Int(exactly: worst), result > 0 else {
+            throw DeepSeekV41Error.artifact("max layer dense stream byte count \(worst) is invalid")
+        }
+        return result
+    }
+
+    /// Exact page-aligned byte capacity needed to hold one streamed output-head
+    /// window of `windowRows` rows (clamped to `1...headRows`).
+    public func headWindowByteCount(windowRows: Int) throws -> Int {
+        guard windowRows >= 1 else {
+            throw DeepSeekV41Error.configuration("head windowRows must be >= 1")
+        }
+        let clamped = Swift.min(windowRows, headRows)
+        let (payloadBytes, mulOverflow) = clamped.multipliedReportingOverflow(by: headRowBytes)
+        guard !mulOverflow,
+            let aligned = Self.checkedPageAlignedByteCount(payloadBytes, pageSize: Int(vm_page_size))
+        else {
+            throw DeepSeekV41Error.artifact("head window byte size overflows Int")
+        }
+        return aligned
+    }
+
+    /// Loads an entire unit's deterministic stream (`<unit>/<unit>-deterministic.bin`)
+    /// directly into a caller-supplied pre-allocated reusable `(buffer, region)` via
+    /// `pread`, avoiding per-layer `MTLBuffer` allocation, page-fault, and `munmap` churn.
+    ///
+    /// Thread-safe when each concurrent caller targets a distinct `(buffer, region)`.
+    public func loadUnitStream(
+        unit: String,
+        into buffer: MTLBuffer,
+        region: LockableRegion,
+        category: DeepSeekV41GGMLReadCounter.Category? = nil,
+        uncached: Bool = false
+    ) throws -> DeepSeekV41GGMLUnitStreamBuffer {
+        let file = try manifest.streamFile(unit: unit)
+        guard let length = Int(exactly: file.bytes), length > 0 else {
+            throw DeepSeekV41Error.artifact("\(file.path) byte length \(file.bytes) is invalid")
+        }
+        guard buffer.length >= length, region.byteCount >= length else {
+            throw DeepSeekV41Error.configuration(
+                "reusable buffer (\(buffer.length) B / region \(region.byteCount) B) is smaller than \(file.path) (\(length) B)")
+        }
+        guard buffer.contents() == region.pointer else {
+            throw DeepSeekV41Error.configuration(
+                "reusable buffer contents pointer does not match LockableRegion for \(unit)")
+        }
+        let resolvedCategory = category ?? (unit == "global00" ? .globalNorm : .layerDense)
+        try readStreamHook?(unit)
+
+        let started = MonotonicClock.now()
+        try fileAccess.withDescriptor(reference(file.path)) { (descriptor: Int32) throws -> Void in
+            if uncached {
+                try Self.setNoCache(descriptor, path: file.path)
+            }
+            try Self.readExactly(
+                descriptor: descriptor, path: file.path, offset: 0,
+                length: length, into: region.pointer)
+        }
+        reads.record(
+            resolvedCategory, bytes: length, reads: 1,
+            seconds: MonotonicClock.seconds(since: started))
+
+        return try makeUnitStreamBuffer(
+            unit: unit,
+            file: file,
+            length: length,
+            buffer: buffer,
+            region: region,
+            isCleanMapped: false)
+    }
+
+    private func makeUnitStreamBuffer(
+        unit: String,
+        file: DeepSeekV41GGMLManifest.File,
+        length: Int,
+        buffer: MTLBuffer,
+        region: LockableRegion,
+        isCleanMapped: Bool
+    ) throws -> DeepSeekV41GGMLUnitStreamBuffer {
         var views = [String: DeepSeekV41GGMLTensorBuffer]()
         for tensor in manifest.streamTensors(inFile: file.path) {
             guard case .stream(_, let offset, _) = tensor.placement,
@@ -893,6 +1151,64 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             device: device, byteCount: payloadBytes,
             kind: "v41GgmlHeadWindow",
             label: "minirun.v41.ggml.head.\(rowStart)_\(rowCount)")
+
+        let started = MonotonicClock.now()
+        try fileAccess.withDescriptor(reference(headFilePath)) { (descriptor: Int32) throws -> Void in
+            if uncached {
+                try Self.setNoCache(descriptor, path: headFilePath)
+            }
+            try Self.readExactly(
+                descriptor: descriptor, path: headFilePath, offset: fileOffset,
+                length: payloadBytes, into: region.pointer)
+        }
+        reads.record(
+            .head, bytes: payloadBytes, reads: 1,
+            seconds: MonotonicClock.seconds(since: started))
+
+        return GGMLHeadWindowBuffer(
+            ggmlType: headType,
+            rowStart: rowStart,
+            rowCount: rowCount,
+            cols: headCols,
+            rowBytes: headRowBytes,
+            payloadBytes: payloadBytes,
+            buffer: buffer,
+            region: region,
+            isCleanMapped: false)
+    }
+
+    /// Loads a contiguous window of `rowCount` output rows starting at `rowStart`
+    /// from `global00/global00-head.bin` directly into a caller-supplied
+    /// pre-allocated reusable `(buffer, region)` via a single `pread`.
+    ///
+    /// Thread-safe when each concurrent caller targets a distinct `(buffer, region)`.
+    public func loadHeadWindow(
+        rowStart: Int,
+        rowCount: Int,
+        into buffer: MTLBuffer,
+        region: LockableRegion,
+        uncached: Bool = false
+    ) throws -> GGMLHeadWindowBuffer {
+        guard rowStart >= 0, rowStart <= headRows, rowCount > 0, rowCount <= headRows - rowStart else {
+            throw DeepSeekV41Error.configuration(
+                "head window rowStart=\(rowStart) rowCount=\(rowCount) is outside 0..<\(headRows)")
+        }
+        let (payloadBytes, mulOverflow) = rowCount.multipliedReportingOverflow(by: headRowBytes)
+        let (startBytes, startOverflow) = UInt64(rowStart).multipliedReportingOverflow(
+            by: UInt64(headRowBytes))
+        let (fileOffset, offOverflow) = headOffset.addingReportingOverflow(startBytes)
+        guard !mulOverflow, !startOverflow, !offOverflow else {
+            throw DeepSeekV41Error.artifact("head window byte offset overflows")
+        }
+        guard buffer.length >= payloadBytes, region.byteCount >= payloadBytes else {
+            throw DeepSeekV41Error.configuration(
+                "reusable head buffer (\(buffer.length) B / region \(region.byteCount) B) is smaller than window (\(payloadBytes) B)")
+        }
+        guard buffer.contents() == region.pointer else {
+            throw DeepSeekV41Error.configuration(
+                "reusable head buffer contents pointer does not match LockableRegion")
+        }
+        try readHeadHook?(rowStart, rowCount)
 
         let started = MonotonicClock.now()
         try fileAccess.withDescriptor(reference(headFilePath)) { (descriptor: Int32) throws -> Void in
@@ -989,39 +1305,85 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             kind: "v41GgmlEmbeddingRows",
             label: "minirun.v41.ggml.embedding_rows")
 
-        let distinct = Array(Set(tokenIDs)).sorted()
-        var uniqueRowBytes = [Int: [UInt8]]()
-        uniqueRowBytes.reserveCapacity(distinct.count)
+        var firstSlotByID = [Int: Int](minimumCapacity: tokenIDs.count)
+        var distinct = [(slot: Int, id: Int)]()
+        distinct.reserveCapacity(tokenIDs.count)
+        for (slot, id) in tokenIDs.enumerated() {
+            if firstSlotByID[id] == nil {
+                firstSlotByID[id] = slot
+                distinct.append((slot: slot, id: id))
+            }
+        }
 
-        let started = MonotonicClock.now()
-        try fileAccess.withDescriptor(reference(embeddingFilePath)) { descriptor in
-            for id in distinct {
-                let (rowOff, rMulOverflow) = UInt64(id).multipliedReportingOverflow(
-                    by: UInt64(embeddingRowBytes))
+        let base = region.pointer
+        let rowBytes = embeddingRowBytes
+        var misses = [(slot: Int, id: Int, offset: UInt64)]()
+        misses.reserveCapacity(distinct.count)
+
+        let fd: Int32 = try embeddingLock.withLock {
+            guard embeddingDescriptor >= 0 else {
+                throw DeepSeekV41Error.artifact("embedding descriptor is closed")
+            }
+            for item in distinct {
+                if isEngramCacheEnabled,
+                    embeddingRowCache.copyIfHit(
+                        key: item.id,
+                        into: base.advanced(by: item.slot * rowBytes))
+                {
+                    continue
+                }
+                let (rowOff, rMulOverflow) = UInt64(item.id).multipliedReportingOverflow(
+                    by: UInt64(rowBytes))
                 let (offset, oAddOverflow) = embeddingOffset.addingReportingOverflow(rowOff)
                 guard !rMulOverflow, !oAddOverflow else {
                     throw DeepSeekV41Error.artifact("embedding row offset overflows UInt64")
                 }
-                var row = [UInt8](repeating: 0, count: embeddingRowBytes)
-                try row.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) throws -> Void in
-                    guard let base = raw.baseAddress else { return }
+                misses.append((slot: item.slot, id: item.id, offset: offset))
+            }
+            return embeddingDescriptor
+        }
+
+        if !misses.isEmpty {
+            let started = MonotonicClock.now()
+            if misses.count >= 4 {
+                try Self.parallelReadBlocks(
+                    descriptor: fd,
+                    path: embeddingFilePath,
+                    blockBytes: rowBytes,
+                    base: base,
+                    items: misses.map { (slot: $0.slot, offset: $0.offset) })
+            } else {
+                for item in misses {
                     try Self.readExactly(
-                        descriptor: descriptor, path: embeddingFilePath, offset: offset,
-                        length: embeddingRowBytes, into: base)
+                        descriptor: fd, path: embeddingFilePath, offset: item.offset,
+                        length: rowBytes, into: base.advanced(by: item.slot * rowBytes))
                 }
-                uniqueRowBytes[id] = row
+            }
+            reads.record(
+                .embedding, bytes: misses.count * rowBytes, reads: misses.count,
+                seconds: MonotonicClock.seconds(since: started))
+
+            if isEngramCacheEnabled {
+                embeddingLock.withLock {
+                    for item in misses {
+                        embeddingRowCache.insert(
+                            key: item.id,
+                            from: base.advanced(by: item.slot * rowBytes))
+                    }
+                }
             }
         }
-        reads.record(
-            .embedding, bytes: distinct.count * embeddingRowBytes, reads: distinct.count,
-            seconds: MonotonicClock.seconds(since: started))
 
-        for (index, id) in tokenIDs.enumerated() {
-            let row = uniqueRowBytes[id]!
-            let dst = region.pointer.advanced(by: index * embeddingRowBytes)
-            row.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Void in
-                guard let src = raw.baseAddress else { return }
-                memcpy(dst, src, embeddingRowBytes)
+        // Replicate any duplicate token IDs from their first-populated slot.
+        if distinct.count < tokenIDs.count {
+            for (slot, id) in tokenIDs.enumerated() {
+                let firstSlot = firstSlotByID[id]!
+                if slot != firstSlot {
+                    memcpy(
+                        base.advanced(by: slot * rowBytes),
+                        base.advanced(by: firstSlot * rowBytes),
+                        rowBytes)
+                }
             }
         }
 
@@ -1029,7 +1391,7 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             ggmlType: embeddingType,
             tokenIDs: tokenIDs,
             cols: embeddingCols,
-            rowBytes: embeddingRowBytes,
+            rowBytes: rowBytes,
             payloadBytes: payloadBytes,
             buffer: buffer,
             region: region)
@@ -1090,31 +1452,44 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
     // MARK: - Split MNRNENG1 v3 IQ4_NL Engram Reads -> MTLBuffer
 
     /// Reads the requested layer-local Engram rows from the split `MNRNENG1` v3
-    /// file for `layer` (one aligned 4 KiB `pread` per distinct page, ascending).
+    /// file for `layer`, serving warm pages from the bounded host LRU cache and
+    /// reading cold distinct 4 KiB pages ascending (in parallel when `>= 4`).
     public func readEngramRows(
         layer: Int, rows: [UInt64]
     ) throws -> [EngramRowPageContainer.GGMLRow] {
-        guard let layout = engramLayouts[layer], let path = engramFilePaths[layer] else {
+        guard let layout = engramLayouts[layer] else {
             throw DeepSeekV41Error.engram("layer \(layer) has no split MNRNENG1 v3 Engram table")
         }
         guard !rows.isEmpty else { return [] }
-        let distinctPages = try EngramRowPageContainer.ggmlPageOffsets(
-            layout: layout, rows: rows).count
-        let started = MonotonicClock.now()
-        let result: [EngramRowPageContainer.GGMLRow] = try engramLock.withLock {
-            guard let fd = engramDescriptors[layer], fd >= 0 else {
-                throw DeepSeekV41Error.engram("engram row-page descriptor for layer \(layer) is closed")
-            }
-            return try EngramRowPageContainer.readGGMLRows(
-                fileDescriptor: fd,
-                path: path,
-                layout: layout,
-                rows: rows)
+        let locations = try rows.map { try layout.locate(row: $0) }
+        let sortedOffsets = Array(Set(locations.map(\.pageOffset))).sorted()
+        var localPageOfOffset = [UInt64: Int](minimumCapacity: sortedOffsets.count)
+        for (idx, off) in sortedOffsets.enumerated() {
+            localPageOfOffset[off] = idx
         }
-        reads.record(
-            .engram, bytes: distinctPages * layout.pageBytes, reads: distinctPages,
-            seconds: MonotonicClock.seconds(since: started))
-        return result
+        let pageBytes = layout.pageBytes
+        let (pagesTotalBytes, pagesOverflow) = sortedOffsets.count.multipliedReportingOverflow(
+            by: pageBytes)
+        guard !pagesOverflow else {
+            throw DeepSeekV41Error.engram("engram pages staging byte size overflows Int")
+        }
+        var pageScratch = [UInt8](repeating: 0, count: pagesTotalBytes)
+        try pageScratch.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) throws -> Void in
+            guard let base = raw.baseAddress else { return }
+            try fillEngramPages(layer: layer, sortedOffsets: sortedOffsets, into: base)
+        }
+        let rowBytes = layout.rowBytes
+        var out = [EngramRowPageContainer.GGMLRow]()
+        out.reserveCapacity(rows.count)
+        for (index, loc) in locations.enumerated() {
+            let localPage = localPageOfOffset[loc.pageOffset]!
+            let start = localPage * pageBytes + loc.rowOffsetInPage
+            out.append(
+                EngramRowPageContainer.GGMLRow(
+                    row: rows[index],
+                    bytes: Array(pageScratch[start..<(start + rowBytes)])))
+        }
+        return out
     }
 
     /// Reads `rows` from `layer`'s split `MNRNENG1` v3 `IQ4_NL` file and packs
@@ -1199,23 +1574,10 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             kind: "v41GgmlEngramPages",
             label: "minirun.v41.ggml.engram\(layer).pages")
 
-        let started = MonotonicClock.now()
-        try engramLock.withLock {
-            guard let fd = engramDescriptors[layer], fd >= 0 else {
-                throw DeepSeekV41Error.engram("engram row-page descriptor for layer \(layer) is closed")
-            }
-            for (index, fileOffset) in sortedOffsets.enumerated() {
-                try Self.readExactly(
-                    descriptor: fd,
-                    path: path,
-                    offset: fileOffset,
-                    length: pageBytes,
-                    into: pagesRegion.pointer.advanced(by: index * pageBytes))
-            }
-        }
-        reads.record(
-            .engram, bytes: pagesTotalBytes, reads: sortedOffsets.count,
-            seconds: MonotonicClock.seconds(since: started))
+        try fillEngramPages(
+            layer: layer,
+            sortedOffsets: sortedOffsets,
+            into: pagesRegion.pointer)
 
         let (indicesBuffer, indicesRegion) = try Self.allocateMetalBuffer(
             device: device, byteCount: indicesBytes,
@@ -1243,6 +1605,73 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             pagesRegion: pagesRegion,
             rowIndicesBuffer: indicesBuffer,
             rowIndicesRegion: indicesRegion)
+    }
+
+    private func fillEngramPages(
+        layer: Int,
+        sortedOffsets: [UInt64],
+        into pagesBase: UnsafeMutableRawPointer
+    ) throws {
+        guard let layout = engramLayouts[layer], let path = engramFilePaths[layer] else {
+            throw DeepSeekV41Error.engram("layer \(layer) has no split MNRNENG1 v3 Engram table")
+        }
+        try readEngramHook?(layer)
+        let pageBytes = layout.pageBytes
+        var misses = [(slot: Int, offset: UInt64)]()
+        let fd: Int32 = try engramLock.withLock {
+            guard let descriptor = engramDescriptors[layer], descriptor >= 0 else {
+                throw DeepSeekV41Error.engram("engram row-page descriptor for layer \(layer) is closed")
+            }
+            let cache = engramPageCaches[layer]
+            for (index, fileOffset) in sortedOffsets.enumerated() {
+                if isEngramCacheEnabled,
+                    let cache,
+                    cache.copyIfHit(
+                        key: fileOffset,
+                        into: pagesBase.advanced(by: index * pageBytes))
+                {
+                    continue
+                }
+                misses.append((slot: index, offset: fileOffset))
+            }
+            return descriptor
+        }
+
+        guard !misses.isEmpty else { return }
+
+        let started = MonotonicClock.now()
+        if misses.count >= 4 {
+            try Self.parallelReadBlocks(
+                descriptor: fd,
+                path: path,
+                blockBytes: pageBytes,
+                base: pagesBase,
+                items: misses)
+        } else {
+            for item in misses {
+                try Self.readExactly(
+                    descriptor: fd,
+                    path: path,
+                    offset: item.offset,
+                    length: pageBytes,
+                    into: pagesBase.advanced(by: item.slot * pageBytes))
+            }
+        }
+        reads.record(
+            .engram, bytes: misses.count * pageBytes, reads: misses.count,
+            seconds: MonotonicClock.seconds(since: started))
+
+        if isEngramCacheEnabled {
+            engramLock.withLock {
+                if let cache = engramPageCaches[layer] {
+                    for item in misses {
+                        cache.insert(
+                            key: item.offset,
+                            from: pagesBase.advanced(by: item.slot * pageBytes))
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Private Helpers
@@ -1419,6 +1848,70 @@ public final class DeepSeekV41GGMLContainer: @unchecked Sendable {
             if code != ENOTSUP && code != EINVAL {
                 throw StorageCoreError.posix(operation: "fcntl(F_NOCACHE)", path: path, code: code)
             }
+        }
+    }
+
+    private struct UncheckedMutablePointer: @unchecked Sendable {
+        let base: UnsafeMutableRawPointer
+    }
+
+    private final class FirstErrorBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var firstError: Error?
+
+        var hasError: Bool {
+            lock.withLock { firstError != nil }
+        }
+
+        func record(_ error: Error) {
+            lock.withLock {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+
+        func take() -> Error? {
+            lock.withLock { firstError }
+        }
+    }
+
+    private static func parallelReadBlocks(
+        descriptor: Int32,
+        path: String,
+        blockBytes: Int,
+        base: UnsafeMutableRawPointer,
+        items: [(slot: Int, offset: UInt64)]
+    ) throws {
+        let count = items.count
+        let workerCount = Swift.min(8, count)
+        let ptrBox = UncheckedMutablePointer(base: base)
+        let errorBox = FirstErrorBox()
+        let baseChunk = count / workerCount
+        let extra = count % workerCount
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { (worker: Int) -> Void in
+            let start = worker * baseChunk + Swift.min(worker, extra)
+            let end = start + baseChunk + (worker < extra ? 1 : 0)
+            for idx in start..<end {
+                if errorBox.hasError { return }
+                let item = items[idx]
+                do {
+                    try Self.readExactly(
+                        descriptor: descriptor,
+                        path: path,
+                        offset: item.offset,
+                        length: blockBytes,
+                        into: ptrBox.base.advanced(by: item.slot * blockBytes))
+                } catch {
+                    errorBox.record(error)
+                    return
+                }
+            }
+        }
+
+        if let firstError = errorBox.take() {
+            throw firstError
         }
     }
 

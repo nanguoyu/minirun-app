@@ -688,4 +688,343 @@ final class MarkdownRenderingTests: XCTestCase {
             XCTAssertGreaterThan(withFresh.count, 0)
         }
     #endif
+
+    // MARK: - Table layout geometry, wrapping, and anti-overlap regression tests
+
+    private struct RenderedBitmap {
+        let pointSize: CGSize
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let scale: CGFloat
+        let rgba: [UInt8]
+
+        /// Returns the count of pixels in the given vertical point band `[yMin, yMax)`
+        /// that differ from the expected solid RGB color by more than `tolerance`.
+        func nonMatchingPixelCount(
+            yMin: CGFloat, yMax: CGFloat,
+            expectedR: UInt8, expectedG: UInt8, expectedB: UInt8,
+            tolerance: Int = 8
+        ) -> Int {
+            let pyStart = max(0, Int((yMin * scale).rounded(.up)))
+            let pyEnd = min(pixelHeight, Int((yMax * scale).rounded(.down)))
+            guard pyStart < pyEnd else { return 0 }
+            var mismatches = 0
+            for y in pyStart..<pyEnd {
+                let rowBase = y * pixelWidth * 4
+                for x in 0..<pixelWidth {
+                    let idx = rowBase + x * 4
+                    let dr = abs(Int(rgba[idx]) - Int(expectedR))
+                    let dg = abs(Int(rgba[idx + 1]) - Int(expectedG))
+                    let db = abs(Int(rgba[idx + 2]) - Int(expectedB))
+                    if dr > tolerance || dg > tolerance || db > tolerance {
+                        mismatches += 1
+                    }
+                }
+            }
+            return mismatches
+        }
+    }
+
+    @MainActor
+    private func renderBitmap<V: View>(
+        _ view: V,
+        width: CGFloat,
+        scheme: ColorScheme = .light,
+        background: Color = .white,
+        scale: CGFloat = 2
+    ) throws -> RenderedBitmap {
+        let renderer = ImageRenderer(
+            content: view
+                .frame(width: width, alignment: .leading)
+                .background(background)
+                .environment(\.colorScheme, scheme))
+        renderer.scale = scale
+        let cgImage = try XCTUnwrap(renderer.cgImage, "ImageRenderer returned nil CGImage")
+        let pixelWidth = cgImage.width
+        let pixelHeight = cgImage.height
+        var rgba = [UInt8](repeating: 0, count: pixelWidth * pixelHeight * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo =
+            CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard
+            let context = CGContext(
+                data: &rgba,
+                width: pixelWidth,
+                height: pixelHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: pixelWidth * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo)
+        else {
+            XCTFail("Failed to create CGContext for rendered bitmap")
+            return RenderedBitmap(
+                pointSize: .zero, pixelWidth: 0, pixelHeight: 0, scale: scale, rgba: [])
+        }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        return RenderedBitmap(
+            pointSize: CGSize(
+                width: CGFloat(pixelWidth) / scale,
+                height: CGFloat(pixelHeight) / scale),
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            scale: scale,
+            rgba: rgba)
+    }
+
+    @MainActor
+    func testGongbaoCJKTableNoSpuriousWrappingAndNoOverlapWithFollowingHeading() throws {
+        let shortRefTable = """
+            | 食材 | 用量 |
+            | :--- | :--- |
+            | 鸡腿肉 | 300g |
+            | 花生米 | 80g |
+            """
+
+        let gongbaoTable = """
+            | 食材 | 用量 |
+            | :--- | :--- |
+            | 鸡腿肉（或鸡胸肉） | 300g |
+            | 油炸花生米 | 80g（约一小碗） |
+            """
+
+        let gongbaoSection = """
+            | 食材 | 用量 |
+            | :--- | :--- |
+            | 鸡腿肉（或鸡胸肉） | 300g |
+            | 油炸花生米 | 80g（约一小碗） |
+
+            ### 配料
+            - 干辣椒 8-10根（剪段，去籽）
+            """
+
+        let followingOnly = """
+            ### 配料
+            - 干辣椒 8-10根（剪段，去籽）
+            """
+
+        for width in [CGFloat(620), CGFloat(350)] {
+            let shortBitmap = try renderBitmap(ReplyText(source: shortRefTable), width: width)
+            let gongbaoBitmap = try renderBitmap(ReplyText(source: gongbaoTable), width: width)
+            let followingBitmap = try renderBitmap(ReplyText(source: followingOnly), width: width)
+            let sectionBitmap = try renderBitmap(ReplyText(source: gongbaoSection), width: width)
+            let streamingBitmap = try renderBitmap(
+                StreamingText(text: gongbaoSection, isStreaming: false), width: width)
+
+            // Every cell in `gongbaoTable` fits comfortably on 1 line at both 620 pt and 350 pt.
+            // Spurious wrapping causes either a taller table or overflowing rows.
+            XCTAssertEqual(
+                gongbaoBitmap.pointSize.height, shortBitmap.pointSize.height, accuracy: 1.0,
+                "gongbao table spuriously wrapped at width \(width): got \(gongbaoBitmap.pointSize.height) vs 1-line ref \(shortBitmap.pointSize.height)")
+
+            // Table height must include header + 2 body rows + dividers.
+            XCTAssertGreaterThanOrEqual(
+                gongbaoBitmap.pointSize.height, 84,
+                "gongbao table height collapsed at width \(width): \(gongbaoBitmap.pointSize.height)")
+
+            // Combined height must equal table + MRSpace.s3 + following blocks (no vertical collapse).
+            let expectedCombined =
+                gongbaoBitmap.pointSize.height + MRSpace.s3 + followingBitmap.pointSize.height
+            XCTAssertEqual(
+                sectionBitmap.pointSize.height, expectedCombined, accuracy: 2.0,
+                "combined section height mismatch at width \(width)")
+
+            // ReplyText and StreamingText must render to identical height and pixels.
+            XCTAssertEqual(
+                streamingBitmap.pointSize.height, sectionBitmap.pointSize.height, accuracy: 0.5,
+                "StreamingText height differed from ReplyText at width \(width)")
+            XCTAssertEqual(
+                streamingBitmap.rgba, sectionBitmap.rgba,
+                "StreamingText pixels differed from ReplyText at width \(width)")
+
+            // Pixel-level anti-overlap check: the 12 pt gap between the table box and `### 配料`
+            // must be pure white, with zero overflowing table text or background bleeding into it.
+            let leakedPixels = sectionBitmap.nonMatchingPixelCount(
+                yMin: gongbaoBitmap.pointSize.height + 2.5,
+                yMax: gongbaoBitmap.pointSize.height + MRSpace.s3 - 2.5,
+                expectedR: 255, expectedG: 255, expectedB: 255)
+            XCTAssertEqual(
+                leakedPixels, 0,
+                "Table overflowed into the gap before `### 配料` at width \(width): \(leakedPixels) leaked pixels")
+        }
+
+        // Also verify the second table from the recipe (`香醋（或米醋）`) stays single-line at 620 pt.
+        let sauceRef = """
+            | 调料 | 用量 |
+            | :--- | :--- |
+            | 生抽 | 2勺 |
+            | 香醋 | 2勺 |
+            """
+        let sauceTable = """
+            | 调料 | 用量 |
+            | :--- | :--- |
+            | 生抽 | 2勺 |
+            | 香醋（或米醋） | 2勺 |
+            """
+        let sauceRefBitmap = try renderBitmap(ReplyText(source: sauceRef), width: 620)
+        let sauceBitmap = try renderBitmap(ReplyText(source: sauceTable), width: 620)
+        XCTAssertEqual(
+            sauceBitmap.pointSize.height, sauceRefBitmap.pointSize.height, accuracy: 1.0,
+            "香醋（或米醋） spuriously wrapped at 620 pt")
+    }
+
+    @MainActor
+    func testWideMultiColumnTableScrollsHorizontallyWithoutShrinkingOrVerticalClipping() throws {
+        let wideTable = """
+            | Model | Active | Memory | Speed | Notes |
+            | :--- | :---: | ---: | ---: | :--- |
+            | **Qwen4 35B-A3B** | `3B` | 3.5 GB | 18.4 tok/s | Fast default, 支持中文 |
+            | DeepSeek V4.1 | `12B` | 6.0 GB | 11.2 tok/s | High reasoning `a | b` |
+            | Kimi K3 | `32B` | 5.8 GB | 0.9 tok/s | External drive \\| USB4 |
+            """
+
+        let wideSection = """
+            \(wideTable)
+
+            ### Summary
+            """
+
+        let wideUnconstrained = try renderBitmap(ReplyText(source: wideTable), width: 900)
+        let narrowTable = try renderBitmap(ReplyText(source: wideTable), width: 350)
+        let narrowSection = try renderBitmap(ReplyText(source: wideSection), width: 350)
+        let summaryOnly = try renderBitmap(ReplyText(source: "### Summary"), width: 350)
+
+        // At 350 pt, the table must scroll horizontally rather than shrinking columns to wrap
+        // or collapsing vertically: its height must match the full 900 pt layout height.
+        XCTAssertEqual(
+            narrowTable.pointSize.height, wideUnconstrained.pointSize.height, accuracy: 1.0,
+            "Wide 5-column table changed height at 350 pt (\(narrowTable.pointSize.height)) vs 900 pt (\(wideUnconstrained.pointSize.height))")
+
+        let expectedSectionHeight =
+            narrowTable.pointSize.height + MRSpace.s3 + summaryOnly.pointSize.height
+        XCTAssertEqual(
+            narrowSection.pointSize.height, expectedSectionHeight, accuracy: 2.0,
+            "Wide table + following heading height mismatch at 350 pt")
+
+        // Gap below the horizontally scrolling table must remain completely clean.
+        let leakedPixels = narrowSection.nonMatchingPixelCount(
+            yMin: narrowTable.pointSize.height + 2.5,
+            yMax: narrowTable.pointSize.height + MRSpace.s3 - 2.5,
+            expectedR: 255, expectedG: 255, expectedB: 255)
+        XCTAssertEqual(
+            leakedPixels, 0,
+            "Wide scrolling table overflowed into gap before `### Summary`: \(leakedPixels) leaked pixels")
+    }
+
+    @MainActor
+    func testLongProseCellWrapsCleanlyExpandsRowHeightAndNeverOverlaps() throws {
+        let oneLineTable = """
+            | Key | Description |
+            | :--- | :--- |
+            | Mode | Short note |
+            """
+
+        let wrappedTable = """
+            | Key | Description |
+            | :--- | :--- |
+            | Mode | Weights stay on storage and each decode step reads only the routed experts needed for the current token without exceeding the stated memory budget. |
+            """
+
+        let wrappedSection = """
+            \(wrappedTable)
+
+            ### Next Section
+            """
+
+        for width in [CGFloat(620), CGFloat(350)] {
+            let oneLineBitmap = try renderBitmap(ReplyText(source: oneLineTable), width: width)
+            let wrappedBitmap = try renderBitmap(ReplyText(source: wrappedTable), width: width)
+            let nextBitmap = try renderBitmap(ReplyText(source: "### Next Section"), width: width)
+            let sectionBitmap = try renderBitmap(ReplyText(source: wrappedSection), width: width)
+
+            // The 140-char cell genuinely exceeds maxColumnWidth and must wrap onto multiple lines.
+            XCTAssertGreaterThan(
+                wrappedBitmap.pointSize.height, oneLineBitmap.pointSize.height + 24,
+                "Long prose cell failed to wrap and expand row height at width \(width)")
+
+            let expectedHeight =
+                wrappedBitmap.pointSize.height + MRSpace.s3 + nextBitmap.pointSize.height
+            XCTAssertEqual(
+                sectionBitmap.pointSize.height, expectedHeight, accuracy: 2.0,
+                "Wrapped table section height mismatch at width \(width)")
+
+            let leakedPixels = sectionBitmap.nonMatchingPixelCount(
+                yMin: wrappedBitmap.pointSize.height + 2.5,
+                yMax: wrappedBitmap.pointSize.height + MRSpace.s3 - 2.5,
+                expectedR: 255, expectedG: 255, expectedB: 255)
+            XCTAssertEqual(
+                leakedPixels, 0,
+                "Wrapped table overflowed into gap before `### Next Section` at width \(width): \(leakedPixels) leaked pixels")
+        }
+    }
+
+    @MainActor
+    func testEdgeCaseTablesHeaderOnlyEmptyColumnAndFreshChunkStreaming() throws {
+        // 1. Header-only table (0 body rows).
+        let headerOnly = """
+            | Model | Speed |
+            | :--- | ---: |
+            """
+        let headerOnlyBitmap = try renderBitmap(ReplyText(source: headerOnly), width: 620)
+        XCTAssertGreaterThan(headerOnlyBitmap.pointSize.height, 20)
+        XCTAssertLessThan(headerOnlyBitmap.pointSize.height, 60)
+
+        // 2. Empty cells and an entirely empty middle column.
+        let emptyCol = """
+            | A |  | C |
+            | :--- | :---: | ---: |
+            | 1 |  | 3 |
+            |  |  |  |
+            """
+        let emptyColBitmap = try renderBitmap(ReplyText(source: emptyCol), width: 620)
+        XCTAssertGreaterThan(emptyColBitmap.pointSize.height, 70)
+
+        // 3. Directly constructed jagged RenderedTable (fewer and more cells than headers,
+        //    plus shorter alignments array and non-nil freshOffset) must not crash.
+        let jaggedTable = MRAnswerMarkdown.RenderedTable(
+            headers: [
+                .init(raw: "Col A"),
+                .init(raw: "Col B"),
+                .init(raw: "Col C"),
+            ],
+            alignments: [.leading],
+            rows: [
+                [.init(raw: "Only one")],
+                [.init(raw: "One"), .init(raw: "Two"), .init(raw: "Three"), .init(raw: "Extra")],
+                [],
+            ])
+        let jaggedBitmap = try renderBitmap(
+            ReplyTableView(table: jaggedTable, freshOffset: 6), width: 620)
+        XCTAssertGreaterThan(jaggedBitmap.pointSize.height, 90)
+        XCTAssertGreaterThan(jaggedBitmap.pointSize.width, 100)
+
+        // 4. Empty-headers table must lay out cleanly at zero height without crashing.
+        let emptyHeaders = MRAnswerMarkdown.RenderedTable(headers: [], alignments: [], rows: [])
+        let emptyWithFollowing = try renderBitmap(
+            VStack(alignment: .leading, spacing: 0) {
+                ReplyTableView(table: emptyHeaders, freshOffset: nil)
+                Text("After")
+            },
+            width: 620)
+        let afterOnly = try renderBitmap(Text("After"), width: 620)
+        XCTAssertEqual(
+            emptyWithFollowing.pointSize.height, afterOnly.pointSize.height, accuracy: 0.5)
+
+        // 5. FreshChunk streaming inside table cells matches non-fresh layout dimensions.
+        let partial1 = """
+            | 食材 | 用量 |
+            | :--- | :--- |
+            | 鸡腿肉（或鸡胸肉） | 300g |
+            | 油炸花生米 | 80g（约
+            """
+        let partial0 = String(partial1.dropLast(3))
+        let fresh = try XCTUnwrap(ReplyFreshRange.between(partial0, partial1))
+        let withFreshBitmap = try renderBitmap(
+            ReplyText(source: partial1, fresh: fresh), width: 620)
+        let withoutFreshBitmap = try renderBitmap(
+            ReplyText(source: partial1), width: 620)
+        XCTAssertEqual(
+            withFreshBitmap.pointSize.height, withoutFreshBitmap.pointSize.height, accuracy: 0.5)
+        XCTAssertEqual(
+            withFreshBitmap.pointSize.width, withoutFreshBitmap.pointSize.width, accuracy: 0.5)
+    }
 }

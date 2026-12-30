@@ -120,6 +120,7 @@ public struct RetainedPublication: Sendable, Equatable {
     private func replacingSource(with repository: HuggingFaceRepoRef) -> ModelDescriptor {
         ModelDescriptor(
             id: descriptor.id, displayName: descriptor.displayName,
+            precisionTag: descriptor.precisionTag,
             architecture: descriptor.architecture, layout: descriptor.layout,
             source: .huggingFaceRepo(repository),
             payloadBytes: descriptor.payloadBytes, metadataBytes: descriptor.metadataBytes,
@@ -146,7 +147,8 @@ public enum RetainedPublications {
     public static let deepseekV41FlashOriginal = RetainedPublication(
         descriptor: ModelDescriptor(
             id: .deepseekV41Flash,
-            displayName: "DeepSeek V4.1 Flash (4-bit, original release)",
+            displayName: "DeepSeek V4.1 Flash",
+            precisionTag: "4-bit",
             architecture: .deepseekV41FlashMoE,
             layout: .v41FlashUnitBundle,
             source: .huggingFaceRepo(
@@ -180,7 +182,8 @@ public enum RetainedPublications {
     public static let deepseekV41Flash1017 = RetainedPublication(
         descriptor: ModelDescriptor(
             id: .deepseekV41Flash,
-            displayName: "DeepSeek V4.1 Flash (4-bit, 1017 release)",
+            displayName: "DeepSeek V4.1 Flash 1017",
+            precisionTag: "4-bit",
             architecture: .deepseekV41FlashMoE,
             layout: .v41FlashUnitBundle,
             source: .huggingFaceRepo(

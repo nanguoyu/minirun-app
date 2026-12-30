@@ -1303,18 +1303,34 @@ struct BudgetPlan: Equatable, Sendable {
         }
     }
 
+    /// GSQ-RCO GGML presets.
+    ///
+    /// - `.floor`: the planner's exact physical minimum (`>= refusalThresholdBytes`).
+    /// - `.balanced`: caps at `fullExpertResidency` when full residency fits within
+    ///   `balancedShareBytes`; otherwise spends `min(deviceCeilingBytes, balancedShareBytes)`
+    ///   (bounded by any tighter GPU `residencyCeilingBytes`) on the SLRU expert pool when
+    ///   above `floor`; otherwise stays at `floor`.
+    /// - `.generous`: the full device ceiling (never below `floor`).
     private func ggmlBudget(for preset: Preset, dial: GGMLDialProfile) -> UInt64 {
+        let floor = max(profile.refusalThresholdBytes, dial.floorBytes)
         switch preset {
         case .floor:
-            return max(profile.refusalThresholdBytes, dial.floorBytes)
+            return floor
         case .balanced:
-            let points = balancedSnapPoints
-            guard points.count > 1 else { return profile.refusalThresholdBytes }
-            let target = balancedShareBytes
-            if let everyUnit = points.last, everyUnit <= target { return everyUnit }
-            return boundary(in: points, atOrBelow: target, fallbackIndex: 1)
+            let share = min(deviceCeilingBytes, balancedShareBytes)
+            if let full = fullExpertResidency.budgetBytes, full <= share {
+                return max(floor, full)
+            }
+            let gpuCeiling = [residencyCeilingBytes, dial.ladder.residencyCeilingBytes]
+                .compactMap { $0 }
+                .min()
+            let target = gpuCeiling.map { min(share, $0) } ?? share
+            if target > floor {
+                return target
+            }
+            return floor
         case .generous:
-            return max(profile.refusalThresholdBytes, deviceCeilingBytes)
+            return max(floor, deviceCeilingBytes)
         }
     }
 

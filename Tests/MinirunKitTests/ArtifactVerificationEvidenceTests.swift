@@ -1213,6 +1213,217 @@ final class ArtifactVerificationEvidenceTests: XCTestCase {
         XCTAssertFalse(leftovers.contains { $0.hasPrefix(".minirun-removing-") })
     }
 
+    func testRemoveRegisteredArtifactRootContentsDeletesIndexArtifactAndNeverFollowsSymlinks()
+        throws
+    {
+        let artifact = location.appendingPathComponent("direct-k3", isDirectory: true)
+        let nested = artifact.appendingPathComponent("layer00", isDirectory: true)
+        let outside = location.appendingPathComponent("keep-outside.txt")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let index = Data(
+            """
+            {"source_repo":"moonshotai/Kimi-K3","source_revision":"\(String(repeating: "a", count: 40))","files":1,"bytes":12}
+            """.utf8)
+        let payload = Data("payload-data".utf8)
+        try index.write(to: artifact.appendingPathComponent("index.json"))
+        try payload.write(to: nested.appendingPathComponent("w.bin"))
+        try Data("outside".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(
+            at: artifact.appendingPathComponent("escape"), withDestinationURL: outside)
+
+        let root = try ArtifactVerificationRoot.open(relativeComponents: [], beneath: artifact)
+        XCTAssertTrue(root.isRegisteredRoot)
+
+        let receipt = try root.removeRegisteredArtifactRootContents()
+
+        XCTAssertEqual(receipt.rootPath, artifact.path)
+        XCTAssertEqual(receipt.removedEntryCount, 4)
+        XCTAssertEqual(receipt.removedRegularFileBytes, UInt64(index.count + payload.count))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: artifact.path).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: outside), Data("outside".utf8))
+    }
+
+    func testRemoveRegisteredArtifactRootContentsDeletesContainerManifestArtifact() throws {
+        let artifact = location.appendingPathComponent("direct-qwen4", isDirectory: true)
+        let nested = artifact.appendingPathComponent("global00", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let rev = String(repeating: "b", count: 40)
+        let digest = String(repeating: "c", count: 64)
+        let manifest = Data(
+            """
+            {
+              "format": "qwen4_moe_container",
+              "format_version": 2,
+              "source": {"repo": "mlx-community/Qwen4-35B-A3B-oQ3e-mtp", "revision": "\(rev)"},
+              "files": {"global00/weights.bin": {"bytes": 16}},
+              "metadata_files": {
+                "config.json": {"bytes": 4, "sha256": "\(digest)"},
+                "tiktoken.model": {"bytes": 4, "sha256": "\(digest)"}
+              }
+            }
+            """.utf8)
+        let weights = Data(repeating: 0x22, count: 16)
+        try manifest.write(to: artifact.appendingPathComponent("manifest.json"))
+        try weights.write(to: nested.appendingPathComponent("weights.bin"))
+
+        let root = try ArtifactVerificationRoot.open(relativeComponents: [], beneath: artifact)
+        let receipt = try root.removeRegisteredArtifactRootContents()
+
+        XCTAssertEqual(receipt.removedEntryCount, 3)
+        XCTAssertEqual(receipt.removedRegularFileBytes, UInt64(manifest.count + weights.count))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: artifact.path).isEmpty)
+    }
+
+    func testRemoveRegisteredArtifactRootContentsRefusesNonArtifactFoldersAndSymlinkedIndex()
+        throws
+    {
+        // 1. Plain user folder without index/manifest.
+        let plain = location.appendingPathComponent("Documents", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        let note = plain.appendingPathComponent("notes.txt")
+        try Data("important".utf8).write(to: note)
+        let plainRoot = try ArtifactVerificationRoot.open(relativeComponents: [], beneath: plain)
+        XCTAssertThrowsError(try plainRoot.removeRegisteredArtifactRootContents()) { error in
+            XCTAssertEqual(
+                error as? ArtifactRemovalError, .refusesRegisteredLocation(path: plain.path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: note.path))
+
+        // 2. Folder with an unrelated index.json and unrelated manifest.json.
+        let unrelated = location.appendingPathComponent("WebApp", isDirectory: true)
+        try FileManager.default.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        try Data("{\"hello\":\"world\"}".utf8).write(
+            to: unrelated.appendingPathComponent("index.json"))
+        try Data("{\"name\":\"My Web App\"}".utf8).write(
+            to: unrelated.appendingPathComponent("manifest.json"))
+        let unrelatedRoot = try ArtifactVerificationRoot.open(
+            relativeComponents: [], beneath: unrelated)
+        XCTAssertThrowsError(try unrelatedRoot.removeRegisteredArtifactRootContents()) { error in
+            XCTAssertEqual(
+                error as? ArtifactRemovalError, .refusesRegisteredLocation(path: unrelated.path))
+        }
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: unrelated.appendingPathComponent("index.json").path))
+
+        // 3. Folder where index.json is a symlink pointing outside.
+        let realIndex = location.appendingPathComponent("real-index.json")
+        try Data("{\"source_repo\":\"moonshotai/Kimi-K3\",\"files\":1,\"bytes\":1}".utf8)
+            .write(to: realIndex)
+        let symlinked = location.appendingPathComponent("SymlinkedRoot", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinked, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symlinked.appendingPathComponent("index.json"), withDestinationURL: realIndex)
+        let keep = symlinked.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: keep)
+        let symlinkRoot = try ArtifactVerificationRoot.open(
+            relativeComponents: [], beneath: symlinked)
+        XCTAssertThrowsError(try symlinkRoot.removeRegisteredArtifactRootContents()) { error in
+            XCTAssertEqual(
+                error as? ArtifactRemovalError, .refusesRegisteredLocation(path: symlinked.path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keep.path))
+    }
+
+    func testRemoveRegisteredArtifactRootContentsRefusesNestedTarget() throws {
+        let nested = location.appendingPathComponent("child-artifact", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("{\"source_repo\":\"moonshotai/Kimi-K3\",\"files\":1,\"bytes\":1}".utf8)
+            .write(to: nested.appendingPathComponent("index.json"))
+        let root = try ArtifactVerificationRoot.open(
+            relativeComponents: ["child-artifact"], beneath: location)
+        XCTAssertFalse(root.isRegisteredRoot)
+
+        XCTAssertThrowsError(try root.removeRegisteredArtifactRootContents()) { error in
+            XCTAssertEqual(error as? ArtifactRemovalError, .invalidTarget(path: nested.path))
+        }
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: nested.appendingPathComponent("index.json").path))
+    }
+
+    func testArtifactRemovalFallsBackToExclusiveRenameWhenSwapIsUnsupported() throws {
+        for unsupportedErrno in [ENOTSUP, EOPNOTSUPP, EINVAL] {
+            let name = "artifact-fallback-\(unsupportedErrno)"
+            let artifact = location.appendingPathComponent(name, isDirectory: true)
+            let nested = artifact.appendingPathComponent("layer00", isDirectory: true)
+            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+            let payload = Data("fallback-bytes".utf8)
+            try payload.write(to: nested.appendingPathComponent("weights.bin"))
+            let root = try ArtifactVerificationRoot.open(
+                relativeComponents: [name], beneath: location)
+
+            let receipt = try root.removeRecursively(
+                hooks: ArtifactRemovalHooks(
+                    beforeAtomicIsolation: {},
+                    simulatedSwapFailureErrno: unsupportedErrno))
+
+            XCTAssertEqual(receipt.rootPath, artifact.path)
+            XCTAssertEqual(receipt.removedEntryCount, 2)
+            XCTAssertEqual(receipt.removedRegularFileBytes, UInt64(payload.count))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: artifact.path))
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: location.path)
+            XCTAssertFalse(leftovers.contains { $0.hasPrefix(".minirun-removing-") })
+        }
+
+        // Non-fallback errors must still fail closed without attempting RENAME_EXCL.
+        let kept = location.appendingPathComponent("artifact-eacces", isDirectory: true)
+        try FileManager.default.createDirectory(at: kept, withIntermediateDirectories: true)
+        try Data("keep".utf8).write(to: kept.appendingPathComponent("file.bin"))
+        let keptRoot = try ArtifactVerificationRoot.open(
+            relativeComponents: ["artifact-eacces"], beneath: location)
+        XCTAssertThrowsError(
+            try keptRoot.removeRecursively(
+                hooks: ArtifactRemovalHooks(
+                    beforeAtomicIsolation: {},
+                    simulatedSwapFailureErrno: EACCES))) { error in
+                        XCTAssertEqual(
+                            error as? ArtifactRemovalError,
+                            .atomicIsolationUnavailable(path: kept.path, code: EACCES))
+                    }
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: kept.appendingPathComponent("file.bin").path))
+    }
+
+    func testArtifactRemovalExclusiveRenameFallbackReversesWhenVisiblePathWasReplaced() throws {
+        let artifact = location.appendingPathComponent("artifact-excl-race", isDirectory: true)
+        let original = artifact.appendingPathComponent("original.bin")
+        try FileManager.default.createDirectory(at: artifact, withIntermediateDirectories: true)
+        try Data("original".utf8).write(to: original)
+        let held = location.appendingPathComponent("held-excl-original", isDirectory: true)
+        let root = try ArtifactVerificationRoot.open(
+            relativeComponents: ["artifact-excl-race"], beneath: location)
+
+        XCTAssertThrowsError(
+            try root.removeRecursively(
+                hooks: ArtifactRemovalHooks(
+                    beforeAtomicIsolation: {
+                        do {
+                            try FileManager.default.moveItem(at: artifact, to: held)
+                            try FileManager.default.createDirectory(
+                                at: artifact, withIntermediateDirectories: true)
+                            try Data("replacement".utf8).write(
+                                to: artifact.appendingPathComponent("replacement.bin"))
+                        } catch {
+                            XCTFail("race fixture failed: \(error)")
+                        }
+                    },
+                    simulatedSwapFailureErrno: ENOTSUP))) { error in
+                        XCTAssertEqual(
+                            error as? ArtifactRemovalError,
+                            .changed(path: artifact.path))
+                    }
+
+        XCTAssertEqual(
+            try Data(contentsOf: held.appendingPathComponent("original.bin")),
+            Data("original".utf8))
+        XCTAssertEqual(
+            try Data(contentsOf: artifact.appendingPathComponent("replacement.bin")),
+            Data("replacement".utf8))
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: location.path)
+        XCTAssertFalse(leftovers.contains { $0.hasPrefix(".minirun-removing-") })
+    }
+
     func testOneVerifierNeverRunsTwoDigestPassesConcurrently() async throws {
         let bytes = Data(repeating: 0x31, count: FileDigestComputer.chunkBytes * 2)
         try install(bytes)

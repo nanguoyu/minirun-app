@@ -128,6 +128,38 @@ public struct ModelCatalogSnapshot: Codable, Sendable, Equatable {
             retained: retained)
     }
 
+    /// Reconcile cached or loaded descriptors with this build's bundled
+    /// recognition table and presentation names, deduplicating by ``ModelID``
+    /// (preferring an already natively-recognized entry over a promoted one if
+    /// both appear).
+    public func reconcilingWithBundledRecognition() -> ModelCatalogSnapshot {
+        var deduplicated: [ModelDescriptor] = []
+        var indexByID: [ModelID: (index: Int, promoted: Bool)] = [:]
+        for raw in models {
+            let upgraded = raw.carryingThisBuildsRecognition()
+            let wasPromoted =
+                upgraded.id != raw.id
+                || upgraded.architecture != raw.architecture
+                || upgraded.layout != raw.layout
+            let normalized = upgraded.carryingThisBuildsName()
+            if let existing = indexByID[normalized.id] {
+                if existing.promoted && !wasPromoted {
+                    deduplicated[existing.index] = normalized
+                    indexByID[normalized.id] = (existing.index, false)
+                }
+            } else {
+                indexByID[normalized.id] = (deduplicated.count, wasPromoted)
+                deduplicated.append(normalized)
+            }
+        }
+        return ModelCatalogSnapshot(
+            schemaVersion: schemaVersion,
+            generatedAt: generatedAt,
+            origin: origin,
+            models: deduplicated,
+            retained: retained)
+    }
+
     /// Field-by-field disagreement with `other`.
     ///
     /// Reported, never resolved. A repo whose byte count or commit moved under

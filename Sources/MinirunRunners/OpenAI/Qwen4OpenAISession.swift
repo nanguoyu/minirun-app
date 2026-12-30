@@ -101,6 +101,10 @@ public enum Qwen4PrefixPlan: Equatable, Sendable {
     /// The 1-slot system-prompt CoW checkpoint is a strict prefix of `promptIDs`.
     /// Restore from the checkpoint and feed ONLY `deltaTokenIDs = promptIDs[cachedTokens...]`.
     case systemCheckpoint(cachedTokens: Int, deltaTokenIDs: [Int])
+    /// The bounded L2 disk prefix-state cache holds a verified single-file snapshot
+    /// matching `promptIDs[..<cachedTokens]` on the exact chunk grid. Restore from disk
+    /// and feed ONLY `deltaTokenIDs = promptIDs[cachedTokens...]`.
+    case diskPrefixCache(cachedTokens: Int, deltaTokenIDs: [Int])
     /// Full prefill from position 0. `systemPrefixLength` is non-nil when the prompt has
     /// a leading system prefix eligible for 1-slot checkpointing if budget headroom allows.
     case fullPrefill(systemPrefixLength: Int?)
@@ -157,7 +161,10 @@ public enum Qwen4PrefixMatcher {
         systemCheckpointTokenIDs: [Int]?,
         systemPrefixTokenCount: Int?,
         encodeContinuationSuffix: ([Qwen4ChatMessage], Qwen4ReasoningEffort) throws -> [Int],
-        systemCheckpointMinimumTokens: Int = defaultSystemCheckpointMinimumTokens
+        systemCheckpointMinimumTokens: Int = defaultSystemCheckpointMinimumTokens,
+        chunkWidth: Int? = nil,
+        diskPrefixMinimumTokens: Int? = nil,
+        diskPrefixCacheLookup: (([Int]) -> Bool)? = nil
     ) throws -> Qwen4PrefixPlan {
         // 1. Strict token-ID prefix match against live session state.
         if let prior, prior.isUsable, !prior.consumedTokenIDs.isEmpty,
@@ -206,7 +213,22 @@ public enum Qwen4PrefixMatcher {
                 deltaTokenIDs: Array(promptIDs[ckptIDs.count...]))
         }
 
-        // 4. Full prefill from position 0 (optionally snapshotting a qualifying leading system prefix).
+        // 4. Optional L2 bounded disk prefix-state cache match (chunk-grid aligned).
+        if let diskLookup = diskPrefixCacheLookup,
+            let prefixLen = systemPrefixTokenCount,
+            let alignedLen = LongPrefixDiskCache.alignedPrefixLength(
+                prefixTokenCount: prefixLen,
+                promptTokenCount: promptIDs.count,
+                chunkWidth: chunkWidth,
+                minimumTokens: diskPrefixMinimumTokens ?? systemCheckpointMinimumTokens),
+            diskLookup(Array(promptIDs[..<alignedLen]))
+        {
+            return .diskPrefixCache(
+                cachedTokens: alignedLen,
+                deltaTokenIDs: Array(promptIDs[alignedLen...]))
+        }
+
+        // 5. Full prefill from position 0 (optionally snapshotting a qualifying leading system prefix).
         let eligibleSystemPrefix: Int?
         if let prefixLen = systemPrefixTokenCount,
             prefixLen >= systemCheckpointMinimumTokens,
@@ -328,6 +350,8 @@ public struct Qwen4OpenAITurnOutcome: Sendable, Equatable {
     public let completionTokens: Int
     public let plan: Qwen4PrefixPlan
     public let createdSystemCheckpoint: Bool
+    public let restoredFromDiskCache: Bool
+    public let savedToDiskCache: Bool
 
     public init(
         generatedTokenIDs: [Int],
@@ -336,7 +360,9 @@ public struct Qwen4OpenAITurnOutcome: Sendable, Equatable {
         cachedTokens: Int,
         completionTokens: Int,
         plan: Qwen4PrefixPlan,
-        createdSystemCheckpoint: Bool
+        createdSystemCheckpoint: Bool,
+        restoredFromDiskCache: Bool = false,
+        savedToDiskCache: Bool = false
     ) {
         self.generatedTokenIDs = generatedTokenIDs
         self.finishReason = finishReason
@@ -345,14 +371,18 @@ public struct Qwen4OpenAITurnOutcome: Sendable, Equatable {
         self.completionTokens = completionTokens
         self.plan = plan
         self.createdSystemCheckpoint = createdSystemCheckpoint
+        self.restoredFromDiskCache = restoredFromDiskCache
+        self.savedToDiskCache = savedToDiskCache
     }
 }
 
 public enum Qwen4OpenAITurnExecutor {
-    /// Execute one stateless Qwen4 turn against `model`, reusing `session` or
-    /// `systemCheckpoint` according to `plan`, and optionally capturing a new 1-slot
-    /// `systemCheckpoint` when `maxSystemCheckpointBytes` is non-nil and covers
-    /// the exact `residentBytes` of the prefilled prefix state.
+    /// Execute one stateless Qwen4 turn against `model`, reusing `session`,
+    /// `systemCheckpoint`, or `diskPrefixCache` according to `plan`, and
+    /// optionally capturing a new 1-slot `systemCheckpoint` (when
+    /// `maxSystemCheckpointBytes` covers `residentBytes`) and/or a single-file
+    /// `LongPrefixDiskCache` snapshot (when `diskPrefixCache` is provided and
+    /// the chunk-aligned prefix meets `diskPrefixCache.minimumPrefixTokens`).
     public static func execute(
         model: Qwen4Model,
         artifactKey: String,
@@ -368,11 +398,141 @@ public enum Qwen4OpenAITurnExecutor {
         mtpDepth: Int = 0,
         mtpGate: Qwen4MTPGate? = nil,
         sampling: SamplingParameters = .greedy,
-        observer: Qwen4ChatSession.Observer = Qwen4ChatSession.Observer()
+        observer: Qwen4ChatSession.Observer = Qwen4ChatSession.Observer(),
+        diskPrefixCache: LongPrefixDiskCache? = nil,
+        diskPrefixChunkWidth: Int? = nil,
+        diskPrefixMinimumTokens: Int? = nil,
+        sessionBinding: Qwen4SessionBinding? = nil,
+        onResolvedPlan: ((_ effectivePlan: Qwen4PrefixPlan, _ cachedTokens: Int) -> Void)? = nil
     ) throws -> Qwen4OpenAITurnOutcome {
         var createdCheckpoint = false
+        var restoredFromDisk = false
+        var savedToDisk = false
+        var effectivePlan = plan
         let turn: Qwen4ChatSession.Turn
         let cachedTokens: Int
+
+        let resolvedDiskChunkWidth = diskPrefixChunkWidth ?? passTokens
+        let resolvedDiskMinTokens = diskPrefixCache.map {
+            Swift.max($0.minimumPrefixTokens, diskPrefixMinimumTokens ?? $0.minimumPrefixTokens)
+        }
+        // Only save a disk snapshot when the budgeted execution `passTokens` covers
+        // the fixed `resolvedDiskChunkWidth` (never exceed `passTokens` and never
+        // save a differently-chunked state under `resolvedDiskChunkWidth`).
+        let canSaveToDisk: Bool = {
+            guard diskPrefixCache != nil else { return false }
+            if let maxPass = passTokens {
+                guard let diskWidth = resolvedDiskChunkWidth, diskWidth > 0 else {
+                    return false
+                }
+                return maxPass >= diskWidth
+            }
+            return true
+        }()
+
+        func resolvedBinding() -> Qwen4SessionBinding {
+            sessionBinding ?? Qwen4SessionBinding.forContainer(model.container)
+        }
+
+        func runFullPrefill(
+            systemPrefixLength: Int?,
+            session: inout Qwen4ChatSession?,
+            systemCheckpoint: inout Qwen4SystemCheckpoint?
+        ) throws -> Qwen4ChatSession.Turn {
+            // Drop prior session KV AND any stale system checkpoint BEFORE prefilling
+            // fresh so an old System Prompt A checkpoint never coexists with System Prompt B.
+            session = nil
+            if systemCheckpoint != nil {
+                systemCheckpoint = nil
+                MLX.Memory.clearCache()
+            }
+            let fresh = try Qwen4ChatSession(model: model, stopTokenIDs: stopTokenIDs)
+            session = fresh
+
+            let diskAlignedLen: Int? = {
+                guard canSaveToDisk,
+                    let minTokens = resolvedDiskMinTokens,
+                    let rawLen = systemPrefixLength
+                else { return nil }
+                return LongPrefixDiskCache.alignedPrefixLength(
+                    prefixTokenCount: rawLen,
+                    promptTokenCount: promptIDs.count,
+                    chunkWidth: resolvedDiskChunkWidth,
+                    minimumTokens: minTokens)
+            }()
+
+            let splitPrefixLen: Int?
+            let prefixPassTokens: Int?
+            if let aligned = diskAlignedLen {
+                splitPrefixLen = aligned
+                prefixPassTokens = resolvedDiskChunkWidth ?? passTokens
+            } else if maxSystemCheckpointBytes != nil,
+                let rawLen = systemPrefixLength,
+                rawLen > 0,
+                rawLen < promptIDs.count
+            {
+                splitPrefixLen = rawLen
+                prefixPassTokens = passTokens
+            } else {
+                splitPrefixLen = nil
+                prefixPassTokens = passTokens
+            }
+
+            if let prefixLen = splitPrefixLen {
+                let prefixIDs = Array(promptIDs[..<prefixLen])
+                let restIDs = Array(promptIDs[prefixLen...])
+                try fresh.prefillPrefix(
+                    model: model,
+                    tokenIDs: prefixIDs,
+                    passTokens: prefixPassTokens,
+                    observer: observer)
+                if let diskPrefixCache, diskAlignedLen != nil {
+                    if let saved = try? diskPrefixCache.save(
+                        state: fresh.state,
+                        prefixTokenIDs: prefixIDs,
+                        artifactKey: artifactKey,
+                        kvQuantMode: kvQuantMode,
+                        chunkWidth: resolvedDiskChunkWidth,
+                        model: model,
+                        binding: resolvedBinding()),
+                        saved != nil
+                    {
+                        savedToDisk = true
+                    }
+                }
+                // Price the exact materialized prefix state against free budget headroom
+                // before retaining a 1-slot CoW snapshot (never overshoot declaredBudgetBytes).
+                if let maxCheckpointBytes = maxSystemCheckpointBytes,
+                    UInt64(fresh.state.residentBytes) <= maxCheckpointBytes
+                {
+                    systemCheckpoint = Qwen4SystemCheckpoint(
+                        artifactKey: artifactKey,
+                        kvQuantMode: kvQuantMode,
+                        tokenIDs: prefixIDs,
+                        state: fresh.state)
+                    createdCheckpoint = true
+                }
+                return try fresh.respondDirect(
+                    model: model,
+                    deltaTokenIDs: restIDs,
+                    maxNewTokens: maxNewTokens,
+                    passTokens: passTokens,
+                    mtpDepth: mtpDepth,
+                    mtpGate: mtpGate,
+                    sampling: sampling,
+                    observer: observer)
+            } else {
+                return try fresh.respond(
+                    model: model,
+                    to: promptIDs,
+                    maxNewTokens: maxNewTokens,
+                    passTokens: passTokens,
+                    mtpDepth: mtpDepth,
+                    mtpGate: mtpGate,
+                    sampling: sampling,
+                    observer: observer)
+            }
+        }
 
         switch plan {
         case .exactTokenPrefix(let cached, let delta):
@@ -380,6 +540,7 @@ public enum Qwen4OpenAITurnExecutor {
                 throw Qwen4Error.configuration("exact prefix plan requires a usable held session")
             }
             cachedTokens = cached
+            onResolvedPlan?(effectivePlan, cachedTokens)
             turn = try live.respondDirect(
                 model: model,
                 deltaTokenIDs: delta,
@@ -395,6 +556,7 @@ public enum Qwen4OpenAITurnExecutor {
                 throw Qwen4Error.configuration("canonical continuation requires a usable held session")
             }
             cachedTokens = cached
+            onResolvedPlan?(effectivePlan, cachedTokens)
             turn = try live.respond(
                 model: model,
                 to: continuation,
@@ -419,6 +581,7 @@ public enum Qwen4OpenAITurnExecutor {
                 stopTokenIDs: stopTokenIDs)
             session = restored
             cachedTokens = cached
+            onResolvedPlan?(effectivePlan, cachedTokens)
             turn = try restored.respondDirect(
                 model: model,
                 deltaTokenIDs: delta,
@@ -429,42 +592,51 @@ public enum Qwen4OpenAITurnExecutor {
                 sampling: sampling,
                 observer: observer)
 
-        case .fullPrefill(let systemPrefixLength):
-            // Drop prior session KV AND any stale system checkpoint BEFORE prefilling
-            // fresh so an old System Prompt A checkpoint never coexists with System Prompt B.
+        case .diskPrefixCache(let cached, let delta):
+            guard cached > 0, cached < promptIDs.count else {
+                throw Qwen4Error.configuration(
+                    "disk prefix cache plan has invalid cachedTokens \(cached) for prompt length \(promptIDs.count)")
+            }
+            // Drop prior session KV and stale checkpoint before restoring from disk.
             session = nil
             if systemCheckpoint != nil {
                 systemCheckpoint = nil
                 MLX.Memory.clearCache()
             }
-            let fresh = try Qwen4ChatSession(model: model, stopTokenIDs: stopTokenIDs)
-            session = fresh
-            cachedTokens = 0
-            if let maxCheckpointBytes = maxSystemCheckpointBytes,
-                let prefixLen = systemPrefixLength,
-                prefixLen > 0,
-                prefixLen < promptIDs.count
-            {
-                let prefixIDs = Array(promptIDs[..<prefixLen])
-                let restIDs = Array(promptIDs[prefixLen...])
-                try fresh.prefillPrefix(
+            let prefixIDs = Array(promptIDs[..<cached])
+            let diskKey = LongPrefixDiskCache.makeKey(
+                artifactKey: artifactKey,
+                inferenceRevision: Qwen4SessionState.inferenceRevision,
+                kvQuantMode: kvQuantMode,
+                chunkWidth: resolvedDiskChunkWidth,
+                prefixTokenIDs: prefixIDs)
+            if let diskPrefixCache,
+                let restoredSnapshot = diskPrefixCache.restore(
+                    key: diskKey,
+                    expectedPrefixTokenIDs: prefixIDs,
                     model: model,
-                    tokenIDs: prefixIDs,
-                    passTokens: passTokens,
-                    observer: observer)
-                // Price the exact materialized prefix state against free budget headroom
-                // before retaining a 1-slot CoW snapshot (never overshoot declaredBudgetBytes).
-                if UInt64(fresh.state.residentBytes) <= maxCheckpointBytes {
+                    binding: resolvedBinding())
+            {
+                let restored = try Qwen4ChatSession(
+                    restored: restoredSnapshot,
+                    stopTokenIDs: stopTokenIDs)
+                session = restored
+                if let maxCheckpointBytes = maxSystemCheckpointBytes,
+                    UInt64(restored.state.residentBytes) <= maxCheckpointBytes
+                {
                     systemCheckpoint = Qwen4SystemCheckpoint(
                         artifactKey: artifactKey,
                         kvQuantMode: kvQuantMode,
                         tokenIDs: prefixIDs,
-                        state: fresh.state)
+                        state: restored.state)
                     createdCheckpoint = true
                 }
-                turn = try fresh.respondDirect(
+                restoredFromDisk = true
+                cachedTokens = cached
+                onResolvedPlan?(effectivePlan, cachedTokens)
+                turn = try restored.respondDirect(
                     model: model,
-                    deltaTokenIDs: restIDs,
+                    deltaTokenIDs: delta,
                     maxNewTokens: maxNewTokens,
                     passTokens: passTokens,
                     mtpDepth: mtpDepth,
@@ -472,16 +644,24 @@ public enum Qwen4OpenAITurnExecutor {
                     sampling: sampling,
                     observer: observer)
             } else {
-                turn = try fresh.respond(
-                    model: model,
-                    to: promptIDs,
-                    maxNewTokens: maxNewTokens,
-                    passTokens: passTokens,
-                    mtpDepth: mtpDepth,
-                    mtpGate: mtpGate,
-                    sampling: sampling,
-                    observer: observer)
+                // Corrupt or vanished disk snapshot was self-healed (deleted); fall back
+                // cleanly to live prefill and re-populate the cache.
+                effectivePlan = .fullPrefill(systemPrefixLength: cached)
+                cachedTokens = 0
+                onResolvedPlan?(effectivePlan, cachedTokens)
+                turn = try runFullPrefill(
+                    systemPrefixLength: cached,
+                    session: &session,
+                    systemCheckpoint: &systemCheckpoint)
             }
+
+        case .fullPrefill(let systemPrefixLength):
+            cachedTokens = 0
+            onResolvedPlan?(effectivePlan, cachedTokens)
+            turn = try runFullPrefill(
+                systemPrefixLength: systemPrefixLength,
+                session: &session,
+                systemCheckpoint: &systemCheckpoint)
         }
 
         let finishReason = turn.finishReason == "eos" ? "stop" : turn.finishReason
@@ -491,7 +671,9 @@ public enum Qwen4OpenAITurnExecutor {
             promptTokens: promptIDs.count,
             cachedTokens: cachedTokens,
             completionTokens: turn.generatedTokenIDs.count,
-            plan: plan,
-            createdSystemCheckpoint: createdCheckpoint)
+            plan: effectivePlan,
+            createdSystemCheckpoint: createdCheckpoint,
+            restoredFromDiskCache: restoredFromDisk,
+            savedToDiskCache: savedToDisk)
     }
 }

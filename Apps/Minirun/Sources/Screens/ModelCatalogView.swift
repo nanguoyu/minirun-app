@@ -10,6 +10,10 @@ enum ModelListDestination: Hashable {
     /// A model this build knows in full: on the device, downloading, or
     /// resolved from the published list.
     case model(ModelID)
+    /// The listed release of a model whose page is opened from Available while
+    /// this device holds only an earlier retained release (such as 1017 when
+    /// 1214 is published).
+    case listedModel(ModelID)
     /// A published model whose files have not been listed yet. Its page
     /// loads them when it opens.
     case published(PublishedModelReference)
@@ -26,6 +30,9 @@ struct ModelCatalogView: View {
     @State private var query = ""
     @State private var isSearchOpen = false
     @State private var isAddingFolder = false
+    #if DEBUG
+        @State private var reviewDetailModel: ModelID?
+    #endif
 
     var body: some View {
         search(ModelCatalogList(query: query, addFolder: addExistingFolder))
@@ -68,7 +75,21 @@ struct ModelCatalogView: View {
             .task {
                 model.installed.refresh()
                 await model.refreshPublishedModelsIfNeeded()
+                #if DEBUG
+                    if model.visualReviewNotice != nil, reviewDetailModel == nil,
+                        let raw = MinirunLaunchArguments.value(
+                            for: "-MinirunReviewModelDetail",
+                            in: ProcessInfo.processInfo.arguments)
+                    {
+                        reviewDetailModel = ModelID(raw)
+                    }
+                #endif
             }
+            #if DEBUG
+                .navigationDestination(item: $reviewDetailModel) { id in
+                    ModelDetailView(modelID: id)
+                }
+            #endif
     }
 
     /// The iPhone searches from a magnifier in the top bar (`TopBarSearch`);
@@ -117,6 +138,7 @@ struct ModelListDestinationView: View {
     var body: some View {
         switch destination {
         case .model(let id): ModelDetailView(modelID: id)
+        case .listedModel(let id): ModelDetailView(modelID: id, showingListedRelease: true)
         case .published(let published): RemoteModelDetailLoader(published: published)
         }
     }
@@ -162,9 +184,10 @@ struct ModelCatalogList: View {
         if !localEntries.isEmpty || !unlisted.isEmpty {
             Section(ModelCatalogPresentation.localTitle(device: DownloadWords.device)) {
                 ForEach(localEntries) { entry in
+                    let presented = model.presentedDescriptor(for: entry.id) ?? entry.descriptor
                     row(
-                        .model(entry.id), name: entry.descriptor.displayName,
-                        repositoryID: entry.descriptor.source.repo?.repoID, line: localLine(entry))
+                        .model(entry.id), name: presented.baseName,
+                        repositoryID: presented.source.repo?.repoID, line: localLine(entry))
                 }
                 ForEach(unlisted) { download in
                     unlistedRow(download)
@@ -218,15 +241,33 @@ struct ModelCatalogList: View {
         return .none
     }
 
+    /// Destination and exact-commit resolved details for an Available row.
+    ///
+    /// A cached descriptor at an older commit must not bypass
+    /// ``RemoteModelDetailLoader`` or supply stale byte sizes for a newer
+    /// published revision.
+    static func availableDestination(
+        for published: PublishedModelReference, in model: AppModel
+    ) -> (destination: ModelListDestination, resolved: CatalogEntry?) {
+        let resolved = model.resolvedEntry(for: published)
+        guard resolved != nil else { return (.published(published), nil) }
+        let hasEarlierCopy = !model.installed.installations(of: published.id).isEmpty
+        return (hasEarlierCopy ? .listedModel(published.id) : .model(published.id), resolved)
+    }
+
     @ViewBuilder private func availableContent(_ state: AvailableState) -> some View {
         switch state {
         case .models(let available):
             ForEach(available, id: \.self) { published in
-                let details = model.resolvedEntry(for: published) ?? model.entry(published.id)
+                let target = Self.availableDestination(for: published, in: model)
                 row(
-                    details != nil ? .model(published.id) : .published(published),
-                    name: published.displayName, repositoryID: published.repository.repoID,
-                    line: availableLine(details))
+                    target.destination,
+                    name: target.resolved?.descriptor.baseName ?? published.baseName,
+                    repositoryID: published.repository.repoID,
+                    line: availableLine(
+                        target.resolved,
+                        precisionTag: target.resolved?.descriptor.precisionTag
+                            ?? published.precisionTag))
             }
         case .loading:
             HStack {
@@ -260,7 +301,7 @@ struct ModelCatalogList: View {
     ) -> some View {
         let id: ModelID = {
             switch destination {
-            case .model(let id): return id
+            case .model(let id), .listedModel(let id): return id
             case .published(let published): return published.id
             }
         }()
@@ -317,37 +358,33 @@ struct ModelCatalogList: View {
         model.publishedModelsForPresentation
     }
 
-    /// Models with files on this device or a download, by name.
+    /// Models with files on this device or a download, in catalog order.
     private var localEntries: [CatalogEntry] {
         var seen = Set<ModelID>()
         let found = model.localEntriesForPresentation
             + model.entries.filter { model.downloadPhase(of: $0.id) != nil }
         return found
             .filter { seen.insert($0.id).inserted }
-            .filter {
-                ModelCatalogPresentation.matches(
-                    query, names: [$0.descriptor.displayName, $0.id.rawValue,
-                        $0.descriptor.source.repo?.repoID ?? ""])
+            .filter { entry in
+                let presented = model.presentedDescriptor(for: entry.id) ?? entry.descriptor
+                let names =
+                    ModelCatalogPresentation.searchFields(for: entry.descriptor)
+                    + (presented == entry.descriptor
+                        ? [] : ModelCatalogPresentation.searchFields(for: presented))
+                return ModelCatalogPresentation.matches(query, names: names)
             }
-            .sorted {
-                $0.descriptor.displayName.localizedStandardCompare($1.descriptor.displayName)
-                    == .orderedAscending
-            }
+            .sorted { ModelDescriptor.areInCatalogOrder($0.descriptor, $1.descriptor) }
     }
 
-    private var localIDs: Set<ModelID> {
-        Set(model.localEntriesForPresentation.map(\.id)
-            + model.entries.filter { model.downloadPhase(of: $0.id) != nil }.map(\.id))
-    }
-
-    /// Published models not on this device, by name.
+    /// Published models not on this device, in catalog order.
     private var availableModels: [PublishedModelReference] {
-        let local = localIDs
-        return publishedModels.filter { published in
-            !local.contains(published.id)
+        publishedModels.filter { published in
+            let details = model.resolvedEntry(for: published)
+            return !model.hasInstalledOrTransferring(published)
                 && ModelCatalogPresentation.matches(
-                    query, names: [published.displayName, published.id.rawValue,
-                        published.repository.repoID])
+                    query,
+                    names: ModelCatalogPresentation.searchFields(
+                        for: published, resolved: details?.descriptor))
         }
     }
 
@@ -367,20 +404,17 @@ struct ModelCatalogList: View {
     }
 
     private func localLine(_ entry: CatalogEntry) -> ModelRowLine {
-        let copy = model.installed.describedCopy(of: entry.id)
-        return ModelRowLine.resolve(
-            size: copy?.bytesOnDisk ?? entry.descriptor.totalBytes,
-            phase: model.downloadPhase(of: entry.id),
-            copy: ModelCopyState.resolve(copy, places: places),
-            update: copy.flatMap { model.updateState(of: $0) },
-            updateStarted: copy.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
-            limit: limit(entry), device: DownloadWords.device)
+        ModelCatalogPresentation.localLine(for: entry, in: model, places: places)
     }
 
-    private func availableLine(_ entry: CatalogEntry?) -> ModelRowLine {
-        guard let entry else { return ModelRowLine(text: "") }
+    private func availableLine(_ entry: CatalogEntry?, precisionTag: String?) -> ModelRowLine {
+        guard let entry else {
+            return ModelRowLine.resolve(size: nil, precisionTag: precisionTag, phase: nil, copy: nil)
+        }
         return ModelRowLine.resolve(
-            size: entry.descriptor.totalBytes, phase: nil, copy: nil, limit: limit(entry),
+            size: entry.descriptor.totalBytes,
+            precisionTag: entry.descriptor.precisionTag ?? precisionTag,
+            phase: nil, copy: nil, limit: limit(entry),
             device: DownloadWords.device)
     }
 
@@ -404,11 +438,13 @@ struct RemoteModelDetailLoader: View {
     var body: some View {
         Group {
             if model.resolvedEntry(for: published) != nil {
-                ModelDetailView(modelID: published.id)
+                ModelDetailView(
+                    modelID: published.id,
+                    showingListedRelease: !model.installed.installations(of: published.id).isEmpty)
             } else if let failure {
                 ContentUnavailableView {
                     Label(
-                        ModelCatalogPresentation.cannotLoadTitle(published.displayName),
+                        ModelCatalogPresentation.cannotLoadTitle(published.compactName),
                         systemImage: "wifi.exclamationmark")
                 } description: {
                     Text("Check your connection.")
@@ -458,12 +494,64 @@ enum ModelCatalogPresentation {
         }
     }
 
+    /// All searchable tokens for a resolved descriptor: base title, precision
+    /// tag, compact name, model identifier, and repository identifier.
+    static func searchFields(for descriptor: ModelDescriptor) -> [String] {
+        [
+            descriptor.baseName,
+            descriptor.precisionTag ?? "",
+            descriptor.compactName,
+            descriptor.id.rawValue,
+            descriptor.source.repo?.repoID ?? "",
+        ]
+    }
+
+    /// All searchable tokens for a lightweight published reference, enriched
+    /// with its resolved descriptor when available.
+    static func searchFields(
+        for reference: PublishedModelReference, resolved: ModelDescriptor? = nil
+    ) -> [String] {
+        [
+            resolved?.baseName ?? reference.baseName,
+            resolved?.precisionTag ?? reference.precisionTag ?? "",
+            resolved?.compactName ?? reference.compactName,
+            reference.id.rawValue,
+            reference.repository.repoID,
+        ]
+    }
+
     /// Whether a search matches any of a model's names. An empty search
     /// matches everything.
     static func matches(_ query: String, names: [String]) -> Bool {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return true }
         return names.contains { $0.localizedCaseInsensitiveContains(needle) }
+    }
+
+    /// The secondary line for an "On This …" row. When an active transfer is
+    /// for a different publication than the installed copy (e.g. downloading
+    /// 1214 while 1017 sits on disk), keep the transferring publication's size
+    /// and omit the earlier copy's state so the two releases never mix.
+    @MainActor
+    static func localLine(
+        for entry: CatalogEntry, in model: AppModel, places: [String: ModelCopyPlace]? = nil
+    ) -> ModelRowLine {
+        let places = places ?? Self.places(model.installed.report)
+        let transferDiffers = model.activeDownloadDiffersFromDescribedCopy(of: entry.id)
+        let copy = transferDiffers ? nil : model.installed.describedCopy(of: entry.id)
+        let presented = model.presentedDescriptor(for: entry.id) ?? entry.descriptor
+        let limit = ModelRowLine.limit(
+            model.effectiveProductFitness(for: entry),
+            minimumBytes: model.capabilities(for: entry.id)?.minimumBudgetBytes
+                ?? entry.descriptor.minimumBudgetBytes)
+        return ModelRowLine.resolve(
+            size: copy?.bytesOnDisk ?? presented.totalBytes,
+            precisionTag: presented.precisionTag,
+            phase: model.downloadPhase(of: entry.id),
+            copy: ModelCopyState.resolve(copy, places: places),
+            update: copy.flatMap { model.updateState(of: $0) },
+            updateStarted: copy.map { model.installed.updatesStarted.contains($0.rootPath) } ?? false,
+            limit: limit, device: DownloadWords.device)
     }
 
     /// Every scanned folder by its path: what it is called and whether its

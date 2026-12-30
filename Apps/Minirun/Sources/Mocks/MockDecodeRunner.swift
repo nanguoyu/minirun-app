@@ -103,10 +103,10 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
                     declaredBudgetBytes: DeepSeekV41ProductMemoryBudget.deviceMemoryBytes),
                 acceptsTextPrompts: false, requiresMLX: true,
                 tokenEventGranularity: .perToken)
-        case .qwen4_35BA3B:
+        case .qwen4_35BA3B, .qwen4_35BA3B_oQ3e:
             // The product runner's own statement: no knobs, the model's
             // position limit, and the plan refusing what a budget cannot hold.
-            capabilities = Qwen4DecodeRunner(residencyCeilingBytes: nil).capabilities
+            capabilities = Qwen4DecodeRunner(model: entry.id, residencyCeilingBytes: nil).capabilities
         case .qwen4_35BA3B_GSQRCO:
             capabilities = Qwen4GGMLProductRuntimeProvider.productCapabilities
         case .deepseekV41Flash_GSQRCO:
@@ -162,7 +162,7 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
         cancelled.remove(handle)
         lock.unlock()
 
-        if entry.id == .qwen4_35BA3B {
+        if entry.id == .qwen4_35BA3B || entry.id == .qwen4_35BA3B_oQ3e {
             return startQwen4(request, handle: handle)
         }
 
@@ -567,7 +567,7 @@ final class MockDecodeRunner: InstrumentedRunner, @unchecked Sendable {
             resultJSONFilename:
                 "\(entry.descriptor.id.rawValue)-decode-\(Int(startedAt.timeIntervalSince1970)).json",
             headline:
-                "\(entry.descriptor.displayName): "
+                "\(entry.descriptor.compactName): "
                 + (emitted.count == 1
                     ? "token \(emitted[0].tokenID)" : "\(emitted.count) tokens")
                 + " in \(MRFormat.clock(elapsed)), "

@@ -427,7 +427,9 @@ extension AppModel {
     /// The drive a download is on, as the person knows it: a drive's name, or
     /// "On My iPhone" (iPad, Mac).
     func downloadDriveName(for id: ModelID) -> String? {
-        if case .installation(let artifact)? = downloadRemovalTarget(for: id) {
+        if !activeDownloadDiffersFromDescribedCopy(of: id),
+            case .installation(let artifact)? = downloadRemovalTarget(for: id)
+        {
             return installed.report.locations.first { $0.rootPath == artifact.locationPath }?
                 .displayName
         }
@@ -449,7 +451,7 @@ extension AppModel {
             return artifact.displayName
         case .job(let job):
             return controller(forJob: job)?.plan
-                .flatMap(retainedPublication)?.descriptor.displayName
+                .flatMap(retainedPublication)?.descriptor.compactName
         }
     }
 
@@ -759,15 +761,19 @@ enum DownloadResumption {
             return controller.operationError == nil
         }
         guard let path = controller.destinationPath else { return false }
+        let target = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
         let parent = URL(fileURLWithPath: path, isDirectory: true)
             .deletingLastPathComponent().standardizedFileURL.path
-        let candidates = RegisteredDestinationCandidate.mounted(installed: model.installed)
+        let parentCandidates = RegisteredDestinationCandidate.mounted(installed: model.installed)
+        let allCandidates = RegisteredDestinationCandidate.mounted(
+            installed: model.installed, includingArtifactRoots: true)
         // A copy of an earlier release was completed where it was found, which
         // can be deeper in the added folder than a new download goes.
         let continuation = model.downloadContinuation(for: id)
         guard
-            let candidate = candidates.first(where: { $0.url.standardizedFileURL.path == parent })
-                ?? candidates.first(where: { continuation?.isInside($0.url) == true }),
+            let candidate = parentCandidates.first(where: { $0.url.standardizedFileURL.path == parent })
+                ?? allCandidates.first(where: { $0.url.standardizedFileURL.path == target })
+                ?? allCandidates.first(where: { continuation?.isInside($0.url) == true }),
             let destination = try? DownloadDestinationAuthorization.authorize(
                 registered: candidate.key, storage: model.storage)
         else { return false }

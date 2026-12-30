@@ -65,7 +65,11 @@ struct RegisteredDestinationCandidate: Identifiable, Equatable {
     var url: URL { URL(fileURLWithPath: path, isDirectory: true) }
 
     @MainActor
-    static func mounted(installed: InstalledModels) -> [RegisteredDestinationCandidate] {
+    static func mounted(
+        installed: InstalledModels,
+        for model: ModelID? = nil,
+        includingArtifactRoots: Bool = false
+    ) -> [RegisteredDestinationCandidate] {
         let scansByKey = Dictionary(
             installed.report.locations.compactMap { scan in
                 scan.storageKey.map { ($0, scan) }
@@ -73,6 +77,9 @@ struct RegisteredDestinationCandidate: Identifiable, Equatable {
             uniquingKeysWith: { first, _ in first })
         return installed.locationKeys.compactMap { key in
             guard let scan = scansByKey[key], scan.isMounted else { return nil }
+            if !includingArtifactRoots, scan.isArtifactRoot {
+                guard let model, scan.isArtifactRoot(of: model) else { return nil }
+            }
             let path = installed.recordedPath(of: key) ?? scan.rootPath
             return RegisteredDestinationCandidate(
                 key: key, path: path, displayName: scan.displayName)
@@ -110,11 +117,17 @@ enum DestinationCandidateSelection {
         installed: InstalledModels,
         preferredDirectory: URL?,
         storage: any StorageManaging,
+        includingArtifactRoots: Bool = false,
+        candidates: [RegisteredDestinationCandidate]? = nil,
         fits: (RegisteredDestinationCandidate) -> Bool
     ) throws -> RegisteredDestinationCandidate? {
         guard selection.destination == nil else { return nil }
+        let pool =
+            candidates
+            ?? RegisteredDestinationCandidate.mounted(
+                installed: installed, includingArtifactRoots: includingArtifactRoots)
         guard let initial = initialCandidate(
-            from: RegisteredDestinationCandidate.mounted(installed: installed),
+            from: pool,
             preferredDirectory: preferredDirectory,
             fits: fits)
         else { return nil }
@@ -264,6 +277,8 @@ struct DestinationPicker: View {
 
     @State private var selectedLocationKey: StorageKey?
     @State private var destinationSelection = DownloadDestinationSelection()
+    @State private var candidateProbes: [StorageKey: DestinationCandidateProbe] = [:]
+    @State private var lastProbeRefreshKey: ProbeRefreshKey?
     @State private var picking = false
     /// Between Download and the manager's answer: the plan is checked against
     /// the folder, the folder is made, the job registered. The button shows a
@@ -271,11 +286,47 @@ struct DestinationPicker: View {
     @State private var isStarting = false
     @State private var problem: DestinationProblem?
     /// False once the person chose the listed release over the missing files of
-    /// an earlier release's copy, whose own place can't take them.
-    @State private var completesCopy = true
+    /// an earlier release's copy, whose own place can't take them, or opened
+    /// the sheet specifically to download the listed release beside an earlier
+    /// retained copy.
+    @State private var completesCopy: Bool
+
+    init(
+        modelID: ModelID,
+        preferredStartingDirectory: URL? = nil,
+        initialCompletesCopy: Bool = true,
+        onStarted: (() -> Void)? = nil
+    ) {
+        self.modelID = modelID
+        self.preferredStartingDirectory = preferredStartingDirectory
+        self._completesCopy = State(initialValue: initialCompletesCopy)
+        self.onStarted = onStarted
+    }
+
+    private struct ProbeRefreshKey: Equatable {
+        let candidates: [RegisteredDestinationCandidate]
+        let scanCount: Int
+        let volumes: [VolumeDescriptor]
+        let completesCopy: Bool
+        let planFileCount: Int?
+    }
 
     private var probe: DestinationProbe {
-        DestinationProbe(model: model, modelID: modelID, completesCopy: completesCopy)
+        DestinationProbe(
+            model: model,
+            modelID: modelID,
+            completesCopy: completesCopy,
+            candidateProbes: candidateProbes)
+    }
+
+    private var probeRefreshKey: ProbeRefreshKey {
+        ProbeRefreshKey(
+            candidates: probe.candidates,
+            scanCount: model.installed.scanCount,
+            volumes: model.volumes,
+            completesCopy: completesCopy,
+            planFileCount: model.downloadPlanForPresentation(
+                modelID, completingCopy: completesCopy)?.files.count)
     }
 
     var body: some View {
@@ -287,6 +338,7 @@ struct DestinationPicker: View {
                     selectedLocationKey: selectedLocationKey,
                     problem: problem,
                     completesCopy: completesCopy,
+                    candidateProbes: candidateProbes,
                     onSelectRegistered: { key in selectRegisteredLocation(key) },
                     onChooseFolder: {
                         beginFolderSelection(
@@ -349,12 +401,17 @@ struct DestinationPicker: View {
                     return
                 }
             #endif
+            refreshCandidateProbes(force: true)
             autoSelectRegisteredLocation()
+        }
+        .onChange(of: probeRefreshKey) {
+            refreshCandidateProbes()
         }
         .task {
             // What is left is known now, and a place too small for the whole
             // release may have room for it.
             await model.planMissingFiles(of: modelID)
+            refreshCandidateProbes(force: true)
             if !isStarting, problem == nil { autoSelectRegisteredLocation() }
         }
         .onDisappear {
@@ -372,16 +429,27 @@ struct DestinationPicker: View {
                 ?? .unknown(reason: "no free space reported"))
     }
 
+    private func refreshCandidateProbes(force: Bool = false) {
+        let key = probeRefreshKey
+        if !force, key == lastProbeRefreshKey { return }
+        lastProbeRefreshKey = key
+        candidateProbes = probe.probeCandidates()
+    }
+
     private func autoSelectRegisteredLocation() {
+        if candidateProbes.isEmpty && !probe.candidates.isEmpty {
+            refreshCandidateProbes(force: true)
+        }
         do {
             if let initial = try DestinationCandidateSelection.autoSelect(
                 into: destinationSelection,
                 installed: model.installed,
                 preferredDirectory: preferredStartingDirectory,
                 storage: model.storage,
+                candidates: probe.candidates,
                 fits: { place in
-                    probe.candidates.contains(place)
-                        && probe.verdict(at: place.url)?.canTakeDownload == true
+                    candidateProbes[place.key]?.canTakeDownload
+                        ?? probe.probe(place).canTakeDownload
                 })
             {
                 selectedLocationKey = initial.key
@@ -398,6 +466,7 @@ struct DestinationPicker: View {
         destinationSelection.cancel()
         selectedLocationKey = nil
         problem = nil
+        refreshCandidateProbes(force: true)
         autoSelectRegisteredLocation()
     }
 
@@ -407,8 +476,15 @@ struct DestinationPicker: View {
                 registered: key, storage: model.storage)
             destinationSelection.replace(with: destination)
             selectedLocationKey = key
+            candidateProbes[key] = probe.probe(directory: destination.directory)
             problem = nil
         } catch {
+            if selectedLocationKey == key {
+                destinationSelection.cancel()
+                selectedLocationKey = nil
+            }
+            candidateProbes[key] = DestinationCandidateProbe(
+                space: nil, verdict: .unusable, remainingBytes: nil)
             problem = .folderUnusable(details: Self.details(error))
         }
     }
@@ -443,9 +519,13 @@ struct DestinationPicker: View {
                 url, storage: model.storage)
             destinationSelection.replace(with: destination)
             let pickedPath = destination.directory.standardizedFileURL.path
-            selectedLocationKey = probe.candidates.first {
+            let matchingKey = probe.candidates.first {
                 $0.url.standardizedFileURL.path == pickedPath
             }?.key
+            selectedLocationKey = matchingKey
+            if let matchingKey {
+                candidateProbes[matchingKey] = probe.probe(directory: destination.directory)
+            }
             problem = nil
         } catch {
             problem = .folderUnusable(details: Self.details(error))
@@ -512,6 +592,16 @@ enum DestinationProblem: Equatable {
     }
 }
 
+/// The space, verdict, and remaining download bytes for one registered
+/// candidate, captured while its security scope is open.
+struct DestinationCandidateProbe: Equatable {
+    let space: FreeSpace?
+    let verdict: DestinationVerdict?
+    let remainingBytes: UInt64?
+
+    var canTakeDownload: Bool { verdict?.canTakeDownload == true }
+}
+
 /// The checks the sheet makes of a place, in one value so the row's line and
 /// the Download button come from the same verdict.
 @MainActor
@@ -520,6 +610,9 @@ struct DestinationProbe {
     let modelID: ModelID
     /// Whether the missing files of an earlier release's copy come first.
     var completesCopy = true
+    /// Cached per-candidate probe results supplied by `DestinationPicker` so
+    /// SwiftUI body renders never churn security scopes.
+    var candidateProbes: [StorageKey: DestinationCandidateProbe]? = nil
 
     var entry: CatalogEntry? { model.entry(modelID) }
     /// The files of an earlier release this download completes.
@@ -531,7 +624,13 @@ struct DestinationProbe {
     }
     /// What the download is of: the release being completed, else the listed.
     var displayName: String {
-        continuation?.publication.displayName ?? entry?.descriptor.displayName ?? modelID.rawValue
+        continuation?.publication.baseName ?? entry?.descriptor.baseName ?? modelID.rawValue
+    }
+    var compactName: String {
+        continuation?.publication.compactName ?? entry?.descriptor.compactName ?? modelID.rawValue
+    }
+    var precisionTag: String? {
+        continuation?.publication.precisionTag ?? entry?.descriptor.precisionTag
     }
     var publishedBytes: UInt64 {
         continuation?.totalBytes ?? entry?.descriptor.totalBytes ?? 0
@@ -546,24 +645,36 @@ struct DestinationProbe {
     /// Missing files go where the copy is, so its own place is the only one.
     var choosesPlace: Bool { continuation?.copy == nil }
 
-    /// The listed release, when the copy's own place can't take its missing
-    /// files: it can go to another place.
+    /// The listed release, when an earlier release copy's own place can't take
+    /// its missing files: it can go to another place. Never offered when the
+    /// continuation is already for the listed release itself.
     var listedAlternative: ModelDescriptor? {
         guard !choosesPlace,
-            !candidates.contains(where: { verdict(at: $0.url)?.canTakeDownload == true })
+            let continuation,
+            let entry,
+            continuation.publication.source.repo?.repoID.caseInsensitiveCompare(
+                entry.descriptor.source.repo?.repoID ?? "") != .orderedSame
         else { return nil }
-        return entry?.descriptor
+        if let cached = candidateProbes {
+            guard candidates.allSatisfy({ cached[$0.key] != nil }) else { return nil }
+            guard !candidates.contains(where: { cached[$0.key]?.canTakeDownload == true }) else {
+                return nil
+            }
+            return entry.descriptor
+        }
+        guard !candidates.contains(where: { probe($0).canTakeDownload }) else { return nil }
+        return entry.descriptor
     }
 
     /// Said under the size when the download can't be chatted with.
     var chatRefusal: String? {
         guard let entry, !model.hasVerifiedRuntime(for: entry.id) else { return nil }
-        return "This version of Minirun can't chat with \(displayName) yet."
+        return "This version of Minirun can't chat with \(compactName) yet."
     }
 
     var candidates: [RegisteredDestinationCandidate] {
         if let copy = continuation?.copy { return model.place(of: copy).map { [$0] } ?? [] }
-        return RegisteredDestinationCandidate.mounted(installed: model.installed)
+        return RegisteredDestinationCandidate.mounted(installed: model.installed, for: modelID)
     }
 
     func layout(for directory: URL?) -> DownloadDestinationLayout? {
@@ -591,45 +702,162 @@ struct DestinationProbe {
         return landed >= publishedBytes ? 0 : publishedBytes - landed
     }
 
-    /// The size, or what is left when the place already holds part of it: the
-    /// selected place, or with none selected the one the missing files go to.
+    /// The size and precision tag, or what is left when the place already
+    /// holds part of it: the selected place, or with none selected the one the
+    /// missing files go to.
     func sizeLine(selected: URL?) -> String {
-        let place = selected ?? continuation?.copy.map {
-            URL(fileURLWithPath: $0.locationPath, isDirectory: true)
+        let base: String
+        if let selected {
+            let left = remainingBytes(at: layout(for: selected)?.directory)
+            base =
+                left < publishedBytes
+                ? "\(MRFormat.size(left)) left to download" : MRFormat.size(publishedBytes)
+        } else if let copy = continuation?.copy {
+            let left: UInt64
+            if let candidate = candidates.first,
+                let remaining = candidateProbes?[candidate.key]?.remainingBytes
+            {
+                left = remaining
+            } else if candidateProbes == nil, let candidate = candidates.first {
+                left = scopedRemainingBytes(for: candidate)
+                    ?? (publishedBytes - min(publishedBytes, copy.bytesOnDisk))
+            } else if candidateProbes != nil {
+                left = publishedBytes - min(publishedBytes, copy.bytesOnDisk)
+            } else {
+                let place = URL(fileURLWithPath: copy.locationPath, isDirectory: true)
+                left = remainingBytes(at: layout(for: place)?.directory)
+            }
+            base =
+                left < publishedBytes
+                ? "\(MRFormat.size(left)) left to download" : MRFormat.size(publishedBytes)
+        } else {
+            base = MRFormat.size(publishedBytes)
         }
-        if let place {
-            let left = remainingBytes(at: layout(for: place)?.directory)
-            if left < publishedBytes { return "\(MRFormat.size(left)) left to download" }
+        guard let precisionTag, !precisionTag.isEmpty else { return base }
+        return "\(base), \(precisionTag)"
+    }
+
+    private func scopedRemainingBytes(for candidate: RegisteredDestinationCandidate) -> UInt64? {
+        guard let scope = try? model.storage.resolve(candidate.key) else { return nil }
+        defer { scope.release() }
+        return remainingBytes(at: layout(for: scope.url)?.directory)
+    }
+
+    /// The directory to query for volume capacity and free space.
+    ///
+    /// When `directory` is itself an artifact root (`layout.directory == directory`),
+    /// `layout.parent` lies above the granted folder and outside its security
+    /// scope; probing `directory` stays strictly inside the grant on the same
+    /// volume.
+    func spaceTarget(for directory: URL, layout: DownloadDestinationLayout?) -> URL {
+        guard let layout else { return directory }
+        let standardizedDir = directory.standardizedFileURL
+        if layout.directory.standardizedFileURL == standardizedDir {
+            return directory
         }
-        return MRFormat.size(publishedBytes)
+        let dirComponents = standardizedDir.resolvingSymlinksInPath().pathComponents
+        let parentComponents = layout.parent.standardizedFileURL.resolvingSymlinksInPath()
+            .pathComponents
+        guard parentComponents.count >= dirComponents.count,
+            Array(parentComponents.prefix(dirComponents.count)) == dirComponents
+        else { return directory }
+        return layout.parent
+    }
+
+    /// Probes an already-authorized directory for volume space, folder state,
+    /// and remaining transfer bytes without opening a new security scope.
+    func probe(directory: URL) -> DestinationCandidateProbe {
+        let resolvedLayout = layout(for: directory)
+        let target = spaceTarget(for: directory, layout: resolvedLayout)
+        let free = space(at: directory, target: target)
+        let needed = remainingBytes(at: resolvedLayout?.directory)
+        let candidateVerdict = verdict(
+            at: directory, layout: resolvedLayout, target: target,
+            space: free, neededBytes: needed)
+        return DestinationCandidateProbe(
+            space: free, verdict: candidateVerdict, remainingBytes: needed)
+    }
+
+    /// Resolves and briefly holds `candidate`'s security scope while probing
+    /// its volume space, folder state, and remaining transfer bytes.
+    func probe(_ candidate: RegisteredDestinationCandidate) -> DestinationCandidateProbe {
+        let scope: StorageScope
+        do {
+            scope = try model.storage.resolve(candidate.key)
+        } catch {
+            return DestinationCandidateProbe(space: nil, verdict: .unusable, remainingBytes: nil)
+        }
+        defer { scope.release() }
+        return probe(directory: scope.url)
+    }
+
+    func probeCandidates() -> [StorageKey: DestinationCandidateProbe] {
+        Dictionary(uniqueKeysWithValues: candidates.map { ($0.key, probe($0)) })
+    }
+
+    func cachedOrProbed(_ candidate: RegisteredDestinationCandidate) -> DestinationCandidateProbe? {
+        if let candidateProbes {
+            return candidateProbes[candidate.key]
+        }
+        return probe(candidate)
     }
 
     func space(at directory: URL) -> FreeSpace? {
+        space(at: directory, target: spaceTarget(for: directory, layout: layout(for: directory)))
+    }
+
+    private func space(at directory: URL, target: URL) -> FreeSpace? {
         #if DEBUG
             if let space = DestinationReviewOverride.space { return space }
         #endif
-        return model.storage.freeSpace(at: layout(for: directory)?.parent ?? directory)
+        return model.storage.freeSpace(at: target)
     }
 
     func spaceVerdict(at directory: URL) -> SpaceVerdict? {
-        guard let space = space(at: directory) else { return nil }
+        let resolvedLayout = layout(for: directory)
+        let target = spaceTarget(for: directory, layout: resolvedLayout)
+        let free = space(at: directory, target: target)
+        let needed = remainingBytes(at: resolvedLayout?.directory)
+        return spaceVerdict(at: directory, target: target, space: free, neededBytes: needed)
+    }
+
+    private func spaceVerdict(
+        at directory: URL, target: URL, space: FreeSpace?, neededBytes: UInt64
+    ) -> SpaceVerdict? {
+        guard let space else { return nil }
         let headroom = DownloadSettings.options().freeSpaceHeadroomBytes(for: space)
-        let needed = remainingBytes(at: layout(for: directory)?.directory)
         #if DEBUG
             if DestinationReviewOverride.freeBytes != nil {
                 return StorageManager.verdict(
-                    bytes: needed, headroomBytes: headroom, space: space, path: directory.path)
+                    bytes: neededBytes, headroomBytes: headroom, space: space, path: directory.path)
             }
         #endif
         return model.storage.canHold(
-            bytes: needed, at: layout(for: directory)?.parent ?? directory,
-            headroomBytes: headroom)
+            bytes: neededBytes, at: target, headroomBytes: headroom)
     }
 
     func verdict(at directory: URL) -> DestinationVerdict? {
         guard hasFolderName else { return .unusable }
+        let resolvedLayout = layout(for: directory)
+        let target = spaceTarget(for: directory, layout: resolvedLayout)
+        let free = space(at: directory, target: target)
+        let needed = remainingBytes(at: resolvedLayout?.directory)
+        return verdict(
+            at: directory, layout: resolvedLayout, target: target,
+            space: free, neededBytes: needed)
+    }
+
+    private func verdict(
+        at directory: URL,
+        layout: DownloadDestinationLayout?,
+        target: URL,
+        space: FreeSpace?,
+        neededBytes: UInt64
+    ) -> DestinationVerdict? {
+        guard hasFolderName else { return .unusable }
         return DestinationVerdict.resolve(
-            spaceVerdict(at: directory), folderRefusal: layout(for: directory)?.state.refusal)
+            spaceVerdict(at: directory, target: target, space: space, neededBytes: neededBytes),
+            folderRefusal: layout?.state.refusal)
             ?? .unknownSpace
     }
 }
@@ -642,6 +870,7 @@ struct DestinationPickerPage: View {
     let selectedLocationKey: StorageKey?
     var problem: DestinationProblem? = nil
     var completesCopy = true
+    var candidateProbes: [StorageKey: DestinationCandidateProbe]? = nil
     var onSelectRegistered: (StorageKey) -> Void
     var onChooseFolder: () -> Void
     var onDownloadListed: () -> Void = {}
@@ -649,7 +878,11 @@ struct DestinationPickerPage: View {
     @Environment(AppModel.self) private var model
 
     private var probe: DestinationProbe {
-        DestinationProbe(model: model, modelID: modelID, completesCopy: completesCopy)
+        DestinationProbe(
+            model: model,
+            modelID: modelID,
+            completesCopy: completesCopy,
+            candidateProbes: candidateProbes)
     }
 
     var body: some View {
@@ -659,10 +892,11 @@ struct DestinationPickerPage: View {
         MRSection("Save to") {
             ForEach(probe.candidates) { candidate in
                 let isSelected = selectedLocationKey == candidate.key && selectedDestination != nil
+                let probed = probe.cachedOrProbed(candidate)
                 DestinationRow(
                     name: candidate.displayName,
-                    availableBytes: probe.space(at: candidate.url)?.downloadBytes,
-                    verdict: probe.verdict(at: candidate.url),
+                    availableBytes: probed?.space?.downloadBytes,
+                    verdict: probed?.verdict,
                     isSelected: isSelected,
                     select: { onSelectRegistered(candidate.key) })
                 .accessibilityIdentifier("destination-place-\(candidate.key.rawValue)")
@@ -690,7 +924,7 @@ struct DestinationPickerPage: View {
                     onDownloadListed()
                 } label: {
                     VStack(alignment: .leading, spacing: MRSpace.s0) {
-                        Text("Download \(listed.displayName) Instead")
+                        Text("Download \(listed.compactName) Instead")
                         Text("\(MRFormat.size(listed.totalBytes)), to another place")
                             .mrTextStyle(.secondary)
                     }

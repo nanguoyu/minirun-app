@@ -250,6 +250,7 @@ struct ConversationView: View {
                     fallbackSystemName: "cpu", fallbackColor: .secondary,
                     size: MRLayout.newChatMarkSize)
                 Text(modelName)
+                    .multilineTextAlignment(.center)
             }
         } description: {
             Text(ChatDownloadWait.sentence(model: modelName))
@@ -393,6 +394,7 @@ struct ConversationView: View {
         }
         #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
+            .scrollEdgeEffectStyle(.soft, for: .top)
         #endif
         .onScrollPhaseChange { _, phase in
             userIsScrolling = phase == .tracking || phase == .interacting || phase == .decelerating
@@ -920,13 +922,13 @@ struct ConversationView: View {
             Button {
                 showChatSettings()
             } label: {
-                VStack(spacing: 0) {
+                VStack(spacing: 1) {
                     Text(displayTitle)
                         .font(.headline)
                         .foregroundStyle(.primary)
                     Text(subtitle)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(uiColor: .secondaryLabel))
                         .monospacedDigit()
                 }
                 .lineLimit(1)
@@ -2182,41 +2184,197 @@ struct ReplyFreshRange: Equatable, Sendable {
     }
 }
 
-/// Caps a view's width while preserving its natural single-line width when narrower,
-/// so table cells inside a horizontal `ScrollView` never stretch infinitely or clip.
-private struct CappedWidthLayout: Layout {
-    var maxWidth: CGFloat
+/// Deterministic table layout for GFM Markdown tables.
+///
+/// Measures every cell at its natural single-line width, caps each column at
+/// `maxCellWidth`, then measures every cell at its column's final width so
+/// row heights and total table height are exact in every SwiftUI layout pass
+/// and never shrink columns or overflow following blocks.
+struct ReplyTableLayout: Layout {
+    let columnCount: Int
+    let bodyRowCount: Int
+    let alignments: [MRAnswerMarkdown.TableAlignment]
+    let maxCellWidth: CGFloat
+    let minColumnWidth: CGFloat
+    let headerDividerHeight: CGFloat
+    let rowDividerHeight: CGFloat
+
+    struct Cache {
+        var metrics: Metrics?
+    }
+
+    struct Metrics {
+        let subviewCount: Int
+        let columnWidths: [CGFloat]
+        let rowHeights: [CGFloat]
+        let totalWidth: CGFloat
+        let totalHeight: CGFloat
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(metrics: nil)
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.metrics = nil
+    }
 
     func sizeThatFits(
-        proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache
     ) -> CGSize {
-        guard let child = subviews.first else { return .zero }
-        let limit = min(proposal.width ?? maxWidth, maxWidth)
-        let natural = child.sizeThatFits(.unspecified)
-        if natural.width <= limit || !limit.isFinite {
-            return natural
-        }
-        return child.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+        let metrics = measure(subviews: subviews)
+        cache.metrics = metrics
+        return CGSize(width: metrics.totalWidth, height: metrics.totalHeight)
     }
 
     func placeSubviews(
-        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache
     ) {
-        guard let child = subviews.first else { return }
-        child.place(
-            at: bounds.origin,
-            proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+        guard columnCount > 0 else { return }
+        let metrics: Metrics
+        if let cached = cache.metrics, cached.subviewCount == subviews.count {
+            metrics = cached
+        } else {
+            metrics = measure(subviews: subviews)
+            cache.metrics = metrics
+        }
+
+        let bodyRows = max(0, bodyRowCount)
+        let totalRows = 1 + bodyRows
+        let dividerWidth = max(metrics.totalWidth, bounds.width)
+
+        var colOrigins = [CGFloat](repeating: 0, count: columnCount)
+        var x: CGFloat = 0
+        for col in 0..<columnCount {
+            colOrigins[col] = x
+            x += metrics.columnWidths[col]
+        }
+
+        var y = bounds.minY
+        for row in 0..<totalRows {
+            if row > 0 {
+                let dividerIndex = Self.dividerSubviewIndex(
+                    bodyRow: row - 1, columnCount: columnCount)
+                let dividerHeight = row == 1 ? headerDividerHeight : rowDividerHeight
+                if dividerIndex < subviews.count {
+                    subviews[dividerIndex].place(
+                        at: CGPoint(x: bounds.minX, y: y),
+                        anchor: .topLeading,
+                        proposal: ProposedViewSize(width: dividerWidth, height: dividerHeight))
+                }
+                y += dividerHeight
+            }
+
+            let rowHeight = metrics.rowHeights[row]
+            for col in 0..<columnCount {
+                let subviewIndex = Self.cellSubviewIndex(
+                    row: row, column: col, columnCount: columnCount)
+                guard subviewIndex < subviews.count else { continue }
+                let colWidth = metrics.columnWidths[col]
+                let alignment = col < alignments.count ? alignments[col] : .leading
+                let (anchorX, anchor): (CGFloat, UnitPoint) =
+                    switch alignment {
+                    case .leading:
+                        (bounds.minX + colOrigins[col], .topLeading)
+                    case .center:
+                        (bounds.minX + colOrigins[col] + colWidth / 2, .top)
+                    case .trailing:
+                        (bounds.minX + colOrigins[col] + colWidth, .topTrailing)
+                    }
+                subviews[subviewIndex].place(
+                    at: CGPoint(x: anchorX, y: y),
+                    anchor: anchor,
+                    proposal: ProposedViewSize(width: colWidth, height: nil))
+            }
+            y += rowHeight
+        }
+    }
+
+    private func measure(subviews: Subviews) -> Metrics {
+        guard columnCount > 0 else {
+            return Metrics(
+                subviewCount: subviews.count,
+                columnWidths: [],
+                rowHeights: [],
+                totalWidth: 0,
+                totalHeight: 0)
+        }
+
+        let bodyRows = max(0, bodyRowCount)
+        let totalRows = 1 + bodyRows
+        let effectiveMaxCellWidth = max(minColumnWidth, ceil(maxCellWidth))
+        var columnWidths = [CGFloat](repeating: minColumnWidth, count: columnCount)
+
+        // Pass 1: Natural single-line width per column, capped at maxCellWidth.
+        for row in 0..<totalRows {
+            for col in 0..<columnCount {
+                let index = Self.cellSubviewIndex(
+                    row: row, column: col, columnCount: columnCount)
+                guard index < subviews.count else { continue }
+                let natural = subviews[index].sizeThatFits(.unspecified)
+                let naturalWidth = natural.width.isFinite ? natural.width : effectiveMaxCellWidth
+                let capped = min(ceil(naturalWidth), effectiveMaxCellWidth)
+                if capped > columnWidths[col] {
+                    columnWidths[col] = capped
+                }
+            }
+        }
+
+        // Pass 2: Exact row heights measured at each column's final width.
+        var rowHeights = [CGFloat](repeating: 0, count: totalRows)
+        for row in 0..<totalRows {
+            var maxHeight: CGFloat = 0
+            for col in 0..<columnCount {
+                let index = Self.cellSubviewIndex(
+                    row: row, column: col, columnCount: columnCount)
+                guard index < subviews.count else { continue }
+                let fitted = subviews[index].sizeThatFits(
+                    ProposedViewSize(width: columnWidths[col], height: nil))
+                let height = fitted.height.isFinite ? ceil(fitted.height) : 0
+                if height > maxHeight {
+                    maxHeight = height
+                }
+            }
+            rowHeights[row] = maxHeight
+        }
+
+        let dividersHeight: CGFloat =
+            bodyRows > 0
+            ? headerDividerHeight + CGFloat(bodyRows - 1) * rowDividerHeight
+            : 0
+        let totalWidth = columnWidths.reduce(0, +)
+        let totalHeight = rowHeights.reduce(0, +) + dividersHeight
+
+        return Metrics(
+            subviewCount: subviews.count,
+            columnWidths: columnWidths,
+            rowHeights: rowHeights,
+            totalWidth: totalWidth,
+            totalHeight: totalHeight)
+    }
+
+    private static func dividerSubviewIndex(bodyRow: Int, columnCount: Int) -> Int {
+        columnCount + bodyRow * (columnCount + 1)
+    }
+
+    private static func cellSubviewIndex(row: Int, column: Int, columnCount: Int) -> Int {
+        if row == 0 {
+            return column
+        }
+        return columnCount + (row - 1) * (columnCount + 1) + 1 + column
     }
 }
 
-/// Native SwiftUI GFM table view. Renders pre-styled `RenderedTable` cells in a
-/// `Grid` with column alignments, tabular digits, hairline dividers, and horizontal
-/// scrolling when wider than the chat column.
-private struct ReplyTableView: View {
+/// Native SwiftUI GFM table view. Renders pre-styled `RenderedTable` cells with
+/// deterministic `ReplyTableLayout` column widths, column alignments, tabular
+/// digits, hairline dividers, and horizontal scrolling when wider than the chat column.
+struct ReplyTableView: View {
     let table: MRAnswerMarkdown.RenderedTable
     let freshOffset: Int?
 
     @ScaledMetric(relativeTo: .body) private var scaledColumnCap: CGFloat = 240
+
+    private static let emptyCell = MRAnswerMarkdown.RenderedCell(raw: "")
 
     private var maxColumnWidth: CGFloat {
         #if os(iOS)
@@ -2229,30 +2387,60 @@ private struct ReplyTableView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: MRRadius.tile, style: .continuous)
         ViewThatFits(in: .horizontal) {
-            tableGrid
+            tableContent
                 .background(MRColor.bubble, in: shape)
                 .clipShape(shape)
             ScrollView(.horizontal, showsIndicators: false) {
-                tableGrid
+                tableContent
             }
+            .fixedSize(horizontal: false, vertical: true)
             .background(MRColor.bubble, in: shape)
             .clipShape(shape)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var tableGrid: some View {
+    private var tableContent: some View {
+        let columnCount = table.headers.count
         let offsets = freshOffset != nil ? Self.cellStartOffsets(for: table) : nil
-        return Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-            headerRow(offsets: offsets?.headers)
-            if !table.rows.isEmpty {
-                headerDivider
-                ForEach(Array(table.rows.enumerated()), id: \.offset) { rowIndex, row in
-                    if rowIndex > 0 {
-                        rowDivider
-                    }
-                    bodyRow(
-                        row,
-                        offsets: offsets.map { $0.rows[rowIndex] })
+        let horizontalPadding = MRSpace.s3
+        let colIndices = Array(0..<columnCount)
+        let rowIndices = Array(0..<table.rows.count)
+        return ReplyTableLayout(
+            columnCount: columnCount,
+            bodyRowCount: table.rows.count,
+            alignments: table.alignments,
+            maxCellWidth: maxColumnWidth + 2 * horizontalPadding,
+            minColumnWidth: 2 * horizontalPadding,
+            headerDividerHeight: 1,
+            rowDividerHeight: 0.5
+        ) {
+            ForEach(colIndices, id: \.self) { colIndex in
+                let alignment = columnAlignment(at: colIndex)
+                cellView(
+                    table.headers[colIndex],
+                    alignment: alignment,
+                    startOffset: Self.offset(in: offsets?.headers, at: colIndex),
+                    isHeader: true)
+            }
+            ForEach(rowIndices, id: \.self) { rowIndex in
+                if rowIndex == 0 {
+                    headerDivider
+                } else {
+                    rowDivider
+                }
+                let row = table.rows[rowIndex]
+                let rowOffsets = offsets.flatMap {
+                    rowIndex < $0.rows.count ? $0.rows[rowIndex] : nil
+                }
+                ForEach(colIndices, id: \.self) { colIndex in
+                    let alignment = columnAlignment(at: colIndex)
+                    let cell = colIndex < row.count ? row[colIndex] : Self.emptyCell
+                    cellView(
+                        cell,
+                        alignment: alignment,
+                        startOffset: Self.offset(in: rowOffsets, at: colIndex),
+                        isHeader: false)
                 }
             }
         }
@@ -2261,65 +2449,41 @@ private struct ReplyTableView: View {
         .lineSpacing(3)
     }
 
-    private func headerRow(offsets: [Int?]?) -> some View {
-        GridRow {
-            ForEach(Array(table.headers.enumerated()), id: \.offset) { colIndex, cell in
-                let alignment = columnAlignment(at: colIndex)
-                cellView(
-                    cell,
-                    alignment: alignment,
-                    startOffset: offsets?[colIndex],
-                    isHeader: true)
-            }
-        }
-    }
-
-    private func bodyRow(_ row: [MRAnswerMarkdown.RenderedCell], offsets: [Int?]?) -> some View {
-        GridRow {
-            ForEach(Array(row.enumerated()), id: \.offset) { colIndex, cell in
-                let alignment = columnAlignment(at: colIndex)
-                cellView(
-                    cell,
-                    alignment: alignment,
-                    startOffset: offsets?[colIndex],
-                    isHeader: false)
-            }
-        }
-    }
-
     private func cellView(
         _ cell: MRAnswerMarkdown.RenderedCell,
         alignment: MRAnswerMarkdown.TableAlignment,
         startOffset: Int?,
         isHeader: Bool
     ) -> some View {
-        CappedWidthLayout(maxWidth: maxColumnWidth) {
-            cellText(cell, startOffset: startOffset)
-                .fontWeight(isHeader ? .semibold : .regular)
-                .multilineTextAlignment(Self.textAlignment(alignment))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, MRSpace.s3)
-        .padding(.vertical, isHeader ? MRSpace.s2 + 2 : MRSpace.s2)
-        .gridColumnAlignment(Self.horizontalAlignment(alignment))
+        cellText(cell, startOffset: startOffset)
+            .fontWeight(isHeader ? .semibold : .regular)
+            .multilineTextAlignment(Self.textAlignment(alignment))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, MRSpace.s3)
+            .padding(.vertical, isHeader ? MRSpace.s2 + 2 : MRSpace.s2)
     }
 
     private var headerDivider: some View {
         Rectangle()
             .fill(MRColor.separator.opacity(0.75))
             .frame(height: 1)
-            .gridCellUnsizedAxes(.horizontal)
+            .accessibilityHidden(true)
     }
 
     private var rowDivider: some View {
         Rectangle()
             .fill(MRColor.separator.opacity(0.4))
             .frame(height: 0.5)
-            .gridCellUnsizedAxes(.horizontal)
+            .accessibilityHidden(true)
     }
 
     private func columnAlignment(at index: Int) -> MRAnswerMarkdown.TableAlignment {
         index < table.alignments.count ? table.alignments[index] : .leading
+    }
+
+    private static func offset(in offsets: [Int?]?, at index: Int) -> Int? {
+        guard let offsets, index < offsets.count else { return nil }
+        return offsets[index]
     }
 
     private func cellText(_ cell: MRAnswerMarkdown.RenderedCell, startOffset: Int?) -> Text {
@@ -2337,16 +2501,6 @@ private struct ReplyTableView: View {
     }
 
     private static func textAlignment(_ alignment: MRAnswerMarkdown.TableAlignment) -> TextAlignment {
-        switch alignment {
-        case .leading: return .leading
-        case .center: return .center
-        case .trailing: return .trailing
-        }
-    }
-
-    private static func horizontalAlignment(_ alignment: MRAnswerMarkdown.TableAlignment)
-        -> HorizontalAlignment
-    {
         switch alignment {
         case .leading: return .leading
         case .center: return .center

@@ -31,16 +31,21 @@ public struct Qwen4ContainerSource: Sendable, Equatable {
         self.revision = revision
     }
 
-    /// Artifact A, the only source this build runs in the product.
+    /// Artifact A (4-bit `oQ4e-mtp`), the source `.qwen4_35BA3B` runs in the product.
     public static let artifactA = Qwen4ContainerSource(
         repository: Qwen4Publication.sourceRepository, revision: Qwen4Publication.sourceRevision)
 
-    /// Every source a product copy may repack: artifact A at the pinned
+    /// 3-bit `oQ3e-mtp`, the source `.qwen4_35BA3B_oQ3e` runs in the product.
+    public static let artifactOQ3E = Qwen4ContainerSource(
+        repository: Qwen4OQ3EPublication.sourceRepository,
+        revision: Qwen4OQ3EPublication.sourceRevision)
+
+    /// Every source a `.qwen4_35BA3B` product copy may repack: artifact A at the pinned
     /// revision, and A at the revision each earlier release of the
     /// publication repacks (``Qwen4Publication/earlierReleases``). A copy of
     /// an earlier release chats with the head it holds until it is updated,
     /// so the structural gate admits its source as a run does
-    /// (``Qwen4ProductArtifact/validateExecutionEvidence(_:source:publication:)``),
+    /// (``Qwen4ProductArtifact/validateExecutionEvidence(_:source:publication:model:)``),
     /// which still holds the copy's evidence to that release's own commit.
     public static var product: [Qwen4ContainerSource] {
         var sources = [artifactA]
@@ -52,6 +57,20 @@ public struct Qwen4ContainerSource: Sendable, Equatable {
             }
         }
         return sources
+    }
+
+    /// Every source a product copy of `model` may repack. Keeps `.qwen4_35BA3B`
+    /// and `.qwen4_35BA3B_oQ3e` strictly isolated so neither accepts the other's
+    /// container.
+    public static func product(for model: ModelID) -> [Qwen4ContainerSource] {
+        switch model {
+        case .qwen4_35BA3B:
+            return product
+        case .qwen4_35BA3B_oQ3e:
+            return [artifactOQ3E]
+        default:
+            return []
+        }
     }
 
     func names(repository: String, revision: String?) -> Bool {
@@ -91,31 +110,53 @@ public enum Qwen4ProductArtifact {
         return true
     }
 
-    /// The product's structural gate: ``accepts(_:source:)`` for any source
-    /// a product copy may repack (``Qwen4ContainerSource/product``). The App
-    /// offers a model as runnable only past this gate, so it admits every
-    /// copy a run admits; a gate narrower than the run left a verified copy
-    /// of an earlier release reading as needing an update, with no chat.
+    /// The product's structural gate for `.qwen4_35BA3B`: ``accepts(_:source:)``
+    /// for any source a 4-bit product copy may repack (``Qwen4ContainerSource/product``).
     public static func acceptsProductCopy(_ index: ArtifactIndexIdentity) -> Bool {
-        Qwen4ContainerSource.product.contains { accepts(index, source: $0) }
+        acceptsProductCopy(index, for: .qwen4_35BA3B)
     }
 
-    /// The publication a product run's evidence must name: the pinned one.
+    /// The product's structural gate for `model`: admits only the sources
+    /// ``Qwen4ContainerSource/product(for:)`` authorizes for that model.
+    public static func acceptsProductCopy(
+        _ index: ArtifactIndexIdentity, for model: ModelID
+    ) -> Bool {
+        Qwen4ContainerSource.product(for: model).contains { accepts(index, source: $0) }
+    }
+
+    /// The pinned publication a `.qwen4_35BA3B` product run's evidence must name.
     public static var pinnedPublication: HuggingFaceRepoRef {
         HuggingFaceRepoRef(repoID: Qwen4Publication.repository, revision: Qwen4Publication.revision)
     }
 
+    /// The pinned publication a `.qwen4_35BA3B_oQ3e` product run's evidence must name.
+    public static var pinnedOQ3EPublication: HuggingFaceRepoRef {
+        HuggingFaceRepoRef(
+            repoID: Qwen4OQ3EPublication.repository, revision: Qwen4OQ3EPublication.revision)
+    }
+
+    /// Default upstream container source for a Qwen4 container model.
+    public static func defaultSource(for model: ModelID) -> Qwen4ContainerSource {
+        model == .qwen4_35BA3B_oQ3e ? .artifactOQ3E : .artifactA
+    }
+
+    /// Default pinned publication for a Qwen4 container model.
+    public static func defaultPublication(for model: ModelID) -> HuggingFaceRepoRef {
+        model == .qwen4_35BA3B_oQ3e ? pinnedOQ3EPublication : pinnedPublication
+    }
+
     /// The source and publication a run's evidence is held to. The product's
-    /// pair (``Qwen4ContainerSource/artifactA`` at ``pinnedPublication``)
+    /// 4-bit pair (``Qwen4ContainerSource/artifactA`` at ``pinnedPublication``)
     /// also admits an earlier release of the publication that the copy was
     /// verified against (``Qwen4Publication/earlierReleases``), held to the
     /// source that release repacks: a copy not yet updated keeps chatting
-    /// with the head it has. A suite that states its own pair is held to it.
+    /// with the head it has. A suite or another model (`oQ3e-mtp`) that states
+    /// its own pair is held strictly to it.
     static func resolved(
         _ evidence: ArtifactVerificationEvidence, source: Qwen4ContainerSource,
-        publication: HuggingFaceRepoRef
+        publication: HuggingFaceRepoRef, model: ModelID = .qwen4_35BA3B
     ) -> (source: Qwen4ContainerSource, publication: HuggingFaceRepoRef) {
-        guard source == .artifactA, publication == pinnedPublication,
+        guard model == .qwen4_35BA3B, source == .artifactA, publication == pinnedPublication,
             let earlier = Qwen4Publication.earlierRelease(evidence.repository)
         else { return (source, publication) }
         return (
@@ -126,19 +167,21 @@ public enum Qwen4ProductArtifact {
     }
 
     /// The facts a run checks without reading a model byte: the evidence is
-    /// Qwen4's, verified against `publication` (the pinned publication in the
+    /// `model`'s, verified against `publication` (the pinned publication in the
     /// product; a runner suite's fixture states its own), over an identity
     /// this build accepts, and the verified tree holds every metadata file the
     /// run opens. A container that only attests to itself is never one.
     public static func validateExecutionEvidence(
         _ authority: ArtifactRuntimeAuthority, source: Qwen4ContainerSource = .artifactA,
-        publication: HuggingFaceRepoRef = pinnedPublication
+        publication: HuggingFaceRepoRef = pinnedPublication,
+        model: ModelID = .qwen4_35BA3B
     ) throws {
         let evidence = authority.evidence
-        let (source, publication) = resolved(evidence, source: source, publication: publication)
-        guard evidence.model == .qwen4_35BA3B else {
+        let (source, publication) = resolved(
+            evidence, source: source, publication: publication, model: model)
+        guard evidence.model == model else {
             throw RunError.artifactNotReady(
-                "verification evidence belongs to \(evidence.model), not Qwen4-35B-A3B")
+                "verification evidence belongs to \(evidence.model), not \(model.rawValue)")
         }
         guard
             evidence.repository.repoID.caseInsensitiveCompare(publication.repoID) == .orderedSame,
@@ -165,10 +208,13 @@ public enum Qwen4ProductArtifact {
     /// The container, every file opened beneath the held root.
     public static func openContainer(
         _ authority: ArtifactRuntimeAuthority, source: Qwen4ContainerSource = .artifactA,
-        publication: HuggingFaceRepoRef = pinnedPublication
+        publication: HuggingFaceRepoRef = pinnedPublication,
+        model: ModelID = .qwen4_35BA3B
     ) throws -> Qwen4Container {
-        try validateExecutionEvidence(authority, source: source, publication: publication)
-        let source = resolved(authority.evidence, source: source, publication: publication).source
+        try validateExecutionEvidence(
+            authority, source: source, publication: publication, model: model)
+        let source = resolved(
+            authority.evidence, source: source, publication: publication, model: model).source
         guard let identity = authority.evidence.index.configuration else {
             throw RunError.artifactNotReady("the container states no Qwen4 configuration")
         }
@@ -197,9 +243,13 @@ public enum Qwen4ProductArtifact {
     /// The tokenizer the index binds: its size and SHA-256 the index's and
     /// the official file's, its licence present in the verified tree.
     public static func loadTokenizer(
-        _ authority: ArtifactRuntimeAuthority, publication: HuggingFaceRepoRef = pinnedPublication
+        _ authority: ArtifactRuntimeAuthority,
+        source: Qwen4ContainerSource = .artifactA,
+        publication: HuggingFaceRepoRef = pinnedPublication,
+        model: ModelID = .qwen4_35BA3B
     ) throws -> Qwen4Tokenizer {
-        try validateExecutionEvidence(authority, publication: publication)
+        try validateExecutionEvidence(
+            authority, source: source, publication: publication, model: model)
         guard let identity = authority.evidence.index.tokenizer else {
             throw RunError.artifactNotReady("the container states no Qwen4 tokenizer")
         }

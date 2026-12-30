@@ -76,6 +76,11 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
     /// restart is genuinely resumable without prompting the operator again —
     /// which is the only reason storing this is worth the bytes.
     public let destinationBookmark: Data?
+    /// Non-artifact parent folder confirmed when the transfer started, plus
+    /// its security-scoped bookmark, so completion can register the parent
+    /// folder rather than only the model subfolder inside it.
+    public let parentPath: String?
+    public let parentBookmark: Data?
     /// Physical directory identity captured before the first transfer. The
     /// spelling in `destinationPath` is not enough: a removable volume can be
     /// unmounted and a different directory created at the same path.
@@ -97,7 +102,8 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
 
     public init(
         job: DownloadJobID, plan: DownloadPlan, destinationPath: String,
-        destinationBookmark: Data?, artifactRootPath: String? = nil,
+        destinationBookmark: Data?, parentPath: String? = nil, parentBookmark: Data? = nil,
+        artifactRootPath: String? = nil,
         artifactRootDevice: UInt64? = nil, artifactRootInode: UInt64? = nil,
         options: DownloadOptions,
         fileStates: [String: FileState], runState: DownloadJobSummary.JobState? = nil,
@@ -107,6 +113,8 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
         self.plan = plan
         self.destinationPath = destinationPath
         self.destinationBookmark = destinationBookmark
+        self.parentPath = parentPath
+        self.parentBookmark = parentBookmark
         self.artifactRootPath = artifactRootPath
         self.artifactRootDevice = artifactRootDevice
         self.artifactRootInode = artifactRootInode

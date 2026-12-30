@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MinirunKit
+import MinirunServer
 @testable import ModelAdapters
 import StorageCore
 import XCTest
@@ -66,6 +67,99 @@ final class Qwen4DecodeRunnerTests: XCTestCase {
             Qwen4ProductArtifact.pinnedPublication,
             HuggingFaceRepoRef(
                 repoID: Qwen4Publication.repository, revision: Qwen4Publication.revision))
+    }
+
+    /// 3-bit `oQ3e-mtp` and 4-bit `oQ4e-mtp` stay strictly isolated at the
+    /// structural gate, execution evidence gate, runner capabilities, and
+    /// OpenAI coordinator defaults: neither may accept the other's artifact.
+    func testQwen4OQ3EProductArtifactAndRunnerIsolation() async throws {
+        let oq4Index = try Qwen4AuthorityFixture.identity(of: container, source: .artifactA)
+        let oq3Index = try Qwen4AuthorityFixture.identity(of: container, source: .artifactOQ3E)
+
+        XCTAssertTrue(Qwen4ProductArtifact.acceptsProductCopy(oq4Index, for: .qwen4_35BA3B))
+        XCTAssertFalse(Qwen4ProductArtifact.acceptsProductCopy(oq4Index, for: .qwen4_35BA3B_oQ3e))
+        XCTAssertTrue(Qwen4ProductArtifact.acceptsProductCopy(oq3Index, for: .qwen4_35BA3B_oQ3e))
+        XCTAssertFalse(Qwen4ProductArtifact.acceptsProductCopy(oq3Index, for: .qwen4_35BA3B))
+        XCTAssertFalse(Qwen4ProductArtifact.acceptsProductCopy(oq3Index))
+
+        let sealed = try Qwen4AuthorityFixture.sealedDigests(of: container)
+        let oq4Authority = try Qwen4AuthorityFixture.authority(
+            for: container, beneath: location, index: oq4Index, sealed: sealed,
+            repository: Qwen4ProductArtifact.pinnedPublication, model: .qwen4_35BA3B)
+        let oq3Authority = try Qwen4AuthorityFixture.authority(
+            for: container, beneath: location, index: oq3Index, sealed: sealed,
+            repository: Qwen4ProductArtifact.pinnedOQ3EPublication, model: .qwen4_35BA3B_oQ3e)
+
+        XCTAssertNoThrow(
+            try Qwen4ProductArtifact.validateExecutionEvidence(
+                oq4Authority, source: .artifactA, publication: Qwen4ProductArtifact.pinnedPublication,
+                model: .qwen4_35BA3B))
+        XCTAssertNoThrow(
+            try Qwen4ProductArtifact.validateExecutionEvidence(
+                oq3Authority, source: .artifactOQ3E,
+                publication: Qwen4ProductArtifact.pinnedOQ3EPublication,
+                model: .qwen4_35BA3B_oQ3e))
+
+        // Cross-model evidence must fail closed in both directions.
+        XCTAssertThrowsError(
+            try Qwen4ProductArtifact.validateExecutionEvidence(
+                oq3Authority, source: .artifactA, publication: Qwen4ProductArtifact.pinnedPublication,
+                model: .qwen4_35BA3B))
+        XCTAssertThrowsError(
+            try Qwen4ProductArtifact.validateExecutionEvidence(
+                oq4Authority, source: .artifactOQ3E,
+                publication: Qwen4ProductArtifact.pinnedOQ3EPublication,
+                model: .qwen4_35BA3B_oQ3e))
+
+        let oq3Runner = Qwen4DecodeRunner(
+            model: .qwen4_35BA3B_oQ3e, residencyCeilingBytes: nil, policy: policy)
+        XCTAssertEqual(oq3Runner.model, .qwen4_35BA3B_oQ3e)
+        XCTAssertEqual(oq3Runner.source, .artifactOQ3E)
+        XCTAssertEqual(oq3Runner.publication, Qwen4ProductArtifact.pinnedOQ3EPublication)
+        XCTAssertEqual(oq3Runner.capabilities.model, .qwen4_35BA3B_oQ3e)
+        XCTAssertEqual(oq3Runner.capabilities.layout, .qwen4Container)
+        XCTAssertTrue(oq3Runner.capabilities.hasDraftHead)
+        XCTAssertTrue(oq3Runner.capabilities.supportsKVQuantization)
+        XCTAssertEqual(
+            oq3Runner.capabilities.thinkingLevels, ["off", "low", "high", "xhigh"])
+
+        #if arch(arm64)
+            let oq3Req = RunRequest(
+                model: .qwen4_35BA3B_oQ3e,
+                artifact: ArtifactReference(root: container, runtimeAuthority: oq3Authority),
+                prompt: .tokenIDs([1, 2, 3]),
+                memoryBudgetBytes: 4 * Self.gib,
+                maximumNewTokens: 4,
+                workingDirectory: FileManager.default.temporaryDirectory)
+            XCTAssertNoThrow(try oq3Runner.validate(oq3Req))
+
+            let crossReq = RunRequest(
+                model: .qwen4_35BA3B_oQ3e,
+                artifact: ArtifactReference(root: container, runtimeAuthority: oq4Authority),
+                prompt: .tokenIDs([1, 2, 3]),
+                memoryBudgetBytes: 4 * Self.gib,
+                maximumNewTokens: 4,
+                workingDirectory: FileManager.default.temporaryDirectory)
+            XCTAssertThrowsError(try oq3Runner.validate(crossReq))
+        #endif
+
+        // OpenAIRegisteredModel and OpenAIRunnerCoordinator wire oQ3e defaults cleanly.
+        let registered = OpenAIRegisteredModel(
+            id: ModelID.qwen4_35BA3B_oQ3e.rawValue,
+            modelID: .qwen4_35BA3B_oQ3e,
+            artifact: ArtifactReference(root: container, runtimeAuthority: oq3Authority),
+            memoryBudgetBytes: 4 * Self.gib,
+            qwen4DefaultReasoningEffort: .high)
+        XCTAssertEqual(registered.qwen4Source, .artifactOQ3E)
+        XCTAssertEqual(registered.qwen4Publication, Qwen4ProductArtifact.pinnedOQ3EPublication)
+        let coordinator = OpenAIRunnerCoordinator(models: [registered])
+        let validated = ValidatedChatCompletionRequest(
+            model: ModelID.qwen4_35BA3B_oQ3e.rawValue,
+            messages: [.init(role: .user, content: "hi")])
+        let startsThinking = await coordinator.startsInsideThinking(for: validated)
+        let toolFormat = await coordinator.toolCallFormat(for: validated)
+        XCTAssertTrue(startsThinking)
+        XCTAssertEqual(toolFormat, .qwenXML)
     }
 
     /// The suite's runner. Its resident weights are read, not mapped, unless

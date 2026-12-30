@@ -648,6 +648,25 @@ public struct LocationScan: Sendable, Equatable, Identifiable {
     public func artifacts(for model: ModelID) -> [DiscoveredArtifact] {
         artifacts.filter { $0.model == model }
     }
+
+    /// Whether this registered location itself is an artifact root (found at
+    /// depth 0 by ``ArtifactLocator``), rather than a parent directory holding
+    /// artifacts.
+    public var isArtifactRoot: Bool {
+        let root = ArtifactVerificationPathIdentity.canonical(rootPath)
+        return artifacts.contains {
+            ArtifactVerificationPathIdentity.canonical($0.rootPath) == root
+        }
+    }
+
+    /// Whether this registered location itself is an artifact root of `model`.
+    public func isArtifactRoot(of model: ModelID) -> Bool {
+        let root = ArtifactVerificationPathIdentity.canonical(rootPath)
+        return artifacts.contains {
+            $0.model == model
+                && ArtifactVerificationPathIdentity.canonical($0.rootPath) == root
+        }
+    }
 }
 
 /// Every location's scan, and the questions the UI actually asks of them.

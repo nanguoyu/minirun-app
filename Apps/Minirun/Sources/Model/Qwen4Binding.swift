@@ -46,7 +46,7 @@ final class Qwen4Binding {
             let repository = descriptor.source.repo,
             Qwen4Publication.isPinnedPublication(repository)
         else { return nil }
-        return descriptor
+        return descriptor.carryingThisBuildsName()
     }
 
     /// Bind the publication at its pinned revision.
@@ -72,7 +72,8 @@ final class Qwen4Binding {
     static var reference: PublishedModelReference? {
         Qwen4Publication.published.map {
             PublishedModelReference(
-                id: .qwen4_35BA3B, displayName: Qwen4Publication.displayName, repository: $0)
+                id: .qwen4_35BA3B, displayName: Qwen4Publication.displayName,
+                precisionTag: Qwen4Publication.precisionTag, repository: $0)
         }
     }
 
@@ -103,9 +104,10 @@ final class Qwen4Binding {
     /// unrecognised) or of the same model.
     func applying(to snapshot: ModelCatalogSnapshot) -> ModelCatalogSnapshot {
         guard let descriptor else { return snapshot }
-        let repository = descriptor.source.repo?.repoID.lowercased()
+        let current = descriptor.carryingThisBuildsName()
+        let repository = current.source.repo?.repoID.lowercased()
         let others = snapshot.models.filter { model in
-            model.id != descriptor.id
+            model.id != current.id
                 && (repository == nil || model.source.repo?.repoID.lowercased() != repository)
         }
         // Earlier commits of the publication stay recognised, so a copy not
@@ -117,7 +119,7 @@ final class Qwen4Binding {
             schemaVersion: snapshot.schemaVersion,
             generatedAt: snapshot.generatedAt,
             origin: snapshot.origin,
-            models: others + [descriptor],
+            models: others + [current],
             retained: snapshot.retained + earlier)
     }
 }

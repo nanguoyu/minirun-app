@@ -22,6 +22,7 @@ final class ModelPagePresentationTests: XCTestCase {
             (.notDownloaded(notice: nil), .download(prominent: true)),
             (.notDownloaded(notice: .cannotDownloadYet), .download(prominent: false)),
             (.ready, .newChat(isEnabled: true)),
+            (.readyNewerRelease, .newChat(isEnabled: true)),
             (.updateAvailable(bytes: 512_000_000), .update(bytes: 512_000_000)),
             (.readyUpdateAvailable(bytes: 512_000_000), .newChat(isEnabled: true)),
             (.updating(bytes: 1, total: 2), .pauseUpdate),
@@ -43,12 +44,15 @@ final class ModelPagePresentationTests: XCTestCase {
         for (state, action) in cases {
             XCTAssertEqual(ModelPagePresentation.primary(for: state), action, "\(state)")
         }
-        // A copy that chats as it is offers its update under New Chat, and
-        // no other state has a second button.
+        // A copy that chats as it is offers its update (or a newer listed
+        // release) under New Chat, and no other state has a second button.
         for (state, _) in cases {
-            if case .readyUpdateAvailable(let bytes) = state {
+            switch state {
+            case .readyUpdateAvailable(let bytes):
                 XCTAssertEqual(ModelPagePresentation.secondary(for: state), .update(bytes: bytes))
-            } else {
+            case .readyNewerRelease:
+                XCTAssertEqual(ModelPagePresentation.secondary(for: state), .downloadLatest)
+            default:
                 XCTAssertNil(ModelPagePresentation.secondary(for: state), "\(state)")
             }
         }
@@ -57,8 +61,8 @@ final class ModelPagePresentationTests: XCTestCase {
     func testButtonTitlesAreAtMostThreeWords() {
         let actions: [ModelPagePrimaryAction] = [
             .download(prominent: true), .downloadControl, .update(bytes: 512_000_000),
-            .pauseUpdate, .continueUpdate, .finishUpdate, .tryUpdate, .stopChecking, .checkFiles, .newChat(isEnabled: true),
-            .downloadMissing,
+            .pauseUpdate, .continueUpdate, .finishUpdate, .tryUpdate, .stopChecking, .checkFiles,
+            .newChat(isEnabled: true), .downloadMissing, .downloadLatest,
         ]
         for action in actions {
             XCTAssertLessThanOrEqual(
@@ -228,8 +232,8 @@ final class ModelPagePresentationTests: XCTestCase {
             let h3 = ModelPagePresentation.state(of: .minimaxH3, in: model)
             XCTAssertNil(ModelPagePresentation.primary(for: h3), "\(h3)")
             XCTAssertEqual(
-                ModelPagePresentation.notice(for: h3, model: "MiniMax H3 (8-bit)")?.text,
-                "This version of Minirun can't chat with MiniMax H3 (8-bit) yet.")
+                ModelPagePresentation.notice(for: h3, model: "MiniMax H3")?.text,
+                "This version of Minirun can't chat with MiniMax H3 yet.")
         }
 
         /// Two releases of V4.1 on one drive: the page describes the listed
@@ -243,7 +247,7 @@ final class ModelPagePresentationTests: XCTestCase {
                 ])
             XCTAssertEqual(
                 Set(model.installed.installations(of: id).map(\.displayName)),
-                ["DeepSeek V4.1 Flash (4-bit)", "DeepSeek V4.1 Flash (4-bit, 1017 release)"])
+                ["DeepSeek V4.1 Flash 1214", "DeepSeek V4.1 Flash 1017"])
             XCTAssertEqual(ModelPagePresentation.state(of: id, in: model), .ready)
             let described = try XCTUnwrap(model.installed.describedCopy(of: id))
             XCTAssertEqual(described, model.installed.runnableArtifact(for: id))
@@ -269,22 +273,57 @@ final class ModelPagePresentationTests: XCTestCase {
             let v4 = ModelPagePresentation.state(of: .deepseekV4Flash, in: small)
             XCTAssertEqual(ModelPagePresentation.primary(for: v4), .download(prominent: false))
             XCTAssertTrue(
-                ModelPagePresentation.notice(for: v4, model: "DeepSeek V4 Flash (4-bit)")?.text
+                ModelPagePresentation.notice(for: v4, model: "DeepSeek V4 Flash 0731")?.text
                     .contains("of memory") == true, "\(v4)")
         }
     #endif
 
     /// A download outranks the disk, and the disk outranks a finished
-    /// download record that the scan has not caught up with.
+    /// download record while the post-download scan is still in flight. Once
+    /// scanning settles without discovering the folder (or registration
+    /// fails), the page never strands on a disabled New Chat.
     func testADownloadSpeaksFirstAndTheDiskLast() {
         let phase = DownloadPhase.downloading(bytes: 1, total: 4, secondsLeft: 60)
         XCTAssertEqual(
             ModelPagePresentation.state(Facts(phase: phase, copy: .incomplete)),
             .downloading(phase))
         XCTAssertEqual(
-            ModelPagePresentation.state(Facts(copy: .needsCheck, downloadFinished: true)),
+            ModelPagePresentation.state(
+                Facts(copy: .needsCheck, downloadFinished: true, isScanningForCopy: true)),
             .needsCheck)
-        XCTAssertEqual(ModelPagePresentation.state(Facts(downloadFinished: true)), .ready)
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                Facts(downloadFinished: true, isScanningForCopy: true)),
+            .ready)
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                Facts(downloadFinished: true, isScanningForCopy: false)),
+            .notDownloaded(notice: nil))
+        let registrationNotice = UserNotice(
+            "Qwen4 35B-A3B finished downloading, but Minirun can't open its folder.",
+            action: .addFolder, details: "bookmark failed")
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                Facts(
+                    downloadFinished: true, isScanningForCopy: true,
+                    registrationNotice: registrationNotice)),
+            .notDownloaded(notice: registrationNotice))
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                Facts(
+                    downloadFinished: true, isScanningForCopy: false,
+                    registrationNotice: registrationNotice)),
+            .notDownloaded(notice: registrationNotice))
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                Facts(
+                    copy: .needsCheck, downloadFinished: true,
+                    registrationNotice: registrationNotice)),
+            .needsCheck)
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                Facts(copy: .ready, downloadFinished: true)),
+            .ready)
         XCTAssertEqual(
             ModelPagePresentation.state(Facts(isUnsupported: true, copy: .ready)), .unsupported)
         XCTAssertEqual(
@@ -315,8 +354,8 @@ final class ModelPagePresentationTests: XCTestCase {
             ModelPagePresentation.notice(for: .updateUnfinished(bytes: 1), model: "Qwen4")?.text,
             "This model's update didn't finish.")
         for state in [
-            ModelPageState.ready, .updateAvailable(bytes: 1), .readyUpdateAvailable(bytes: 1),
-            .updatePaused(bytes: 1, total: 2), .checking,
+            ModelPageState.ready, .readyNewerRelease, .updateAvailable(bytes: 1),
+            .readyUpdateAvailable(bytes: 1), .updatePaused(bytes: 1, total: 2), .checking,
         ] {
             XCTAssertNil(ModelPagePresentation.notice(for: state, model: "Qwen4"), "\(state)")
         }
@@ -326,10 +365,11 @@ final class ModelPagePresentationTests: XCTestCase {
     /// only when there is something to remove.
     func testTheMoreMenuNeverRepeatsTheButton() {
         let states: [ModelPageState] = [
-            .ready, .needsCheck, .updateAvailable(bytes: 1), .readyUpdateAvailable(bytes: 1),
-            .updatePaused(bytes: 1, total: 2), .updateUnfinished(bytes: 1),
-            .updateFailed(details: "x"), .updateCheckFailed(canChat: true),
-            .incomplete, .driveAway(drive: "K3NVME"), .notDownloaded(notice: nil),
+            .ready, .readyNewerRelease, .needsCheck, .updateAvailable(bytes: 1),
+            .readyUpdateAvailable(bytes: 1), .updatePaused(bytes: 1, total: 2),
+            .updateUnfinished(bytes: 1), .updateFailed(details: "x"),
+            .updateCheckFailed(canChat: true), .incomplete, .driveAway(drive: "K3NVME"),
+            .notDownloaded(notice: nil),
             .downloading(.downloading(bytes: 1, total: 4, secondsLeft: nil)),
         ]
         for state in states {
@@ -357,19 +397,33 @@ final class ModelPagePresentationTests: XCTestCase {
 /// Details rows, and the link that leaves the app.
 final class ModelPageCopyTests: XCTestCase {
 
-    func testTheLineUnderTheNameIsPublisherAndSize() {
+    func testTheLineUnderTheNameIsPublisherSizeAndPrecision() {
         XCTAssertEqual(
             ModelPagePresentation.subtitle(
-                publisher: "DeepSeek", size: 517_269_118_806,
+                publisher: "DeepSeek", size: 517_269_118_806, precisionTag: "4-bit",
                 architecture: .deepseekV41FlashMoE),
-            "DeepSeek, \(MRFormat.size(517_269_118_806))")
+            "DeepSeek, \(MRFormat.size(517_269_118_806)), 4-bit")
         XCTAssertEqual(
             ModelPagePresentation.subtitle(
-                publisher: "MiniMax", size: 64_000_000_000, architecture: .minimaxH3Video),
+                publisher: "DeepSeek", size: 233_437_665_491,
+                precisionTag: "2-bit (GSQ-RCO IQ1_M)",
+                architecture: .deepseekV41FlashMoE),
+            "DeepSeek, \(MRFormat.size(233_437_665_491)), 2-bit (GSQ-RCO IQ1_M)")
+        XCTAssertEqual(
+            ModelPagePresentation.subtitle(
+                publisher: "Qwen", size: 34_390_043_665,
+                precisionTag: "4-bit (oQ4e-mtp)",
+                architecture: .qwen4MoE),
+            "Qwen, \(MRFormat.size(34_390_043_665)), 4-bit (oQ4e-mtp)")
+        XCTAssertEqual(
+            ModelPagePresentation.subtitle(
+                publisher: "MiniMax", size: 64_000_000_000, precisionTag: nil,
+                architecture: .minimaxH3Video),
             "MiniMax, \(MRFormat.size(64_000_000_000)), text to video")
         XCTAssertEqual(
             ModelPagePresentation.subtitle(
-                publisher: nil, size: 64_000_000_000, architecture: .unrecognized),
+                publisher: nil, size: 64_000_000_000, precisionTag: nil,
+                architecture: .unrecognized),
             MRFormat.size(64_000_000_000))
     }
 
@@ -467,6 +521,372 @@ final class ModelPageCopiesTests: XCTestCase {
         XCTAssertEqual(
             ModelPageFixtures.twoCopiesModel().installed.installations(of: .qwen4_35BA3B)
                 .count, 2)
+    }
+
+    /// A finished download whose folder was not discovered after scanning
+    /// settles must not show `.ready` (which renders a disabled New Chat
+    /// button); once discovered, `.ready` and `.needsCheck` work normally.
+    func testFinishedDownloadWithUndiscoveredCopyDoesNotStrandInReadyState() {
+        let model = ModelPageFixtures.emptyModel()
+        #if DEBUG
+            model.download(.qwen4_35BA3B)?.markReadyForPreview()
+            XCTAssertTrue(model.state(of: .qwen4_35BA3B).isReady)
+            XCTAssertFalse(model.installed.isScanning)
+            let state = ModelPagePresentation.state(of: .qwen4_35BA3B, in: model)
+            XCTAssertEqual(state, .notDownloaded(notice: nil))
+            XCTAssertEqual(ModelPagePresentation.primary(for: state), .download(prominent: true))
+        #endif
+
+        XCTAssertEqual(
+            ModelPagePresentation.state(of: .qwen4_35BA3B, in: ModelPageFixtures.readyModel()),
+            .ready)
+        XCTAssertEqual(
+            ModelPagePresentation.state(
+                of: .qwen4_35BA3B, in: ModelPageFixtures.needsCheckModel()),
+            .needsCheck)
+    }
+
+    /// A mounted retained 1017 or original V4.1 copy displays its own release
+    /// name across Models, ModelDetailView, chat displayName, and pickers while
+    /// keeping listed 1214 visible in Available and downloadable without
+    /// deleting the retained copy first.
+    func testRetainedV41CopiesKeepTrueReleaseNameAndAllowDownloading1214() throws {
+        let listed = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
+        let listedRepo = try XCTUnwrap(listed.source.repo)
+        let published1214 = PublishedModelReference(
+            id: .deepseekV41Flash, displayName: listed.displayName,
+            precisionTag: listed.precisionTag, repository: listedRepo)
+
+        for retained in [
+            RetainedPublications.deepseekV41Flash1017,
+            RetainedPublications.deepseekV41FlashOriginal,
+        ] {
+            let expectedName = retained.descriptor.baseName
+            let indexObject: [String: Any] = [
+                "source_repo": retained.sourceRepository,
+                "source_revision": retained.sourceRevision,
+                "relationship": "byte-preserving repack",
+                "units": [
+                    ["unit": "layers00", "files": 1, "bytes": 4096] as [String: Any]
+                ],
+                "total_bytes": 4096,
+                "configuration": [
+                    "file": "config.json",
+                    "bytes": 2,
+                    "sha256": String(repeating: "2", count: 64),
+                    "source_repo": retained.sourceRepository,
+                    "source_revision": retained.sourceRevision,
+                ] as [String: Any],
+                "tokenizer": [
+                    "file": "tokenizer.json",
+                    "bytes": 2,
+                    "sha256": String(repeating: "3", count: 64),
+                    "source_repo": retained.sourceRepository,
+                    "source_revision": retained.sourceRevision,
+                    "license": "LICENSE",
+                ] as [String: Any],
+            ]
+            let indexData = try JSONSerialization.data(
+                withJSONObject: indexObject, options: [.sortedKeys])
+            let copy = DiscoveredArtifact(
+                rootPath: "/Volumes/K3NVME/\(retained.repositoryID.split(separator: "/").last ?? "v41")",
+                locationPath: "/Volumes/K3NVME",
+                index: .parse(indexData),
+                model: .deepseekV41Flash,
+                displayName: retained.descriptor.displayName,
+                bytesOnDisk: retained.descriptor.totalBytes,
+                fileCount: retained.descriptor.totalFileCount,
+                expectedFileCount: retained.descriptor.totalFileCount,
+                expectedBytes: retained.descriptor.totalBytes,
+                verification: .fullyVerified,
+                verifiedAt: Date(),
+                scannedAt: Date())
+            let report = DiscoveryReport(
+                locations: [
+                    LocationScan(
+                        rootPath: "/Volumes/K3NVME", displayName: "K3NVME", isMounted: true,
+                        storageKey: nil, artifacts: [copy], unreadable: [:], scannedAt: Date())
+                ],
+                scannedAt: Date())
+            let snapshot = ModelCatalogSnapshot(
+                generatedAt: Date(), origin: .live, models: ModelCatalog.bundled.models,
+                retained: RetainedPublications.all)
+            let entries = AppCatalogAdapter.entries(from: snapshot)
+            let installed = InstalledModels(
+                storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+                catalog: snapshot,
+                ledger: InMemoryVerificationLedger(),
+                initialReport: report,
+                scanOperation: { _, _, _ in report })
+            let model = AppModel(
+                entries: entries,
+                catalogSnapshot: snapshot,
+                catalogService: ModelCatalog(bundled: snapshot, cache: nil),
+                allowsLiveCatalogRefresh: false,
+                runtimes: .product,
+                store: .ephemeral(),
+                userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+                persistsDefaults: false,
+                downloadServices: .preview(entries: entries),
+                installed: installed,
+                seedRecordedRuns: false,
+                startDiscovery: false)
+
+            // True release name across row, detail header, chat name, and picker.
+            XCTAssertEqual(
+                model.presentedDescriptor(for: .deepseekV41Flash)?.baseName, expectedName)
+            XCTAssertEqual(model.displayName(of: .deepseekV41Flash), expectedName)
+            let choice = try XCTUnwrap(
+                model.modelPickerChoices(current: .deepseekV41Flash).first {
+                    $0.modelID == .deepseekV41Flash
+                })
+            XCTAssertEqual(choice.displayName, expectedName)
+            XCTAssertEqual(choice.baseName, expectedName)
+
+            // Page for the retained copy chats AND offers Download Latest.
+            let copyPageState = ModelPagePresentation.state(of: .deepseekV41Flash, in: model)
+            XCTAssertEqual(copyPageState, .readyNewerRelease, expectedName)
+            XCTAssertEqual(
+                ModelPagePresentation.primary(for: copyPageState), .newChat(isEnabled: true))
+            XCTAssertEqual(
+                ModelPagePresentation.secondary(for: copyPageState), .downloadLatest)
+
+            // Listed 1214 is not hidden from Available and routes to a downloadable listed view.
+            XCTAssertFalse(model.hasInstalledOrTransferring(published1214), expectedName)
+            XCTAssertEqual(
+                ModelCatalogList.availableDestination(for: published1214, in: model).destination,
+                .listedModel(.deepseekV41Flash))
+            let listedPageState = ModelPagePresentation.state(
+                of: .deepseekV41Flash, in: model, showingListedRelease: true)
+            XCTAssertEqual(listedPageState, .notDownloaded(notice: nil), expectedName)
+            XCTAssertEqual(
+                ModelPagePresentation.primary(for: listedPageState), .download(prominent: true))
+
+            let probe = DestinationProbe(
+                model: model, modelID: .deepseekV41Flash, completesCopy: false)
+            XCTAssertEqual(probe.displayName, listed.baseName)
+            XCTAssertEqual(probe.repository, listedRepo)
+
+            // Chat Settings closed label and New Chat menu choices use the
+            // mounted retained release name rather than 1214.
+            let chatRow = ChatSettingsModelRow(model, current: .deepseekV41Flash)
+            XCTAssertEqual(chatRow.title, expectedName)
+            let readyChoice = try XCTUnwrap(
+                model.readyModelChoices.first { $0.modelID == .deepseekV41Flash })
+            XCTAssertEqual(readyChoice.baseName, expectedName)
+            XCTAssertEqual(readyChoice.displayName, expectedName)
+        }
+
+        // Unverified 1017 copy appears under ChatSettingsModelRow.unavailable
+        // with its own retained release name, not 1214.
+        let retained1017 = RetainedPublications.deepseekV41Flash1017
+        let unverifiedCopy = DiscoveredArtifact(
+            rootPath: "/Volumes/K3NVME/DeepSeek-V4.1-Flash-1017-minirun",
+            locationPath: "/Volumes/K3NVME",
+            index: .parse(
+                Data(
+                    #"{"source_repo":"\#(retained1017.sourceRepository)","source_revision":"\#(retained1017.sourceRevision)","units":[]}"#
+                        .utf8)),
+            model: .deepseekV41Flash,
+            displayName: retained1017.descriptor.displayName,
+            bytesOnDisk: retained1017.descriptor.totalBytes,
+            fileCount: retained1017.descriptor.totalFileCount,
+            expectedFileCount: retained1017.descriptor.totalFileCount,
+            expectedBytes: retained1017.descriptor.totalBytes,
+            verification: .unverified,
+            verifiedAt: nil,
+            scannedAt: Date())
+        let unverifiedReport = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: "/Volumes/K3NVME", displayName: "K3NVME", isMounted: true,
+                    storageKey: nil, artifacts: [unverifiedCopy], unreadable: [:], scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let snapshot = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live, models: ModelCatalog.bundled.models,
+            retained: RetainedPublications.all)
+        let entries = AppCatalogAdapter.entries(from: snapshot)
+        let unverifiedModel = AppModel(
+            entries: entries,
+            catalogSnapshot: snapshot,
+            catalogService: ModelCatalog(bundled: snapshot, cache: nil),
+            allowsLiveCatalogRefresh: false,
+            runtimes: .product,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            downloadServices: .preview(entries: entries),
+            installed: InstalledModels(
+                storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+                catalog: snapshot,
+                ledger: InMemoryVerificationLedger(),
+                initialReport: unverifiedReport,
+                scanOperation: { _, _, _ in unverifiedReport }),
+            seedRecordedRuns: false,
+            startDiscovery: false)
+        let unavailableRow = ChatSettingsModelRow(unverifiedModel, current: .kimiK3)
+        let unavailableV41 = try XCTUnwrap(
+            unavailableRow.unavailable.first { $0.id == .deepseekV41Flash })
+        XCTAssertEqual(unavailableV41.name, "DeepSeek V4.1 Flash 1017")
+    }
+
+    /// Case 1 (1017 transferring while opening 1214 from Available) and
+    /// Case 2 (1214 transferring while 1017 is installed) must never cross-
+    /// contaminate phase, Location, Source, Last checked, Technical Details, or
+    /// catalog row sizing between the two releases.
+    func testTransferring1017And1214DoNotCrossContaminateRetainedAndListedPages() throws {
+        let listed = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
+        let listedRepo = try XCTUnwrap(listed.source.repo)
+        let retained1017 = RetainedPublications.deepseekV41Flash1017
+        let repo1017 = try XCTUnwrap(retained1017.descriptor.source.repo)
+
+        func makeV41Model(with1017Bytes bytes: UInt64) throws -> (AppModel, CatalogEntry) {
+            let indexObject: [String: Any] = [
+                "source_repo": retained1017.sourceRepository,
+                "source_revision": retained1017.sourceRevision,
+                "relationship": "byte-preserving repack",
+                "units": [
+                    ["unit": "layers00", "files": 1, "bytes": 4096] as [String: Any]
+                ],
+                "total_bytes": 4096,
+                "configuration": [
+                    "file": "config.json", "bytes": 2,
+                    "sha256": String(repeating: "2", count: 64),
+                    "source_repo": retained1017.sourceRepository,
+                    "source_revision": retained1017.sourceRevision,
+                ] as [String: Any],
+                "tokenizer": [
+                    "file": "tokenizer.json", "bytes": 2,
+                    "sha256": String(repeating: "3", count: 64),
+                    "source_repo": retained1017.sourceRepository,
+                    "source_revision": retained1017.sourceRevision,
+                    "license": "LICENSE",
+                ] as [String: Any],
+            ]
+            let indexData = try JSONSerialization.data(
+                withJSONObject: indexObject, options: [.sortedKeys])
+            let copy1017 = DiscoveredArtifact(
+                rootPath: "/Volumes/DriveA/DeepSeek-V4.1-Flash-1017-minirun",
+                locationPath: "/Volumes/DriveA",
+                index: .parse(indexData),
+                model: .deepseekV41Flash,
+                displayName: retained1017.descriptor.displayName,
+                bytesOnDisk: bytes,
+                fileCount: retained1017.descriptor.totalFileCount,
+                expectedFileCount: retained1017.descriptor.totalFileCount,
+                expectedBytes: retained1017.descriptor.totalBytes,
+                verification: .fullyVerified,
+                verifiedAt: Date(),
+                scannedAt: Date())
+            let report = DiscoveryReport(
+                locations: [
+                    LocationScan(
+                        rootPath: "/Volumes/DriveA", displayName: "DriveA", isMounted: true,
+                        storageKey: nil, artifacts: [copy1017], unreadable: [:], scannedAt: Date())
+                ],
+                scannedAt: Date())
+            let snapshot = ModelCatalogSnapshot(
+                generatedAt: Date(), origin: .live, models: ModelCatalog.bundled.models,
+                retained: RetainedPublications.all)
+            let entries = AppCatalogAdapter.entries(from: snapshot)
+            let entry = try XCTUnwrap(entries.first { $0.id == .deepseekV41Flash })
+            let model = AppModel(
+                entries: entries,
+                catalogSnapshot: snapshot,
+                catalogService: ModelCatalog(bundled: snapshot, cache: nil),
+                allowsLiveCatalogRefresh: false,
+                runtimes: .product,
+                store: .ephemeral(),
+                userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+                persistsDefaults: false,
+                downloadServices: .preview(entries: entries),
+                installed: InstalledModels(
+                    storage: StorageManager(bookmarkLedger: InMemoryBookmarkLedger()),
+                    catalog: snapshot,
+                    ledger: InMemoryVerificationLedger(),
+                    initialReport: report,
+                    scanOperation: { _, _, _ in report }),
+                seedRecordedRuns: false,
+                startDiscovery: false)
+            return (model, entry)
+        }
+
+        #if DEBUG
+            // Case 1: 1017 transferring while user opens 1214 from Available.
+            let (model1, entry1) = try makeV41Model(with1017Bytes: retained1017.descriptor.totalBytes)
+            let plan1017 = DownloadPlan(
+                model: .deepseekV41Flash, repo: repo1017,
+                files: [
+                    RepoFile(
+                        path: "index.json", sizeBytes: 128,
+                        digest: .sha256(hex: String(repeating: "a", count: 64)),
+                        isPayload: false)
+                ],
+                index: nil, reconciliation: IndexReconciliation.between(files: [], claim: nil))
+            let controller1017 = try XCTUnwrap(
+                model1.prepareDownload(for: .deepseekV41Flash, completingCopy: false))
+            controller1017.markStateForPreview(
+                .active(ModelPageFixtures.snapshot(verified: 47_600_000_000)),
+                plan: plan1017,
+                destinationPath: "/Volumes/DriveA/DeepSeek-V4.1-Flash-1017-minirun",
+                volumeName: "DriveA")
+
+            XCTAssertTrue(model1.activeDownloadIsForEarlierRelease(of: .deepseekV41Flash))
+            XCTAssertNil(
+                ModelPagePresentation.effectiveDownloadPhase(
+                    of: .deepseekV41Flash, in: model1, showingListedRelease: true))
+            let listedState = ModelPagePresentation.state(
+                of: .deepseekV41Flash, in: model1, showingListedRelease: true)
+            XCTAssertEqual(listedState, .notDownloaded(notice: nil))
+            XCTAssertEqual(
+                ModelPagePresentation.primary(for: listedState), .download(prominent: true))
+            XCTAssertEqual(
+                ModelPagePresentation.presentedDescriptor(
+                    for: entry1, in: model1, showingListedRelease: true
+                ).baseName,
+                listed.baseName)
+            XCTAssertNil(
+                ModelPagePresentation.describedCopy(
+                    of: .deepseekV41Flash, in: model1, showingListedRelease: true))
+            XCTAssertFalse(
+                ModelDetailPage.hasMoreMenu(
+                    modelID: .deepseekV41Flash, in: model1, showingListedRelease: true))
+
+            // Case 2: 1214 transferring onto DriveB while verified 1017 sits on DriveA.
+            let (model2, entry2) = try makeV41Model(with1017Bytes: 123_456_789)
+            let plan1214 = DownloadPlan(
+                model: .deepseekV41Flash, repo: listedRepo,
+                files: [
+                    RepoFile(
+                        path: "index.json", sizeBytes: 128,
+                        digest: .sha256(hex: String(repeating: "b", count: 64)),
+                        isPayload: false)
+                ],
+                index: nil, reconciliation: IndexReconciliation.between(files: [], claim: nil))
+            let controller1214 = try XCTUnwrap(
+                model2.prepareDownload(for: .deepseekV41Flash, completingCopy: false))
+            controller1214.markStateForPreview(
+                .active(ModelPageFixtures.snapshot(verified: 47_600_000_000)),
+                plan: plan1214,
+                destinationPath: "/Volumes/DriveB/DeepSeek-V4.1-Flash-1214-minirun",
+                volumeName: "DriveB")
+
+            XCTAssertFalse(model2.activeDownloadIsForEarlierRelease(of: .deepseekV41Flash))
+            XCTAssertTrue(model2.activeDownloadDiffersFromDescribedCopy(of: .deepseekV41Flash))
+            XCTAssertEqual(
+                ModelPagePresentation.presentedDescriptor(for: entry2, in: model2).source.repo,
+                listedRepo)
+            XCTAssertNil(
+                ModelPagePresentation.describedCopy(of: .deepseekV41Flash, in: model2),
+                "1017 copy metadata must not leak onto 1214's active transfer page")
+            XCTAssertEqual(model2.downloadDriveName(for: .deepseekV41Flash), "DriveB")
+
+            // Catalog row uses 1214's transfer state without mixing 1017's copy state.
+            let rowLine = ModelCatalogPresentation.localLine(for: entry2, in: model2)
+            XCTAssertTrue(rowLine.text.contains("downloading"), rowLine.text)
+            XCTAssertNil(rowLine.attention)
+        #endif
     }
 }
 
@@ -998,7 +1418,7 @@ enum ModelPageFixtures {
             XCTAssertEqual(probe.verdict(at: place.url)?.canTakeDownload, true)
             XCTAssertEqual(
                 probe.sizeLine(selected: nil),
-                "\(MRFormat.size(UInt64(21_000_000_000))) left to download")
+                "\(MRFormat.size(UInt64(21_000_000_000))) left to download, 4-bit")
             let page = DestinationPickerPage(
                 modelID: id, selectedDestination: nil, selectedLocationKey: place.key,
                 onSelectRegistered: { _ in }, onChooseFolder: {}

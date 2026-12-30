@@ -177,6 +177,7 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             minimumWidth: config.expertsPerToken,
             maximumWidth: config.routedExpertCount,
             eagerLockLayerCount: config.numberOfLayers,
+            stagingEligibleLayers: Set(0..<config.numberOfLayers),
             queueDepth: queueDepth,
             fileAccess: container.fileAccess,
             verifiesTileDigests: verifiesTileDigests,
@@ -237,6 +238,10 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
     public var stagingSlots: Int { inner.stagingSlots }
     public var stagingBytes: UInt64 { inner.stagingBytes }
     public var stagingCounts: StagingCounts { inner.stagingCounts }
+
+    public func canStage(layer: Int) -> Bool {
+        inner.canStage(layer: layer)
+    }
 
     public func setStagingSlots(_ slots: Int) throws {
         try inner.setStagingSlots(slots)

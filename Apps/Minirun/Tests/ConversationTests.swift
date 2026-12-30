@@ -1673,9 +1673,10 @@ final class ProductRuntimeTruthGateTests: XCTestCase {
                 ModelRuntimeRegistry.product.registeredModelIDs,
                 [
                     .kimiK3, .deepseekV4Flash, .deepseekV41Flash, .deepseekV41Flash_GSQRCO,
-                    .qwen4_35BA3B, .qwen4_35BA3B_GSQRCO,
+                    .qwen4_35BA3B, .qwen4_35BA3B_oQ3e, .qwen4_35BA3B_GSQRCO,
                 ])
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B))
+            XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B_oQ3e))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .qwen4_35BA3B_GSQRCO))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV4Flash))
             XCTAssertNotNil(ModelRuntimeRegistry.product.runtime(for: .deepseekV41Flash))
@@ -2502,7 +2503,7 @@ extension AppModel {
                 snapshot: CatalogFixtures.snapshot,
                 verification: verification,
                 storage: storage)
-        return AppModel(
+        let model = AppModel(
             entries: CatalogFixtures.all,
             catalogSnapshot: CatalogFixtures.snapshot,
             runtimes: .preview(
@@ -2524,6 +2525,19 @@ extension AppModel {
             seedRecordedRuns: false,
             deviceClass: deviceClass,
             startDiscovery: false)
+        // Preview installations carry no container on disk, so supply the
+        // publication's Qwen4 ladder just as `AppModel.preview` does.
+        if installedModels.contains(.qwen4_35BA3B),
+            let ladder = try? CatalogFixtures.qwen4PreviewLadder()
+        {
+            model.previewQwen4Ladder(ladder, for: .qwen4_35BA3B)
+        }
+        if installedModels.contains(.qwen4_35BA3B_oQ3e),
+            let ladder = try? CatalogFixtures.qwen4OQ3EPreviewLadder()
+        {
+            model.previewQwen4Ladder(ladder, for: .qwen4_35BA3B_oQ3e)
+        }
+        return model
     }
 }
 

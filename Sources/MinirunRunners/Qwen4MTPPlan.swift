@@ -141,12 +141,21 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
         if plan.pinnedExpertBytes > 0 {
             experts = census.mtpExpertBytes
         } else if plan.heldExpertsPerLayer > 0 {
-            experts = census.heldExpertLayerBytes(width: plan.heldExpertsPerLayer)
+            experts = census.heldMTPExpertLayerBytes(width: plan.heldExpertsPerLayer)
         } else {
             slots = Swift.max(plan.expertPoolSlots, 3 * Int(k) * rows)
-            experts =
-                UInt64(slots - plan.expertPoolSlots) * census.largestExpertTileBytes
-                + UInt64(rows - 1) * k * census.expertBytes
+            let widestTile = Swift.max(
+                census.largestExpertTileBytes, census.resolvedMTPLargestExpertTileBytes)
+            let widestExpert = Swift.max(census.expertBytes, census.resolvedMTPSingleExpertBytes)
+            let widenedPoolBytes = UInt64(slots) * widestTile
+            let extraPoolBytes =
+                widenedPoolBytes > plan.expertPoolBytes
+                ? widenedPoolBytes - plan.expertPoolBytes : 0
+            let widenedOperandBytes = UInt64(rows) * k * widestExpert
+            let extraOperandBytes =
+                widenedOperandBytes > plan.liveGatherOperandBytes
+                ? widenedOperandBytes - plan.liveGatherOperandBytes : 0
+            experts = extraPoolBytes + extraOperandBytes
         }
         return Qwen4MTPPlan(
             depth: depth,
@@ -173,6 +182,16 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
         let depths = evidence.gainingDepths(rung: plan.rung)
         guard !depths.isEmpty else {
             return .off("no depth gains at \(plan.rung.rawValue) by the measurements")
+        }
+        if plan.heldExpertsPerLayer > 0 {
+            let widestHeldArray = Swift.max(
+                census.largestHeldArrayBytes(width: plan.heldExpertsPerLayer),
+                census.largestHeldMTPArrayBytes(width: plan.heldExpertsPerLayer))
+            guard widestHeldArray <= plan.maximumBufferBytes else {
+                return .off(
+                    "MTP held slab array (\(widestHeldArray) B) exceeds one Metal buffer "
+                        + "(\(plan.maximumBufferBytes) B)")
+            }
         }
         // The GPU holds the mapped weights too, the head's and the plan's,
         // which neither the plan's nor the terms' bytes count.
@@ -299,6 +318,33 @@ public struct Qwen4MTPEvidence: Codable, Equatable, Sendable {
                     Qwen4MemoryRung.layerDense.rawValue: [1.13, 1.06, 0.94],
                     Qwen4MemoryRung.layerDenseAndHead.rawValue: [1.40, 1.25, 1.82],
                     Qwen4MemoryRung.everything.rawValue: [1.40, 1.25, 1.82],
+                ],
+                gates: [
+                    Qwen4MemoryRung.layerDenseAndHead.rawValue: [nil, nil, .calibrated],
+                    Qwen4MemoryRung.everything.rawValue: [nil, nil, .calibrated],
+                ]),
+            thinking: Qwen4MTPEvidence(expectedGain: [
+                Qwen4MemoryRung.floor.rawValue: [1.27, 1.36, 1.34],
+                Qwen4MemoryRung.layerDense.rawValue: [1.27, 1.36, 1.34],
+                Qwen4MemoryRung.layerDenseAndHead.rawValue: [1.45, 1.61, 1.60],
+                Qwen4MemoryRung.everything.rawValue: [1.45, 1.61, 1.60],
+            ])
+        ),
+        // oQ3e at `1aec04a4`: measured on M1 Max 64 GB (single-run N = 1
+        // 2026-12-30 parity and speed runs: 52708682382, 52708706867,
+        // 52710219166, 52710626886): direct depth 3 with the `calibrated` gate
+        // reached 1.44x (held=16) to 2.01x-2.14x (held=103/145, 86.7% accept)
+        // on code and 1.13x on standing (held=16), a 2-prompt geometric mean
+        // of 1.57x at dense-and-head. Thinking-on depth 3 has not yet been
+        // measured on oQ3e-mtp, so `thinking` keeps `b2ba2a33`'s conservative
+        // ungated depth-2 table (`[1.45, 1.61, 1.60]`, `gates: [:]`).
+        "1aec04a401ea582d5d6cd50a91e8b4acfe51516e": (
+            direct: Qwen4MTPEvidence(
+                expectedGain: [
+                    Qwen4MemoryRung.floor.rawValue: [1.13, 1.06, 0.94],
+                    Qwen4MemoryRung.layerDense.rawValue: [1.13, 1.06, 0.94],
+                    Qwen4MemoryRung.layerDenseAndHead.rawValue: [1.40, 1.25, 1.57],
+                    Qwen4MemoryRung.everything.rawValue: [1.40, 1.25, 1.57],
                 ],
                 gates: [
                     Qwen4MemoryRung.layerDenseAndHead.rawValue: [nil, nil, .calibrated],

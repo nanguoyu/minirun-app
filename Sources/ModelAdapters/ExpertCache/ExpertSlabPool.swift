@@ -41,6 +41,10 @@ public final class ExpertSlabPool: @unchecked Sendable {
     private let maximumWidth: Int
     /// Layers whose slabs `setLocksSlabs(true)` allocates eagerly (`layer < eagerLockLayerCount`).
     private let eagerLockLayerCount: Int
+    /// Default layer set whose projection geometry `setStagingSlots` validates
+    /// and admits when no explicit `eligibleLayers` override is passed; `nil`
+    /// validates every layer in the pool.
+    private let defaultStagingEligibleLayers: Set<Int>?
     public let readAccounting: DeepSeekV4ReadAccounting?
     public let readTimings: DeepSeekV41ExpertReadTimings?
     public let phaseAccounting: DeepSeekV4PhaseAccounting?
@@ -88,9 +92,11 @@ public final class ExpertSlabPool: @unchecked Sendable {
     /// was taken; under `condition`.
     private var readLedger = Qwen4ExpertReadLedger()
 
-    /// The staging area (``setStagingSlots(_:)``): one slab's arrays outside
-    /// every layer's, nil until asked for.
+    /// The staging area (``setStagingSlots(_:eligibleLayers:)``): one slab's
+    /// arrays outside every layer's, nil until asked for.
     private var staging: LayerSlab?
+    private var stagingProjections: [ExpertProjectionRole: ExpertProjectionSpec]?
+    private var stagingEligibleLayers: Set<Int>?
     private var staged: [StagedSlot] = []
     private var stagedSlotOf: [StagedExpert: Int] = [:]
     private var guessedLayers = Set<Int>()
@@ -151,6 +157,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         minimumWidth: Int,
         maximumWidth: Int,
         eagerLockLayerCount: Int? = nil,
+        stagingEligibleLayers: Set<Int>? = nil,
         queueDepth: Int,
         fileAccess: ModelFileAccess,
         verifiesTileDigests: Bool,
@@ -234,6 +241,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         self.minimumWidth = minimumWidth
         self.maximumWidth = maximumWidth
         self.eagerLockLayerCount = eagerLockLayerCount ?? layers.count
+        self.defaultStagingEligibleLayers = stagingEligibleLayers
         self.readAccounting = readAccounting
         self.readTimings = readTimings
         self.phaseAccounting = phaseAccounting
@@ -461,21 +469,58 @@ public final class ExpertSlabPool: @unchecked Sendable {
         return stagingTally
     }
 
-    /// Whether `layer` has an active staging area and does not already hold
-    /// every expert of the layer in its slab.
+    /// Whether `layer` has an active staging area, matches its projection
+    /// geometry and eligibility set, and does not already hold every expert of
+    /// the layer in its slab.
     public func canStage(layer: Int) -> Bool {
         condition.lock()
         let hasStaging = staging != nil && !staged.isEmpty && !shuttingDown
         let currentWidth = width
+        let projections = stagingProjections
+        let eligible = stagingEligibleLayers
         condition.unlock()
         guard hasStaging, let layout = layers[layer] else { return false }
+        if let eligible, !eligible.contains(layer) { return false }
+        guard let projections, layout.projections == projections else { return false }
         return currentWidth < layout.expertCount
     }
 
-    public func setStagingSlots(_ slots: Int) throws {
+    public func setStagingSlots(_ slots: Int, eligibleLayers: Set<Int>? = nil) throws {
         guard slots >= 0, slots <= maximumWidth else {
             throw ExpertCacheError.configuration(
                 "a staging area is 0 to \(maximumWidth) experts; got \(slots)")
+        }
+        let resolvedEligible = eligibleLayers ?? defaultStagingEligibleLayers
+        let shared: [ExpertProjectionRole: ExpertProjectionSpec]?
+        if slots > 0 {
+            let candidateLayouts: [ExpertLayerLayout]
+            if let resolvedEligible {
+                guard !resolvedEligible.isEmpty else {
+                    throw ExpertCacheError.configuration(
+                        "a staging area requires at least one eligible layer")
+                }
+                var matched = [ExpertLayerLayout]()
+                matched.reserveCapacity(resolvedEligible.count)
+                for layer in resolvedEligible.sorted() {
+                    guard let layout = layers[layer] else {
+                        throw ExpertCacheError.configuration(
+                            "staging eligible layer \(layer) is not in this held expert pool")
+                    }
+                    matched.append(layout)
+                }
+                candidateLayouts = matched
+            } else {
+                candidateLayouts = Array(layers.values)
+            }
+            guard let first = candidateLayouts.first?.projections,
+                candidateLayouts.allSatisfy({ $0.projections == first })
+            else {
+                throw ExpertCacheError.configuration(
+                    "a staging area needs every eligible layer's experts of one geometry")
+            }
+            shared = first
+        } else {
+            shared = nil
         }
         condition.lock()
         while staged.contains(where: { $0.filling > 0 || $0.target != nil }), !shuttingDown {
@@ -485,24 +530,20 @@ public final class ExpertSlabPool: @unchecked Sendable {
             condition.unlock()
             throw ExpertCacheError.configuration("the held expert pool has been shut down")
         }
-        if staged.count == slots {
+        if staged.count == slots && (slots == 0 || stagingEligibleLayers == resolvedEligible) {
             condition.unlock()
             return
         }
         let dropped = staging
         staging = nil
+        stagingProjections = nil
+        stagingEligibleLayers = nil
         staged = []
         stagedSlotOf = [:]
         guessedLayers = []
         condition.unlock()
         dropped?.unlockAll()
-        guard slots > 0 else { return }
-        guard let shared = layers.values.first?.projections,
-            layers.values.allSatisfy({ $0.projections == shared })
-        else {
-            throw ExpertCacheError.configuration(
-                "a staging area needs every layer's experts of one geometry")
-        }
+        guard slots > 0, let shared else { return }
         let made = try LayerSlab(
             layer: -1, width: slots, expertCount: 0, projections: shared, backing: slotBacking)
         // The staging slab is only read via raw destination pointers in
@@ -511,15 +552,44 @@ public final class ExpertSlabPool: @unchecked Sendable {
         // underlying LockableRegion backing alive via `regionOwners`.
         made.releaseMLXViews()
         condition.lock()
+        if shuttingDown {
+            condition.unlock()
+            made.unlockAll()
+            throw ExpertCacheError.configuration("the held expert pool has been shut down")
+        }
         staging = made
+        stagingProjections = shared
+        stagingEligibleLayers = resolvedEligible
         staged = Array(repeating: StagedSlot(), count: slots)
         condition.unlock()
         lockIfAsked(made)
     }
 
     public func stage(layer: Int, experts: [Int]) throws {
+        guard let layerLayout = layers[layer] else {
+            throw ExpertCacheError.operatorInput(
+                "layer \(layer) is not in this held expert pool")
+        }
+        condition.lock()
+        guard staging != nil, !shuttingDown else {
+            condition.unlock()
+            return
+        }
+        if let eligible = stagingEligibleLayers, !eligible.contains(layer) {
+            condition.unlock()
+            throw ExpertCacheError.configuration(
+                "layer \(layer) (\(layerLayout.unitID)) is not eligible for staging")
+        }
+        guard let initialProjections = stagingProjections,
+            layerLayout.projections == initialProjections
+        else {
+            condition.unlock()
+            throw ExpertCacheError.configuration(
+                "layer \(layer) (\(layerLayout.unitID)) projection geometry does not match the "
+                    + "staging area")
+        }
+        condition.unlock()
         let slab = try slabFor(layer)
-        let layerLayout = layers[layer]!
         let useBundle = !usesCustomFill && layerLayout.isBundled
         let tasks = useBundle ? 1 : ExpertProjectionRole.allCases.count
         var queued = [(slot: Int, expert: Int, isGhostHit: Bool)]()
@@ -527,6 +597,19 @@ public final class ExpertSlabPool: @unchecked Sendable {
         guard let staging, !shuttingDown else {
             condition.unlock()
             return
+        }
+        if let eligible = stagingEligibleLayers, !eligible.contains(layer) {
+            condition.unlock()
+            throw ExpertCacheError.configuration(
+                "layer \(layer) (\(layerLayout.unitID)) is not eligible for staging")
+        }
+        guard let currentProjections = stagingProjections,
+            layerLayout.projections == currentProjections
+        else {
+            condition.unlock()
+            throw ExpertCacheError.configuration(
+                "layer \(layer) (\(layerLayout.unitID)) projection geometry does not match the "
+                    + "staging area")
         }
         guessedLayers.insert(layer)
         var seen = Set<Int>()
@@ -1837,6 +1920,8 @@ public final class ExpertSlabPool: @unchecked Sendable {
         let dropped = Array(slabs.values) + [staging].compactMap { $0 }
         slabs.removeAll(keepingCapacity: false)
         staging = nil
+        stagingProjections = nil
+        stagingEligibleLayers = nil
         staged = []
         stagedSlotOf = [:]
         locksSlabs = false

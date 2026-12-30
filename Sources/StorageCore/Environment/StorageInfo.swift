@@ -101,18 +101,51 @@ public struct StorageInfo: Codable, Equatable {
         )
     }
 
-    private static func resourceValues(
-        forNearestExistingAncestorOf url: URL
+    static func resourceValues(
+        forNearestExistingAncestorOf url: URL,
+        probe: (URL) throws -> URLResourceValues = { try $0.resourceValues(forKeys: volumeKeys) }
     ) -> URLResourceValues? {
         var candidate = url
         while true {
-            if let values = try? candidate.resourceValues(forKeys: volumeKeys) {
-                return values
+            do {
+                return try probe(candidate)
+            } catch {
+                // Only walk upward when `candidate` genuinely does not exist.
+                // Permission failures (`EPERM` / `EACCES` / `NSFileReadNoPermissionError`)
+                // and other I/O errors mean the path exists or sits behind a
+                // sandbox or mount boundary — walking up would cross onto a
+                // parent volume (such as `/` or internal storage) and misreport
+                // its capacity.
+                guard isNotFoundError(error) else { return nil }
             }
             let parent = candidate.deletingLastPathComponent().standardizedFileURL
             if parent.path == candidate.path { return nil }
             candidate = parent
         }
+    }
+
+    static func isNotFoundError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let nsError = current else { return false }
+            if nsError.domain == NSCocoaErrorDomain {
+                if nsError.code == NSFileReadNoSuchFileError
+                    || nsError.code == NSFileNoSuchFileError
+                {
+                    return true
+                }
+                if nsError.code == NSFileReadNoPermissionError
+                    || nsError.code == NSFileWriteNoPermissionError
+                {
+                    return false
+                }
+            }
+            if nsError.domain == NSPOSIXErrorDomain {
+                return nsError.code == Int(POSIXErrorCode.ENOENT.rawValue)
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private enum CodingKeys: String, CodingKey {

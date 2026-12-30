@@ -769,6 +769,26 @@ public struct DeepSeekV41GGMLDecodeRunner: RunnerFacade {
             payloadFlow: payloadFlow.stream,
             cancel: { latch.cancel() })
     }
+
+    /// Whether an already-loaded warm held session's plan and live buffer
+    /// accounting fit strictly within a new turn's `candidate` plan without
+    /// rebuilding the session.
+    static func canReuseHeldPlan(
+        _ held: DeepSeekV41GGMLMemoryPlan,
+        for candidate: DeepSeekV41GGMLMemoryPlan,
+        liveWorkspaceBytes: UInt64,
+        liveStateBufferBytes: UInt64
+    ) -> Bool {
+        held.expertSlabWidth == candidate.expertSlabWidth
+            && held.residentDenseStreams == candidate.residentDenseStreams
+            && held.headMode == candidate.headMode
+            && held.denseStreamBytes <= candidate.denseStreamBytes
+            && held.headBufferBytes <= candidate.headBufferBytes
+            && held.locksExpertSlabs == candidate.locksExpertSlabs
+            && held.residentWorkspaceBytes <= candidate.residentWorkspaceBytes
+            && liveWorkspaceBytes <= candidate.residentWorkspaceBytes
+            && liveStateBufferBytes <= candidate.stateBufferBytes
+    }
 }
 
 // MARK: - Internal Run Engine (Zero MLX)
@@ -1030,9 +1050,11 @@ private final class DeepSeekV41GGMLRunEngine: @unchecked Sendable {
         }
         let freshPositions = fullPromptIDs.count + request.maximumNewTokens - 1
 
-        // Deduct live entry baseline from `residencyCeilingBytes` only (`nonWeightReserveBytes: 0`),
+        // Pass live `entryFootprintBytes` for the `3/4` process-limit working-set margin, and
+        // deduct live entry baseline from `residencyCeilingBytes` only (`nonWeightReserveBytes: 0`),
         // since `DeepSeekV41GGMLMemoryPlan.plan` prices `policy.nonWeightGPUReserveBytes` once.
         var effectivePolicy = policy
+        effectivePolicy.entryFootprintBytes = Swift.max(policy.entryFootprintBytes, entryFootprint)
         if let rawResidency = policy.residencyCeilingBytes {
             effectivePolicy.residencyCeilingBytes =
                 NativeGPUResidencyAccounting.effectiveResidencyCeilingBytes(
@@ -1058,12 +1080,11 @@ private final class DeepSeekV41GGMLRunEngine: @unchecked Sendable {
                 budgetBytes: request.memoryBudgetBytes,
                 plannedPositions: current.session.plan.initialKVCapacity,
                 policy: effectivePolicy),
-            current.session.plan.expertSlabWidth == candidate.expertSlabWidth,
-            current.session.plan.residentDenseStreams == candidate.residentDenseStreams,
-            current.session.plan.headMode == candidate.headMode,
-            current.session.plan.residentWorkspaceBytes <= candidate.residentWorkspaceBytes,
-            UInt64(current.session.pass.memoryAccounting.workspaceBytes) <= candidate.residentWorkspaceBytes,
-            UInt64(current.session.pass.memoryAccounting.stateBufferBytes) <= candidate.stateBufferBytes
+            DeepSeekV41GGMLDecodeRunner.canReuseHeldPlan(
+                current.session.plan,
+                for: candidate,
+                liveWorkspaceBytes: UInt64(current.session.pass.memoryAccounting.workspaceBytes),
+                liveStateBufferBytes: UInt64(current.session.pass.memoryAccounting.stateBufferBytes))
         {
             plan = candidate
             reuseHeld = true

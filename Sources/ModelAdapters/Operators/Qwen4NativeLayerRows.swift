@@ -250,32 +250,42 @@ extension Qwen4NativeLayer {
         let made = Rows(workspace: workspace, buffer: buffer, layout: layout, hiddenIn: hiddenIn, hiddenOut: hiddenOut)
         func bg(_ m: Matrix) -> (Int, Int) { (m.bits, m.groupSize) }
         for n in 1...workspace.rows {
-            func add(_ key: String, _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64)) throws {
-                made.pipelines["\(key)/\(n)"] = try kernels.specializedRows(name, a, b, rows: n)
+            func add(
+                _ key: String, _ name: String, _ a: (Int, Int),
+                _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64)
+            ) throws {
+                made.pipelines["\(key)/\(n)"] = try kernels.specializedRows(name, a, b, c, d, rows: n)
             }
             try add("q4n_stream_norms_rows", "q4n_stream_norms_rows", (8, 64))
-            try add("q4n_mixer_down_rows/attention", "q4n_mixer_down_rows", bg(attentionDown))
+            try add("q4n_mixer_down_rows/attention", "q4n_mixer_down_rows",
+                attentionDown.partQuant(0), attentionDown.partQuant(1))
             try add("q4n_mixer_up_rows/attention", "q4n_mixer_up_rows", bg(attentionUp))
-            try add("q4n_mixer_down_rows/feedForward", "q4n_mixer_down_rows", bg(feedForwardDown))
+            try add("q4n_mixer_down_rows/feedForward", "q4n_mixer_down_rows",
+                feedForwardDown.partQuant(0), feedForwardDown.partQuant(1))
             try add("q4n_mixer_up_rows/feedForward", "q4n_mixer_up_rows", bg(feedForwardUp))
             if let part = gatedDeltaNetPart {
-                try add("q4n_gdn_in_rows", "q4n_gdn_in_rows", bg(part.inProjection))
+                try add("q4n_gdn_in_rows", "q4n_gdn_in_rows",
+                    part.inProjection.partQuant(0), part.inProjection.partQuant(1),
+                    part.inProjection.partQuant(2), part.inProjection.partQuant(3))
                 try add("q4n_gdn_recurrence_rows", "q4n_gdn_recurrence_rows", (8, 64))
                 try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection))
             } else if let part = sparseAttentionPart {
-                try add("q4n_qsa_in_rows", "q4n_qsa_in_rows", bg(part.inProjection))
+                try add("q4n_qsa_in_rows", "q4n_qsa_in_rows",
+                    part.inProjection.partQuant(0), part.inProjection.partQuant(1),
+                    part.inProjection.partQuant(2), part.inProjection.partQuant(3))
                 try add("q4n_qsa_attend_rows", "q4n_qsa_attend_rows", (8, 64))
                 try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection))
             }
-            try add("q4n_router_shared_rows", "q4n_router_shared_rows", bg(sharedGate), bg(sharedExpertGate))
+            try add("q4n_router_shared_rows", "q4n_router_shared_rows",
+                bg(sharedGate), bg(sharedExpertGate), bg(sharedUp))
             try add("q4n_route_top_k_rows", "q4n_route_top_k_rows", (8, 64))
             try add("q4n_experts_combine_rows", "q4n_experts_combine_rows", bg(ownExperts.down), bg(sharedDown))
         }
         // Routed experts run as flattened one-row pairs: one pipeline each.
         made.pipelines["q4n_experts_gate_up_rows"] = try kernels.specializedRows(
-            "q4n_experts_gate_up_rows", bg(ownExperts.gate), (8, 64), rows: 1)
+            "q4n_experts_gate_up_rows", bg(ownExperts.gate), bg(ownExperts.up), rows: 1)
         let downKernel =
-            (ownExperts.down.bits == 4 && shape.expertIntermediate == 512)
+            ([3, 4].contains(ownExperts.down.bits) && shape.expertIntermediate == 512)
             ? "q4n_experts_down_rows_512" : "q4n_experts_down_rows"
         made.pipelines["q4n_experts_down_rows"] = try kernels.specializedRows(
             downKernel, bg(ownExperts.down), (8, 64), rows: 1)
@@ -335,25 +345,36 @@ extension Qwen4NativeLayer {
                 let minRow = Qwen4NativeLayerRowsKernels.defaultRows + 1
                 var staged = [String: MTLComputePipelineState]()
                 for rCount in minRow...n {
-                    func addMMA(_ key: String, _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64)) throws {
+                    func addMMA(
+                        _ key: String, _ name: String, _ a: (Int, Int),
+                        _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64)
+                    ) throws {
                         let pipe = useNAX
-                            ? try kernels.specializedRowsNAX(name, a, b, rows: rCount)
-                            : try kernels.specializedRows(name, a, b, rows: rCount)
+                            ? try kernels.specializedRowsNAX(name, a, b, c, d, rows: rCount)
+                            : try kernels.specializedRows(name, a, b, c, d, rows: rCount)
                         staged["\(key)/\(rCount)"] = pipe
                     }
-                    try addMMA("q4n_mixer_down_rows_mma/attention", "q4n_mixer_down_rows_mma", bg(attentionDown))
+                    try addMMA("q4n_mixer_down_rows_mma/attention", "q4n_mixer_down_rows_mma",
+                        attentionDown.partQuant(0), attentionDown.partQuant(1))
                     try addMMA("q4n_mixer_up_rows_mma/attention", "q4n_mixer_up_rows_mma", bg(attentionUp))
-                    try addMMA("q4n_mixer_down_rows_mma/feedForward", "q4n_mixer_down_rows_mma", bg(feedForwardDown))
+                    try addMMA("q4n_mixer_down_rows_mma/feedForward", "q4n_mixer_down_rows_mma",
+                        feedForwardDown.partQuant(0), feedForwardDown.partQuant(1))
                     try addMMA("q4n_mixer_up_rows_mma/feedForward", "q4n_mixer_up_rows_mma", bg(feedForwardUp))
                     if let part = gatedDeltaNetPart {
-                        try addMMA("q4n_gdn_in_rows_mma", "q4n_gdn_in_rows_mma", bg(part.inProjection))
+                        try addMMA("q4n_gdn_in_rows_mma", "q4n_gdn_in_rows_mma",
+                            part.inProjection.partQuant(0), part.inProjection.partQuant(1),
+                            part.inProjection.partQuant(2), part.inProjection.partQuant(3))
                         try addMMA("q4n_out_update_rows_mma", "q4n_out_update_rows_mma", bg(part.outProjection))
                     } else if let part = sparseAttentionPart {
-                        try addMMA("q4n_qsa_in_rows_mma", "q4n_qsa_in_rows_mma", bg(part.inProjection))
+                        try addMMA("q4n_qsa_in_rows_mma", "q4n_qsa_in_rows_mma",
+                            part.inProjection.partQuant(0), part.inProjection.partQuant(1),
+                            part.inProjection.partQuant(2), part.inProjection.partQuant(3))
                         try addMMA("q4n_out_update_rows_mma", "q4n_out_update_rows_mma", bg(part.outProjection))
                     }
-                    try addMMA("q4n_router_shared_rows_mma", "q4n_router_shared_rows_mma", bg(sharedGate), bg(sharedExpertGate))
-                    try addMMA("q4n_experts_combine_rows_mma", "q4n_experts_combine_rows_mma", bg(ownExperts.down), bg(sharedDown))
+                    try addMMA("q4n_router_shared_rows_mma", "q4n_router_shared_rows_mma",
+                        bg(sharedGate), bg(sharedExpertGate), bg(sharedUp))
+                    try addMMA("q4n_experts_combine_rows_mma", "q4n_experts_combine_rows_mma",
+                        bg(ownExperts.down), bg(sharedDown))
                 }
                 for rCount in minRow...n {
                     let checks: [(String, Int)] = [

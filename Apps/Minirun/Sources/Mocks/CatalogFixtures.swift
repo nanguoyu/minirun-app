@@ -357,7 +357,8 @@ enum CatalogFixtures {
     static let kimiK3 = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .kimiK3,
-            displayName: "Kimi K3 (4-bit)",
+            displayName: "Kimi K3",
+            precisionTag: "4-bit",
             architecture: .kimiK3MoE,
             layout: .k3FlagshipLayerStreams,
             source: .huggingFaceRepo(
@@ -407,7 +408,8 @@ enum CatalogFixtures {
     static let deepseekV4Flash = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .deepseekV4Flash,
-            displayName: "DeepSeek V4 Flash (4-bit)",
+            displayName: "DeepSeek V4 Flash 0731",
+            precisionTag: "4-bit",
             architecture: .deepseekV4FlashMoE,
             layout: .v4FlashUnitBundle,
             source: .huggingFaceRepo(
@@ -447,7 +449,8 @@ enum CatalogFixtures {
     static let deepseekV41Flash = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .deepseekV41Flash,
-            displayName: "DeepSeek V4.1 Flash (4-bit)",
+            displayName: "DeepSeek V4.1 Flash 1214",
+            precisionTag: "4-bit",
             architecture: .deepseekV41FlashMoE,
             layout: .v41FlashUnitBundle,
             source: .huggingFaceRepo(
@@ -486,7 +489,7 @@ enum CatalogFixtures {
     static let minimaxH3 = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .minimaxH3,
-            displayName: "MiniMax H3 (8-bit)",
+            displayName: "MiniMax H3",
             architecture: .minimaxH3Video,
             layout: .h3UnitBundle,
             source: .huggingFaceRepo(
@@ -527,7 +530,8 @@ enum CatalogFixtures {
     static let deepseekV41FlashGSQRCO = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .deepseekV41Flash_GSQRCO,
-            displayName: "DeepSeek V4.1 Flash (2-bit)",
+            displayName: "DeepSeek V4.1 Flash 1214",
+            precisionTag: "2-bit (GSQ-RCO IQ1_M)",
             architecture: .deepseekV41FlashMoE,
             layout: .v41FlashGGMLContainer,
             source: .huggingFaceRepo(
@@ -571,7 +575,8 @@ enum CatalogFixtures {
     static let qwen4GSQRCO = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .qwen4_35BA3B_GSQRCO,
-            displayName: "Qwen4 35B-A3B (3-bit)",
+            displayName: "Qwen4 35B-A3B",
+            precisionTag: "3-bit (GSQ-RCO IQ3_XXS)",
             architecture: .qwen4MoE,
             layout: .qwen4GGMLContainer,
             source: .huggingFaceRepo(
@@ -613,8 +618,51 @@ enum CatalogFixtures {
             computeSecondsPerToken: 0, isMeasuredHere: false),
         architectureSubtitle: "Qwen4 MoE")
 
+    static let qwen4OQ3E = CatalogEntry(
+        descriptor: ModelDescriptor(
+            id: .qwen4_35BA3B_oQ3e,
+            displayName: Qwen4OQ3EPublication.displayName,
+            precisionTag: Qwen4OQ3EPublication.precisionTag,
+            architecture: .qwen4MoE,
+            layout: .qwen4Container,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: Qwen4OQ3EPublication.repository,
+                    revision: Qwen4OQ3EPublication.revision)),
+            payloadBytes: 30_022_475_776,
+            metadataBytes: 7_321_312,
+            payloadFileCount: 85,
+            metadataFileCount: 8,
+            largestFileBytes: 12_850_503_680,
+            minimumBudgetBytes: nil,
+            runner: .decodeRunner,
+            licenseName: "Apache-2.0 (repository tag license:apache-2.0)",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "93 files: 85 payload, 8 metadata. Byte-preserving repack of "
+                    + "mlx-community/Qwen4-35B-A3B-oQ3e-mtp (3-bit affine routed experts, "
+                    + "mixed-bit dense layers, and MTP draft head) at "
+                    + "1aec04a401ea582d5d6cd50a91e8b4acfe51516e in container format v2.",
+                "This build decodes it with the Qwen4 MLX and native Metal runner. Larger "
+                    + "budgets keep the dense layers, output head, MTP draft head, and routed "
+                    + "experts resident through the memory dial.",
+            ]),
+        index: ArtifactIndexSummary(
+            layers: 40, globals: 1, files: 85, bytes: 30_022_475_776,
+            sourceRepo: Qwen4OQ3EPublication.repository,
+            sourceRevision: Qwen4OQ3EPublication.revision),
+        memory: MemoryProfile(
+            census: unknownGeometryCensus, expertPoolBytes: 0, workingSetReserveBytes: 0,
+            requiredMinimumBudgetBytes: nil, onRecordMinimumBudgetBytes: nil,
+            provenance: .unknown),
+        terms: WorkloadTerms(
+            deterministicBytesPerToken: 0, expertBytesPerToken: 0,
+            computeSecondsPerToken: 0, isMeasuredHere: false),
+        architectureSubtitle: "Qwen4 MoE")
+
     static let all: [CatalogEntry] = [
-        kimiK3, deepseekV4Flash, deepseekV41Flash, deepseekV41FlashGSQRCO, minimaxH3, qwen4GSQRCO,
+        kimiK3, deepseekV4Flash, deepseekV41Flash, deepseekV41FlashGSQRCO, minimaxH3,
+        qwen4GSQRCO, qwen4OQ3E,
     ]
 
     /// The DEBUG visual-review catalogue follows the Models product policy: it
@@ -622,8 +670,8 @@ enum CatalogFixtures {
     /// them, while the chat picker separately admits only verified artifacts
     /// with a registered runtime.
     static let productPreview: [CatalogEntry] = [
-        kimiK3, deepseekV4Flash, deepseekV41Flash, deepseekV41FlashGSQRCO, minimaxH3, qwen4GSQRCO,
-        qwen4,
+        kimiK3, deepseekV4Flash, deepseekV41Flash, deepseekV41FlashGSQRCO, minimaxH3,
+        qwen4GSQRCO, qwen4OQ3E, qwen4,
     ]
 
     static var snapshot: ModelCatalogSnapshot {
@@ -658,7 +706,8 @@ enum CatalogFixtures {
     static let qwen4 = CatalogEntry(
         descriptor: ModelDescriptor(
             id: .qwen4_35BA3B,
-            displayName: "Qwen4 35B-A3B (4-bit)",
+            displayName: Qwen4Publication.displayName,
+            precisionTag: Qwen4Publication.precisionTag,
             architecture: .qwen4MoE,
             layout: .qwen4Container,
             source: .huggingFaceRepo(
@@ -789,6 +838,29 @@ struct RunRecord: Equatable, Sendable, Identifiable {
         static func qwen4PreviewLadder() throws -> Qwen4DialLadder {
             Qwen4DialLadder(census: qwen4PreviewCensus, config: try qwen4PreviewConfig())
         }
+
+        /// Qwen4 `oQ3e-mtp`'s ladder at the publication's 3-bit affine geometry,
+        /// for preview fixtures and tests that have no container on disk.
+        static func qwen4OQ3EPreviewLadder() throws -> Qwen4DialLadder {
+            Qwen4DialLadder(census: qwen4OQ3EPreviewCensus, config: try qwen4PreviewConfig())
+        }
+
+        static let qwen4OQ3EPreviewCensus = Qwen4ByteCensus(
+            layers: 40, expertsPerToken: 8, routedExperts: 256,
+            layerDenseBytes: 1_627_389_466 - 282, largestLayerDenseBytes: 60_500_000,
+            finalMixerBytes: 2_899_968, headBytes: 413_204_480, headTileBytes: 851_968,
+            embeddingRowBytes: 2_048 + 64 + 64, ngramPageBytes: 4_096, ngramHeads: 16,
+            routedExpertBytes: 14_092_861_440, expertBytes: 1_376_256,
+            largestExpertTileBytes: 458_752, mtpDenseBytes: 32_272_000,
+            mtpExpertBytes: 452_984_832,
+            expertTiles: Array(
+                repeating: Qwen4ExpertTileBytes(packedBytes: 393_216, scaleBytes: 32_768),
+                count: 3),
+            mtpExpertTiles: Array(
+                repeating: Qwen4ExpertTileBytes(packedBytes: 524_288, scaleBytes: 32_768),
+                count: 3),
+            mtpSingleExpertBytes: 1_769_472,
+            mtpLargestExpertTileBytes: 589_824)
 
         static let qwen4PreviewCensus = Qwen4ByteCensus(
             layers: 40, expertsPerToken: 8, routedExperts: 256,

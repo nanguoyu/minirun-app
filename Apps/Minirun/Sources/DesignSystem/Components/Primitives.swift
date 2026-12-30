@@ -1538,13 +1538,25 @@ struct MRNotice: View {
         self.details = details
     }
 
+    /// Whether tapping the notice message opens a native menu with
+    /// `Copy Details`. On iOS, `.contextMenu` inside `Form` section headers is
+    /// swallowed by `UICollectionView`, so a plain-styled `Menu` makes the
+    /// details reachable on tap without altering layout or typography.
+    var presentsTapMenuForDetails: Bool {
+        #if os(iOS)
+            details != nil
+        #else
+            false
+        #endif
+    }
+
     var body: some View {
         let layout =
             typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: MRSpace.s1))
             : AnyLayout(HStackLayout(alignment: .center, spacing: MRSpace.s3))
         layout {
-            message
+            messageContent
             if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
             if let action {
                 button(action)
@@ -1561,6 +1573,26 @@ struct MRNotice: View {
         }
     }
 
+    @ViewBuilder
+    private var messageContent: some View {
+        #if os(iOS)
+            if let details {
+                Menu {
+                    Button("Copy Details", systemImage: "doc.on.doc") {
+                        MRPasteboard.copy(details)
+                    }
+                } label: {
+                    message
+                }
+                .buttonStyle(.plain)
+            } else {
+                message
+            }
+        #else
+            message
+        #endif
+    }
+
     private var message: some View {
         HStack(alignment: .firstTextBaseline, spacing: MRSpace.s2) {
             if let systemImage = kind.systemImage, let color = kind.color {
@@ -1571,6 +1603,7 @@ struct MRNotice: View {
             }
             Text(text)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .font(kind == .plain ? MRTextStyle.footnote.font : MRTextStyle.secondary.font)

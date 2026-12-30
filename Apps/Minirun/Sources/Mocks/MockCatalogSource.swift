@@ -26,6 +26,7 @@ struct MockCatalogSource: ModelCatalogSource {
             guard descriptor.id == .minimaxH3 else { return descriptor }
             return ModelDescriptor(
                 id: descriptor.id, displayName: descriptor.displayName,
+                precisionTag: descriptor.precisionTag,
                 architecture: descriptor.architecture, layout: descriptor.layout,
                 source: .huggingFaceRepo(
                     HuggingFaceRepoRef(

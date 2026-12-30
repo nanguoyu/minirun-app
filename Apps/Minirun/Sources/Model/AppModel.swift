@@ -343,8 +343,9 @@ enum ProductCatalogPolicy {
             schemaVersion: snapshot.schemaVersion,
             generatedAt: snapshot.generatedAt,
             origin: snapshot.origin,
-            models: snapshot.models.filter(includes).map { $0.carryingThisBuildsName() },
-            retained: snapshot.retained)
+            models: snapshot.models.filter(includes),
+            retained: snapshot.retained
+        ).reconcilingWithBundledRecognition()
     }
 }
 
@@ -452,8 +453,26 @@ enum ChatReadiness: Equatable, Sendable {
 struct ModelPickerChoice: Equatable, Identifiable, Sendable {
     let id: String
     let modelID: ModelID?
+    /// Compact variant-aware name for single-line / closed picker labels.
     let displayName: String
+    /// Clean base title for two-line open menu items.
+    let baseName: String
+    /// Uniform precision label for the subtitle of two-line open menu items.
+    let precisionTag: String?
     let availability: ModelRunAvailability
+
+    init(
+        id: String, modelID: ModelID?, displayName: String,
+        baseName: String? = nil, precisionTag: String? = nil,
+        availability: ModelRunAvailability
+    ) {
+        self.id = id
+        self.modelID = modelID
+        self.displayName = displayName
+        self.baseName = baseName ?? displayName
+        self.precisionTag = precisionTag
+        self.availability = availability
+    }
 
     var isSelectable: Bool { modelID != nil && availability.isAvailable }
     /// The name, and for a model that cannot be chosen its reason:
@@ -1943,7 +1962,10 @@ final class AppModel {
         _ = ProcessFileLimit.raiseIfNeeded()
         let effectiveCatalogCache: (any CatalogCache)? =
             catalogCache ?? (catalogService == nil ? FileCatalogCache.default : nil)
-        let cachedSnapshot = effectiveCatalogCache.flatMap(Self.loadProductCatalogCache)
+        let loadedCache = effectiveCatalogCache.flatMap {
+            Self.loadProductCatalogCache($0, userDefaults: userDefaults)
+        }
+        let cachedSnapshot = loadedCache?.snapshot
         // With no saved catalogue this used to launch under a snapshot holding
         // no models at all, which is not the neutral starting point it looks
         // like: discovery still ran, and an empty snapshot has a descriptor for
@@ -1966,7 +1988,8 @@ final class AppModel {
                     live: HuggingFaceCatalogSource(transport: $0),
                     bundled: initialSnapshot, cache: effectiveCatalogCache)
             }
-        let shouldLoadPublishedModels = cachedSnapshot == nil
+        let shouldLoadPublishedModels =
+            cachedSnapshot == nil || loadedCache?.needsPublishedRefresh == true
         let storage = storageFactory()
         AppStorageMigrations.removeLegacyGlobalDownloadDestination(from: storage)
         let downloadServices: AppDownloadServices
@@ -2042,16 +2065,60 @@ final class AppModel {
         return model
     }
 
+    private struct LoadedCatalogCache {
+        let snapshot: ModelCatalogSnapshot
+        let needsPublishedRefresh: Bool
+    }
+
+    private static let lastRefreshedBundledReposKey = "minirun.catalog.lastRefreshedBundledRepos"
+
+    private static var bundledRecognizedReposFingerprint: String {
+        HuggingFaceCatalogSource.recognizedRepos.keys
+            .map { $0.lowercased() }
+            .sorted()
+            .joined(separator: "\n")
+    }
+
     /// The product accepts only a previous successful Hugging Face response as
     /// launch authority. Older builds could write bundled fixtures into this
     /// slot, so loading the file is not by itself enough to make rows visible.
     private static func loadProductCatalogCache(
-        _ cache: any CatalogCache
-    ) -> ModelCatalogSnapshot? {
+        _ cache: any CatalogCache, userDefaults: UserDefaults
+    ) -> LoadedCatalogCache? {
         guard let cached = try? cache.load(),
             cached.origin == .live || cached.origin == .cached
         else { return nil }
-        return ProductCatalogPolicy.applying(to: cached).labelled(.cached)
+        let upgraded = ProductCatalogPolicy.applying(to: cached).labelled(.cached)
+        let promotedUnrecognized = cached.models.contains { raw in
+            guard ProductCatalogPolicy.includes(raw) else { return false }
+            let recognized = raw.carryingThisBuildsRecognition()
+            return recognized.id != raw.id
+                || recognized.architecture != raw.architecture
+                || recognized.layout != raw.layout
+        }
+        if promotedUnrecognized {
+            // Persist the reconciled snapshot so subsequent launches read the
+            // upgraded recognition directly from disk instead of staying stale
+            // or repeating launch-time Hugging Face work.
+            try? cache.save(upgraded)
+        }
+        let cachedRepos = Set(
+            upgraded.models.compactMap { $0.source.repo?.repoID.lowercased() })
+        let recognizedBundledRepos = Set(
+            HuggingFaceCatalogSource.recognizedRepos.keys.map { $0.lowercased() })
+        let missingBundledRepo = !recognizedBundledRepos.isSubset(of: cachedRepos)
+        let containsRetiredRepo = upgraded.models.contains { descriptor in
+            guard let repoID = descriptor.source.repo?.repoID else { return false }
+            return Self.isRetiredPublicationRepository(repoID)
+        }
+        let missingBundledNeedsOneTimeRefresh =
+            missingBundledRepo
+            && userDefaults.string(forKey: Self.lastRefreshedBundledReposKey)
+                != Self.bundledRecognizedReposFingerprint
+        return LoadedCatalogCache(
+            snapshot: upgraded,
+            needsPublishedRefresh:
+                promotedUnrecognized || missingBundledNeedsOneTimeRefresh || containsRetiredRepo)
     }
 
     /// A recent saved catalog normally prevents launch-time network work. One
@@ -2127,20 +2194,33 @@ final class AppModel {
         }
     }
 
-    /// Read Qwen4's ladder off the verified copy on disk, once: the
-    /// container's configuration and manifest, which complete verification
-    /// already covered, and no payload byte.
+    /// Qwen4 container models (`oQ4e-mtp` and `oQ3e-mtp`) served by
+    /// ``Qwen4DecodeRunner`` and ``Qwen4DialLadder``.
+    static let qwen4ContainerModels: [ModelID] = [.qwen4_35BA3B, .qwen4_35BA3B_oQ3e]
+
+    static func isQwen4ContainerModel(_ id: ModelID) -> Bool {
+        id == .qwen4_35BA3B || id == .qwen4_35BA3B_oQ3e
+    }
+
+    /// Read each Qwen4 container model's ladder off its verified copy on disk,
+    /// once: the container's configuration and manifest, which complete
+    /// verification already covered, and no payload byte.
     private func refreshQwen4Ladder() {
-        let id = ModelID.qwen4_35BA3B
-        guard preparedQwen4Ladders[id] == nil,
-            let runtime = runtimes.runtime(for: id),
-            let artifact = try? installed.runnableArtifactReference(
-                for: id, matching: runtime.accepts),
-            let authority = artifact.runtimeAuthority,
-            let container = try? Qwen4ProductArtifact.openContainer(authority),
-            let ladder = try? Qwen4DialLadder(container: container)
-        else { return }
-        preparedQwen4Ladders[id] = ladder
+        for id in Self.qwen4ContainerModels {
+            guard preparedQwen4Ladders[id] == nil,
+                let runtime = runtimes.runtime(for: id),
+                let artifact = try? installed.runnableArtifactReference(
+                    for: id, matching: runtime.accepts),
+                let authority = artifact.runtimeAuthority,
+                let container = try? Qwen4ProductArtifact.openContainer(
+                    authority,
+                    source: Qwen4ProductArtifact.defaultSource(for: id),
+                    publication: Qwen4ProductArtifact.defaultPublication(for: id),
+                    model: id),
+                let ladder = try? Qwen4DialLadder(container: container)
+            else { continue }
+            preparedQwen4Ladders[id] = ladder
+        }
     }
 
     /// Effective GPU residency ceiling for GGML ladders and runners. Treats a
@@ -2321,7 +2401,11 @@ final class AppModel {
             // The product reads Qwen4's ladder off the verified container; the
             // fixture has none, so it states the publication's.
             if id == .qwen4_35BA3B, let ladder = try? CatalogFixtures.qwen4PreviewLadder() {
-                model.previewQwen4Ladder(ladder)
+                model.previewQwen4Ladder(ladder, for: .qwen4_35BA3B)
+            } else if id == .qwen4_35BA3B_oQ3e,
+                let ladder = try? CatalogFixtures.qwen4OQ3EPreviewLadder()
+            {
+                model.previewQwen4Ladder(ladder, for: .qwen4_35BA3B_oQ3e)
             }
             if opensAChat { _ = model.newConversation() }
             model.destination = model.conversations.first.map { .conversation($0.id) } ?? .chats
@@ -2422,7 +2506,7 @@ final class AppModel {
                     locationPath: locationPath,
                     index: .unreadable,
                     model: id,
-                    displayName: descriptor.displayName,
+                    displayName: descriptor.compactName,
                     bytesOnDisk: descriptor.totalBytes,
                     fileCount: descriptor.totalFileCount,
                     expectedFileCount: descriptor.totalFileCount,
@@ -3084,10 +3168,11 @@ final class AppModel {
         let stated = max(1, capabilities(for: id)?.maximumNewTokens ?? 1)
         // Qwen4 and GGML GSQ-RCO reply limits are what the budget leaves after
         // this chat's prompt so far, priced from the same ladder the run uses.
-        let usesPromptCount = id == .qwen4_35BA3B || preparedGGMLLadders[id] != nil
+        let usesPromptCount = Self.isQwen4ContainerModel(id) || preparedGGMLLadders[id] != nil
         let prompt = usesPromptCount ? preparedPromptTokenCounts[conversation.id] ?? 1 : 1
-        if id == .qwen4_35BA3B,
-            let ladder = qwen4DeviceLadder(kvQuantMode: conversation.settings.qwen4KVQuantMode)
+        if Self.isQwen4ContainerModel(id),
+            let ladder = qwen4DeviceLadder(
+                for: id, kvQuantMode: conversation.settings.qwen4KVQuantMode)
         {
             let held = ladder.replyCeiling(
                 budgetBytes: conversation.settings.memoryBudgetBytes, promptTokens: prompt)
@@ -3149,7 +3234,7 @@ final class AppModel {
             case .tokenIDs(let ids) = request.prompt, ids.count > ceiling
         {
             throw ConversationLengthRefusal(
-                modelName: entry.descriptor.displayName, promptTokens: ids.count,
+                modelName: entry.descriptor.compactName, promptTokens: ids.count,
                 ceiling: ceiling)
         }
         if let refusal = budgetPlan(for: conversation)?.refusal {
@@ -3215,7 +3300,7 @@ final class AppModel {
         // only while that same conversation continues; any other turn releases
         // every other held surface first so at most one GPU model stays resident.
         switch prepared.entry.id {
-        case .qwen4_35BA3B:
+        case .qwen4_35BA3B, .qwen4_35BA3B_oQ3e:
             Qwen4HeldConversations.release(except: id.uuidString)
         case .qwen4_35BA3B_GSQRCO:
             Qwen4GGMLHeldSessions.release(except: id.uuidString)
@@ -3543,7 +3628,7 @@ final class AppModel {
             transfers[state.job] = TransferPresentation(
                 job: state.job,
                 model: state.plan.model,
-                displayName: entry(state.plan.model)?.descriptor.displayName
+                displayName: entry(state.plan.model)?.descriptor.compactName
                     ?? state.plan.model.rawValue,
                 destinationPath: state.destinationPath,
                 declaredBytes: state.plan.totalBytes,
@@ -3558,7 +3643,7 @@ final class AppModel {
             transfers[job] = TransferPresentation(
                 job: job,
                 model: controller.model,
-                displayName: currentEntry?.descriptor.displayName ?? controller.model.rawValue,
+                displayName: currentEntry?.descriptor.compactName ?? controller.model.rawValue,
                 destinationPath: controller.destinationPath ?? "Not connected",
                 declaredBytes: controller.plan?.totalBytes
                     ?? currentEntry?.descriptor.totalBytes ?? 0,
@@ -3812,7 +3897,7 @@ final class AppModel {
             let stopped = DownloadController.stoppedState(from: pending.summary, plan: state.plan)
             rows[state.job] = UnlistedDownload(
                 job: state.job, model: state.plan.model,
-                name: entry(state.plan.model)?.descriptor.displayName ?? state.plan.model.rawValue,
+                name: entry(state.plan.model)?.descriptor.compactName ?? state.plan.model.rawValue,
                 state: stopped.phrase, bytesOnDisk: stopped.progress?.bytesOnDisk,
                 destinationPath: state.destinationPath, updatedAt: state.updatedAt)
         }
@@ -4012,37 +4097,91 @@ final class AppModel {
         return controller
     }
 
-    /// The files of an earlier release the model's next download completes, or
-    /// nil when it is a download of the listed one: a stopped download with its
-    /// own plan and folder, or, with no download to show, an incomplete copy
-    /// with no record of how it came to be there. `completingCopy` is false when
+    /// The files the model's next download completes, or nil when it is a
+    /// standard download of the listed release: a stopped download of an
+    /// earlier release or a custom-named folder, or, with no download to show,
+    /// an incomplete copy of an earlier release or a custom-named / nested
+    /// incomplete copy of the listed release. `completingCopy` is false when
     /// the person chose the listed release over completing that copy.
     func downloadContinuation(
         for id: ModelID, completingCopy: Bool = true
     ) -> DownloadContinuation? {
+        guard completingCopy else { return nil }
         if downloadPhase(of: id) != nil {
             guard let stopped = download(id), stopped.state.hasStopped,
-                let plan = stopped.plan, let earlier = retainedPublication(of: plan),
+                let plan = stopped.plan,
                 let path = stopped.destinationPath
             else { return nil }
-            return DownloadContinuation(
-                publication: earlier.descriptor,
-                folder: URL(fileURLWithPath: path, isDirectory: true), plan: plan, copy: nil)
+            let folder = URL(fileURLWithPath: path, isDirectory: true)
+            if let earlier = retainedPublication(of: plan) {
+                return DownloadContinuation(
+                    publication: earlier.descriptor, folder: folder, plan: plan, copy: nil)
+            }
+            if let listed = entry(id)?.descriptor,
+                let repo = listed.source.repo,
+                let subfolder = ArtifactFolderPolicy.subfolderName(for: repo)
+            {
+                let resolvedFolder = folder.resolvingSymlinksInPath().standardizedFileURL
+                let parentFolder = resolvedFolder.deletingLastPathComponent()
+                let isDirectRegistered = installed.report.locations.contains { location in
+                    let locURL = URL(fileURLWithPath: location.rootPath, isDirectory: true)
+                        .resolvingSymlinksInPath().standardizedFileURL
+                    return locURL == resolvedFolder || locURL == parentFolder
+                }
+                if resolvedFolder.lastPathComponent != subfolder || !isDirectRegistered {
+                    return DownloadContinuation(
+                        publication: listed, folder: folder, plan: plan, copy: nil)
+                }
+            }
+            return nil
         }
-        guard completingCopy, let copy = installed.preferredArtifact(for: id),
-            copy.isComplete == false, let earlier = installed.earlierRelease(of: copy)
+        guard let copy = installed.preferredArtifact(for: id),
+            copy.isComplete == false
         else { return nil }
-        return DownloadContinuation(
-            publication: earlier, folder: URL(fileURLWithPath: copy.rootPath, isDirectory: true),
-            plan: earlier.source.repo.flatMap { earlierReleasePlans[$0] }, copy: copy)
+        if let earlier = installed.earlierRelease(of: copy) {
+            return DownloadContinuation(
+                publication: earlier, folder: URL(fileURLWithPath: copy.rootPath, isDirectory: true),
+                plan: earlier.source.repo.flatMap { earlierReleasePlans[$0] }, copy: copy)
+        }
+        if let publication = installed.publication(of: copy),
+            Self.isCustomNamedLocation(of: copy, for: publication)
+        {
+            return DownloadContinuation(
+                publication: publication,
+                folder: URL(fileURLWithPath: copy.rootPath, isDirectory: true),
+                plan: publication.source.repo.flatMap { earlierReleasePlans[$0] },
+                copy: copy)
+        }
+        return nil
+    }
+
+    /// Whether `copy` lives under a custom-named, Finder-deduplicated, or
+    /// nested folder rather than the canonical `<location>/<repoSubfolder>` or
+    /// directly-registered `<repoSubfolder>` path.
+    static func isCustomNamedLocation(
+        of copy: DiscoveredArtifact, for publication: ModelDescriptor
+    ) -> Bool {
+        guard let repo = publication.source.repo,
+            let subfolder = ArtifactFolderPolicy.subfolderName(for: repo)
+        else { return false }
+        let copyURL = URL(fileURLWithPath: copy.rootPath, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL
+        let locationURL = URL(fileURLWithPath: copy.locationPath, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL
+        let isCanonical =
+            copyURL.lastPathComponent == subfolder
+            && (locationURL == copyURL || copyURL.deletingLastPathComponent() == locationURL)
+        return !isCanonical
     }
 
     /// The added folder a copy was found in, when a download can write there.
     func place(of copy: DiscoveredArtifact) -> RegisteredDestinationCandidate? {
         let key = installed.report.locations
             .first { $0.rootPath == copy.locationPath }?.storageKey
-        return RegisteredDestinationCandidate.mounted(installed: installed)
-            .first { $0.key == key }
+        return RegisteredDestinationCandidate.mounted(
+            installed: installed, includingArtifactRoots: true
+        )
+        .first { $0.key == key }
     }
 
     /// Download Again on a copy whose check found damaged files: a download of
@@ -4701,7 +4840,41 @@ final class AppModel {
             // ago; adding the artifact directory as a second location gives the
             // scanner two roots over one tree, and the model page then lists the
             // same copy twice and verifies it twice.
-            installed.registerDownloadDestination(destination)
+            //
+            // When the operator picked a fresh non-artifact parent folder that
+            // nothing covers yet, register that parent folder through the
+            // durable parent bookmark minted at start time so subsequent
+            // downloads can save siblings beside this copy rather than seeing
+            // an empty Save to list.
+            var registeredParent = false
+            if let parentPath = state.parentPath,
+                let parentBookmark = state.parentBookmark,
+                installed.coveringLocationPath(
+                    of: URL(fileURLWithPath: parentPath, isDirectory: true)) == nil,
+                let parentResolved = try? storage.resolveBookmarkData(parentBookmark)
+            {
+                defer { parentResolved.scope.release() }
+                let expectedParent = URL(fileURLWithPath: parentPath, isDirectory: true)
+                    .standardizedFileURL
+                let parentURL = parentResolved.scope.url.standardizedFileURL
+                let destComponents = destination.standardizedFileURL.pathComponents
+                let parentComponents = parentURL.pathComponents
+                if parentURL == expectedParent,
+                    destComponents.count > parentComponents.count,
+                    Array(destComponents.prefix(parentComponents.count)) == parentComponents,
+                    !ArtifactFolderPolicy.isArtifactRoot(parentURL)
+                {
+                    installed.registerDownloadDestination(parentResolved.scope.url)
+                    if case .added = installed.lastAddOutcome {
+                        registeredParent = true
+                    } else if case .alreadyRegistered = installed.lastAddOutcome {
+                        registeredParent = true
+                    }
+                }
+            }
+            if !registeredParent {
+                installed.registerDownloadDestination(destination)
+            }
             switch installed.lastAddOutcome {
             case .added, .alreadyRegistered:
                 artifactRegistrationError = nil
@@ -4767,14 +4940,14 @@ final class AppModel {
         else {
             return PlatformFitness(
                 verdict: .noRunner,
-                reason: UserNotice.cannotChatYet(model: descriptor.displayName).text,
+                reason: UserNotice.cannotChatYet(model: descriptor.compactName).text,
                 requiredFreeBytes: descriptor.totalBytes,
                 headroomBytes: nil)
         }
         guard runtime.capabilities.layout == descriptor.layout else {
             return PlatformFitness(
                 verdict: .noRunner,
-                reason: UserNotice.cannotUse(model: descriptor.displayName).text,
+                reason: UserNotice.cannotUse(model: descriptor.compactName).text,
                 requiredFreeBytes: descriptor.totalBytes,
                 headroomBytes: nil)
         }
@@ -4786,7 +4959,7 @@ final class AppModel {
             return PlatformFitness(
                 verdict: .refused,
                 reason: UserNotice.cannotRunHere(
-                    model: descriptor.displayName, minimum: minimum,
+                    model: descriptor.compactName, minimum: minimum,
                     available: device.processMemoryBudgetBytes,
                     device: MinirunDeviceClass.current.displayName
                 ).text,
@@ -5050,19 +5223,36 @@ final class AppModel {
             let availability = modelAvailability(for: id)
             guard availability.isAvailable else { continue }
             guard seen.insert(id).inserted else { continue }
+            let presented = installed.runnableArtifact(for: id).flatMap(installed.publication(of:))
+                ?? catalogEntry.descriptor
             choices.append(
                 ModelPickerChoice(
                     id: "model.\(id.rawValue)",
                     modelID: id,
-                    displayName: catalogEntry.descriptor.displayName,
+                    displayName: presented.compactName,
+                    baseName: presented.baseName,
+                    precisionTag: presented.precisionTag,
                     availability: availability))
         }
 
         return choices.sorted { lhs, rhs in
             if lhs.modelID == nil, rhs.modelID != nil { return false }
             if lhs.modelID != nil, rhs.modelID == nil { return true }
-            return lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
+            return ModelNameFormatting.areInCatalogOrder(
+                lhsBaseName: lhs.baseName, lhsPrecisionTag: lhs.precisionTag,
+                lhsID: lhs.modelID ?? ModelID(lhs.id),
+                rhsBaseName: rhs.baseName, rhsPrecisionTag: rhs.precisionTag,
+                rhsID: rhs.modelID ?? ModelID(rhs.id))
         }
+    }
+
+    /// Runnable models in catalog order, carrying each runnable copy's true
+    /// publication name and precision tag (for New Chat menus across platforms).
+    var readyModelChoices: [ModelPickerChoice] {
+        modelPickerChoices(current: newChatModel ?? defaults.model)
+            .filter { choice in
+                choice.modelID.map { modelAvailability(for: $0).isAvailable } ?? false
+            }
     }
 
     /// The published catalog, largest model first.
@@ -5088,9 +5278,7 @@ final class AppModel {
     /// claim about what Hugging Face is currently serving.
     var publishedModelsForPresentation: [PublishedModelReference] {
         guard publishedModelsOrigin != .bundled || visualReviewNotice != nil else { return [] }
-        return publishedModels.sorted {
-            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-        }
+        return publishedModels.sorted(by: PublishedModelReference.areInCatalogOrder)
     }
 
     /// A fully resolved entry is reusable only at the exact listed commit.
@@ -5154,6 +5342,11 @@ final class AppModel {
         do {
             publishedModels = ownedListing(try await catalogService.publishedModels())
             publishedModelsOrigin = .live
+            if persistsDefaults {
+                userDefaults.set(
+                    Self.bundledRecognizedReposFingerprint,
+                    forKey: Self.lastRefreshedBundledReposKey)
+            }
             attemptedLocalPublishedResolutions.removeAll()
             schedulePublishedResolutionForLocalModels(in: installed.report)
             schedulePublishedResolutionForSavedTransfers()
@@ -5343,15 +5536,53 @@ final class AppModel {
         qwen4 == nil ? listing : Qwen4Binding.claiming(listing)
     }
 
-    private static func publishedReferences(
+    /// Whether `repoID` names a retired publication that this build retains for
+    /// existing local copies only and never offers for fresh downloads.
+    static func isRetiredPublicationRepository(_ repoID: String) -> Bool {
+        RetainedPublications.all.contains {
+            !$0.isEarlierCommitOfListing && $0.isRepository(repoID)
+        }
+    }
+
+    static func publishedReferences(
         from snapshot: ModelCatalogSnapshot
     ) -> [PublishedModelReference] {
         snapshot.models.compactMap { descriptor in
-            guard let repository = descriptor.source.repo else { return nil }
+            guard let repository = descriptor.source.repo,
+                !isRetiredPublicationRepository(repository.repoID)
+            else { return nil }
             return PublishedModelReference(
                 id: descriptor.id, displayName: descriptor.displayName,
+                precisionTag: descriptor.precisionTag,
                 repository: repository)
         }
+    }
+
+    /// Whether the published release `published` is already on this device or
+    /// transferring. Holding only an earlier retained release (such as 1017
+    /// when 1214 is published) returns false so the newer release stays visible
+    /// under Available.
+    func hasInstalledOrTransferring(_ published: PublishedModelReference) -> Bool {
+        if downloadPhase(of: published.id) != nil {
+            if let plan = download(published.id)?.plan {
+                if plan.repo.repoID.caseInsensitiveCompare(published.repository.repoID)
+                    == .orderedSame
+                {
+                    return true
+                }
+            } else {
+                return true
+            }
+        }
+        let copies = installed.installations(of: published.id)
+        if !copies.isEmpty {
+            return copies.contains { copy in
+                if installed.earlierRelease(of: copy) == nil { return true }
+                return installed.repository(of: copy)?.repoID
+                    .caseInsensitiveCompare(published.repository.repoID) == .orderedSame
+            }
+        }
+        return localEntriesForPresentation.contains { $0.id == published.id }
     }
 
     private func schedulePublishedResolutionForLocalModels(in report: DiscoveryReport) {
@@ -5385,14 +5616,20 @@ final class AppModel {
     }
 
     /// Whether local filesystem evidence requires resolving the current
-    /// published tree. A different remote commit alone is not enough: the
-    /// cached descriptor remains the authority for already verified offline
-    /// bytes until the person explicitly opens the newer remote row.
+    /// published tree. A different remote commit of the same repository alone
+    /// is not enough: the cached descriptor remains the authority for already
+    /// verified offline bytes until the person explicitly opens the newer
+    /// remote row. When the live listing moved to a different repository (for
+    /// example from retired 1017 to 1214), resolution is required so the listed
+    /// entry updates while local earlier copies answer to `RetainedPublications`.
     static func publishedReferenceNeedsResolution(
         _ reference: PublishedModelReference, snapshot: ModelCatalogSnapshot,
         report: DiscoveryReport
     ) -> Bool {
         guard let descriptor = snapshot.descriptor(reference.id) else { return true }
+        guard let cachedRepoID = descriptor.source.repo?.repoID,
+            cachedRepoID.caseInsensitiveCompare(reference.repository.repoID) == .orderedSame
+        else { return true }
         return report.locations.flatMap(\.artifacts).contains { artifact in
             artifact.model == reference.id
                 && !artifact.metadataOverflowed
@@ -5496,8 +5733,9 @@ final class AppModel {
         for conversation: Conversation, artifactCensus: ArtifactCensus?,
         workingSetReserveBytes: UInt64? = nil
     ) -> BudgetPlan? {
-        if conversation.settings.model == .qwen4_35BA3B {
+        if Self.isQwen4ContainerModel(conversation.settings.model) {
             return qwen4BudgetPlan(
+                for: conversation.settings.model,
                 budgetBytes: conversation.settings.memoryBudgetBytes,
                 maximumNewTokens: conversation.settings.maximumNewTokens,
                 promptTokens: preparedPromptTokenCounts[conversation.id] ?? 0,
@@ -5524,7 +5762,7 @@ final class AppModel {
             provenance: memory.provenance,
             deepSeekLadder: memory.deepSeekLadder)
         return BudgetPlan(
-            model: entry.id, modelName: entry.descriptor.displayName, profile: preparedMemory,
+            model: entry.id, modelName: entry.descriptor.compactName, profile: preparedMemory,
             budgetBytes: conversation.settings.memoryBudgetBytes,
             maximumNewTokens: conversation.settings.maximumNewTokens,
             deviceCeilingBytes: device.processMemoryBudgetBytes,
@@ -5561,7 +5799,7 @@ final class AppModel {
     /// wins over this; this is only the value they have not overruled.
     static func defaultPreset(for id: ModelID) -> BudgetPlan.Preset {
         BudgetPlan.streamedModels.contains(id)
-            || id == .qwen4_35BA3B
+            || isQwen4ContainerModel(id)
             || BudgetPlan.ggmlModels.contains(id)
             ? .balanced : .floor
     }
@@ -5619,11 +5857,11 @@ final class AppModel {
     /// The dial for the DEFAULT a new chat with this model would start from.
     /// Labelled as such everywhere it appears; never used to run anything.
     func defaultBudgetPlan(for id: ModelID) -> BudgetPlan? {
-        if id == .qwen4_35BA3B {
+        if Self.isQwen4ContainerModel(id) {
             let maximumNewTokens = max(1, capabilities(for: id)?.defaultNewTokens ?? 1)
             guard
                 let base = qwen4BudgetPlan(
-                    budgetBytes: 0, maximumNewTokens: maximumNewTokens, promptTokens: 0)
+                    for: id, budgetBytes: 0, maximumNewTokens: maximumNewTokens, promptTokens: 0)
             else { return nil }
             let floor = base.profile.refusalThresholdBytes
             guard let stated = defaults.budget(for: id) else {
@@ -5654,7 +5892,7 @@ final class AppModel {
             let memory = profile(for: id, artifactCensus: preparedArtifactCensuses[id])
         else { return nil }
         let base = BudgetPlan(
-            model: id, modelName: entry.descriptor.displayName, profile: memory,
+            model: id, modelName: entry.descriptor.compactName, profile: memory,
             budgetBytes: memory.refusalThresholdBytes,
             maximumNewTokens: max(1, capabilities(for: id)?.defaultNewTokens ?? 1),
             deviceCeilingBytes: device.processMemoryBudgetBytes,
@@ -5676,10 +5914,10 @@ final class AppModel {
     }
 
     #if DEBUG
-        /// Previews and tests state Qwen4's ladder instead of reading it from
-        /// a verified container they do not have.
-        func previewQwen4Ladder(_ ladder: Qwen4DialLadder) {
-            preparedQwen4Ladders[.qwen4_35BA3B] = ladder
+        /// Previews and tests state a Qwen4 container model's ladder instead of
+        /// reading it from a verified container they do not have.
+        func previewQwen4Ladder(_ ladder: Qwen4DialLadder, for id: ModelID = .qwen4_35BA3B) {
+            preparedQwen4Ladders[id] = ladder
         }
 
         /// Previews and tests state a GGML ladder instead of reading it from
@@ -5704,7 +5942,7 @@ final class AppModel {
             GGMLDialProfile(ladder: ladder, plannedPositions: plannedPositions))
         return BudgetPlan(
             model: id,
-            modelName: entry.descriptor.displayName,
+            modelName: entry.descriptor.compactName,
             profile: profile,
             budgetBytes: budgetBytes,
             maximumNewTokens: maximumNewTokens,
@@ -5718,11 +5956,12 @@ final class AppModel {
     /// the verified container, priced on this device. Nil until a copy is
     /// verified, because there is no ladder to draw before its census is read.
     private func qwen4BudgetPlan(
+        for id: ModelID = .qwen4_35BA3B,
         budgetBytes: UInt64, maximumNewTokens: Int, promptTokens: Int,
         kvQuantMode: Qwen4KVQuantMode = .bf16
     ) -> BudgetPlan? {
-        guard let entry = entry(.qwen4_35BA3B),
-            let ladder = qwen4DeviceLadder(kvQuantMode: kvQuantMode)
+        guard let entry = entry(id),
+            let ladder = qwen4DeviceLadder(for: id, kvQuantMode: kvQuantMode)
         else {
             return nil
         }
@@ -5731,7 +5970,7 @@ final class AppModel {
                 ladder: ladder, positions: promptTokens + maximumNewTokens,
                 holdsExperts: holdsQwen4RoutedExperts))
         return BudgetPlan(
-            model: .qwen4_35BA3B, modelName: entry.descriptor.displayName, profile: profile,
+            model: id, modelName: entry.descriptor.compactName, profile: profile,
             budgetBytes: budgetBytes, maximumNewTokens: maximumNewTokens,
             deviceCeilingBytes: device.processMemoryBudgetBytes,
             residencyCeilingBytes: Self.qwen4ResidencyCeilingBytes, readAheadDepth: 0)
@@ -5740,9 +5979,10 @@ final class AppModel {
     /// Qwen4's ladder read off the verified copy, priced on this device; nil
     /// until a copy is verified.
     private func qwen4DeviceLadder(
+        for id: ModelID = .qwen4_35BA3B,
         kvQuantMode: Qwen4KVQuantMode = .bf16
     ) -> Qwen4DialLadder? {
-        guard let read = preparedQwen4Ladders[.qwen4_35BA3B] else { return nil }
+        guard let read = preparedQwen4Ladders[id] else { return nil }
         // The run's rule for how much the device may hold, a width set by
         // hand, and the native decode pass where the Development switch asks
         // for it, so the dial shows the plan the run will take.
@@ -5846,7 +6086,7 @@ final class AppModel {
         /// Refuses models whose stored default budget violates the device ceiling
         /// or model minimum without silently clamping the stored value.
         func buildRegisteredOpenAIModels() -> [OpenAIRegisteredModel] {
-            let supported: Set<ModelID> = [.qwen4_35BA3B, .deepseekV41Flash]
+            let supported: Set<ModelID> = [.qwen4_35BA3B, .qwen4_35BA3B_oQ3e, .deepseekV41Flash]
             var registered: [OpenAIRegisteredModel] = []
             for entry in entries where supported.contains(entry.id) {
                 guard localCopyRemovalInFlight?.model != entry.id,
@@ -6085,10 +6325,17 @@ extension AppModel {
     /// A finished download whose folder Minirun could not add.
     var artifactRegistrationNotice: UserNotice? {
         guard let artifactRegistrationError else { return nil }
-        let name = artifactRegistrationModel.flatMap { entry($0)?.descriptor.displayName }
+        let name = artifactRegistrationModel.flatMap { entry($0)?.descriptor.compactName }
         return UserNotice(
             "\(name ?? "The model") finished downloading, but Minirun can't open its folder.",
             action: .addFolder, details: artifactRegistrationError)
+    }
+
+    /// The folder-registration notice for `id`, when that model's finished
+    /// download could not be registered.
+    func artifactRegistrationNotice(for id: ModelID) -> UserNotice? {
+        guard artifactRegistrationModel == id else { return nil }
+        return artifactRegistrationNotice
     }
 
     /// The notice for the last removal of this folder, or nil when it
@@ -6100,18 +6347,89 @@ extension AppModel {
         return UserNotice("That didn't work. Try again.", details: outcome)
     }
 
-    /// The name a chat, its row and its notices give its model: the list's
-    /// entry, else the name the model is published under where this build
-    /// knows it before the list does (Qwen4's publication, the bundled list,
-    /// the fast index), else its identifier.
-    func displayName(of id: ModelID) -> String {
-        if let entry = entry(id) { return entry.descriptor.displayName }
-        if let reference = Qwen4Binding.reference, reference.id == id {
-            return reference.displayName
+    /// Whether `id` has a transfer currently shown by `downloadPhase(of:)`,
+    /// checked without calling `downloadDriveName(for:)` so drive resolution
+    /// and publication helpers never recurse into each other.
+    private func hasShownDownload(of id: ModelID) -> Bool {
+        let controller = download(id)
+        return DownloadPhase.resolve(
+            state(of: id),
+            remains: TransferRemains.resolve(
+                controller?.keptFiles, destinationPath: controller?.destinationPath),
+            driveName: nil,
+            isRemoving: isRemovingDownload(of: id) || controller?.isRemovingFiles == true,
+            failureReason: controller?.failureReason) != nil
+    }
+
+    /// The publication descriptor of the active or stopped download for `id`,
+    /// or nil when no transfer is shown for `id`.
+    func downloadPublication(of id: ModelID) -> ModelDescriptor? {
+        guard hasShownDownload(of: id) else { return nil }
+        if let plan = download(id)?.plan {
+            return retainedPublication(of: plan)?.descriptor ?? entry(id)?.descriptor
         }
-        if let bundled = ModelCatalog.bundled.descriptor(id) { return bundled.displayName }
+        return entry(id)?.descriptor
+    }
+
+    /// Whether `id` currently has a transfer whose plan belongs to an earlier
+    /// retained release rather than the listed release.
+    func activeDownloadIsForEarlierRelease(of id: ModelID) -> Bool {
+        guard hasShownDownload(of: id), let plan = download(id)?.plan else { return false }
+        return retainedPublication(of: plan) != nil
+    }
+
+    /// Whether `id` currently has a transfer whose publication differs from the
+    /// installed copy `describedCopy(of:)` (for example downloading 1214 while
+    /// a retained 1017 copy sits on another drive).
+    func activeDownloadDiffersFromDescribedCopy(of id: ModelID) -> Bool {
+        guard let downloadPub = downloadPublication(of: id),
+            let copy = installed.describedCopy(of: id),
+            let copyPub = installed.publication(of: copy)
+        else { return false }
+        let downloadRepo = downloadPub.source.repo?.repoID ?? ""
+        let copyRepo = copyPub.source.repo?.repoID ?? ""
+        return downloadRepo.caseInsensitiveCompare(copyRepo) != .orderedSame
+    }
+
+    /// The publication descriptor representing `id` on the Models row and page:
+    /// the active transfer's publication when downloading, else the described
+    /// local copy's own publication (so a retained 1017 or original V4.1 copy
+    /// keeps its own release name), else the listed catalog descriptor.
+    func presentedDescriptor(for id: ModelID) -> ModelDescriptor? {
+        if let downloadPub = downloadPublication(of: id) {
+            return downloadPub
+        }
+        if let copy = installed.describedCopy(of: id),
+            let publication = installed.publication(of: copy)
+        {
+            return publication
+        }
+        return entry(id)?.descriptor
+    }
+
+    /// The name a chat, its row and its notices give its model: the runnable or
+    /// described local copy's own publication (so a retained 1017 copy is never
+    /// mislabelled as 1214), else the active transfer's earlier publication,
+    /// else the list's entry, else the name the model is published under where
+    /// this build knows it before the list does, else its identifier.
+    func displayName(of id: ModelID) -> String {
+        if let copy = installed.runnableArtifact(for: id) ?? installed.describedCopy(of: id),
+            let publication = installed.publication(of: copy)
+        {
+            return publication.compactName
+        }
+        if downloadPhase(of: id) != nil, let plan = download(id)?.plan,
+            let earlier = retainedPublication(of: plan)
+        {
+            return earlier.descriptor.compactName
+        }
+        if let entry = entry(id) { return entry.descriptor.compactName }
+        if let reference = Qwen4Binding.reference, reference.id == id {
+            return reference.compactName
+        }
+        if let bundled = ModelCatalog.bundled.descriptor(id) { return bundled.compactName }
         if let published = publishedModels.first(where: { $0.id == id }) {
-            return published.displayName
+            return published.compactName
         }
         return id.rawValue
     }
@@ -6381,7 +6699,10 @@ extension AppModel {
                 seedRecordedRuns: false,
                 startDiscovery: false)
             if let ladder = try? CatalogFixtures.qwen4PreviewLadder() {
-                model.previewQwen4Ladder(ladder)
+                model.previewQwen4Ladder(ladder, for: .qwen4_35BA3B)
+            }
+            if let oq3eLadder = try? CatalogFixtures.qwen4OQ3EPreviewLadder() {
+                model.previewQwen4Ladder(oq3eLadder, for: .qwen4_35BA3B_oQ3e)
             }
             model.reviewOffersChatOnPreviewRuntime = true
             model.visualReviewNotice = reviewNotice
@@ -6477,7 +6798,7 @@ extension AppModel {
                     locationPath: volume,
                     index: copy.release.map(reviewIndex) ?? .unreadable,
                     model: copy.model,
-                    displayName: descriptor.displayName,
+                    displayName: descriptor.compactName,
                     bytesOnDisk: descriptor.totalBytes - missingShare,
                     fileCount: files,
                     expectedFileCount: descriptor.totalFileCount,
@@ -7075,7 +7396,7 @@ extension AppModel {
                     estimatedTimeRemaining: Double(total - done) / 35_000_000,
                     networkBytes: done, wastedBytes: 0)
             }
-            let folder = "/Volumes/\(Self.reviewDrive)/\(descriptor.displayName)"
+            let folder = "/Volumes/\(Self.reviewDrive)/\(descriptor.compactName)"
             let value: DownloadState
             switch state {
             case .downloadStarting: value = .resolvingIndex

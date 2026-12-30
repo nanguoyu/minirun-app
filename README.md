@@ -13,7 +13,7 @@ Weights stream from your SSD through a memory budget you set. Free, local, on Ma
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
   <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone and iPad on TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="Version 0.8.0" src="https://img.shields.io/badge/version-0.8.0-3b8cf5"></a>
+  <a href="CHANGELOG.md"><img alt="Version 0.8.5" src="https://img.shields.io/badge/version-0.8.5-3b8cf5"></a>
   <img alt="macOS 26+ and iOS 26+" src="https://img.shields.io/badge/platform-macOS%2026%2B%20and%20iOS%2026%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20and%20MLX-F05138?logo=swift&logoColor=white">
@@ -64,8 +64,9 @@ as chat ready on a device only where a run on that device has been timed.
 | [Kimi K3](https://minirun.dev/models/kimi-k3) — 2.8 T MoE | 1.56 TB | ≈ 70 s / token, 8 GB budget | ≈ 220 s / token, 5.8 GB budget, 2-token replies | Chat ready |
 | [DeepSeek V4.1 Flash (4-bit)](https://minirun.dev/models/deepseek-v4.1-flash) — 552 B multimodal MoE (1214) | 517 GB | ≈ 6.3 s / token, 3.41 GB budget (≈ 0.38 s / token on M1 Max at 15 GB) | ≈ 22 s / token, 3.40 GB budget | Chat ready |
 | [DeepSeek V4.1 Flash (2-bit)](https://minirun.dev/models/deepseek-v4.1-flash-2bit) — 552 B MoE GSQ-RCO | 233 GB | ≈ 8.0 tok/s at 32 GB, ≈ 4.2–4.9 tok/s at 14.5 GB (M1 Max) | testing on 0.8.0 | Chat ready |
-| [Qwen4 35B-A3B (4-bit)](https://minirun.dev/models/qwen4-35b-a3b), 35 B MoE | 34.4 GB | ≈ 0.3 s / token, 4.40 GB budget | ≈ 0.55 s / token, 3.48 GB budget, on the phone's own storage | Chat ready |
-| [Qwen4 35B-A3B (3-bit)](https://minirun.dev/models/qwen4-35b-a3b-3bit), 35 B MoE GSQ-RCO | 37.5 GB | ≈ 23.9 tok/s at 4 GB, 69+ tok/s full-residency (M1 Max) | testing on 0.8.0 | Chat ready |
+| [Qwen4 35B-A3B (4-bit)](https://minirun.dev/models/qwen4-35b-a3b), 35 B MoE (`oQ4e-mtp`) | 34.4 GB | ≈ 0.3 s / token, 4.40 GB budget | ≈ 0.55 s / token, 3.48 GB budget, on the phone's own storage | Chat ready |
+| [Qwen4 35B-A3B (3-bit, oQ3e-mtp)](https://minirun.dev/models/qwen4-35b-a3b), 35 B MoE native 3-bit | 30.0 GB | native 3-bit Metal + MTP depth 3 | ≈ 6.65–7.38 tok/s, 3.48 GB budget, on the phone's own storage | Chat ready |
+| [Qwen4 35B-A3B (3-bit, IQ3_XXS)](https://minirun.dev/models/qwen4-35b-a3b-3bit), 35 B MoE GSQ-RCO | 37.5 GB | ≈ 23.9 tok/s at 4 GB, 69+ tok/s full-residency (M1 Max) | runs on 0.8.5 (3/4 margin + reply-scoped mlock) | Chat ready |
 | [MiniMax H3 (8-bit)](https://minirun.dev/models/minimax-h3) — audio & video generation | 64 GB | download, verify and store | download, verify and store | Container ready |
 
 <p align="center">

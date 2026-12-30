@@ -105,14 +105,15 @@ public enum Qwen4MTPDecoding {
         public let draftSeconds: Double
         /// Leading drafts the main model confirmed.
         public let accepted: Int
+        /// The ids the cycle may emit: the accepted drafts, then the main
+        /// model's own id after them (greedy argmax when `temperature <= 0`,
+        /// or exact position-seeded target draw when `temperature > 0`).
+        public let candidates: [Int]
         /// Longest suffix match length when drafts came from
         /// ``Qwen4SAMDrafter``; nil when drafts came from the neural MTP head
         /// (or when no drafts were proposed).
         public var samMatchLength: Int? = nil
 
-        /// The ids the cycle may emit: the accepted drafts, then the main
-        /// model's own id after them.
-        public var candidates: [Int] { Array(step.greedy[0...accepted]) }
         /// The verify row each candidate was chosen from.
         public func logits(_ index: Int) -> [Float] { step.logits(row: index) }
         /// Deferred host-logits accessor for the verify row of `index`.
@@ -132,12 +133,20 @@ public enum Qwen4MTPDecoding {
     /// `sam` drafts standalone (falling back to a 1-row verify pass on a miss).
     /// `depth` 0 verifies the pending id alone.
     ///
+    /// When `sampler` is non-nil and non-greedy (`temperature > 0`), target
+    /// verification runs lossless position-seeded deterministic-draft rejection
+    /// sampling starting at `generationPosition`, reading host logits lazily
+    /// only up to the first rejected (or bonus) row. When `sampler` is nil or
+    /// greedy, the fast GPU argmax path runs with zero host logits copies.
+    ///
     /// `override`, for tests, replaces the proposed drafts (given them and the
     /// pending id's position) before the verify pass.
     public static func propose(
         model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState?,
         sam: Qwen4SAMDrafter? = nil,
         pending: Int, depth: Int, mode: Qwen4VerifyMode = .batched,
+        sampler: HostTokenSampler? = nil,
+        generationPosition: Int = 0,
         override: ((_ drafts: [Int], _ position: Int) -> [Int])? = nil,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Proposal {
@@ -167,11 +176,26 @@ public enum Qwen4MTPDecoding {
         MetalCommandTimeline.mark("draft end")
         let step = try model.verify(
             [pending] + drafts, state: &state, mode: mode, onLayerCompleted: onLayerCompleted)
-        var accepted = 0
-        while accepted < drafts.count, drafts[accepted] == step.greedy[accepted] { accepted += 1 }
+        let accepted: Int
+        let candidates: [Int]
+        if let sampler, !sampler.parameters.isGreedy {
+            let verification = sampler.verifyDrafts(
+                startPosition: generationPosition,
+                drafts: drafts,
+                greedyTokenIDs: step.greedy,
+                rowLogits: { row in step.logits(row: row) })
+            accepted = verification.accepted
+            candidates = verification.candidates
+        } else {
+            var count = 0
+            while count < drafts.count, drafts[count] == step.greedy[count] { count += 1 }
+            accepted = count
+            candidates = Array(step.greedy[0...count])
+        }
         return Proposal(
             pending: pending, drafts: drafts, margins: margins, step: step,
-            draftSeconds: draftSeconds, accepted: accepted, samMatchLength: samMatchLength)
+            draftSeconds: draftSeconds, accepted: accepted, candidates: candidates,
+            samMatchLength: samMatchLength)
     }
 
     /// Convenience overload taking a non-optional `head`.
@@ -179,6 +203,8 @@ public enum Qwen4MTPDecoding {
         model: Qwen4Model, state: inout Qwen4ModelState, head: inout Qwen4MTPState,
         sam: Qwen4SAMDrafter? = nil,
         pending: Int, depth: Int, mode: Qwen4VerifyMode = .batched,
+        sampler: HostTokenSampler? = nil,
+        generationPosition: Int = 0,
         override: ((_ drafts: [Int], _ position: Int) -> [Int])? = nil,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Proposal {
@@ -186,7 +212,8 @@ public enum Qwen4MTPDecoding {
         defer { if let updated = optionalHead { head = updated } }
         return try propose(
             model: model, state: &state, head: &optionalHead, sam: sam, pending: pending,
-            depth: depth, mode: mode, override: override, onLayerCompleted: onLayerCompleted)
+            depth: depth, mode: mode, sampler: sampler, generationPosition: generationPosition,
+            override: override, onLayerCompleted: onLayerCompleted)
     }
 
     /// Evaluates ``Qwen4SAMDrafter`` under the hybrid or standalone match-length

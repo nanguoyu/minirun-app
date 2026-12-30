@@ -48,13 +48,15 @@ public actor ModelCatalog {
             if let cached = try? cache?.load(),
                 Date().timeIntervalSince(cached.generatedAt) <= maximumAge
             {
-                memo = cached.labelled(.cached)
+                memo = cached.reconcilingWithBundledRecognition().labelled(.cached)
                 return memo!
             }
             fallthrough
         case .forceLive:
             if let fresh = try? await refresh() { return fresh }
-            if let cached = try? cache?.load() { return cached.labelled(.cached) }
+            if let cached = try? cache?.load() {
+                return cached.reconcilingWithBundledRecognition().labelled(.cached)
+            }
             return bundledSnapshot
         }
     }
@@ -100,9 +102,7 @@ public actor ModelCatalog {
         }
         let fetched = try await live.fetch()
         return fetched.models.compactMap(Self.publishedReference)
-            .sorted {
-                $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-            }
+            .sorted(by: PublishedModelReference.areInCatalogOrder)
     }
 
     /// Resolve and durably merge one selected remote model. Other cached
@@ -132,11 +132,13 @@ public actor ModelCatalog {
                     + "at \(reference.repository.revision)")
         }
 
-        let existing = memo ?? (try? cache?.load()) ?? bundledSnapshot
+        let existing =
+            (memo ?? (try? cache?.load()) ?? bundledSnapshot)
+            .reconcilingWithBundledRecognition()
         let repositoryID = reference.repository.repoID
         var models = existing.models.filter { model in
             guard model.id != descriptor.id else { return false }
-            return model.source.repo?.repoID != repositoryID
+            return model.source.repo?.repoID.caseInsensitiveCompare(repositoryID) != .orderedSame
         }
         models.append(descriptor)
         let merged = ModelCatalogSnapshot(
@@ -160,7 +162,8 @@ public actor ModelCatalog {
     ) -> PublishedModelReference? {
         guard let repository = descriptor.source.repo else { return nil }
         return PublishedModelReference(
-            id: descriptor.id, displayName: descriptor.displayName, repository: repository)
+            id: descriptor.id, displayName: descriptor.displayName,
+            precisionTag: descriptor.precisionTag, repository: repository)
     }
 
     /// Divergence of the current snapshot from the bundled one, which is the

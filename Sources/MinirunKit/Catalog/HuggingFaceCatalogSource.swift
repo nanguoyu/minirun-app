@@ -14,12 +14,31 @@ public protocol ModelCatalogSource: Sendable {
 public struct PublishedModelReference: Sendable, Equatable, Hashable, Identifiable {
     public let id: ModelID
     public let displayName: String
+    public let precisionTag: String?
     public let repository: HuggingFaceRepoRef
 
-    public init(id: ModelID, displayName: String, repository: HuggingFaceRepoRef) {
+    public init(
+        id: ModelID, displayName: String, precisionTag: String? = nil,
+        repository: HuggingFaceRepoRef
+    ) {
         self.id = id
         self.displayName = displayName
+        self.precisionTag = precisionTag
         self.repository = repository
+    }
+
+    public var baseName: String { displayName }
+    public var quantTag: String? { ModelNameFormatting.quantTag(from: precisionTag) }
+    public var compactName: String {
+        ModelNameFormatting.compactName(baseName: displayName, precisionTag: precisionTag)
+    }
+
+    public static func areInCatalogOrder(
+        _ lhs: PublishedModelReference, _ rhs: PublishedModelReference
+    ) -> Bool {
+        ModelNameFormatting.areInCatalogOrder(
+            lhsBaseName: lhs.baseName, lhsPrecisionTag: lhs.precisionTag, lhsID: lhs.id,
+            rhsBaseName: rhs.baseName, rhsPrecisionTag: rhs.precisionTag, rhsID: rhs.id)
     }
 }
 
@@ -104,9 +123,7 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
             }
             return Self.reference(for: repository)
         }
-        .sorted { lhs, rhs in
-            lhs.displayName.localizedStandardCompare(rhs.displayName) == .orderedAscending
-        }
+        .sorted(by: PublishedModelReference.areInCatalogOrder)
     }
 
     /// Resolve exactly one listed repository into a descriptor whose counts
@@ -146,6 +163,16 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
         return Self.unrecognizedDescriptor(repo: repository, files: files)
     }
 
+    /// The display name derived from a Hugging Face repository identifier:
+    /// the repository name without a trailing `"-minirun"` suffix.
+    public static func displayName(forRepositoryID repoID: String) -> String {
+        let repositoryName = repoID.split(separator: "/").last.map(String.init) ?? repoID
+        if repositoryName.hasSuffix("-minirun"), repositoryName.count > "-minirun".count {
+            return String(repositoryName.dropLast("-minirun".count))
+        }
+        return repositoryName
+    }
+
     private static func reference(for repository: HuggingFaceRepoRef)
         -> PublishedModelReference
     {
@@ -153,13 +180,13 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
             let previous = ModelCatalog.bundled.descriptor(id)
         {
             return PublishedModelReference(
-                id: id, displayName: previous.displayName, repository: repository)
+                id: id, displayName: previous.displayName, precisionTag: previous.precisionTag,
+                repository: repository)
         }
-        let repositoryName = repository.repoID.split(separator: "/").last.map(String.init)
-            ?? repository.repoID
         return PublishedModelReference(
             id: .discoveredHuggingFaceRepository(repository.repoID),
-            displayName: String(repositoryName.dropLast("-minirun".count)),
+            displayName: displayName(forRepositoryID: repository.repoID),
+            precisionTag: nil,
             repository: repository)
     }
 
@@ -356,6 +383,7 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
         id: ModelID, layout: ArtifactLayout, architecture: ModelArchitecture,
         repo: HuggingFaceRepoRef, files: [RepoFile], carryingOver previous: ModelDescriptor?,
         displayName: String? = nil,
+        precisionTag: String? = nil,
         notes: [String]? = nil
     ) -> ModelDescriptor {
         let payload = files.filter(\.isPayload)
@@ -363,6 +391,7 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
         return ModelDescriptor(
             id: id,
             displayName: displayName ?? previous?.displayName ?? repo.repoID,
+            precisionTag: precisionTag ?? previous?.precisionTag,
             architecture: architecture,
             layout: layout,
             source: .huggingFaceRepo(repo),
@@ -381,8 +410,7 @@ public struct HuggingFaceCatalogSource: PublishedModelSource {
     private static func unrecognizedDescriptor(
         repo: HuggingFaceRepoRef, files: [RepoFile]
     ) -> ModelDescriptor {
-        let repositoryName = repo.repoID.split(separator: "/").last.map(String.init) ?? repo.repoID
-        let displayName = String(repositoryName.dropLast("-minirun".count))
+        let displayName = displayName(forRepositoryID: repo.repoID)
         return descriptor(
             id: .discoveredHuggingFaceRepository(repo.repoID),
             layout: .unrecognized,

@@ -9,13 +9,13 @@ import Foundation
 /// | --- | --- |
 /// | `q4nm_norm_embed` | RMSNorm over `D` of each row's token embedding (`pre_fc_norm_embedding`) |
 /// | `q4nm_norm_hidden` | single RMSNorm over all `S * D` elements of each row's streams (`pre_fc_norm_hidden`) |
-/// | `q4nm_fc_embed` | affine 4/6/8-bit `fc_embedding` projection for `T` rows sharing weight loads |
-/// | `q4nm_fc_hidden_add` | affine 4/6/8-bit `fc_hidden` over all `S` streams of each row plus broadcast `fc_embedding` output, writing directly into the MTP layer's input buffer |
+/// | `q4nm_fc_embed` | affine 3/4/5/6/8-bit `fc_embedding` projection for `T` rows sharing weight loads |
+/// | `q4nm_fc_hidden_add` | affine 3/4/5/6/8-bit `fc_hidden` over all `S` streams of each row plus broadcast `fc_embedding` output, writing directly into the MTP layer's input buffer |
 ///
 /// The quantized load, dot and block-walk helpers follow MLX's
 /// `mlx/backend/metal/kernels/quantized.h` (MIT licence, Copyright 2023 Apple
 /// Inc.), matching `qmv_fast_impl` (when `N % 8 == 0 && K % 512 == 0`) and
-/// `qmv_impl` (otherwise) for 4-, 6- and 8-bit affine weights.
+/// `qmv_impl` (otherwise) for 3-, 4-, 5-, 6- and 8-bit affine weights.
 enum Qwen4NativeMTPKernels {
     static let maximumRows = Qwen4NativeLayerRowsKernels.maximumRows
 
@@ -58,7 +58,9 @@ enum Qwen4NativeMTPKernels {
 
         template <typename U, int values_per_thread, int bits>
         inline U q4nm_load_vector(const device q4n_act* x, thread U* x_thread) {
-          static_assert(bits == 4 || bits == 6 || bits == 8, "q4nm: 4, 6 or 8 bits");
+          static_assert(
+              bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8,
+              "q4nm: 3, 4, 5, 6 or 8 bits");
           U sum = 0;
           if (bits == 4) {
             Q4NM_UNROLL for (int i = 0; i < values_per_thread; i += 4) {
@@ -76,7 +78,7 @@ enum Qwen4NativeMTPKernels {
               x_thread[i + 2] = x[i + 2] / 16.0f;
               x_thread[i + 3] = x[i + 3] / 4.0f;
             }
-          } else if (bits == 8) {
+          } else if (bits == 3 || bits == 5 || bits == 8) {
             Q4NM_UNROLL for (int i = 0; i < values_per_thread; i++) {
               sum += x[i];
               x_thread[i] = x[i];
@@ -87,7 +89,9 @@ enum Qwen4NativeMTPKernels {
 
         template <typename U, int values_per_thread, int bits>
         inline U q4nm_load_vector_safe(const device q4n_act* x, thread U* x_thread, int N) {
-          static_assert(bits == 4 || bits == 6 || bits == 8, "q4nm: 4, 6 or 8 bits");
+          static_assert(
+              bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8,
+              "q4nm: 3, 4, 5, 6 or 8 bits");
           U sum = 0;
           if (bits == 4) {
             for (int i = 0; i < N; i += 4) {
@@ -105,7 +109,7 @@ enum Qwen4NativeMTPKernels {
               x_thread[i + 2] = x[i + 2] / 16.0f;
               x_thread[i + 3] = x[i + 3] / 4.0f;
             }
-          } else if (bits == 8) {
+          } else if (bits == 3 || bits == 5 || bits == 8) {
             for (int i = 0; i < N; i++) {
               sum += x[i];
               x_thread[i] = x[i];
@@ -121,10 +125,56 @@ enum Qwen4NativeMTPKernels {
         inline void q4nm_qdot_rows(
             const device uint8_t* w, const thread U* x_thread, U scale, U bias,
             const thread U* sum, int r, thread float* result) {
-          static_assert(bits == 4 || bits == 6 || bits == 8, "q4nm: 4, 6 or 8 bits");
+          static_assert(
+              bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8,
+              "q4nm: 3, 4, 5, 6 or 8 bits");
           U accum[G];
           Q4NM_UNROLL for (int t = 0; t < G; ++t) accum[t] = 0;
-          if (bits == 4) {
+          if (bits == 3) {
+            if (aligned16 && values_per_thread == 16) {
+              const device uint16_t* w16 = (const device uint16_t*)w;
+              const uint16_t u0 = w16[0];
+              const uint16_t u1 = w16[1];
+              const uint16_t u2 = w16[2];
+              const uint32_t p0 = uint32_t(u0) | (uint32_t(u1 & 0xffu) << 16);
+              const uint32_t p1 = uint32_t(u1 >> 8) | (uint32_t(u2) << 8);
+              const U a0 = U(p0 & 7u), a1 = U((p0 >> 3) & 7u), a2 = U((p0 >> 6) & 7u), a3 = U((p0 >> 9) & 7u);
+              const U a4 = U((p0 >> 12) & 7u), a5 = U((p0 >> 15) & 7u), a6 = U((p0 >> 18) & 7u), a7 = U((p0 >> 21) & 7u);
+              const U b0 = U(p1 & 7u), b1 = U((p1 >> 3) & 7u), b2 = U((p1 >> 6) & 7u), b3 = U((p1 >> 9) & 7u);
+              const U b4 = U((p1 >> 12) & 7u), b5 = U((p1 >> 15) & 7u), b6 = U((p1 >> 18) & 7u), b7 = U((p1 >> 21) & 7u);
+              Q4NM_UNROLL for (int t = 0; t < G; ++t) {
+                const thread U* xt = x_thread + t * 16;
+                U a = 0;
+                a = metal::fma(xt[0], a0, a); a = metal::fma(xt[1], a1, a);
+                a = metal::fma(xt[2], a2, a); a = metal::fma(xt[3], a3, a);
+                a = metal::fma(xt[4], a4, a); a = metal::fma(xt[5], a5, a);
+                a = metal::fma(xt[6], a6, a); a = metal::fma(xt[7], a7, a);
+                a = metal::fma(xt[8], b0, a); a = metal::fma(xt[9], b1, a);
+                a = metal::fma(xt[10], b2, a); a = metal::fma(xt[11], b3, a);
+                a = metal::fma(xt[12], b4, a); a = metal::fma(xt[13], b5, a);
+                a = metal::fma(xt[14], b6, a); a = metal::fma(xt[15], b7, a);
+                accum[t] = a;
+              }
+            } else {
+              Q4NM_UNROLL for (int i = 0; i < (values_per_thread / 8); ++i) {
+                const device uint8_t* wi = w + 3 * i;
+                const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
+                const U w0 = U(u & 7u), w1 = U((u >> 3) & 7u), w2 = U((u >> 6) & 7u), w3 = U((u >> 9) & 7u);
+                const U w4 = U((u >> 12) & 7u), w5 = U((u >> 15) & 7u), w6 = U((u >> 18) & 7u), w7 = U((u >> 21) & 7u);
+                Q4NM_UNROLL for (int t = 0; t < G; ++t) {
+                  const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                  accum[t] = metal::fma(xt[0], w0, accum[t]);
+                  accum[t] = metal::fma(xt[1], w1, accum[t]);
+                  accum[t] = metal::fma(xt[2], w2, accum[t]);
+                  accum[t] = metal::fma(xt[3], w3, accum[t]);
+                  accum[t] = metal::fma(xt[4], w4, accum[t]);
+                  accum[t] = metal::fma(xt[5], w5, accum[t]);
+                  accum[t] = metal::fma(xt[6], w6, accum[t]);
+                  accum[t] = metal::fma(xt[7], w7, accum[t]);
+                }
+              }
+            }
+          } else if (bits == 4) {
             const device uint16_t* ws = (const device uint16_t*)w;
             Q4NM_UNROLL for (int i = 0; i < (values_per_thread / 4); ++i) {
               const uint16_t d = ws[i];
@@ -135,6 +185,62 @@ enum Qwen4NativeMTPKernels {
               Q4NM_UNROLL for (int t = 0; t < G; ++t) {
                 const thread U* xt = x_thread + t * values_per_thread + 4 * i;
                 accum[t] += (xt[0] * w0 + xt[1] * w1 + xt[2] * w2 + xt[3] * w3);
+              }
+            }
+          } else if (bits == 5) {
+            if (aligned16 && values_per_thread == 16) {
+              const device uint16_t* w16 = (const device uint16_t*)w;
+              const uint16_t u0 = w16[0];
+              const uint16_t u1 = w16[1];
+              const uint16_t u2 = w16[2];
+              const uint16_t u3 = w16[3];
+              const uint16_t u4 = w16[4];
+              const uint32_t lo0 = uint32_t(u0) | (uint32_t(u1) << 16);
+              const uint32_t hi0 = uint32_t(u2 & 0xffu);
+              const uint32_t lo1 = uint32_t(u2 >> 8) | (uint32_t(u3) << 8) | (uint32_t(u4 & 0xffu) << 24);
+              const uint32_t hi1 = uint32_t(u4 >> 8);
+              const U a0 = U(lo0 & 0x1fu), a1 = U((lo0 >> 5) & 0x1fu);
+              const U a2 = U((lo0 >> 10) & 0x1fu), a3 = U((lo0 >> 15) & 0x1fu);
+              const U a4 = U((lo0 >> 20) & 0x1fu), a5 = U((lo0 >> 25) & 0x1fu);
+              const U a6 = U(((lo0 >> 30) | (hi0 << 2)) & 0x1fu), a7 = U((hi0 >> 3) & 0x1fu);
+              const U b0 = U(lo1 & 0x1fu), b1 = U((lo1 >> 5) & 0x1fu);
+              const U b2 = U((lo1 >> 10) & 0x1fu), b3 = U((lo1 >> 15) & 0x1fu);
+              const U b4 = U((lo1 >> 20) & 0x1fu), b5 = U((lo1 >> 25) & 0x1fu);
+              const U b6 = U(((lo1 >> 30) | (hi1 << 2)) & 0x1fu), b7 = U((hi1 >> 3) & 0x1fu);
+              Q4NM_UNROLL for (int t = 0; t < G; ++t) {
+                const thread U* xt = x_thread + t * 16;
+                U a = 0;
+                a = metal::fma(xt[0], a0, a); a = metal::fma(xt[1], a1, a);
+                a = metal::fma(xt[2], a2, a); a = metal::fma(xt[3], a3, a);
+                a = metal::fma(xt[4], a4, a); a = metal::fma(xt[5], a5, a);
+                a = metal::fma(xt[6], a6, a); a = metal::fma(xt[7], a7, a);
+                a = metal::fma(xt[8], b0, a); a = metal::fma(xt[9], b1, a);
+                a = metal::fma(xt[10], b2, a); a = metal::fma(xt[11], b3, a);
+                a = metal::fma(xt[12], b4, a); a = metal::fma(xt[13], b5, a);
+                a = metal::fma(xt[14], b6, a); a = metal::fma(xt[15], b7, a);
+                accum[t] = a;
+              }
+            } else {
+              Q4NM_UNROLL for (int i = 0; i < (values_per_thread / 8); ++i) {
+                const device uint8_t* wi = w + 5 * i;
+                const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
+                    | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
+                const uint32_t hi = uint32_t(wi[4]);
+                const U w0 = U(lo & 0x1fu), w1 = U((lo >> 5) & 0x1fu);
+                const U w2 = U((lo >> 10) & 0x1fu), w3 = U((lo >> 15) & 0x1fu);
+                const U w4 = U((lo >> 20) & 0x1fu), w5 = U((lo >> 25) & 0x1fu);
+                const U w6 = U(((lo >> 30) | (hi << 2)) & 0x1fu), w7 = U((hi >> 3) & 0x1fu);
+                Q4NM_UNROLL for (int t = 0; t < G; ++t) {
+                  const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                  accum[t] = metal::fma(xt[0], w0, accum[t]);
+                  accum[t] = metal::fma(xt[1], w1, accum[t]);
+                  accum[t] = metal::fma(xt[2], w2, accum[t]);
+                  accum[t] = metal::fma(xt[3], w3, accum[t]);
+                  accum[t] = metal::fma(xt[4], w4, accum[t]);
+                  accum[t] = metal::fma(xt[5], w5, accum[t]);
+                  accum[t] = metal::fma(xt[6], w6, accum[t]);
+                  accum[t] = metal::fma(xt[7], w7, accum[t]);
+                }
               }
             }
           } else if (bits == 6) {
@@ -218,10 +324,30 @@ enum Qwen4NativeMTPKernels {
         inline void q4nm_qdot_safe_rows(
             const device uint8_t* w, const thread U* x_thread, U scale, U bias,
             const thread U* sum, int r, int N, thread float* result) {
-          static_assert(bits == 4 || bits == 6 || bits == 8, "q4nm: 4, 6 or 8 bits");
+          static_assert(
+              bits == 3 || bits == 4 || bits == 5 || bits == 6 || bits == 8,
+              "q4nm: 3, 4, 5, 6 or 8 bits");
           U accum[G];
           Q4NM_UNROLL for (int t = 0; t < G; ++t) accum[t] = 0;
-          if (bits == 4) {
+          if (bits == 3) {
+            for (int i = 0; i < (N / 8); ++i) {
+              const device uint8_t* wi = w + 3 * i;
+              const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
+              const U w0 = U(u & 7u), w1 = U((u >> 3) & 7u), w2 = U((u >> 6) & 7u), w3 = U((u >> 9) & 7u);
+              const U w4 = U((u >> 12) & 7u), w5 = U((u >> 15) & 7u), w6 = U((u >> 18) & 7u), w7 = U((u >> 21) & 7u);
+              Q4NM_UNROLL for (int t = 0; t < G; ++t) {
+                const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                accum[t] = metal::fma(xt[0], w0, accum[t]);
+                accum[t] = metal::fma(xt[1], w1, accum[t]);
+                accum[t] = metal::fma(xt[2], w2, accum[t]);
+                accum[t] = metal::fma(xt[3], w3, accum[t]);
+                accum[t] = metal::fma(xt[4], w4, accum[t]);
+                accum[t] = metal::fma(xt[5], w5, accum[t]);
+                accum[t] = metal::fma(xt[6], w6, accum[t]);
+                accum[t] = metal::fma(xt[7], w7, accum[t]);
+              }
+            }
+          } else if (bits == 4) {
             const device uint16_t* ws = (const device uint16_t*)w;
             for (int i = 0; i < (N / 4); ++i) {
               const uint16_t d = ws[i];
@@ -232,6 +358,28 @@ enum Qwen4NativeMTPKernels {
               Q4NM_UNROLL for (int t = 0; t < G; ++t) {
                 const thread U* xt = x_thread + t * values_per_thread + 4 * i;
                 accum[t] += (xt[0] * w0 + xt[1] * w1 + xt[2] * w2 + xt[3] * w3);
+              }
+            }
+          } else if (bits == 5) {
+            for (int i = 0; i < (N / 8); ++i) {
+              const device uint8_t* wi = w + 5 * i;
+              const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
+                  | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
+              const uint32_t hi = uint32_t(wi[4]);
+              const U w0 = U(lo & 0x1fu), w1 = U((lo >> 5) & 0x1fu);
+              const U w2 = U((lo >> 10) & 0x1fu), w3 = U((lo >> 15) & 0x1fu);
+              const U w4 = U((lo >> 20) & 0x1fu), w5 = U((lo >> 25) & 0x1fu);
+              const U w6 = U(((lo >> 30) | (hi << 2)) & 0x1fu), w7 = U((hi >> 3) & 0x1fu);
+              Q4NM_UNROLL for (int t = 0; t < G; ++t) {
+                const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                accum[t] = metal::fma(xt[0], w0, accum[t]);
+                accum[t] = metal::fma(xt[1], w1, accum[t]);
+                accum[t] = metal::fma(xt[2], w2, accum[t]);
+                accum[t] = metal::fma(xt[3], w3, accum[t]);
+                accum[t] = metal::fma(xt[4], w4, accum[t]);
+                accum[t] = metal::fma(xt[5], w5, accum[t]);
+                accum[t] = metal::fma(xt[6], w6, accum[t]);
+                accum[t] = metal::fma(xt[7], w7, accum[t]);
               }
             }
           } else if (bits == 6) {
@@ -399,7 +547,7 @@ enum Qwen4NativeMTPKernels {
             const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
             int K, int row0, int rows, const device q4n_act* x, thread const long* xoff,
             uint lane, thread float* result) {
-          constexpr int limit = (BITS == 4 && FAST) ? (MAX_G < 2 ? MAX_G : 2) : MAX_G;
+          constexpr int limit = ((BITS == 3 || BITS == 4 || BITS == 5) && FAST) ? (MAX_G < 2 ? MAX_G : 2) : MAX_G;
           constexpr int G = (T <= limit) ? T : limit;
           constexpr int full = (T / G) * G;
           constexpr int rem = T - full;
@@ -437,6 +585,18 @@ enum Qwen4NativeMTPKernels {
             q4nm_rows_t<4, 128, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
           } else if (FC_BITS == 4 && FC_GS == 32) {
             q4nm_rows_t<4, 32, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
+          } else if (FC_BITS == 5 && FC_GS == 64) {
+            q4nm_rows_t<5, 64, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
+          } else if (FC_BITS == 5 && FC_GS == 128) {
+            q4nm_rows_t<5, 128, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
+          } else if (FC_BITS == 5 && FC_GS == 32) {
+            q4nm_rows_t<5, 32, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
+          } else if (FC_BITS == 3 && FC_GS == 64) {
+            q4nm_rows_t<3, 64, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
+          } else if (FC_BITS == 3 && FC_GS == 128) {
+            q4nm_rows_t<3, 128, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
+          } else if (FC_BITS == 3 && FC_GS == 32) {
+            q4nm_rows_t<3, 32, T, MAX_G, FAST>(w, scales, biases, K, row0, rows, x, xoff, lane, result);
           }
         }
 

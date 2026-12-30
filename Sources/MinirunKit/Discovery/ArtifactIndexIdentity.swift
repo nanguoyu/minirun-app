@@ -317,6 +317,8 @@ public struct ArtifactIdentityMatcher: Sendable {
         // repository, never DeepSeek's, so it is not the entry above.
         "ista-daslab/qwen4-35b-a3b-gsq-rco-gguf": .qwen4_35BA3B_GSQRCO,
         "ista-daslab/deepseek-v4.1-flash-1214-gsq-rco-gguf": .deepseekV41Flash_GSQRCO,
+        // Qwen4 35B-A3B 3-bit affine oQ3e-mtp container (bundled in model-catalog.json).
+        "mlx-community/qwen4-35b-a3b-oq3e-mtp": .qwen4_35BA3B_oQ3e,
         // H3 is assembled from five upstreams. Any one of them identifies it;
         // the DiT repo is the one that carries the weights a run reads.
         "pipenetwork/minimax-h3-mlx-8bit": .minimaxH3,

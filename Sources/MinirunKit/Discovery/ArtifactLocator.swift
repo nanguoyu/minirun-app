@@ -191,7 +191,7 @@ public struct ArtifactLocator: Sendable {
             locationPath: locationPath,
             index: identity,
             model: model,
-            displayName: descriptor?.displayName ?? Self.unidentifiedName(identity, root: root),
+            displayName: descriptor?.compactName ?? Self.unidentifiedName(identity, root: root),
             bytesOnDisk: tally.bytes,
             fileCount: tally.files,
             expectedFileCount: descriptor?.totalFileCount,

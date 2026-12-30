@@ -215,7 +215,7 @@ public final class Qwen4NativeHead {
         }
         guard finalMixer.normWeight.dtype == .bfloat16 else { return false }
         for matrix in [finalMixer.down, finalMixer.up, head] {
-            guard [4, 6, 8].contains(matrix.bits),
+            guard [3, 4, 5, 6, 8].contains(matrix.bits),
                 [32, 64, 128].contains(matrix.groupSize),
                 matrix.inFeatures % matrix.groupSize == 0,
                 (matrix.inFeatures * matrix.bits) % 32 == 0,
@@ -312,7 +312,7 @@ public final class Qwen4NativeHead {
         } else {
             options.fastMathEnabled = false
         }
-        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe|rowsMax=\(Self.maximumRows)"
+        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe|rowsMax=\(Self.maximumRows)|qbits=356m"
         let pipelineCache = Qwen4NativePipelineCache(
             device: device, label: "qwen4-head", source: Qwen4NativeHeadKernels.source,
             compileSignature: signature, cacheDirectory: kernels.pipelineCacheDirectory)

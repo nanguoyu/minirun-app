@@ -39,12 +39,16 @@ final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable
 
     private let tokenizer: Qwen4Tokenizer
 
-    init(artifact: ArtifactReference, reasoningEffort: Qwen4ReasoningEffort) throws {
+    init(
+        artifact: ArtifactReference,
+        reasoningEffort: Qwen4ReasoningEffort,
+        model: ModelID = .qwen4_35BA3B
+    ) throws {
         guard let authority = artifact.runtimeAuthority else {
             throw RunError.artifactNotReady(
                 "Qwen4 tokenizer loading requires complete rooted verification authority")
         }
-        let tokenizer = try Self.tokenizer(beneath: authority)
+        let tokenizer = try Self.tokenizer(beneath: authority, model: model)
         let evidence = authority.evidence
         guard let identity = evidence.index.tokenizer else {
             throw RunError.artifactNotReady("the container states no Qwen4 tokenizer")
@@ -52,7 +56,7 @@ final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable
         self.tokenizer = tokenizer
         self.reasoningEffort = reasoningEffort
         self.verifiedIdentity = VerifiedTokenizerIdentity(
-            model: .qwen4_35BA3B,
+            model: evidence.model,
             artifactRepository: evidence.repository.repoID,
             artifactRevision: evidence.repository.revision,
             sourceRepository: identity.sourceRepo,
@@ -69,17 +73,22 @@ final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable
     nonisolated(unsafe) private static var cached: (key: String, tokenizer: Qwen4Tokenizer)?
 
     /// The verified tokenizer of this exact tree, parsed once: every
-    /// preparation of a turn asks for it, and the tree it was read from is
-    /// part of the key.
-    private static func tokenizer(beneath authority: ArtifactRuntimeAuthority) throws
-        -> Qwen4Tokenizer
-    {
-        let key = Qwen4ProductArtifact.artifactKey(authority)
+    /// preparation of a turn asks for it, and the model plus tree it was read
+    /// from are part of the key.
+    private static func tokenizer(
+        beneath authority: ArtifactRuntimeAuthority, model: ModelID
+    ) throws -> Qwen4Tokenizer {
+        let source = Qwen4ProductArtifact.defaultSource(for: model)
+        let publication = Qwen4ProductArtifact.defaultPublication(for: model)
+        try Qwen4ProductArtifact.validateExecutionEvidence(
+            authority, source: source, publication: publication, model: model)
+        let key = "\(model.rawValue)\u{0}\(Qwen4ProductArtifact.artifactKey(authority))"
         if let hit = cacheLock.withLock({ cached?.key == key ? cached?.tokenizer : nil }) {
             try authority.validateCurrentBinding()
             return hit
         }
-        let tokenizer = try Qwen4ProductArtifact.loadTokenizer(authority)
+        let tokenizer = try Qwen4ProductArtifact.loadTokenizer(
+            authority, source: source, publication: publication, model: model)
         cacheLock.withLock { cached = (key, tokenizer) }
         return tokenizer
     }
@@ -127,46 +136,56 @@ final class Qwen4ProductTokenizer: VerifiedPromptTokenizing, @unchecked Sendable
 extension Qwen4DecodeRunner: ProductRunnerFacade {}
 
 enum Qwen4ProductRuntimeProvider {
-    static let registration = ProductModelRuntimeProvider(model: .qwen4_35BA3B) {
-        ModelRuntime.verified(
-            capabilities: Qwen4DecodeRunner().capabilities,
-            acceptsArtifact: { Qwen4ProductArtifact.acceptsProductCopy($0) },
-            inspectArtifact: { artifact in
-                guard let authority = artifact.runtimeAuthority else {
-                    throw RunError.artifactNotReady(
-                        "Qwen4 requires complete verification and a rooted runtime authority")
-                }
-                let container = try Qwen4ProductArtifact.openContainer(authority)
-                let ladder = try Qwen4DialLadder(
-                    container: container, residencyCeilingBytes: AppModel.residencyCeilingBytes)
-                return PreparedArtifactRuntimeInspection(
-                    census: nil,
-                    qwen4Ladder: ladder,
-                    progressLayerCount: container.config.numberOfLayers,
-                    // The model's own positions; how much of it a
-                    // conversation reaches is what its plan admits at its
-                    // budget, and the runner refuses past that with the
-                    // budget that would hold it.
-                    promptTokenCeiling: container.config.maximumPositionCount - 1,
-                    // The reply the conversation's budget holds after its
-                    // prompt, from the same ladder the run admits against;
-                    // the native pass moves no conversation length.
-                    responseTokenCeiling: { budget, promptTokens in
-                        ladder.replyCeiling(budgetBytes: budget, promptTokens: promptTokens)
-                    })
-            },
-            makeConversationTokenizer: { artifact, conversation in
-                try Qwen4ProductTokenizer(
-                    artifact: artifact,
-                    reasoningEffort: conversation.settings.qwen4ReasoningEffort)
-            },
-            makeConversationRunner: { conversation, context in
-                runner(
-                    for: conversation,
-                    chat: try chatContext(
-                        for: conversation, tokenizer: context.tokenizer,
-                        sessionFile: context.sessionFile))
-            })
+    static let registration = makeRegistration(for: .qwen4_35BA3B)
+    static let oq3eRegistration = makeRegistration(for: .qwen4_35BA3B_oQ3e)
+
+    private static func makeRegistration(for model: ModelID) -> ProductModelRuntimeProvider {
+        let source = Qwen4ProductArtifact.defaultSource(for: model)
+        let publication = Qwen4ProductArtifact.defaultPublication(for: model)
+        return ProductModelRuntimeProvider(model: model) {
+            ModelRuntime.verified(
+                capabilities: Qwen4DecodeRunner(model: model).capabilities,
+                acceptsArtifact: { Qwen4ProductArtifact.acceptsProductCopy($0, for: model) },
+                inspectArtifact: { artifact in
+                    guard let authority = artifact.runtimeAuthority else {
+                        throw RunError.artifactNotReady(
+                            "Qwen4 requires complete verification and a rooted runtime authority")
+                    }
+                    let container = try Qwen4ProductArtifact.openContainer(
+                        authority, source: source, publication: publication, model: model)
+                    let ladder = try Qwen4DialLadder(
+                        container: container, residencyCeilingBytes: AppModel.residencyCeilingBytes)
+                    return PreparedArtifactRuntimeInspection(
+                        census: nil,
+                        qwen4Ladder: ladder,
+                        progressLayerCount: container.config.numberOfLayers,
+                        // The model's own positions; how much of it a
+                        // conversation reaches is what its plan admits at its
+                        // budget, and the runner refuses past that with the
+                        // budget that would hold it.
+                        promptTokenCeiling: container.config.maximumPositionCount - 1,
+                        // The reply the conversation's budget holds after its
+                        // prompt, from the same ladder the run admits against;
+                        // the native pass moves no conversation length.
+                        responseTokenCeiling: { budget, promptTokens in
+                            ladder.replyCeiling(budgetBytes: budget, promptTokens: promptTokens)
+                        })
+                },
+                makeConversationTokenizer: { artifact, conversation in
+                    try Qwen4ProductTokenizer(
+                        artifact: artifact,
+                        reasoningEffort: conversation.settings.qwen4ReasoningEffort,
+                        model: model)
+                },
+                makeConversationRunner: { conversation, context in
+                    runner(
+                        for: conversation,
+                        model: model,
+                        chat: try chatContext(
+                            for: conversation, tokenizer: context.tokenizer,
+                            sessionFile: context.sessionFile))
+                })
+        }
     }
 
     /// The runner of one turn of `conversation`: the chat's own Draft ahead,
@@ -179,11 +198,16 @@ enum Qwen4ProductRuntimeProvider {
     /// off in the App.
     @MainActor
     static func runner(
-        for conversation: Conversation, chat: Qwen4ChatContext?,
+        for conversation: Conversation, model: ModelID? = nil, chat: Qwen4ChatContext?,
         defaults: UserDefaults = .standard
     ) -> Qwen4DecodeRunner {
+        let resolvedModel =
+            model
+            ?? (conversation.settings.model == .qwen4_35BA3B_oQ3e
+                ? .qwen4_35BA3B_oQ3e : .qwen4_35BA3B)
         let memory = Qwen4MemorySettings.read(from: defaults)
         return Qwen4DecodeRunner(
+            model: resolvedModel,
             chat: chat,
             residencyCeilingBytes: AppModel.residencyCeilingBytes,
             holdsRoutedExperts: memory.holdsRoutedExperts,

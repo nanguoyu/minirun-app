@@ -74,6 +74,9 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
     public var cleanMappableHeadBytes: UInt64
     /// Clean-mappable MTP dense stream bytes (always `0` for V4.1 backbone containers).
     public var cleanMappableMTPDenseBytes: UInt64
+    /// Exact host bytes allocated by the bounded split Engram page and embedding row
+    /// ``ByteBlockLRUCache`` instances in ``DeepSeekV41GGMLContainer`` (`0` when disabled).
+    public var engramHostCacheBytes: UInt64
 
     public init(
         numberOfLayers: Int,
@@ -113,7 +116,8 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
         cleanMappableDenseBytes: UInt64? = nil,
         cleanMappableHeadBytes: UInt64? = nil,
         cleanMappableGlobalNormBytes: UInt64? = nil,
-        cleanMappableMTPDenseBytes: UInt64 = 0
+        cleanMappableMTPDenseBytes: UInt64 = 0,
+        engramHostCacheBytes: UInt64 = 0
     ) {
         self.numberOfLayers = numberOfLayers
         self.hiddenSize = hiddenSize
@@ -162,6 +166,7 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
             ? Swift.min(cleanMappableHeadBytes ?? headBufferBytes, headBufferBytes)
             : 0
         self.cleanMappableMTPDenseBytes = mapsCleanResidentWeights ? cleanMappableMTPDenseBytes : 0
+        self.engramHostCacheBytes = engramHostCacheBytes
     }
 
     /// Derives the exact byte and geometry census from an opened ``DeepSeekV41GGMLContainer``
@@ -255,7 +260,8 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
             cleanMappableDenseBytes: cleanDenseTotal,
             cleanMappableHeadBytes: cleanHeadBytes,
             cleanMappableGlobalNormBytes: cleanGlobalNormBytes,
-            cleanMappableMTPDenseBytes: 0)
+            cleanMappableMTPDenseBytes: 0,
+            engramHostCacheBytes: UInt64(Swift.max(0, container.engramHostCacheBudgetBytes)))
     }
 
     /// Rows gathered per token from one split Engram table (`0` when no Engram layers exist).
@@ -270,15 +276,53 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
     }
 
     /// Resident dense stream bytes matching ``DeepSeekV41GGMLPass/memoryAccounting``:
-    /// `layer00..<L + global00` when `residentDenseStreams == true`, or `global00` only
-    /// when `residentDenseStreams == false` (where the executing layer stream is priced
-    /// in ``transientStepBytes(prefillPassTokens:plannedPositions:residentDenseStreams:headMode:)``).
-    public func denseStreamBytes(residentDenseStreams: Bool) throws -> UInt64 {
+    /// `layer00..<L + global00` when `residentDenseStreams == true`, or
+    /// `global00 + effectiveDepth * maxLayerDenseStreamBytes` when `residentDenseStreams == false`
+    /// (pre-allocated reusable ping-pong dense stream buffer(s)).
+    public func denseStreamBytes(
+        residentDenseStreams: Bool,
+        streamedDenseReadAheadDepth: Int = 1
+    ) throws -> UInt64 {
         if residentDenseStreams {
             return try DeepSeekV41GGMLMemoryPlan.checkedAdd(
                 layerDenseStreamBytes, globalNormStreamBytes)
         }
-        return globalNormStreamBytes
+        guard (1...2).contains(streamedDenseReadAheadDepth) else {
+            throw RunError.knobOutOfRange(
+                name: "streamedDenseReadAheadDepth",
+                value: "\(streamedDenseReadAheadDepth)",
+                allowed: "1...2")
+        }
+        let effectiveDepth = numberOfLayers > 1 ? streamedDenseReadAheadDepth : 1
+        let reusableSlots = try DeepSeekV41GGMLMemoryPlan.checkedMul(
+            maxLayerDenseStreamBytes, UInt64(effectiveDepth))
+        return try DeepSeekV41GGMLMemoryPlan.checkedAdd(globalNormStreamBytes, reusableSlots)
+    }
+
+    /// Resident output head buffer bytes matching ``DeepSeekV41GGMLPass/memoryAccounting``:
+    /// full `Q5_K` head (`headBufferBytes`) when `.resident`, or
+    /// `effectiveDepth * pageAligned(clampedRows * headRowBytes)` when `.streamed`
+    /// (pre-allocated reusable output-head window buffer(s)).
+    public func headBufferBytes(
+        headMode: DeepSeekV41GGMLPass.HeadMode,
+        streamedHeadReadAheadDepth: Int = 1
+    ) throws -> UInt64 {
+        switch headMode {
+        case .resident:
+            return headBufferBytes
+        case .streamed(let windowRows):
+            guard (1...2).contains(streamedHeadReadAheadDepth) else {
+                throw RunError.knobOutOfRange(
+                    name: "streamedHeadReadAheadDepth",
+                    value: "\(streamedHeadReadAheadDepth)",
+                    allowed: "1...2")
+            }
+            let clampedRows = Swift.min(Swift.max(1, windowRows), vocabularySize)
+            let effectiveDepth = clampedRows < vocabularySize ? streamedHeadReadAheadDepth : 1
+            let raw = try DeepSeekV41GGMLMemoryPlan.checkedMul(UInt64(clampedRows), headRowBytes)
+            let oneWindow = DeepSeekV41GGMLMemoryPlan.pageAligned(raw)
+            return try DeepSeekV41GGMLMemoryPlan.checkedMul(oneWindow, UInt64(effectiveDepth))
+        }
     }
 
     /// Sum of 1-slot bundle strides across all routed-expert layers in the slab pool.
@@ -606,15 +650,19 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
     /// - worst-case split Engram pages + row indices (`max` of one Engram layer at
     ///   prefill width `T` or all `engramLayerCount` layers simultaneously preloaded
     ///   during `T = 1` full-residency zero-sync decode),
-    /// - single-layer dense stream (`maxLayerDenseStreamBytes`) when `residentDenseStreams == false`,
-    /// - one streamed `Q5_K` output head window when `headMode` is `.streamed`,
     /// - indexer transient buffers (`scoresBuf` Metal + `rawScores` host + `idxsBuf`/`offsBuf`/`countsBuf`).
+    ///
+    /// Reusable streamed dense-stream and output-head window buffers are pre-allocated
+    /// for the pass lifetime and priced in ``denseStreamBytes(residentDenseStreams:streamedDenseReadAheadDepth:)``
+    /// and ``headBufferBytes(headMode:streamedHeadReadAheadDepth:)`` rather than here.
     public func transientStepBytes(
         prefillPassTokens: Int,
         plannedPositions: Int = 1,
         residentDenseStreams: Bool = true,
         headMode: DeepSeekV41GGMLPass.HeadMode
     ) throws -> UInt64 {
+        _ = residentDenseStreams
+        _ = headMode
         let T = UInt64(Swift.max(1, prefillPassTokens))
         let embRaw = try DeepSeekV41GGMLMemoryPlan.checkedMul(T, embeddingRowBytes)
         let embBytes = DeepSeekV41GGMLMemoryPlan.pageAligned(embRaw)
@@ -635,18 +683,6 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
             let singleTokenAllLayers = try DeepSeekV41GGMLMemoryPlan.checkedMul(
                 UInt64(engramLayerCount), try oneLayerBytes(tokens: 1))
             engramBytes = Swift.max(multiTokenOneLayer, singleTokenAllLayers)
-        }
-
-        let streamedDenseTransient: UInt64 = residentDenseStreams ? 0 : maxLayerDenseStreamBytes
-
-        let headTransient: UInt64
-        switch headMode {
-        case .resident:
-            headTransient = 0
-        case .streamed(let windowRows):
-            let clampedRows = UInt64(Swift.min(Swift.max(1, windowRows), vocabularySize))
-            let raw = try DeepSeekV41GGMLMemoryPlan.checkedMul(clampedRows, headRowBytes)
-            headTransient = DeepSeekV41GGMLMemoryPlan.pageAligned(raw)
         }
 
         // Indexer transient buffers (`DeepSeekV41GGMLPass.runAttentionAndMoEPrep`):
@@ -682,8 +718,6 @@ public struct DeepSeekV41GGMLMemoryCensus: Codable, Equatable, Sendable {
         }
 
         var total = try DeepSeekV41GGMLMemoryPlan.checkedAdd(embBytes, engramBytes)
-        total = try DeepSeekV41GGMLMemoryPlan.checkedAdd(total, streamedDenseTransient)
-        total = try DeepSeekV41GGMLMemoryPlan.checkedAdd(total, headTransient)
         total = try DeepSeekV41GGMLMemoryPlan.checkedAdd(total, indexerTransient)
         return total
     }
@@ -767,6 +801,10 @@ public struct DeepSeekV41GGMLMemoryPolicy: Codable, Equatable, Sendable {
     /// Whether a plan without an OS process limit may wire the slabs of streamed experts
     /// (``DeepSeekV41GGMLMemoryPlan/locksExpertSlabs``).
     public var locksExpertSlabs: Bool
+    /// Live process footprint held before the model was opened (`0` when unknown,
+    /// e.g. in standalone dial previews). Deducted from the `3/4` device-memory
+    /// working-set ceiling whenever `processLimitBytes != nil`.
+    public var entryFootprintBytes: UInt64
 
     public init(
         name: String = "Device",
@@ -786,7 +824,8 @@ public struct DeepSeekV41GGMLMemoryPolicy: Codable, Equatable, Sendable {
         mapsCleanResidentWeights: Bool = true,
         verifiesExpertDigests: Bool = false,
         expertGuessesPerLayer: Int = DeepSeekV41GGMLPass.Configuration.defaultExpertGuessesPerLayer,
-        locksExpertSlabs: Bool = DeepSeekV41GGMLMemoryPolicy.defaultLocksExpertSlabs
+        locksExpertSlabs: Bool = DeepSeekV41GGMLMemoryPolicy.defaultLocksExpertSlabs,
+        entryFootprintBytes: UInt64 = 0
     ) {
         self.name = name
         self.deviceCeilingBytes = deviceCeilingBytes
@@ -806,6 +845,7 @@ public struct DeepSeekV41GGMLMemoryPolicy: Codable, Equatable, Sendable {
         self.verifiesExpertDigests = verifiesExpertDigests
         self.expertGuessesPerLayer = expertGuessesPerLayer
         self.locksExpertSlabs = locksExpertSlabs
+        self.entryFootprintBytes = entryFootprintBytes
     }
 
     public var resolvedCeilingBytes: UInt64 {
@@ -837,7 +877,8 @@ public struct DeepSeekV41GGMLMemoryPolicy: Codable, Equatable, Sendable {
         processLimitBytes: UInt64?,
         residencyCeilingBytes: UInt64? = nil,
         maximumBufferBytes: UInt64? = nil,
-        name: String? = nil
+        name: String? = nil,
+        entryFootprintBytes: UInt64 = 0
     ) -> DeepSeekV41GGMLMemoryPolicy {
         let resolvedName = name ?? (processLimitBytes != nil ? "iOS" : "Mac")
         let ceiling: UInt64?
@@ -852,7 +893,8 @@ public struct DeepSeekV41GGMLMemoryPolicy: Codable, Equatable, Sendable {
             physicalMemoryBytes: physicalMemoryBytes,
             processLimitBytes: processLimitBytes,
             residencyCeilingBytes: residencyCeilingBytes,
-            maximumBufferBytes: maximumBufferBytes)
+            maximumBufferBytes: maximumBufferBytes,
+            entryFootprintBytes: entryFootprintBytes)
     }
 
     public static func forIOS(
@@ -860,14 +902,16 @@ public struct DeepSeekV41GGMLMemoryPolicy: Codable, Equatable, Sendable {
         physicalMemoryBytes: UInt64? = nil,
         residencyCeilingBytes: UInt64? = nil,
         maximumBufferBytes: UInt64? = nil,
-        name: String = "iOS"
+        name: String = "iOS",
+        entryFootprintBytes: UInt64 = 0
     ) -> DeepSeekV41GGMLMemoryPolicy {
         forDevice(
             physicalMemoryBytes: physicalMemoryBytes,
             processLimitBytes: processLimitBytes,
             residencyCeilingBytes: residencyCeilingBytes,
             maximumBufferBytes: maximumBufferBytes,
-            name: name)
+            name: name,
+            entryFootprintBytes: entryFootprintBytes)
     }
 
     public static func forMac(
@@ -933,6 +977,14 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
     public let isFullResidency: Bool
     /// Resident full `Q5_K` head or streamed row windows.
     public let headMode: DeepSeekV41GGMLPass.HeadMode
+    /// Number of pre-allocated reusable dense-stream `MTLBuffer`s (`0` when
+    /// ``residentDenseStreams`` is `true`; `2` for ping-pong read-ahead when the
+    /// budget fits, falling back to `1` on tighter budgets).
+    public let streamedDenseReadAheadDepth: Int
+    /// Number of pre-allocated reusable output-head window `MTLBuffer`s (`0` when
+    /// ``headMode`` is `.resident`; `2` for ping-pong read-ahead when the budget
+    /// fits and `windowRows < vocabularySize`, falling back to `1` otherwise).
+    public let streamedHeadReadAheadDepth: Int
     /// Whether descriptors open with `F_NOCACHE`.
     public let bypassesFileCache: Bool
     /// Whether `EXPB` v3 reads verify per-expert SHA-256 digests.
@@ -959,6 +1011,10 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
     public let residentWorkspaceBytes: UInt64
     /// Resident ``GGMLQuantMetalKernels`` grid lookup table bytes.
     public let quantKernelResidentBytes: UInt64
+    /// Host bytes allocated by the bounded split Engram page and embedding row LRU caches
+    /// in ``DeepSeekV41GGMLContainer`` (`0` when disabled; excluded from ``totalResidentMetalBytes``
+    /// and explicitly charged against ``requiredBytes`` and ``totalWorkingSetBytes``).
+    public let engramHostCacheBytes: UInt64
     /// Transient per-step embedding, split Engram page, indexer, optional single-layer dense stream,
     /// and optional streamed head window buffers.
     public let transientStepBytes: UInt64
@@ -985,13 +1041,13 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
 
     /// Total peak GPU + host working set including clean-mapped resident buffers.
     public var totalWorkingSetBytes: UInt64 {
-        totalResidentMetalBytes + transientStepBytes + nonWeightGPUReserveBytes
+        totalResidentMetalBytes + engramHostCacheBytes + transientStepBytes + nonWeightGPUReserveBytes
     }
 
     /// Total dirty peak bytes charged against ``budgetBytes`` (`phys_footprint`):
-    /// dirty anonymous resident Metal + transient step + non-weight GPU reserve.
+    /// dirty anonymous resident Metal + bounded Engram host cache + transient step + non-weight GPU reserve.
     public var requiredBytes: UInt64 {
-        dirtyResidentMetalBytes + transientStepBytes + nonWeightGPUReserveBytes
+        dirtyResidentMetalBytes + engramHostCacheBytes + transientStepBytes + nonWeightGPUReserveBytes
     }
 
     /// Unused bytes remaining inside ``effectiveBudgetBytes``.
@@ -1010,6 +1066,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             expertSlabWidth: expertSlabWidth,
             residentDenseStreams: residentDenseStreams,
             headMode: headMode,
+            streamedDenseReadAheadDepth: Swift.max(1, streamedDenseReadAheadDepth),
+            streamedHeadReadAheadDepth: Swift.max(1, streamedHeadReadAheadDepth),
             initialKVCapacity: initialKVCapacity,
             verifiesExpertDigests: verifiesExpertDigests,
             bypassesFileCache: bypassesFileCache,
@@ -1041,15 +1099,22 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             includesResidentHead: planned.headMode == .resident,
             includesResidentEmbedding: false,
             includesResidentEngram: false)
-        let expectedHead: UInt64 = planned.headMode == .resident ? verified.headBufferBytes : 0
-        let expectedPeakDense: UInt64 =
+        let expectedHead = try census.headBufferBytes(
+            headMode: planned.headMode,
+            streamedHeadReadAheadDepth: Swift.max(1, planned.streamedHeadReadAheadDepth))
+        let expectedVerifiedHead: UInt64 = planned.headMode == .resident ? verified.headBufferBytes : 0
+        let expectedDense = try census.denseStreamBytes(
+            residentDenseStreams: planned.residentDenseStreams,
+            streamedDenseReadAheadDepth: Swift.max(1, planned.streamedDenseReadAheadDepth))
+        let expectedVerifiedDense: UInt64 =
             planned.residentDenseStreams
-            ? planned.denseStreamBytes
-            : try checkedAdd(planned.denseStreamBytes, census.maxLayerDenseStreamBytes)
+            ? expectedDense
+            : try checkedAdd(census.globalNormStreamBytes, census.maxLayerDenseStreamBytes)
         let expectedContainerResident = try checkedAdd(
-            try checkedAdd(expectedPeakDense, planned.expertSlabBytes),
-            expectedHead)
+            try checkedAdd(expectedVerifiedDense, planned.expertSlabBytes),
+            expectedVerifiedHead)
         guard verified.totalExpertSlabBytes == planned.expertSlabBytes,
+            expectedDense == planned.denseStreamBytes,
             expectedHead == planned.headBufferBytes,
             verified.totalResidentBytes == expectedContainerResident
         else {
@@ -1089,6 +1154,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             width: floorWidth,
             residentDenseStreams: false,
             headMode: .streamed(windowRows: minWindow),
+            streamedDenseReadAheadDepth: 1,
+            streamedHeadReadAheadDepth: 1,
             plannedPositions: plannedPositions,
             prefillPassTokens: floorPassTokens,
             policy: policy)
@@ -1109,6 +1176,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
                 width: floorWidth,
                 residentDenseStreams: true,
                 headMode: .streamed(windowRows: minWindow),
+                streamedDenseReadAheadDepth: 1,
+                streamedHeadReadAheadDepth: 1,
                 plannedPositions: plannedPositions,
                 prefillPassTokens: floorPassTokens,
                 policy: policy)
@@ -1119,6 +1188,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
                     width: floorWidth,
                     residentDenseStreams: true,
                     headMode: .resident,
+                    streamedDenseReadAheadDepth: 1,
+                    streamedHeadReadAheadDepth: 1,
                     plannedPositions: plannedPositions,
                     prefillPassTokens: floorPassTokens,
                     policy: policy)
@@ -1257,6 +1328,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
                     census: census,
                     residentDenseStreams: true,
                     headMode: .resident,
+                    streamedDenseReadAheadDepth: 1,
+                    streamedHeadReadAheadDepth: 1,
                     minWidth: minAllowedWidth,
                     maxWidth: maxAllowedWidth,
                     budgetBytes: budgetBytes,
@@ -1283,41 +1356,58 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         }
 
         // 2. Try Rung 3 (resident dense + streamed Q5_K head + SLRU).
+        //    Prefer double-buffered head windows (depth 2) when windowRows < V and budget fits.
         if !policy.prefersStreamedDense {
             for passTokens in passCandidates {
                 for windowRows in windowCandidates where windowRows >= 1 {
-                    if let candidate = try selectCandidate(
-                        census: census,
-                        residentDenseStreams: true,
-                        headMode: .streamed(windowRows: windowRows),
-                        minWidth: minAllowedWidth,
-                        maxWidth: maxAllowedWidth,
-                        budgetBytes: budgetBytes,
-                        plannedPositions: plannedPositions,
-                        prefillPassTokens: passTokens,
-                        policy: policy)
-                    {
-                        return candidate
+                    let headDepths = windowRows < census.vocabularySize ? [2, 1] : [1]
+                    for headDepth in headDepths {
+                        if let candidate = try selectCandidate(
+                            census: census,
+                            residentDenseStreams: true,
+                            headMode: .streamed(windowRows: windowRows),
+                            streamedDenseReadAheadDepth: 1,
+                            streamedHeadReadAheadDepth: headDepth,
+                            minWidth: minAllowedWidth,
+                            maxWidth: maxAllowedWidth,
+                            budgetBytes: budgetBytes,
+                            plannedPositions: plannedPositions,
+                            prefillPassTokens: passTokens,
+                            policy: policy)
+                        {
+                            return candidate
+                        }
                     }
                 }
             }
         }
 
         // 3. Try Rung 4 (single-layer streamed dense + streamed Q5_K head + SLRU).
-        for passTokens in passCandidates {
-            for windowRows in windowCandidates where windowRows >= 1 {
-                if let candidate = try selectCandidate(
-                    census: census,
-                    residentDenseStreams: false,
-                    headMode: .streamed(windowRows: windowRows),
-                    minWidth: minAllowedWidth,
-                    maxWidth: maxAllowedWidth,
-                    budgetBytes: budgetBytes,
-                    plannedPositions: plannedPositions,
-                    prefillPassTokens: passTokens,
-                    policy: policy)
-                {
-                    return candidate
+        //    Prefer ping-pong depth 2 dense read-ahead (eliminating serial per-layer dense
+        //    I/O stalls) and depth 2 head windows when budget fits; fall back cleanly to
+        //    depth 1 reusable buffers on tighter budgets.
+        let denseDepthCandidates = census.numberOfLayers > 1 ? [2, 1] : [1]
+        for denseDepth in denseDepthCandidates {
+            for passTokens in passCandidates {
+                for windowRows in windowCandidates where windowRows >= 1 {
+                    let headDepths = windowRows < census.vocabularySize ? [2, 1] : [1]
+                    for headDepth in headDepths {
+                        if let candidate = try selectCandidate(
+                            census: census,
+                            residentDenseStreams: false,
+                            headMode: .streamed(windowRows: windowRows),
+                            streamedDenseReadAheadDepth: denseDepth,
+                            streamedHeadReadAheadDepth: headDepth,
+                            minWidth: minAllowedWidth,
+                            maxWidth: maxAllowedWidth,
+                            budgetBytes: budgetBytes,
+                            plannedPositions: plannedPositions,
+                            prefillPassTokens: passTokens,
+                            policy: policy)
+                        {
+                            return candidate
+                        }
+                    }
                 }
             }
         }
@@ -1351,20 +1441,39 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
 
     // MARK: - Private Pricing & Selection Helpers
 
+    /// `3/4` device-memory ceiling under an OS per-process memory limit
+    /// (`Qwen4HeldExpertRule` convention): `deviceBytes = min(processLimitBytes, phys)`,
+    /// minus `deviceBytes / 4` and `policy.entryFootprintBytes` (saturating at `0`).
+    /// Returns `nil` when `policy.processLimitBytes == nil`.
+    static func processLimitCeilingBytes(policy: DeepSeekV41GGMLMemoryPolicy) -> UInt64? {
+        guard let processLimit = policy.processLimitBytes else { return nil }
+        let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
+        let deviceBytes = Swift.min(processLimit, phys)
+        let margin = deviceBytes / 4
+        let (taken, overflow) = policy.entryFootprintBytes.addingReportingOverflow(margin)
+        return (!overflow && deviceBytes > taken) ? (deviceBytes - taken) : 0
+    }
+
     /// Combined ceiling on `totalWorkingSetBytes` (`requiredBytes + cleanMappedResidentBytes`):
-    /// always enforces `policy.residencyCeilingBytes`, and when clean-mapped bytes are credited
-    /// outside dirty `phys_footprint`, also caps total working set below resolved physical memory
-    /// (`policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory`) minus OS headroom
-    /// (`1/8` under a per-process limit, `1/16` otherwise) so clean pages cannot thrash physical RAM.
+    /// - Always enforces `policy.residencyCeilingBytes`.
+    /// - Whenever `policy.processLimitBytes != nil` (iOS / iPadOS), caps total working set to
+    ///   `deviceBytes - deviceBytes / 4 - policy.entryFootprintBytes`
+    ///   (`deviceBytes = min(processLimitBytes, phys)`, `Qwen4HeldExpertRule` convention) so the
+    ///   working set leaves `1/4` uncompressed headroom against VM-compressor thrashing and Jetsam.
+    /// - On macOS (`policy.processLimitBytes == nil`), when clean-mapped bytes are credited
+    ///   outside dirty `phys_footprint`, caps total working set below `phys - phys / 16`.
     static func workingSetCeilingBytes(
         policy: DeepSeekV41GGMLMemoryPolicy,
         cleanMappedBytes: UInt64
     ) -> UInt64? {
         var ceiling = policy.residencyCeilingBytes
-        if cleanMappedBytes > 0 {
+        if let processCeiling = processLimitCeilingBytes(policy: policy) {
+            ceiling = ceiling.map { (existing: UInt64) -> UInt64 in
+                Swift.min(existing, processCeiling)
+            } ?? processCeiling
+        } else if cleanMappedBytes > 0 {
             let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
-            let divisor: UInt64 = policy.processLimitBytes != nil ? 8 : 16
-            let osHeadroom = phys / divisor
+            let osHeadroom = phys / 16
             let physCeiling = phys > osHeadroom ? phys - osHeadroom : 0
             ceiling = ceiling.map { (existing: UInt64) -> UInt64 in
                 Swift.min(existing, physCeiling)
@@ -1416,6 +1525,7 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         let stateBufferBytes: UInt64
         let residentWorkspaceBytes: UInt64
         let quantKernelResidentBytes: UInt64
+        let engramHostCacheBytes: UInt64
         let transientStepBytes: UInt64
         let nonWeightGPUReserveBytes: UInt64
         let cleanMappedResidentBytes: UInt64
@@ -1427,6 +1537,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         census: DeepSeekV41GGMLMemoryCensus,
         residentDenseStreams: Bool,
         headMode: DeepSeekV41GGMLPass.HeadMode,
+        streamedDenseReadAheadDepth: Int,
+        streamedHeadReadAheadDepth: Int,
         minWidth: Int,
         maxWidth: Int,
         budgetBytes: UInt64,
@@ -1440,6 +1552,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             census: census,
             residentDenseStreams: residentDenseStreams,
             headMode: headMode,
+            streamedDenseReadAheadDepth: streamedDenseReadAheadDepth,
+            streamedHeadReadAheadDepth: streamedHeadReadAheadDepth,
             plannedPositions: plannedPositions,
             prefillPassTokens: prefillPassTokens,
             policy: policy)
@@ -1477,6 +1591,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             width: chosenWidth,
             residentDenseStreams: residentDenseStreams,
             headMode: headMode,
+            streamedDenseReadAheadDepth: streamedDenseReadAheadDepth,
+            streamedHeadReadAheadDepth: streamedHeadReadAheadDepth,
             plannedPositions: plannedPositions,
             prefillPassTokens: prefillPassTokens,
             policy: policy)
@@ -1505,6 +1621,18 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             resolvedBypass = (policy.processLimitBytes != nil) || (rung != .fullResidency)
         }
 
+        let recordedDenseDepth: Int = residentDenseStreams
+            ? 0
+            : (census.numberOfLayers > 1 ? streamedDenseReadAheadDepth : 1)
+        let recordedHeadDepth: Int
+        switch headMode {
+        case .resident:
+            recordedHeadDepth = 0
+        case .streamed(let windowRows):
+            let clamped = Swift.min(Swift.max(1, windowRows), census.vocabularySize)
+            recordedHeadDepth = clamped < census.vocabularySize ? streamedHeadReadAheadDepth : 1
+        }
+
         return DeepSeekV41GGMLMemoryPlan(
             rung: rung,
             budgetBytes: budgetBytes,
@@ -1517,6 +1645,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             residentDenseStreams: residentDenseStreams,
             isFullResidency: isFull,
             headMode: headMode,
+            streamedDenseReadAheadDepth: recordedDenseDepth,
+            streamedHeadReadAheadDepth: recordedHeadDepth,
             bypassesFileCache: resolvedBypass,
             verifiesExpertDigests: policy.verifiesExpertDigests,
             expertGuessesPerLayer: policy.expertGuessesPerLayer,
@@ -1528,6 +1658,7 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             stateBufferBytes: breakdown.stateBufferBytes,
             residentWorkspaceBytes: breakdown.residentWorkspaceBytes,
             quantKernelResidentBytes: breakdown.quantKernelResidentBytes,
+            engramHostCacheBytes: breakdown.engramHostCacheBytes,
             transientStepBytes: breakdown.transientStepBytes,
             nonWeightGPUReserveBytes: breakdown.nonWeightGPUReserveBytes,
             cleanMappedResidentBytes: breakdown.cleanMappedResidentBytes)
@@ -1539,6 +1670,7 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         let stateBufferBytes: UInt64
         let residentWorkspaceBytes: UInt64
         let quantKernelResidentBytes: UInt64
+        let engramHostCacheBytes: UInt64
         let transientStepBytes: UInt64
         let nonWeightGPUReserveBytes: UInt64
         let cleanMappedResidentBytes: UInt64
@@ -1550,15 +1682,22 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         census: DeepSeekV41GGMLMemoryCensus,
         residentDenseStreams: Bool,
         headMode: DeepSeekV41GGMLPass.HeadMode,
+        streamedDenseReadAheadDepth: Int,
+        streamedHeadReadAheadDepth: Int,
         plannedPositions: Int,
         prefillPassTokens: Int,
         policy: DeepSeekV41GGMLMemoryPolicy
     ) throws -> FixedCost {
-        let dense = try census.denseStreamBytes(residentDenseStreams: residentDenseStreams)
-        let head: UInt64 = headMode == .resident ? census.headBufferBytes : 0
+        let dense = try census.denseStreamBytes(
+            residentDenseStreams: residentDenseStreams,
+            streamedDenseReadAheadDepth: streamedDenseReadAheadDepth)
+        let head = try census.headBufferBytes(
+            headMode: headMode,
+            streamedHeadReadAheadDepth: streamedHeadReadAheadDepth)
         let state = try census.stateBufferBytes(forPositions: plannedPositions)
         let workspace = try census.residentWorkspaceBytes(prefillPassTokens: prefillPassTokens)
         let quant = UInt64(GGMLQuantMetalKernels.gridTablesByteCount)
+        let engramHostCache = census.engramHostCacheBytes
         let transient = try census.transientStepBytes(
             prefillPassTokens: prefillPassTokens,
             plannedPositions: plannedPositions,
@@ -1569,6 +1708,7 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         sum = try checkedAdd(sum, state)
         sum = try checkedAdd(sum, workspace)
         sum = try checkedAdd(sum, quant)
+        sum = try checkedAdd(sum, engramHostCache)
         sum = try checkedAdd(sum, transient)
         sum = try checkedAdd(sum, policy.nonWeightGPUReserveBytes)
 
@@ -1587,6 +1727,7 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             stateBufferBytes: state,
             residentWorkspaceBytes: workspace,
             quantKernelResidentBytes: quant,
+            engramHostCacheBytes: engramHostCache,
             transientStepBytes: transient,
             nonWeightGPUReserveBytes: policy.nonWeightGPUReserveBytes,
             cleanMappedResidentBytes: cleanMapped,
@@ -1599,6 +1740,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
         width: Int,
         residentDenseStreams: Bool,
         headMode: DeepSeekV41GGMLPass.HeadMode,
+        streamedDenseReadAheadDepth: Int,
+        streamedHeadReadAheadDepth: Int,
         plannedPositions: Int,
         prefillPassTokens: Int,
         policy: DeepSeekV41GGMLMemoryPolicy
@@ -1607,6 +1750,8 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             census: census,
             residentDenseStreams: residentDenseStreams,
             headMode: headMode,
+            streamedDenseReadAheadDepth: streamedDenseReadAheadDepth,
+            streamedHeadReadAheadDepth: streamedHeadReadAheadDepth,
             plannedPositions: plannedPositions,
             prefillPassTokens: prefillPassTokens,
             policy: policy)
@@ -1622,6 +1767,7 @@ public struct DeepSeekV41GGMLMemoryPlan: Equatable, Sendable {
             stateBufferBytes: fixed.stateBufferBytes,
             residentWorkspaceBytes: try checkedAdd(fixed.residentWorkspaceBytes, streamed),
             quantKernelResidentBytes: fixed.quantKernelResidentBytes,
+            engramHostCacheBytes: fixed.engramHostCacheBytes,
             transientStepBytes: fixed.transientStepBytes,
             nonWeightGPUReserveBytes: fixed.nonWeightGPUReserveBytes,
             cleanMappedResidentBytes: fixed.cleanMappedResidentBytes,

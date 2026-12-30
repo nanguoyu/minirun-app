@@ -42,6 +42,16 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
     /// ``Qwen4CleanMappingCensus/none`` for a container on removable or
     /// external storage, or with the mapping off: every pinned byte priced.
     public var cleanMapping: Qwen4CleanMappingCensus
+    /// One MTP expert's gate, up and down tiles, as a held slot stores them
+    /// (``Qwen4ExpertTileBytes``); empty when the container carries no MTP head
+    /// or the census was stated without separate MTP tile geometry.
+    public var mtpExpertTiles: [Qwen4ExpertTileBytes]
+    /// One MTP expert's three projections, one tile each; 0 falls back to
+    /// ``expertBytes``.
+    public var mtpSingleExpertBytes: UInt64
+    /// The widest single tile of an MTP expert; 0 falls back to
+    /// ``largestExpertTileBytes``.
+    public var mtpLargestExpertTileBytes: UInt64
 
     public init(
         layers: Int, expertsPerToken: Int, routedExperts: Int, layerDenseBytes: UInt64,
@@ -49,10 +59,16 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
         headTileBytes: UInt64, embeddingRowBytes: UInt64, ngramPageBytes: UInt64, ngramHeads: Int,
         routedExpertBytes: UInt64, expertBytes: UInt64, largestExpertTileBytes: UInt64,
         mtpDenseBytes: UInt64, mtpExpertBytes: UInt64, expertTiles: [Qwen4ExpertTileBytes] = [],
-        cleanMapping: Qwen4CleanMappingCensus = .none
+        cleanMapping: Qwen4CleanMappingCensus = .none,
+        mtpExpertTiles: [Qwen4ExpertTileBytes] = [],
+        mtpSingleExpertBytes: UInt64 = 0,
+        mtpLargestExpertTileBytes: UInt64 = 0
     ) {
         self.expertTiles = expertTiles
         self.cleanMapping = cleanMapping
+        self.mtpExpertTiles = mtpExpertTiles
+        self.mtpSingleExpertBytes = mtpSingleExpertBytes
+        self.mtpLargestExpertTileBytes = mtpLargestExpertTileBytes
         self.layers = layers
         self.expertsPerToken = expertsPerToken
         self.routedExperts = routedExperts
@@ -69,6 +85,38 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
         self.largestExpertTileBytes = largestExpertTileBytes
         self.mtpDenseBytes = mtpDenseBytes
         self.mtpExpertBytes = mtpExpertBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        layers = try container.decode(Int.self, forKey: .layers)
+        expertsPerToken = try container.decode(Int.self, forKey: .expertsPerToken)
+        routedExperts = try container.decode(Int.self, forKey: .routedExperts)
+        layerDenseBytes = try container.decode(UInt64.self, forKey: .layerDenseBytes)
+        largestLayerDenseBytes = try container.decode(UInt64.self, forKey: .largestLayerDenseBytes)
+        finalMixerBytes = try container.decode(UInt64.self, forKey: .finalMixerBytes)
+        headBytes = try container.decode(UInt64.self, forKey: .headBytes)
+        headTileBytes = try container.decode(UInt64.self, forKey: .headTileBytes)
+        embeddingRowBytes = try container.decode(UInt64.self, forKey: .embeddingRowBytes)
+        ngramPageBytes = try container.decode(UInt64.self, forKey: .ngramPageBytes)
+        ngramHeads = try container.decode(Int.self, forKey: .ngramHeads)
+        routedExpertBytes = try container.decode(UInt64.self, forKey: .routedExpertBytes)
+        expertBytes = try container.decode(UInt64.self, forKey: .expertBytes)
+        largestExpertTileBytes = try container.decode(UInt64.self, forKey: .largestExpertTileBytes)
+        mtpDenseBytes = try container.decode(UInt64.self, forKey: .mtpDenseBytes)
+        mtpExpertBytes = try container.decode(UInt64.self, forKey: .mtpExpertBytes)
+        expertTiles =
+            try container.decodeIfPresent([Qwen4ExpertTileBytes].self, forKey: .expertTiles) ?? []
+        cleanMapping =
+            try container.decodeIfPresent(Qwen4CleanMappingCensus.self, forKey: .cleanMapping)
+            ?? .none
+        mtpExpertTiles =
+            try container.decodeIfPresent([Qwen4ExpertTileBytes].self, forKey: .mtpExpertTiles)
+            ?? []
+        mtpSingleExpertBytes =
+            try container.decodeIfPresent(UInt64.self, forKey: .mtpSingleExpertBytes) ?? 0
+        mtpLargestExpertTileBytes =
+            try container.decodeIfPresent(UInt64.self, forKey: .mtpLargestExpertTileBytes) ?? 0
     }
 
     public init(manifest: Qwen4Manifest, config: Qwen4Config) throws {
@@ -110,6 +158,25 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
             }
             tiles.append(tile)
         }
+        let carriesMTP = Self.carriesMTPHead(manifest)
+        var mtpStrides = [UInt64]()
+        var mtpTiles = [Qwen4ExpertTileBytes]()
+        if carriesMTP, let mtpUnit = manifest.mtpUnits.first {
+            for projection in ["gate", "up", "down"] {
+                let (path, stated) = try manifest.expertProjectionTile(
+                    unit: mtpUnit, kind: projection)
+                mtpStrides.append(UInt64(stated.tileStride))
+                let tile = Qwen4ExpertTileBytes(
+                    packedBytes: UInt64(stated.rows * stated.cols * stated.bits / 8),
+                    scaleBytes: UInt64(stated.rows * (stated.cols / stated.groupSize) * 2))
+                guard tile.tileBytes == UInt64(stated.tileStride) else {
+                    throw Qwen4Error.artifact(
+                        "\(path): a \(stated.tileStride)-byte tile is not \(tile.packedBytes) "
+                            + "packed and twice \(tile.scaleBytes) scale bytes")
+                }
+                mtpTiles.append(tile)
+            }
+        }
         self.init(
             layers: config.numberOfLayers, expertsPerToken: config.expertsPerToken,
             routedExperts: config.routedExpertCount,
@@ -123,9 +190,12 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
             ngramPageBytes: 4096, ngramHeads: config.ngramHeadCount,
             routedExpertBytes: families["routed_expert"] ?? 0, expertBytes: strides.reduce(0, +),
             largestExpertTileBytes: strides.max() ?? 0,
-            mtpDenseBytes: Self.carriesMTPHead(manifest) ? families["mtp_dense"] ?? 0 : 0,
-            mtpExpertBytes: Self.carriesMTPHead(manifest) ? families["mtp_routed_expert"] ?? 0 : 0,
-            expertTiles: tiles)
+            mtpDenseBytes: carriesMTP ? families["mtp_dense"] ?? 0 : 0,
+            mtpExpertBytes: carriesMTP ? families["mtp_routed_expert"] ?? 0 : 0,
+            expertTiles: tiles,
+            mtpExpertTiles: mtpTiles,
+            mtpSingleExpertBytes: mtpStrides.reduce(0, +),
+            mtpLargestExpertTileBytes: mtpStrides.max() ?? 0)
     }
 
     /// The census of an opened container: the manifest's figures, and what a
@@ -189,11 +259,68 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
         UInt64(layers) * heldExpertLayerBytes(width: width)
     }
 
+    /// One MTP expert's three projections, falling back to ``expertBytes``
+    /// when no separate MTP expert byte count is stored.
+    public var resolvedMTPSingleExpertBytes: UInt64 {
+        if mtpSingleExpertBytes > 0 { return mtpSingleExpertBytes }
+        if !mtpExpertTiles.isEmpty { return mtpExpertTiles.reduce(0) { $0 + $1.tileBytes } }
+        return expertBytes
+    }
+
+    /// The widest single tile of an MTP expert, falling back to
+    /// ``largestExpertTileBytes`` when no separate MTP tile stride is stored.
+    public var resolvedMTPLargestExpertTileBytes: UInt64 {
+        if mtpLargestExpertTileBytes > 0 { return mtpLargestExpertTileBytes }
+        if let widest = mtpExpertTiles.map(\.tileBytes).max() { return widest }
+        return largestExpertTileBytes
+    }
+
+    /// What the MTP head's layer of a held pool of `width` experts reserves:
+    /// per projection, the packed, scale and bias arrays at `width` slots,
+    /// using ``mtpExpertTiles`` when present so a higher-bit MTP head on a
+    /// lower-bit model prices its real slab size, and falling back to
+    /// ``heldExpertLayerBytes(width:)`` otherwise.
+    public func heldMTPExpertLayerBytes(width: Int) -> UInt64 {
+        guard width > 0 else { return 0 }
+        if !mtpExpertTiles.isEmpty {
+            return mtpExpertTiles.reduce(0) {
+                $0
+                    + Qwen4ExpertSlabPool.reservedBytes(
+                        width: width, packedBytes: Int($1.packedBytes),
+                        scaleBytes: Int($1.scaleBytes))
+            }
+        }
+        if mtpSingleExpertBytes > 0 {
+            return UInt64(width) * mtpSingleExpertBytes
+        }
+        return heldExpertLayerBytes(width: width)
+    }
+
+    /// The largest single array the MTP head's held slab of `width` allocates:
+    /// one projection's packed values over `width` slots, falling back to the
+    /// main decoder layer's widest packed tile when no separate MTP tile
+    /// geometry is stored.
+    public func largestHeldMTPArrayBytes(width: Int) -> UInt64 {
+        guard width > 0 else { return 0 }
+        if let widest = mtpExpertTiles.map(\.packedBytes).max() {
+            return UInt64(width) * widest
+        }
+        if mtpLargestExpertTileBytes > 0 {
+            return UInt64(width) * mtpLargestExpertTileBytes
+        }
+        let mainWidest = expertTiles.map(\.packedBytes).max() ?? largestExpertTileBytes
+        return UInt64(width) * mainWidest
+    }
+
     /// The largest single array a held pool of `width` allocates: one
-    /// projection's packed values over `width` slots.
+    /// projection's packed values over `width` slots, across main decoder
+    /// layers and (when the container carries an MTP head) the MTP layer.
     public func largestHeldArrayBytes(width: Int) -> UInt64 {
+        guard width > 0 else { return 0 }
         let widest = expertTiles.map(\.packedBytes).max() ?? largestExpertTileBytes
-        return UInt64(width) * widest
+        let mainBytes = UInt64(width) * widest
+        guard mtpExpertBytes > 0 else { return mainBytes }
+        return Swift.max(mainBytes, largestHeldMTPArrayBytes(width: width))
     }
 
     /// Bytes a decode token reads with nothing pinned and no expert found in

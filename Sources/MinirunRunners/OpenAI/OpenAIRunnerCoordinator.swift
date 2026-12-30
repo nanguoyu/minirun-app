@@ -10,7 +10,7 @@ import StorageCore
 public struct OpenAIRegisteredModel: Sendable {
     /// Model identifier exposed in `/v1/models` and matched against `request.model`.
     public let id: String
-    /// Internal catalog model identifier (`.qwen4_35BA3B` or `.deepseekV41Flash`).
+    /// Internal catalog model identifier (`.qwen4_35BA3B`, `.qwen4_35BA3B_oQ3e`, or `.deepseekV41Flash`).
     public let modelID: ModelID
     public let ownedBy: String
     public let artifact: ArtifactReference
@@ -35,8 +35,8 @@ public struct OpenAIRegisteredModel: Sendable {
         defaultMaxTokens: Int = 512,
         qwen4KVQuantMode: Qwen4KVQuantMode = .bf16,
         qwen4DefaultReasoningEffort: Qwen4ReasoningEffort = .off,
-        qwen4Source: Qwen4ContainerSource = .artifactA,
-        qwen4Publication: HuggingFaceRepoRef = Qwen4ProductArtifact.pinnedPublication,
+        qwen4Source: Qwen4ContainerSource? = nil,
+        qwen4Publication: HuggingFaceRepoRef? = nil,
         qwen4Policy: Qwen4MemoryPolicy = .current,
         residencyCeilingBytes: UInt64? = GPUResidencyLimits.current().residencyCeilingBytes,
         systemCheckpointMinimumTokens: Int = Qwen4PrefixMatcher.defaultSystemCheckpointMinimumTokens,
@@ -51,8 +51,9 @@ public struct OpenAIRegisteredModel: Sendable {
         self.defaultMaxTokens = max(1, defaultMaxTokens)
         self.qwen4KVQuantMode = qwen4KVQuantMode
         self.qwen4DefaultReasoningEffort = qwen4DefaultReasoningEffort
-        self.qwen4Source = qwen4Source
-        self.qwen4Publication = qwen4Publication
+        self.qwen4Source = qwen4Source ?? Qwen4ProductArtifact.defaultSource(for: modelID)
+        self.qwen4Publication =
+            qwen4Publication ?? Qwen4ProductArtifact.defaultPublication(for: modelID)
         self.qwen4Policy = qwen4Policy
         self.residencyCeilingBytes = residencyCeilingBytes
         self.systemCheckpointMinimumTokens = systemCheckpointMinimumTokens
@@ -69,10 +70,65 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
     private var orderedIDs: [String]
     private var cachedQwen4Tokenizers: [String: Qwen4Tokenizer] = [:]
     private let createdTimestamp: Int
+    /// Optional bounded L2 single-file disk prefix-state cache (`nil` by default so unit
+    /// tests never pollute user caches unless injected).
+    public let prefixDiskCache: LongPrefixDiskCache?
 
-    public init(
+    /// Internal prompt/token codec seam for synthetic-fixture end-to-end tests whose
+    /// tiny container vocabulary (`1024`) cannot index real `tiktoken.model` special IDs.
+    /// Production always leaves this `nil` and loads the verified `Qwen4Tokenizer`.
+    struct Qwen4PromptCodec: Sendable {
+        let stopTokenIDs: [Int]
+        let encodePrompt: @Sendable ([Qwen4ChatMessage], Qwen4ReasoningEffort, [String]) throws -> [Int]
+        let leadingSystemPrefixTokenCount:
+            @Sendable ([Qwen4ChatMessage], Qwen4ReasoningEffort, [String]) throws -> Int?
+        let encodeContinuationSuffix:
+            @Sendable ([Qwen4ChatMessage], Qwen4ReasoningEffort, [Qwen4ToolCall]?) throws -> [Int]
+        let decodeTokens: @Sendable ([Int]) -> String
+    }
+
+    /// Internal planning telemetry emitted once per Qwen4 turn for end-to-end tests.
+    struct Qwen4TurnPlanObservation: Equatable, Sendable {
+        let initialPrefixPlan: Qwen4PrefixPlan
+        let finalPrefixPlan: Qwen4PrefixPlan
+        let blockTokens: Int
+        let planPassTokens: Int
+        let planPassLimit: Qwen4PassLimit
+        let diskCacheChunkWidth: Int
+        let promptTokenCount: Int
+    }
+
+    private let qwen4PromptCodec: Qwen4PromptCodec?
+    private let onQwen4TurnPlanned: (@Sendable (Qwen4TurnPlanObservation) -> Void)?
+
+    public convenience init(
         models: [OpenAIRegisteredModel],
-        createdTimestamp: Int = Int(Date().timeIntervalSince1970)
+        createdTimestamp: Int = Int(Date().timeIntervalSince1970),
+        prefixDiskCacheDirectory: URL? = nil,
+        prefixDiskCacheMaxEntries: Int = LongPrefixDiskCache.defaultMaxEntries,
+        prefixDiskCacheMaxTotalBytes: UInt64 = LongPrefixDiskCache.defaultMaxTotalBytes,
+        prefixDiskCacheMinimumTokens: Int = LongPrefixDiskCache.defaultMinimumPrefixTokens
+    ) {
+        self.init(
+            models: models,
+            createdTimestamp: createdTimestamp,
+            prefixDiskCacheDirectory: prefixDiskCacheDirectory,
+            prefixDiskCacheMaxEntries: prefixDiskCacheMaxEntries,
+            prefixDiskCacheMaxTotalBytes: prefixDiskCacheMaxTotalBytes,
+            prefixDiskCacheMinimumTokens: prefixDiskCacheMinimumTokens,
+            qwen4PromptCodec: nil,
+            onQwen4TurnPlanned: nil)
+    }
+
+    init(
+        models: [OpenAIRegisteredModel],
+        createdTimestamp: Int = Int(Date().timeIntervalSince1970),
+        prefixDiskCacheDirectory: URL? = nil,
+        prefixDiskCacheMaxEntries: Int = LongPrefixDiskCache.defaultMaxEntries,
+        prefixDiskCacheMaxTotalBytes: UInt64 = LongPrefixDiskCache.defaultMaxTotalBytes,
+        prefixDiskCacheMinimumTokens: Int = LongPrefixDiskCache.defaultMinimumPrefixTokens,
+        qwen4PromptCodec: Qwen4PromptCodec?,
+        onQwen4TurnPlanned: (@Sendable (Qwen4TurnPlanObservation) -> Void)?
     ) {
         var map: [String: OpenAIRegisteredModel] = [:]
         var order: [String] = []
@@ -85,6 +141,17 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
         self.modelsByID = map
         self.orderedIDs = order
         self.createdTimestamp = createdTimestamp
+        self.qwen4PromptCodec = qwen4PromptCodec
+        self.onQwen4TurnPlanned = onQwen4TurnPlanned
+        if let dir = prefixDiskCacheDirectory {
+            self.prefixDiskCache = try? LongPrefixDiskCache(
+                directory: dir,
+                maxEntries: prefixDiskCacheMaxEntries,
+                maxTotalBytes: prefixDiskCacheMaxTotalBytes,
+                minimumPrefixTokens: prefixDiskCacheMinimumTokens)
+        } else {
+            self.prefixDiskCache = nil
+        }
     }
 
     public func updateModels(_ models: [OpenAIRegisteredModel]) {
@@ -113,7 +180,7 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
     public func startsInsideThinking(for request: ValidatedChatCompletionRequest) async -> Bool {
         guard let entry = registeredModel(named: request.model) else { return false }
         switch entry.modelID {
-        case .qwen4_35BA3B:
+        case .qwen4_35BA3B, .qwen4_35BA3B_oQ3e:
             let effort = Qwen4PrefixMatcher.mapReasoningEffort(
                 request.reasoningEffort, default: entry.qwen4DefaultReasoningEffort)
             return effort != .off
@@ -127,7 +194,7 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
     {
         guard let entry = registeredModel(named: request.model) else { return .auto }
         switch entry.modelID {
-        case .qwen4_35BA3B:
+        case .qwen4_35BA3B, .qwen4_35BA3B_oQ3e:
             return .qwenXML
         case .deepseekV41Flash:
             return .deepSeekDSML
@@ -155,7 +222,7 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     do {
                         let result: LocalAPIChatCompletionResult
                         switch entry.modelID {
-                        case .qwen4_35BA3B:
+                        case .qwen4_35BA3B, .qwen4_35BA3B_oQ3e:
                             result = try self.runQwen4(
                                 entry: entry,
                                 request: request,
@@ -204,23 +271,35 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     "Qwen4 requires complete verification and a rooted runtime authority")
             }
             try Qwen4ProductArtifact.validateExecutionEvidence(
-                authority, source: entry.qwen4Source, publication: entry.qwen4Publication)
+                authority, source: entry.qwen4Source, publication: entry.qwen4Publication,
+                model: entry.modelID)
             try authority.validateCurrentBinding()
 
             let artifactKey = Qwen4ProductArtifact.artifactKey(authority)
-            let tokenizer = try loadQwen4Tokenizer(
-                authority: authority, artifactKey: artifactKey, publication: entry.qwen4Publication)
+            let tokenizer: Qwen4Tokenizer?
+            if qwen4PromptCodec != nil {
+                tokenizer = nil
+            } else {
+                tokenizer = try loadQwen4Tokenizer(
+                    authority: authority, artifactKey: artifactKey, source: entry.qwen4Source,
+                    publication: entry.qwen4Publication, model: entry.modelID)
+            }
 
             let effort = Qwen4PrefixMatcher.mapReasoningEffort(
                 request.reasoningEffort, default: entry.qwen4DefaultReasoningEffort)
             let qwenMessages = Qwen4PrefixMatcher.convertMessages(request.messages)
             let effectiveToolSchemas = Self.effectiveToolSchemas(for: request)
-            let promptIDs = try Qwen4ChatEncoding(
-                messages: qwenMessages,
-                reasoningEffort: effort,
-                addGenerationPrompt: true,
-                toolSchemas: effectiveToolSchemas
-            ).encode(using: tokenizer)
+            let promptIDs: [Int]
+            if let codec = qwen4PromptCodec {
+                promptIDs = try codec.encodePrompt(qwenMessages, effort, effectiveToolSchemas)
+            } else {
+                promptIDs = try Qwen4ChatEncoding(
+                    messages: qwenMessages,
+                    reasoningEffort: effort,
+                    addGenerationPrompt: true,
+                    toolSchemas: effectiveToolSchemas
+                ).encode(using: tokenizer!)
+            }
 
             guard !promptIDs.isEmpty else {
                 throw OpenAIAPIError.invalidRequest("Encoded prompt is empty", param: "messages")
@@ -230,8 +309,15 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 temperature: request.temperature, topP: request.topP, seed: request.seed)
             let budget = entry.memoryBudgetBytes
             var policy = entry.qwen4Policy.withKVQuantMode(entry.qwen4KVQuantMode)
-            policy.nativeDecode = true
+            if policy.nativeDecode == nil {
+                policy.nativeDecode = true
+            }
             let kvMode = policy.resolvedKVQuantMode
+            let diskCacheChunkWidth = LongPrefixDiskCache.resolvedChunkAlignment(
+                statedPassTokens: policy.statedPassTokens)
+            let effectiveDiskMinTokens: Int? = prefixDiskCache.map {
+                Swift.max(entry.systemCheckpointMinimumTokens, $0.minimumPrefixTokens)
+            }
 
             _ = ProcessFileLimit.raiseIfNeeded()
             if cancellation.isCancelled { throw CancellationError() }
@@ -252,7 +338,8 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
 
             let container = try held?.container
                 ?? Qwen4ProductArtifact.openContainer(
-                    authority, source: entry.qwen4Source, publication: entry.qwen4Publication)
+                    authority, source: entry.qwen4Source, publication: entry.qwen4Publication,
+                    model: entry.modelID)
 
             let effectiveResidencyCeiling = Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
                 entry.residencyCeilingBytes,
@@ -264,7 +351,8 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 residencyCeilingBytes: effectiveResidencyCeiling,
                 mapsCleanFiles: true)
 
-            // Resolve prefix reuse plan (exact token-ID -> canonical message -> 1-slot system ckpt -> full).
+            // Resolve prefix reuse plan (exact token-ID -> canonical message -> 1-slot system ckpt -> L2 disk cache -> full)
+            // BEFORE `ladder.mtpChoice` so disk prefix cache hits price `blockTokens = delta.count`.
             let priorSnapshot: Qwen4PrefixMatcher.PriorTurnSnapshot? = held.map { h in
                 Qwen4PrefixMatcher.PriorTurnSnapshot(
                     consumedTokenIDs: h.session.consumedTokenIDs,
@@ -276,18 +364,73 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     assistantToolCalls: h.lastAssistantToolCalls,
                     reasoningEffort: h.lastReasoningEffort)
             }
-            let systemPrefixCount = try Qwen4PrefixMatcher.leadingSystemPrefixTokenCount(
-                messages: qwenMessages,
-                reasoningEffort: effort,
-                toolSchemas: effectiveToolSchemas,
-                using: tokenizer)
+            let systemPrefixCount: Int?
+            if let codec = qwen4PromptCodec {
+                systemPrefixCount = try codec.leadingSystemPrefixTokenCount(
+                    qwenMessages, effort, effectiveToolSchemas)
+            } else {
+                systemPrefixCount = try Qwen4PrefixMatcher.leadingSystemPrefixTokenCount(
+                    messages: qwenMessages,
+                    reasoningEffort: effort,
+                    toolSchemas: effectiveToolSchemas,
+                    using: tokenizer!)
+            }
             let precedingAssistantToolCalls: [Qwen4ToolCall]? = {
                 guard let prior = priorSnapshot,
                     qwenMessages.count > prior.requestMessages.count
                 else { return nil }
                 return qwenMessages[prior.requestMessages.count].toolCalls
             }()
-            var prefixPlan = try Qwen4PrefixMatcher.resolve(
+
+            let sessionBinding = Qwen4SessionBinding(
+                sourceRepository: container.manifest.sourceRepository,
+                sourceRevision: container.manifest.sourceRevision,
+                publicationRevision: authority.evidence.repository.revision,
+                treeIdentity: authority.evidence.treeIdentity)
+
+            var validatedDiskEntries: [LongPrefixDiskCache.Key: LongPrefixDiskCache.EntryInfo] = [:]
+
+            func validateDiskCacheEntry(prefixIDs: [Int], maxPositions: Int) -> Bool {
+                guard let diskCache = prefixDiskCache,
+                    let minTokens = effectiveDiskMinTokens,
+                    prefixIDs.count >= minTokens,
+                    prefixIDs.count < promptIDs.count,
+                    prefixIDs.count <= maxPositions
+                else { return false }
+                let diskKey = LongPrefixDiskCache.makeKey(
+                    artifactKey: artifactKey,
+                    inferenceRevision: Qwen4SessionState.inferenceRevision,
+                    kvQuantMode: kvMode,
+                    chunkWidth: diskCacheChunkWidth,
+                    prefixTokenIDs: prefixIDs)
+                let info: LongPrefixDiskCache.EntryInfo
+                if let cached = validatedDiskEntries[diskKey],
+                    let current = diskCache.entryInfo(for: diskKey),
+                    current == cached
+                {
+                    info = cached
+                } else {
+                    guard
+                        let verified = diskCache.validateSnapshot(
+                            for: diskKey,
+                            expectedPrefixTokenIDs: prefixIDs,
+                            container: container,
+                            binding: sessionBinding)
+                    else {
+                        validatedDiskEntries.removeValue(forKey: diskKey)
+                        return false
+                    }
+                    validatedDiskEntries[diskKey] = verified
+                    info = verified
+                }
+                return info.key.kvQuantMode == kvMode
+                    && info.key.chunkWidth == diskCacheChunkWidth
+                    && info.prefixTokenCount == prefixIDs.count
+                    && info.fileBytes > 0
+                    && info.fileBytes <= budget
+            }
+
+            let initialPrefixPlan = try Qwen4PrefixMatcher.resolve(
                 promptIDs: promptIDs,
                 messages: qwenMessages,
                 reasoningEffort: effort,
@@ -296,67 +439,193 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 systemCheckpointTokenIDs: held?.systemCheckpoint?.tokenIDs,
                 systemPrefixTokenCount: systemPrefixCount,
                 encodeContinuationSuffix: { remaining, reqEffort in
-                    try Qwen4PrefixMatcher.encodeContinuationSuffix(
+                    if let codec = self.qwen4PromptCodec {
+                        return try codec.encodeContinuationSuffix(
+                            remaining, reqEffort, precedingAssistantToolCalls)
+                    }
+                    return try Qwen4PrefixMatcher.encodeContinuationSuffix(
                         remainingMessages: remaining,
                         reasoningEffort: reqEffort,
                         precedingToolCalls: precedingAssistantToolCalls,
-                        using: tokenizer)
+                        using: tokenizer!)
                 },
-                systemCheckpointMinimumTokens: entry.systemCheckpointMinimumTokens)
+                systemCheckpointMinimumTokens: entry.systemCheckpointMinimumTokens,
+                chunkWidth: prefixDiskCache != nil ? diskCacheChunkWidth : nil,
+                diskPrefixMinimumTokens: effectiveDiskMinTokens,
+                diskPrefixCacheLookup: prefixDiskCache == nil
+                    ? nil
+                    : { prefixIDs in
+                        validateDiskCacheEntry(
+                            prefixIDs: prefixIDs,
+                            maxPositions: container.config.maximumPositionCount)
+                    })
 
-            let positions: Int
-            let blockTokens: Int
-            switch prefixPlan {
-            case .exactTokenPrefix(let cached, let delta):
-                positions = cached + delta.count + max(1, maxNewTokens) - 1
-                blockTokens = delta.count
-            case .canonicalMessageContinuation(_, let continuation):
-                guard let live = held?.session else {
-                    positions = promptIDs.count + max(1, maxNewTokens) - 1
-                    blockTokens = promptIDs.count
+            let fallbackSystemPrefix: Int? = {
+                guard let len = systemPrefixCount,
+                    len >= entry.systemCheckpointMinimumTokens,
+                    len < promptIDs.count
+                else { return nil }
+                return len
+            }()
+
+            func plannedPositionsAndBlockTokens(
+                for candidatePlan: Qwen4PrefixPlan
+            ) -> (positions: Int, blockTokens: Int) {
+                switch candidatePlan {
+                case .exactTokenPrefix(let cached, let delta):
+                    return (cached + delta.count + max(1, maxNewTokens) - 1, delta.count)
+                case .canonicalMessageContinuation(_, let continuation):
+                    guard let live = held?.session else {
+                        return (promptIDs.count + max(1, maxNewTokens) - 1, promptIDs.count)
+                    }
+                    return (
+                        live.positions(afterTurnOf: continuation, maxNewTokens: maxNewTokens),
+                        live.fedTokenIDs(for: continuation).count
+                    )
+                case .systemCheckpoint(let cached, let delta),
+                    .diskPrefixCache(let cached, let delta):
+                    return (cached + delta.count + max(1, maxNewTokens) - 1, delta.count)
+                case .fullPrefill:
+                    return (promptIDs.count + max(1, maxNewTokens) - 1, promptIDs.count)
+                }
+            }
+
+            func fallbackPlanAfterInRAMLoss(maxPositions: Int) -> Qwen4PrefixPlan {
+                if prefixDiskCache != nil,
+                    let minTokens = effectiveDiskMinTokens,
+                    let rawPrefixCount = systemPrefixCount,
+                    let alignedLen = LongPrefixDiskCache.alignedPrefixLength(
+                        prefixTokenCount: rawPrefixCount,
+                        promptTokenCount: promptIDs.count,
+                        chunkWidth: diskCacheChunkWidth,
+                        minimumTokens: minTokens),
+                    validateDiskCacheEntry(
+                        prefixIDs: Array(promptIDs[..<alignedLen]),
+                        maxPositions: maxPositions)
+                {
+                    return .diskPrefixCache(
+                        cachedTokens: alignedLen,
+                        deltaTokenIDs: Array(promptIDs[alignedLen...]))
+                }
+                return .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
+            }
+
+            let draftsWithMTP = Self.shouldDraftWithMTP(
+                hasMTPExpertUnits: !container.mtpExpertUnits.isEmpty, sampling: sampling)
+            let mtpEvidence = Qwen4MTPEvidence.forHead(
+                sourceRevision: container.manifest.sourceRevision,
+                thinking: effort != .off)
+
+            func chooseLadderPlan(
+                positions: Int,
+                blockTokens: Int,
+                previousHeldExperts: Int
+            ) throws -> (plan: Qwen4MemoryPlan, mtp: Qwen4MTPPlan) {
+                if positions > container.config.maximumPositionCount {
+                    if let held { ActiveHeldModelStore.holdQwen4OpenAI(held) }
+                    throw RunError.promptNotSupported(
+                        reason: "this conversation would reach \(positions) positions; Qwen4 holds "
+                            + "\(container.config.maximumPositionCount)")
+                }
+                guard
+                    let chosen = ladder.mtpChoice(
+                        budgetBytes: budget,
+                        positions: positions,
+                        blockTokens: blockTokens,
+                        holdsExperts: true,
+                        previousHeldExpertsPerLayer: previousHeldExperts,
+                        enabled: draftsWithMTP,
+                        evidence: mtpEvidence)
+                else {
+                    if let held { ActiveHeldModelStore.holdQwen4OpenAI(held) }
+                    let floor = ladder.withoutNativePass.plan(.floor, positions: positions)
+                    throw RunError.budgetBelowMinimum(
+                        declared: budget, minimum: floor.requiredBytes, model: entry.modelID)
+                }
+                return chosen
+            }
+
+            var prefixPlan = initialPrefixPlan
+            var (positions, plannedBlockTokens) = plannedPositionsAndBlockTokens(for: prefixPlan)
+            var chosen = try chooseLadderPlan(
+                positions: positions,
+                blockTokens: plannedBlockTokens,
+                previousHeldExperts: held?.rung == .layerDenseAndHead
+                    ? (held?.model.experts.held?.width ?? 0) : 0)
+
+            // Converge `prefixPlan` and `ladder.mtpChoice` across any post-ladder downgrade
+            // (rung switch, RAM system-checkpoint headroom eviction, or disk-cache/plan
+            // incompatibility) BEFORE opening or mutating `Qwen4Model`, so `plan.passTokens`
+            // and `minimumPassTokens` admission always reflect the final `blockTokens`.
+            var droppedHeldForRungSwitch = false
+            var droppedSystemCheckpointForHeadroom = false
+            for _ in 0..<4 {
+                let candidatePlan = chosen.plan
+                let candidateMTP = chosen.mtp
+                let requiredWithMTP = candidatePlan.requiredBytes &+ candidateMTP.bytes
+                let freeHeadroom = budget > requiredWithMTP ? budget - requiredWithMTP : 0
+                var nextPrefixPlan = prefixPlan
+
+                if let current = held, current.rung != candidatePlan.rung {
+                    droppedHeldForRungSwitch = true
+                    switch nextPrefixPlan {
+                    case .exactTokenPrefix, .canonicalMessageContinuation, .systemCheckpoint:
+                        nextPrefixPlan = fallbackPlanAfterInRAMLoss(
+                            maxPositions: candidatePlan.contextPositions)
+                    case .diskPrefixCache, .fullPrefill:
+                        break
+                    }
+                }
+
+                if !droppedHeldForRungSwitch,
+                    let existingCkpt = held?.systemCheckpoint,
+                    existingCkpt.residentBytes > freeHeadroom
+                {
+                    droppedSystemCheckpointForHeadroom = true
+                    if case .systemCheckpoint = nextPrefixPlan {
+                        nextPrefixPlan = fallbackPlanAfterInRAMLoss(
+                            maxPositions: candidatePlan.contextPositions)
+                    }
+                }
+
+                if case .diskPrefixCache(let cached, _) = nextPrefixPlan {
+                    let compatible =
+                        cached > 0
+                        && cached < promptIDs.count
+                        && cached <= candidatePlan.contextPositions
+                        && candidatePlan.policy.resolvedKVQuantMode == kvMode
+                        && validateDiskCacheEntry(
+                            prefixIDs: Array(promptIDs[..<cached]),
+                            maxPositions: candidatePlan.contextPositions)
+                    if !compatible {
+                        nextPrefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
+                    }
+                }
+
+                if nextPrefixPlan == prefixPlan {
                     break
                 }
-                positions = live.positions(afterTurnOf: continuation, maxNewTokens: maxNewTokens)
-                blockTokens = live.fedTokenIDs(for: continuation).count
-            case .systemCheckpoint(let cached, let delta):
-                positions = cached + delta.count + max(1, maxNewTokens) - 1
-                blockTokens = delta.count
-            case .fullPrefill:
-                positions = promptIDs.count + max(1, maxNewTokens) - 1
-                blockTokens = promptIDs.count
+
+                prefixPlan = nextPrefixPlan
+                let updated = plannedPositionsAndBlockTokens(for: prefixPlan)
+                if updated.blockTokens != plannedBlockTokens
+                    || updated.positions != candidatePlan.contextPositions
+                {
+                    positions = updated.positions
+                    plannedBlockTokens = updated.blockTokens
+                    let prevHeld =
+                        (!droppedHeldForRungSwitch && held?.rung == .layerDenseAndHead)
+                        ? (held?.model.experts.held?.width ?? 0) : 0
+                    chosen = try chooseLadderPlan(
+                        positions: positions,
+                        blockTokens: plannedBlockTokens,
+                        previousHeldExperts: prevHeld)
+                }
             }
 
-            if positions > container.config.maximumPositionCount {
-                if let held { ActiveHeldModelStore.holdQwen4OpenAI(held) }
-                throw RunError.promptNotSupported(
-                    reason: "this conversation would reach \(positions) positions; Qwen4 holds "
-                        + "\(container.config.maximumPositionCount)")
-            }
-
-            let previousHeld =
-                held?.rung == .layerDenseAndHead ? (held?.model.experts.held?.width ?? 0) : 0
-            let draftsWithMTP = sampling.isGreedy && !container.mtpExpertUnits.isEmpty
-            guard
-                let chosen = ladder.mtpChoice(
-                    budgetBytes: budget,
-                    positions: positions,
-                    blockTokens: blockTokens,
-                    holdsExperts: true,
-                    previousHeldExpertsPerLayer: previousHeld,
-                    enabled: draftsWithMTP,
-                    evidence: Qwen4MTPEvidence.forHead(
-                        sourceRevision: container.manifest.sourceRevision,
-                        thinking: effort != .off))
-            else {
-                if let held { ActiveHeldModelStore.holdQwen4OpenAI(held) }
-                let floor = ladder.withoutNativePass.plan(.floor, positions: positions)
-                throw RunError.budgetBelowMinimum(
-                    declared: budget, minimum: floor.requiredBytes, model: .qwen4_35BA3B)
-            }
-
-            let plan = chosen.plan
-            let mtp = chosen.mtp
-            let turnIsNative = plan.nativeDecodeBytes != nil
+            var plan = chosen.plan
+            var mtp = chosen.mtp
+            var turnIsNative = plan.nativeDecodeBytes != nil
             let requiredWithMTP = plan.requiredBytes &+ mtp.bytes
             let freeHeadroom = budget > requiredWithMTP ? budget - requiredWithMTP : 0
             var maxSystemCheckpointBytes: UInt64? =
@@ -371,19 +640,13 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 warmModel.releaseNativeVerifyRows()
             }
 
-            // If we have an existing system checkpoint that no longer fits in free headroom,
-            // drop it before running so we never overshoot the declared budget.
-            if let existingCkpt = held?.systemCheckpoint,
-                existingCkpt.residentBytes > freeHeadroom
-            {
+            // Apply RAM system-checkpoint headroom eviction decided during convergence.
+            if droppedSystemCheckpointForHeadroom, held?.systemCheckpoint != nil {
                 held?.systemCheckpoint = nil
                 MLX.Memory.clearCache()
-                if case .systemCheckpoint = prefixPlan {
-                    prefixPlan = .fullPrefill(systemPrefixLength: nil)
-                }
             }
 
-            let streamingSlots =
+            var streamingSlots =
                 mtp.expertPoolSlots > 0
                 ? mtp.expertPoolSlots : (plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil)
             MLX.Memory.cacheLimit = Int(clamping: plan.mlxCacheBytes)
@@ -393,14 +656,12 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
             var activeSession: Qwen4ChatSession? = held?.session
             var activeCheckpoint: Qwen4SystemCheckpoint? = held?.systemCheckpoint
 
-            if let current = held, current.rung == plan.rung {
+            if !droppedHeldForRungSwitch, let current = held, current.rung == plan.rung {
                 model = current.model
                 if model.streamSchedule != plan.streamSchedule {
                     try model.setStreamSchedule(plan.streamSchedule)
                 }
-                if (model.mtpHead != nil) != (mtp.depth > 0) {
-                    try model.setLoadsMTPHead(mtp.depth > 0)
-                }
+                try Self.reconcileMTPHead(on: model, targetDepth: mtp.depth)
                 let currentHeld = model.experts.held?.width ?? 0
                 let currentSlots = model.experts.streamingPoolSlots
                 if currentHeld != plan.heldExpertsPerLayer
@@ -433,20 +694,6 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 if held != nil {
                     held = nil
                     MLX.Memory.clearCache()
-                }
-                let fallbackSystemPrefix: Int? = {
-                    guard let len = systemPrefixCount,
-                        len >= entry.systemCheckpointMinimumTokens,
-                        len < promptIDs.count
-                    else { return nil }
-                    return len
-                }()
-                if case .exactTokenPrefix = prefixPlan {
-                    prefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
-                } else if case .canonicalMessageContinuation = prefixPlan {
-                    prefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
-                } else if case .systemCheckpoint = prefixPlan {
-                    prefixPlan = .fullPrefill(systemPrefixLength: fallbackSystemPrefix)
                 }
                 guard let residency = plan.rung.residency else {
                     throw RunError.pinPlanUnitUnsupported(plan.rung.rawValue)
@@ -492,7 +739,7 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     MLX.Memory.clearCache()
                     throw RunError.budgetBelowMinimum(
                         declared: budget, minimum: plan.requiredBytes + mtp.bytes + shortfall,
-                        model: .qwen4_35BA3B)
+                        model: entry.modelID)
                 }
                 if width != (model.experts.held?.width ?? 0) {
                     MLX.Memory.clearCache()
@@ -514,7 +761,76 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     held?.systemCheckpoint = nil
                     MLX.Memory.clearCache()
                     if case .systemCheckpoint = prefixPlan {
-                        prefixPlan = .fullPrefill(systemPrefixLength: nil)
+                        prefixPlan = fallbackPlanAfterInRAMLoss(maxPositions: plan.contextPositions)
+                        let updated = plannedPositionsAndBlockTokens(for: prefixPlan)
+                        if updated.blockTokens > plannedBlockTokens {
+                            guard
+                                let replanned = ladder.mtpChoice(
+                                    budgetBytes: budget,
+                                    positions: updated.positions,
+                                    blockTokens: updated.blockTokens,
+                                    holdsExperts: true,
+                                    previousHeldExpertsPerLayer: model.experts.held?.width ?? 0,
+                                    enabled: draftsWithMTP,
+                                    evidence: mtpEvidence),
+                                replanned.plan.rung == plan.rung,
+                                let replanWidth = Qwen4RunEngine.heldWidthCoveringMappingShortfall(
+                                    plan: replanned.plan, mtpBytes: replanned.mtp.bytes,
+                                    census: ladder.census, budgetBytes: budget,
+                                    shortfallBytes: shortfall)
+                            else {
+                                activeSession = nil
+                                activeCheckpoint = nil
+                                held = nil
+                                MLX.Memory.clearCache()
+                                let floor = ladder.withoutNativePass.plan(
+                                    .floor, positions: updated.positions)
+                                throw RunError.budgetBelowMinimum(
+                                    declared: budget,
+                                    minimum: floor.requiredBytes &+ shortfall,
+                                    model: entry.modelID)
+                            }
+                            plan = replanned.plan
+                            mtp = replanned.mtp
+                            turnIsNative = plan.nativeDecodeBytes != nil
+                            plannedBlockTokens = updated.blockTokens
+                            streamingSlots =
+                                mtp.expertPoolSlots > 0
+                                ? mtp.expertPoolSlots
+                                : (plan.expertPoolSlots > 0 ? plan.expertPoolSlots : nil)
+                            let currentHeldWidth = model.experts.held?.width ?? 0
+                            let currentStreamSlots = model.experts.streamingPoolSlots
+                            if replanWidth != currentHeldWidth
+                                || (replanWidth == 0 && streamingSlots != nil
+                                    && currentStreamSlots != streamingSlots)
+                            {
+                                MLX.Memory.clearCache()
+                                try model.setHeldExpertsPerLayer(
+                                    replanWidth, streamingSlots: streamingSlots)
+                            }
+                            try Self.reconcileMTPHead(on: model, targetDepth: mtp.depth)
+                            if model.streamSchedule != plan.streamSchedule {
+                                try model.setStreamSchedule(plan.streamSchedule)
+                            }
+                            if model.options.nativeDecode != turnIsNative {
+                                model.setNativeDecode(turnIsNative)
+                            }
+                            if !turnIsNative, model.nativeDecodeBytes > 0 {
+                                model.releaseNativeDecode()
+                            }
+                            if mtp.depth == 0, model.nativeVerifyBytes > 0 {
+                                model.releaseNativeVerifyRows()
+                            }
+                            MLX.Memory.cacheLimit = Int(clamping: plan.mlxCacheBytes)
+                            let replanHeldBytes = ladder.census.heldExpertBytes(width: replanWidth)
+                            let replanRequired =
+                                (plan.requiredBytes - plan.heldExpertBytes)
+                                &+ replanHeldBytes &+ mtp.bytes &+ shortfall
+                            let replanFree = budget > replanRequired ? budget - replanRequired : 0
+                            maxSystemCheckpointBytes =
+                                replanFree >= entry.systemCheckpointRequiredHeadroomBytes
+                                ? replanFree : nil
+                        }
                     }
                 }
             }
@@ -545,9 +861,10 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
             // Request passed admission and budget check: signal server to open SSE stream.
             onAccepted()
 
-            var streamingDecoder = tokenizer.streamingDecoder()
+            var streamingDecoder = tokenizer?.streamingDecoder()
             var emittedTokens: [Int] = []
-            let stopSet = Set(Qwen4Conversation.endOfTurnTokenIDs)
+            let stopTokenIDs = qwen4PromptCodec?.stopTokenIDs ?? Qwen4Conversation.endOfTurnTokenIDs
+            let stopSet = Set(stopTokenIDs)
 
             let observer = Qwen4ChatSession.Observer(
                 checkpoint: {
@@ -557,12 +874,36 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 token: { _, tokenID, _ in
                     emittedTokens.append(tokenID)
                     guard !stopSet.contains(tokenID) else { return }
-                    let piece = streamingDecoder.append(tokenID)
+                    let piece: String
+                    if let codec = self.qwen4PromptCodec {
+                        piece = codec.decodeTokens([tokenID])
+                    } else {
+                        piece = streamingDecoder?.append(tokenID) ?? ""
+                    }
                     if !piece.isEmpty {
                         onTextDelta(piece)
                     }
                 })
 
+            onQwen4TurnPlanned?(
+                Qwen4TurnPlanObservation(
+                    initialPrefixPlan: initialPrefixPlan,
+                    finalPrefixPlan: prefixPlan,
+                    blockTokens: plannedBlockTokens,
+                    planPassTokens: plan.passTokens,
+                    planPassLimit: plan.passLimit,
+                    diskCacheChunkWidth: diskCacheChunkWidth,
+                    promptTokenCount: promptIDs.count))
+
+            func decodeReplyTokens(_ tokenIDs: [Int]) -> String {
+                let visible = Array(tokenIDs.prefix { !stopSet.contains($0) })
+                if let codec = qwen4PromptCodec {
+                    return codec.decodeTokens(visible)
+                }
+                return tokenizer?.decode(visible) ?? ""
+            }
+
+            var resolvedCachedTokens = 0
             let outcome: Qwen4OpenAITurnOutcome
             do {
                 outcome = try Qwen4OpenAITurnExecutor.execute(
@@ -576,18 +917,25 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                     maxSystemCheckpointBytes: maxSystemCheckpointBytes,
                     maxNewTokens: maxNewTokens,
                     passTokens: plan.passTokens,
-                    mtpDepth: sampling.isGreedy ? mtp.depth : 0,
-                    mtpGate: sampling.isGreedy ? mtp.gate : nil,
+                    stopTokenIDs: stopTokenIDs,
+                    mtpDepth: mtp.depth,
+                    mtpGate: mtp.gate,
                     sampling: sampling,
-                    observer: observer)
+                    observer: observer,
+                    diskPrefixCache: prefixDiskCache,
+                    diskPrefixChunkWidth: prefixDiskCache != nil ? diskCacheChunkWidth : nil,
+                    diskPrefixMinimumTokens: effectiveDiskMinTokens,
+                    sessionBinding: sessionBinding,
+                    onResolvedPlan: { _, cached in
+                        resolvedCachedTokens = cached
+                    })
             } catch let stopped as Qwen4ChatSession.Stopped
                 where stopped.underlying is CancellationError
             {
-                let tail = streamingDecoder.finish()
+                let tail = streamingDecoder?.finish() ?? ""
                 if !tail.isEmpty { onTextDelta(tail) }
                 if stopped.prefillCompleted, let live = activeSession, live.isUsable {
-                    let fullRaw = tokenizer.decode(
-                        Array(stopped.generatedTokenIDs.prefix { !stopSet.contains($0) }))
+                    let fullRaw = decodeReplyTokens(stopped.generatedTokenIDs)
                     let parsedReply = Self.splitQwen4Reply(
                         fullRaw,
                         startsInsideThinking: effort != .off,
@@ -610,19 +958,10 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                             systemCheckpoint: activeCheckpoint,
                             entryFootprintBytes: entryFootprint,
                             entryGPUAllocatedBytes: entryGPUAllocated))
-                    let cached: Int
-                    switch prefixPlan {
-                    case .exactTokenPrefix(let c, _),
-                        .canonicalMessageContinuation(let c, _),
-                        .systemCheckpoint(let c, _):
-                        cached = c
-                    case .fullPrefill:
-                        cached = 0
-                    }
                     return LocalAPIChatCompletionResult(
                         finishReason: "stop",
                         promptTokens: promptIDs.count,
-                        cachedTokens: cached,
+                        cachedTokens: resolvedCachedTokens,
                         completionTokens: stopped.generatedTokenIDs.count)
                 }
                 activeSession = nil
@@ -639,14 +978,13 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 throw error
             }
 
-            let tail = streamingDecoder.finish()
+            let tail = streamingDecoder?.finish() ?? ""
             if !tail.isEmpty {
                 onTextDelta(tail)
             }
 
             if let live = activeSession, live.isUsable {
-                let fullRaw = tokenizer.decode(
-                    Array(outcome.generatedTokenIDs.prefix { !stopSet.contains($0) }))
+                let fullRaw = decodeReplyTokens(outcome.generatedTokenIDs)
                 let parsedReply = Self.splitQwen4Reply(
                     fullRaw,
                     startsInsideThinking: effort != .off,
@@ -1042,14 +1380,18 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
     private func loadQwen4Tokenizer(
         authority: ArtifactRuntimeAuthority,
         artifactKey: String,
-        publication: HuggingFaceRepoRef
+        source: Qwen4ContainerSource,
+        publication: HuggingFaceRepoRef,
+        model: ModelID
     ) throws -> Qwen4Tokenizer {
-        if let cached = lock.withLock({ cachedQwen4Tokenizers[artifactKey] }) {
+        let cacheKey = "\(model.rawValue)\u{0}\(artifactKey)"
+        if let cached = lock.withLock({ cachedQwen4Tokenizers[cacheKey] }) {
             try authority.validateCurrentBinding()
             return cached
         }
-        let loaded = try Qwen4ProductArtifact.loadTokenizer(authority, publication: publication)
-        lock.withLock { cachedQwen4Tokenizers[artifactKey] = loaded }
+        let loaded = try Qwen4ProductArtifact.loadTokenizer(
+            authority, source: source, publication: publication, model: model)
+        lock.withLock { cachedQwen4Tokenizers[cacheKey] = loaded }
         return loaded
     }
 
@@ -1174,6 +1516,30 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
             heldBytes: heldBytes,
             denseReadAheadBytes: denseReadAheadBytes,
             pinning: pinning)
+    }
+
+    /// Whether Qwen4 speculative MTP drafting should be enabled for this turn.
+    ///
+    /// Lossless deterministic-draft rejection sampling supports both greedy
+    /// (`temperature <= 0`) and stochastic (`temperature > 0`) turns without
+    /// unloading or reloading `mtpHead` across mixed-temperature API traffic.
+    static func shouldDraftWithMTP(
+        hasMTPExpertUnits: Bool,
+        sampling: SamplingParameters
+    ) -> Bool {
+        _ = sampling
+        return hasMTPExpertUnits
+    }
+
+    /// Reconciles `model.mtpHead` residency against `targetDepth`, calling
+    /// `setLoadsMTPHead` only on actual state transitions. Returns `true` if a
+    /// load or unload occurred.
+    @discardableResult
+    static func reconcileMTPHead(on model: Qwen4Model, targetDepth: Int) throws -> Bool {
+        let wantsHead = targetDepth > 0
+        guard (model.mtpHead != nil) != wantsHead else { return false }
+        try model.setLoadsMTPHead(wantsHead)
+        return true
     }
 
     static func mapError(_ error: Error) -> Error {

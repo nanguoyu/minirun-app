@@ -13,7 +13,7 @@
   <a href="https://downloads.minirun.dev/Minirun.dmg"><img alt="下载 Mac 版" src="https://img.shields.io/badge/Download-Mac%20DMG-111111?logo=apple&logoColor=white"></a>
   <a href="https://testflight.apple.com/join/QuYTybjV"><img alt="iPhone 和 iPad 版 TestFlight" src="https://img.shields.io/badge/iPhone%20and%20iPad-TestFlight-0d84ff?logo=apple&logoColor=white"></a>
   <a href="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/nanguoyu/minirun-app/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="CHANGELOG.md"><img alt="版本 0.8.0" src="https://img.shields.io/badge/version-0.8.0-3b8cf5"></a>
+  <a href="CHANGELOG.md"><img alt="版本 0.8.5" src="https://img.shields.io/badge/version-0.8.5-3b8cf5"></a>
   <img alt="macOS 26+ 和 iOS 26+" src="https://img.shields.io/badge/platform-macOS%2026%2B%20%E5%92%8C%20iOS%2026%2B-555555?logo=apple&logoColor=white">
   <img alt="Apple silicon" src="https://img.shields.io/badge/silicon-M1%20and%20later-555555">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-SwiftUI%20%E5%92%8C%20MLX-F05138?logo=swift&logoColor=white">
@@ -43,8 +43,9 @@ Minirun 是一个原生的 macOS 与 iOS 应用，用来运行权重远大于设
 | [Kimi K3](https://minirun.dev/models/kimi-k3)，2.8T MoE | 1.56 TB | 约 70 秒/token，预算 8 GB | 约 220 秒/token，预算 5.8 GB，每轮 2 个 token | 可对话 |
 | [DeepSeek V4.1 Flash (4-bit)](https://minirun.dev/models/deepseek-v4.1-flash)，552B 多模态 MoE（1214） | 517 GB | 约 6.3 秒/token，预算 3.41 GB（M1 Max 15 GB 约 0.38 秒/token） | 约 22 秒/token，预算 3.40 GB | 可对话 |
 | [DeepSeek V4.1 Flash (2-bit)](https://minirun.dev/models/deepseek-v4.1-flash-2bit)，552B MoE GSQ-RCO | 233 GB | M1 Max 32 GB 约 8.0 tok/s，14.5 GB 约 4.2-4.9 tok/s | 0.8.0 真机待测 | 可对话 |
-| [Qwen4 35B-A3B (4-bit)](https://minirun.dev/models/qwen4-35b-a3b)，35B MoE | 34.4 GB | 约 0.3 秒/token，预算 4.40 GB | 约 0.55 秒/token，预算 3.48 GB，从手机本机存储读取 | 可对话 |
-| [Qwen4 35B-A3B (3-bit)](https://minirun.dev/models/qwen4-35b-a3b-3bit)，35B MoE GSQ-RCO | 37.5 GB | M1 Max 4 GB 流式约 23.9 tok/s，全常驻 69+ tok/s | 0.8.0 真机待测 | 可对话 |
+| [Qwen4 35B-A3B (4-bit)](https://minirun.dev/models/qwen4-35b-a3b)，35B MoE（`oQ4e-mtp`） | 34.4 GB | 约 0.3 秒/token，预算 4.40 GB | 约 0.55 秒/token，预算 3.48 GB，从手机本机存储读取 | 可对话 |
+| [Qwen4 35B-A3B (3-bit, oQ3e-mtp)](https://minirun.dev/models/qwen4-35b-a3b)，35B MoE 原生 3-bit | 30.0 GB | 原生 3-bit Metal + MTP 深度 3 | 约 6.65–7.38 tok/s，预算 3.48 GB，从手机本机存储读取 | 可对话 |
+| [Qwen4 35B-A3B (3-bit, IQ3_XXS)](https://minirun.dev/models/qwen4-35b-a3b-3bit)，35B MoE GSQ-RCO | 37.5 GB | M1 Max 4 GB 流式约 23.9 tok/s，全常驻 69+ tok/s | 0.8.5 已加 3/4 余量与回复期 mlock | 可对话 |
 | [MiniMax H3 (8-bit)](https://minirun.dev/models/minimax-h3)，音频与视频生成 | 64 GB | 下载、验证、存储 | 下载、验证、存储 | 容器就绪 |
 
 <p align="center">

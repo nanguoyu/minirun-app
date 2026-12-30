@@ -101,7 +101,10 @@ struct ConversationSettingsView: View {
                 ) {
                     ForEach(row.choices) { choice in
                         if let id = choice.modelID {
-                            Text(choice.displayName).tag(id)
+                            ModelPickerMenuItemLabel(
+                                baseName: choice.baseName, precisionTag: choice.precisionTag
+                            )
+                            .tag(id)
                         }
                     }
                 }
@@ -274,13 +277,17 @@ struct ChatSettingsModelRow: Equatable {
         // A model whose entry is still awaited is loading, not yet a model
         // this version cannot use; the chat's own model is listed as such
         // before its entry arrives.
-        var unavailable = model.entries.filter { !available.contains($0.id) }.map { entry in
-            Unavailable(
-                id: entry.id, name: entry.descriptor.displayName,
-                reason: model.isAwaitingCatalogEntry(for: entry.id)
-                    ? ChatSettingsText.loading
-                    : ChatSettingsText.reason(model.modelAvailability(for: entry.id)))
-        }
+        var unavailable = model.entries
+            .filter { !available.contains($0.id) }
+            .sorted { ModelDescriptor.areInCatalogOrder($0.descriptor, $1.descriptor) }
+            .map { entry in
+                let presented = model.presentedDescriptor(for: entry.id) ?? entry.descriptor
+                return Unavailable(
+                    id: entry.id, name: presented.compactName,
+                    reason: model.isAwaitingCatalogEntry(for: entry.id)
+                        ? ChatSettingsText.loading
+                        : ChatSettingsText.reason(model.modelAvailability(for: entry.id)))
+            }
         let awaitsCurrent = model.isAwaitingCatalogEntry(for: current)
         if awaitsCurrent, !available.contains(current),
             !unavailable.contains(where: { $0.id == current })
@@ -292,8 +299,8 @@ struct ChatSettingsModelRow: Equatable {
                 at: 0)
         }
         self.unavailable = unavailable
-        if available.contains(current) {
-            title = model.entry(current)?.descriptor.displayName ?? ChatSettingsText.chooseModel
+        if let selected = choices.first(where: { $0.modelID == current }) {
+            title = selected.displayName
         } else if awaitsCurrent {
             title = ChatSettingsText.loading
         } else {
@@ -305,7 +312,7 @@ struct ChatSettingsModelRow: Equatable {
 
 /// A menu's current value with the system's up and down chevron, as a
 /// pop-up button reads in a form.
-private struct ChatSettingsMenuLabel: View {
+struct ChatSettingsMenuLabel: View {
     let title: String
 
     var body: some View {
@@ -318,6 +325,22 @@ private struct ChatSettingsMenuLabel: View {
                     .imageScale(.small)
                     .accessibilityHidden(true)
             #endif
+        }
+    }
+}
+
+/// Two-line item label inside open model menus and pickers: clean base name
+/// on the first line and uniform precision tag on the subtitle line.
+struct ModelPickerMenuItemLabel: View {
+    let baseName: String
+    let precisionTag: String?
+
+    var body: some View {
+        VStack(alignment: .leading) {
+            Text(baseName)
+            if let precisionTag {
+                Text(precisionTag)
+            }
         }
     }
 }

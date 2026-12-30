@@ -1,5 +1,6 @@
 import Foundation
 import MinirunKit
+import SwiftUI
 import XCTest
 
 @testable import MinirunApp
@@ -14,62 +15,101 @@ import XCTest
 /// codename.
 final class CatalogNamingTests: XCTestCase {
 
-    /// The names the product uses, by identity.
-    private static let expected: [ModelID: String] = [
-        .kimiK3: "Kimi K3 (4-bit)",
-        .deepseekV4Flash: "DeepSeek V4 Flash (4-bit)",
-        .deepseekV41Flash: "DeepSeek V4.1 Flash (4-bit)",
-        .deepseekV41Flash_GSQRCO: "DeepSeek V4.1 Flash (2-bit)",
-        .minimaxH3: "MiniMax H3 (8-bit)",
-        .qwen4_35BA3B_GSQRCO: "Qwen4 35B-A3B (3-bit)",
+    /// The Option A clean titles, precision tags, and compact names by identity.
+    private static let expected: [ModelID: (base: String, precision: String?, compact: String)] = [
+        .kimiK3: ("Kimi K3", "4-bit", "Kimi K3"),
+        .deepseekV4Flash: ("DeepSeek V4 Flash 0731", "4-bit", "DeepSeek V4 Flash 0731"),
+        .deepseekV41Flash: ("DeepSeek V4.1 Flash 1214", "4-bit", "DeepSeek V4.1 Flash 1214"),
+        .deepseekV41Flash_GSQRCO: (
+            "DeepSeek V4.1 Flash 1214", "2-bit (GSQ-RCO IQ1_M)",
+            "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)"
+        ),
+        .minimaxH3: ("MiniMax H3", nil, "MiniMax H3"),
+        .qwen4_35BA3B_GSQRCO: (
+            "Qwen4 35B-A3B", "3-bit (GSQ-RCO IQ3_XXS)",
+            "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)"
+        ),
+        .qwen4_35BA3B_oQ3e: (
+            "Qwen4 35B-A3B", "3-bit (oQ3e-mtp)",
+            "Qwen4 35B-A3B (oQ3e-mtp)"
+        ),
     ]
 
     func testEveryModelIsShownUnderItsRealName() throws {
-        for (id, name) in Self.expected {
+        for (id, expected) in Self.expected {
             let entry = try XCTUnwrap(CatalogFixtures.entry(id), "no fixture for \(id.rawValue)")
-            XCTAssertEqual(entry.descriptor.displayName, name)
+            XCTAssertEqual(entry.descriptor.baseName, expected.base)
+            XCTAssertEqual(entry.descriptor.displayName, expected.base)
+            XCTAssertEqual(entry.descriptor.precisionTag, expected.precision)
+            XCTAssertEqual(entry.descriptor.compactName, expected.compact)
         }
         XCTAssertEqual(CatalogFixtures.all.count, Self.expected.count)
     }
 
-    /// Two builds of one model differ by their bit width, so every name states it.
-    func testEveryNameStatesItsBitWidth() {
-        let names = ModelCatalog.bundled.models.map(\.displayName)
-            + ModelCatalog.bundled.retained.map(\.descriptor.displayName)
-            + CatalogFixtures.all.map(\.descriptor.displayName)
-            + [Qwen4Publication.displayName]
-        for name in names {
-            XCTAssertNotNil(
-                name.range(of: #"\([0-9]-bit[,)]"#, options: .regularExpression), name)
+    /// Every published catalog entry, retained publication, Qwen4 publication
+    /// and preview fixture carries clean Option A base names, uniform precision
+    /// tags, and variant-aware compact names (never `-minirun` or internal
+    /// codenames).
+    func testEveryNameUsesCleanOptionAPresentationAndUniformPrecision() throws {
+        let descriptors = ModelCatalog.bundled.models
+            + ModelCatalog.bundled.retained.map(\.descriptor)
+            + Qwen4Publication.retained.map(\.descriptor)
+            + CatalogFixtures.productPreview.map(\.descriptor)
+        for descriptor in descriptors {
+            XCTAssertNotNil(descriptor.source.repo?.repoID, "\(descriptor.id)")
+            XCTAssertFalse(
+                descriptor.displayName.hasSuffix("-minirun"),
+                "\(descriptor.displayName) must not keep -minirun")
+            XCTAssertFalse(
+                descriptor.displayName.lowercased().contains("flagship"),
+                "\(descriptor.displayName) must not expose an internal codename")
+            if descriptor.id == .minimaxH3 {
+                XCTAssertNil(descriptor.precisionTag)
+            } else {
+                XCTAssertNotNil(descriptor.precisionTag, "\(descriptor.id) needs a precision tag")
+            }
         }
+        XCTAssertEqual(Qwen4Publication.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(Qwen4Publication.precisionTag, "4-bit (oQ4e-mtp)")
+        XCTAssertEqual(Qwen4Publication.compactName, "Qwen4 35B-A3B (oQ4e-mtp)")
+        XCTAssertEqual(Qwen4OQ3EPublication.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(Qwen4OQ3EPublication.precisionTag, "3-bit (oQ3e-mtp)")
+        XCTAssertEqual(Qwen4OQ3EPublication.compactName, "Qwen4 35B-A3B (oQ3e-mtp)")
     }
 
-    /// A list saved before the names stated the bit width shows them all the same.
+    /// A list saved by an earlier build (0.8.0 or 0.8.1, with no `precisionTag`
+    /// key in JSON and earlier or hyphenated display names) migrates cleanly
+    /// offline to this build's base names and precision tags.
     func testASavedListTakesThisBuildsNames() throws {
-        let listed = ModelCatalog.bundled.models + ModelCatalog.bundled.retained.map(\.descriptor)
+        let listed = ModelCatalog.bundled.models
+            + ModelCatalog.bundled.retained.map(\.descriptor)
+            + [CatalogFixtures.qwen4.descriptor]
         for descriptor in listed {
             var saved = try XCTUnwrap(
                 JSONSerialization.jsonObject(with: MinirunKitJSON.encoder().encode(descriptor))
                     as? [String: Any])
-            saved["displayName"] = "An earlier name"
+            saved.removeValue(forKey: "precisionTag")
+            saved["displayName"] = "An earlier name (4-bit)"
+            let decoded = try MinirunKitJSON.decoder().decode(
+                ModelDescriptor.self, from: JSONSerialization.data(withJSONObject: saved))
+            XCTAssertNil(decoded.precisionTag)
+            XCTAssertEqual(decoded.carryingThisBuildsName(), descriptor)
             let snapshot = ModelCatalogSnapshot(
-                generatedAt: Date(), origin: .live,
-                models: [
-                    try MinirunKitJSON.decoder().decode(
-                        ModelDescriptor.self, from: JSONSerialization.data(withJSONObject: saved))
-                ])
+                generatedAt: Date(), origin: .live, models: [decoded])
             XCTAssertEqual(ProductCatalogPolicy.applying(to: snapshot).models, [descriptor])
         }
     }
 
     /// The kit ships its own catalog and the app ships a preview one. They are
-    /// two files, and a name that disagreed between them would show one thing
-    /// in the model list and another on a discovered artifact's pill.
+    /// two files, and a name or precision tag that disagreed between them would
+    /// show one thing in the model list and another on a discovered artifact.
     func testTheBundledCatalogAgreesWithThePreviewCatalog() throws {
-        for (id, name) in Self.expected {
+        for (id, expected) in Self.expected {
             let descriptor = try XCTUnwrap(
                 ModelCatalog.bundled.descriptor(id), "no bundled descriptor for \(id.rawValue)")
-            XCTAssertEqual(descriptor.displayName, name)
+            XCTAssertEqual(descriptor.displayName, expected.base)
+            XCTAssertEqual(descriptor.precisionTag, expected.precision)
+            XCTAssertEqual(descriptor.compactName, expected.compact)
         }
     }
 
@@ -105,8 +145,31 @@ final class CatalogNamingTests: XCTestCase {
             .qwen)
         XCTAssertEqual(
             ModelPublisherIdentity.resolve(
+                modelID: .qwen4_35BA3B_oQ3e, displayName: "unrelated", repositoryID: nil),
+            .qwen)
+        XCTAssertEqual(
+            ModelPublisherIdentity.resolve(
                 modelID: .minimaxH3, displayName: "unrelated", repositoryID: nil),
             .miniMax)
+        // Every repository-derived displayName also resolves its publisher via
+        // token matching alone (as a newly discovered HF repository would).
+        let brandChecks: [(String, ModelPublisherIdentity)] = [
+            ("Kimi K3", .kimi),
+            ("DeepSeek V4 Flash 0731", .deepSeek),
+            ("DeepSeek V4.1 Flash 1214", .deepSeek),
+            ("DeepSeek V4.1 Flash", .deepSeek),
+            ("DeepSeek V4.1 Flash 1017", .deepSeek),
+            ("MiniMax H3", .miniMax),
+            ("Qwen4 35B-A3B", .qwen),
+            ("Qwen4 35B-A3B (oQ4e-mtp)", .qwen),
+            ("Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)", .qwen),
+        ]
+        for (name, expectedBrand) in brandChecks {
+            XCTAssertEqual(
+                ModelPublisherIdentity.resolve(
+                    modelID: ModelID("discovered-\(name)"), displayName: name, repositoryID: nil),
+                expectedBrand, name)
+        }
     }
 
     func testNewPublishedModelsUseOnlyUnambiguousBrandTokens() {
@@ -126,6 +189,42 @@ final class CatalogNamingTests: XCTestCase {
             .unknown)
         XCTAssertEqual(ModelPublisherIdentity.kimi.publisherName, "Moonshot AI")
         XCTAssertNil(ModelPublisherIdentity.unknown.assetName)
+    }
+
+    /// Long unrecognized repository slugs wrap cleanly to 2 lines in
+    /// `ModelListRow` at narrow width, while short uppercase acronym pairs
+    /// (`GSQ-RCO`, `35B-A3B`) never insert a break mid-acronym.
+    @MainActor
+    func testModelListRowWrapsLongUnrecognizedSlugsWithoutSplittingShortAcronyms() {
+        XCTAssertEqual(ModelListRow.wrappableName(for: "Qwen4 35B-A3B"), "Qwen4 35B-A3B")
+        XCTAssertEqual(ModelListRow.wrappableName(for: "GSQ-RCO"), "GSQ-RCO")
+        XCTAssertEqual(
+            ModelListRow.wrappableName(for: "DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M"),
+            "DeepSeek-\u{200B}V4.1-\u{200B}Flash-\u{200B}1214-\u{200B}GSQ-RCO-\u{200B}IQ1_M")
+
+        let narrowWidth: CGFloat = 240
+        func rowHeight(modelID: ModelID, name: String) -> CGFloat {
+            let view = ModelListRow(
+                modelID: modelID, name: name, repositoryID: nil,
+                line: ModelRowLine(text: "233 GB, 2-bit (GSQ-RCO IQ1_M)"))
+                .frame(width: narrowWidth)
+            #if os(macOS)
+                let host = NSHostingView(rootView: view)
+                host.frame = NSRect(x: 0, y: 0, width: narrowWidth, height: 200)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            #else
+                let host = UIHostingController(rootView: view)
+                return host.sizeThatFits(in: CGSize(width: narrowWidth, height: 200)).height
+            #endif
+        }
+        let shortHeight = rowHeight(modelID: .kimiK3, name: "Kimi K3")
+        let unrecognizedSlugHeight = rowHeight(
+            modelID: .discoveredHuggingFaceRepository("nanguoyu/Unrecognized-LongModel-2026-Instruct-Q4_K_M-minirun"),
+            name: "Unrecognized-LongModel-2026-Instruct-Q4_K_M")
+        XCTAssertGreaterThan(
+            unrecognizedSlugHeight, shortHeight,
+            "long unrecognized slug must still wrap cleanly at narrow width")
     }
 
     /// One compact subtitle, and it says which build of the model this is —
@@ -361,14 +460,199 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertFalse(source.contains("refreshCatalog()"))
     }
 
-    func testSearchMatchesAModelByAnyOfItsNames() {
-        let k3 = CatalogFixtures.kimiK3
-        let names = [k3.descriptor.displayName, k3.id.rawValue, k3.descriptor.source.repo!.repoID]
-        XCTAssertTrue(ModelCatalogPresentation.matches("kimi", names: names))
-        XCTAssertTrue(ModelCatalogPresentation.matches("nanguoyu", names: names))
-        XCTAssertTrue(ModelCatalogPresentation.matches("  ", names: names))
-        XCTAssertFalse(ModelCatalogPresentation.matches("minimax", names: names))
+    /// Every Option A row displays `{size}, {precisionTag}[, {status}]` at rest,
+    /// and keeps `precisionTag` in front when active transfer, paused, checking
+    /// or updating words replace the size so two variants of the same release
+    /// never look identical during transfer.
+    func testOptionAPrecisionBesideSizeAndDuringActiveTransfer() throws {
+        // Idle rows across all 7 models.
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)", phase: nil, copy: nil),
+            ModelRowLine(text: "34.4 GB, 4-bit (oQ4e-mtp)"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 30_029_797_088, precisionTag: "3-bit (oQ3e-mtp)", phase: nil, copy: nil),
+            ModelRowLine(text: "30.0 GB, 3-bit (oQ3e-mtp)"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 37_500_000_000, precisionTag: "3-bit (GSQ-RCO IQ3_XXS)", phase: nil, copy: nil),
+            ModelRowLine(text: "37.5 GB, 3-bit (GSQ-RCO IQ3_XXS)"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 517_000_000_000, precisionTag: "4-bit", phase: nil, copy: nil),
+            ModelRowLine(text: "517 GB, 4-bit"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 233_000_000_000, precisionTag: "2-bit (GSQ-RCO IQ1_M)", phase: nil, copy: nil),
+            ModelRowLine(text: "233 GB, 2-bit (GSQ-RCO IQ1_M)"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 1_560_000_000_000, precisionTag: "4-bit", phase: nil, copy: nil,
+                limit: "needs 8.00 GB of memory"),
+            ModelRowLine(text: "1.56 TB, 4-bit, needs 8.00 GB of memory"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 64_000_000_000, precisionTag: nil, phase: nil, copy: nil,
+                limit: "not supported yet"),
+            ModelRowLine(text: "64.0 GB, not supported yet"))
+
+        // Attention and update-available preserve precision after size.
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)", phase: nil,
+                copy: .needsCheck),
+            ModelRowLine(text: "34.4 GB, 4-bit (oQ4e-mtp)", attention: "needs a file check"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)", phase: nil, copy: .ready,
+                update: .available(bytes: 512_000_000, files: 3)),
+            ModelRowLine(text: "34.4 GB, 4-bit (oQ4e-mtp), update available"))
+
+        // Active transfer / paused / checking / updating keep precisionTag visible.
+        let downloading = ModelRowLine.resolve(
+            size: 233_000_000_000, precisionTag: "2-bit (GSQ-RCO IQ1_M)",
+            phase: .downloading(bytes: 47_600_000_000, total: 233_000_000_000, secondsLeft: 14_400),
+            copy: nil)
+        XCTAssertEqual(downloading.text, "2-bit (GSQ-RCO IQ1_M), downloading, about 4 hours left")
+        XCTAssertNil(downloading.attention)
+        XCTAssertEqual(try XCTUnwrap(downloading.ring), 47.6 / 233, accuracy: 0.001)
+
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 37_500_000_000, precisionTag: "3-bit (GSQ-RCO IQ3_XXS)",
+                phase: .paused(bytes: 18_750_000_000, total: 37_500_000_000), copy: nil),
+            ModelRowLine(text: "3-bit (GSQ-RCO IQ3_XXS), paused, 18.75 GB of 37.5 GB"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)",
+                phase: .checking(checked: 1, total: 3, fraction: 0.33), copy: nil),
+            ModelRowLine(text: "4-bit (oQ4e-mtp), checking files…", ring: 0.33))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)", phase: nil, copy: .ready,
+                update: .updating(bytes: 1, total: 4)),
+            ModelRowLine(text: "4-bit (oQ4e-mtp), updating", ring: 0.25))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)", phase: nil, copy: .ready,
+                update: .paused(bytes: 1, total: 4)),
+            ModelRowLine(text: "4-bit (oQ4e-mtp), update paused"))
+        XCTAssertEqual(
+            ModelRowLine.resolve(
+                size: 34_400_000_000, precisionTag: "4-bit (oQ4e-mtp)", phase: nil, copy: .ready,
+                update: .verifying),
+            ModelRowLine(text: "4-bit (oQ4e-mtp), checking files…"))
     }
+
+    func testSearchMatchesAModelByAnyOfItsNames() {
+        let k3 = CatalogFixtures.kimiK3.descriptor
+        let qwen4OQ4 = CatalogFixtures.qwen4.descriptor
+        let qwen4OQ3 = CatalogFixtures.qwen4OQ3E.descriptor
+        let qwen4IQ3 = CatalogFixtures.qwen4GSQRCO.descriptor
+        let v41Official = CatalogFixtures.deepseekV41Flash.descriptor
+        let v41IQ1 = CatalogFixtures.deepseekV41FlashGSQRCO.descriptor
+
+        let k3Fields = ModelCatalogPresentation.searchFields(for: k3)
+        XCTAssertTrue(ModelCatalogPresentation.matches("kimi", names: k3Fields))
+        XCTAssertTrue(ModelCatalogPresentation.matches("4-bit", names: k3Fields))
+        XCTAssertTrue(ModelCatalogPresentation.matches("nanguoyu", names: k3Fields))
+        XCTAssertTrue(ModelCatalogPresentation.matches("  ", names: k3Fields))
+        XCTAssertFalse(ModelCatalogPresentation.matches("minimax", names: k3Fields))
+
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "3-bit", names: ModelCatalogPresentation.searchFields(for: qwen4OQ3)))
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "oQ3e", names: ModelCatalogPresentation.searchFields(for: qwen4OQ3)))
+        XCTAssertFalse(
+            ModelCatalogPresentation.matches(
+                "oQ3e", names: ModelCatalogPresentation.searchFields(for: qwen4OQ4)))
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "3-bit", names: ModelCatalogPresentation.searchFields(for: qwen4IQ3)))
+        XCTAssertFalse(
+            ModelCatalogPresentation.matches(
+                "3-bit", names: ModelCatalogPresentation.searchFields(for: qwen4OQ4)))
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "oQ4e", names: ModelCatalogPresentation.searchFields(for: qwen4OQ4)))
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "IQ1_M", names: ModelCatalogPresentation.searchFields(for: v41IQ1)))
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "1214", names: ModelCatalogPresentation.searchFields(for: v41Official)))
+        XCTAssertTrue(
+            ModelCatalogPresentation.matches(
+                "GSQ", names: ModelCatalogPresentation.searchFields(for: v41IQ1)))
+        XCTAssertFalse(
+            ModelCatalogPresentation.matches(
+                "GSQ", names: ModelCatalogPresentation.searchFields(for: v41Official)))
+    }
+
+    #if DEBUG
+        /// Destination sheet shows clean `baseName` and `"{size}, {precisionTag}"`
+        /// (omitting precision when undeclared), while pickers carry `compactName`
+        /// for closed labels and two-line `baseName` + `precisionTag` sorted in
+        /// catalog order for open menu items.
+        @MainActor
+        func testDestinationSheetAndModelPickersFollowOptionA() throws {
+            let model = AppModel.visualReviewPreview(
+                arguments: ["-MinirunReviewPreview", "YES", "-MinirunReviewState", "ready"])
+
+            let qwen4Probe = DestinationProbe(model: model, modelID: .qwen4_35BA3B)
+            XCTAssertEqual(qwen4Probe.displayName, "Qwen4 35B-A3B")
+            XCTAssertEqual(qwen4Probe.compactName, "Qwen4 35B-A3B (oQ4e-mtp)")
+            XCTAssertEqual(
+                qwen4Probe.sizeLine(selected: nil),
+                "\(MRFormat.size(qwen4Probe.publishedBytes)), 4-bit (oQ4e-mtp)")
+
+            let v41IQ1Probe = DestinationProbe(model: model, modelID: .deepseekV41Flash_GSQRCO)
+            XCTAssertEqual(v41IQ1Probe.displayName, "DeepSeek V4.1 Flash 1214")
+            XCTAssertEqual(
+                v41IQ1Probe.sizeLine(selected: nil),
+                "\(MRFormat.size(v41IQ1Probe.publishedBytes)), 2-bit (GSQ-RCO IQ1_M)")
+
+            let h3Probe = DestinationProbe(model: model, modelID: .minimaxH3)
+            XCTAssertEqual(h3Probe.displayName, "MiniMax H3")
+            XCTAssertEqual(h3Probe.sizeLine(selected: nil), MRFormat.size(h3Probe.publishedBytes))
+            XCTAssertEqual(
+                h3Probe.chatRefusal,
+                "This version of Minirun can't chat with MiniMax H3 yet.")
+
+            let qwen4OQ3Probe = DestinationProbe(model: model, modelID: .qwen4_35BA3B_oQ3e)
+            XCTAssertEqual(qwen4OQ3Probe.displayName, "Qwen4 35B-A3B")
+            XCTAssertEqual(qwen4OQ3Probe.compactName, "Qwen4 35B-A3B (oQ3e-mtp)")
+            XCTAssertEqual(
+                qwen4OQ3Probe.sizeLine(selected: nil),
+                "30.0 GB, 3-bit (oQ3e-mtp)")
+
+            // Published catalog order stacks same-release variants in quality order:
+            // 4-bit (oQ4e-mtp) -> 3-bit (oQ3e-mtp) -> 3-bit (GSQ-RCO IQ3_XXS).
+            let orderedIDs = model.publishedModelsForPresentation.map(\.id)
+            let v41OfficialIndex = try XCTUnwrap(orderedIDs.firstIndex(of: .deepseekV41Flash))
+            let v41IQ1Index = try XCTUnwrap(orderedIDs.firstIndex(of: .deepseekV41Flash_GSQRCO))
+            XCTAssertLessThan(v41OfficialIndex, v41IQ1Index)
+            let qwen4OQ4Index = try XCTUnwrap(orderedIDs.firstIndex(of: .qwen4_35BA3B))
+            let qwen4OQ3Index = try XCTUnwrap(orderedIDs.firstIndex(of: .qwen4_35BA3B_oQ3e))
+            let qwen4IQ3Index = try XCTUnwrap(orderedIDs.firstIndex(of: .qwen4_35BA3B_GSQRCO))
+            XCTAssertLessThan(qwen4OQ4Index, qwen4OQ3Index)
+            XCTAssertLessThan(qwen4OQ3Index, qwen4IQ3Index)
+
+            // Picker choices carry compactName for closed labels and baseName +
+            // precisionTag for two-line open menu items.
+            let choices = model.modelPickerChoices(current: .qwen4_35BA3B)
+            let qwenChoice = try XCTUnwrap(choices.first { $0.modelID == .qwen4_35BA3B })
+            XCTAssertEqual(qwenChoice.displayName, "Qwen4 35B-A3B (oQ4e-mtp)")
+            XCTAssertEqual(qwenChoice.baseName, "Qwen4 35B-A3B")
+            XCTAssertEqual(qwenChoice.precisionTag, "4-bit (oQ4e-mtp)")
+
+            let chatRow = ChatSettingsModelRow(model, current: .qwen4_35BA3B)
+            XCTAssertEqual(chatRow.title, "Qwen4 35B-A3B (oQ4e-mtp)")
+        }
+    #endif
 
     func testTheModelPageCarriesNoRunHistory() throws {
         let appRoot = URL(fileURLWithPath: #filePath)
@@ -488,7 +772,7 @@ final class CatalogNamingTests: XCTestCase {
                 model.entries.map(\.id),
                 [
                     .kimiK3, .deepseekV4Flash, .deepseekV41Flash, .deepseekV41Flash_GSQRCO,
-                    .minimaxH3, .qwen4_35BA3B_GSQRCO, .qwen4_35BA3B,
+                    .minimaxH3, .qwen4_35BA3B_GSQRCO, .qwen4_35BA3B_oQ3e, .qwen4_35BA3B,
                 ])
             XCTAssertNotNil(model.entry(.minimaxH3))
             XCTAssertNil(model.capabilities(for: .minimaxH3))
@@ -567,7 +851,7 @@ final class CatalogNamingTests: XCTestCase {
             downloadServices: .preview(entries: entries),
             seedRecordedRuns: false, startDiscovery: false)
 
-        XCTAssertEqual(entries.count, 6)
+        XCTAssertEqual(entries.count, 7)
         XCTAssertEqual(CatalogFixtures.kimiK3.descriptor.runner, .decodeRunner)
         for entry in entries {
             let fitness = model.effectiveProductFitness(for: entry)
@@ -652,7 +936,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertEqual(
             model.publishedModelsForPresentation.map(\.id),
             CatalogFixtures.snapshot.models.filter { $0.source.repo != nil }
-                .sorted { $0.displayName < $1.displayName }.map(\.id))
+                .sorted(by: ModelDescriptor.areInCatalogOrder).map(\.id))
     }
 
     @MainActor
@@ -707,7 +991,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertEqual(source.listCount, 1)
         XCTAssertEqual(source.fetchCount, 0)
         XCTAssertEqual(model.publishedModelsOrigin, .live)
-        XCTAssertEqual(model.publishedModelsForPresentation.count, 6)
+        XCTAssertEqual(model.publishedModelsForPresentation.count, 7)
         XCTAssertEqual(model.snapshot.origin, .cached)
     }
 
@@ -738,6 +1022,243 @@ final class CatalogNamingTests: XCTestCase {
         for _ in 0..<20 { await Task.yield() }
         XCTAssertEqual(source.fetchCount, 0)
         XCTAssertEqual(model.snapshot.origin, .cached)
+    }
+
+    @MainActor
+    func testSaved082CacheWithUnrecognizedOQ3ePromotesOnLoadAndTriggersLiveRefresh() async throws {
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("Minirun082CacheTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = FileCatalogCache(url: tempDir.appendingPathComponent("model-catalog.json"))
+
+        let cachedPayloadBytes: UInt64 = 30_000_123_456
+        let cachedMetadataBytes: UInt64 = 7_300_000
+        let staleID = ModelID("hf-nanguoyu-qwen4-35b-a3b-oq3e-mtp-minirun")
+        let staleOQ3e = ModelDescriptor(
+            id: staleID,
+            displayName: "Qwen4-35B-A3B-oQ3e-mtp",
+            precisionTag: nil,
+            architecture: .unrecognized,
+            layout: .unrecognized,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: Qwen4OQ3EPublication.repository,
+                    revision: Qwen4OQ3EPublication.revision)),
+            payloadBytes: cachedPayloadBytes,
+            metadataBytes: cachedMetadataBytes,
+            payloadFileCount: 85,
+            metadataFileCount: 8,
+            largestFileBytes: 12_850_503_680,
+            minimumBudgetBytes: nil,
+            runner: .none,
+            licenseName: "unstated",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "Discovered on Hugging Face; this build does not recognize its architecture or artifact layout."
+            ])
+        let otherModels = CatalogFixtures.snapshot.models.filter { $0.id != .qwen4_35BA3B_oQ3e }
+        let savedBy082 = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .live, models: otherModels + [staleOQ3e])
+        try cache.save(savedBy082)
+
+        let source = CatalogFetchSpy(snapshot: CatalogFixtures.snapshot.labelled(.live))
+        let empty = ModelCatalogSnapshot(generatedAt: Date(), origin: .bundled, models: [])
+        let defaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!
+        let model = AppModel.live(
+            userDefaults: defaults,
+            catalogService: ModelCatalog(live: source, bundled: empty, cache: cache),
+            catalogCache: cache,
+            conversationFactory: { .ephemeral() },
+            downloadServicesFactory: { _ in .unavailable("test download service") },
+            storageFactory: { StorageManager(bookmarkLedger: InMemoryBookmarkLedger()) },
+            startDiscovery: false)
+
+        let promoted = try XCTUnwrap(model.entry(.qwen4_35BA3B_oQ3e))
+        XCTAssertNil(model.entry(staleID))
+        XCTAssertEqual(promoted.descriptor.displayName, Qwen4OQ3EPublication.displayName)
+        XCTAssertEqual(promoted.descriptor.precisionTag, Qwen4OQ3EPublication.precisionTag)
+        XCTAssertEqual(promoted.descriptor.architecture, .qwen4MoE)
+        XCTAssertEqual(promoted.descriptor.layout, .qwen4Container)
+        XCTAssertEqual(promoted.descriptor.runner, .decodeRunner)
+        XCTAssertNotEqual(promoted.descriptor.licenseName, "unstated")
+        XCTAssertEqual(promoted.descriptor.payloadBytes, cachedPayloadBytes)
+        XCTAssertEqual(promoted.descriptor.metadataBytes, cachedMetadataBytes)
+
+        // The upgraded snapshot must be persisted to disk immediately so the
+        // next launch does not stay stale or repeat launch-time HF work.
+        let persistedOnDisk = try XCTUnwrap(try cache.load())
+        XCTAssertNil(persistedOnDisk.descriptor(staleID))
+        XCTAssertEqual(persistedOnDisk.descriptor(.qwen4_35BA3B_oQ3e)?.architecture, .qwen4MoE)
+        XCTAssertEqual(persistedOnDisk.descriptor(.qwen4_35BA3B_oQ3e)?.runner, .decodeRunner)
+
+        for _ in 0..<200 {
+            if source.listCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(source.listCount, 1)
+
+        // A second launch reads the upgraded cache from disk without hitting HF.
+        let secondSource = CatalogFetchSpy(snapshot: CatalogFixtures.snapshot.labelled(.live))
+        let secondLaunch = AppModel.live(
+            userDefaults: defaults,
+            catalogService: ModelCatalog(live: secondSource, bundled: empty, cache: cache),
+            catalogCache: cache,
+            conversationFactory: { .ephemeral() },
+            downloadServicesFactory: { _ in .unavailable("test download service") },
+            storageFactory: { StorageManager(bookmarkLedger: InMemoryBookmarkLedger()) },
+            startDiscovery: false)
+        XCTAssertNotNil(secondLaunch.entry(.qwen4_35BA3B_oQ3e))
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(secondSource.listCount, 0)
+        XCTAssertEqual(secondSource.fetchCount, 0)
+    }
+
+    @MainActor
+    func testStaleRevisionCachedOQ3eRoutesAvailableRowThroughRemoteModelDetailLoader() async throws
+    {
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("MinirunStaleRevTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = FileCatalogCache(url: tempDir.appendingPathComponent("model-catalog.json"))
+
+        let oldRevision = String(repeating: "7", count: 40)
+        XCTAssertNotEqual(oldRevision, Qwen4OQ3EPublication.revision)
+        let staleID = ModelID("hf-nanguoyu-qwen4-35b-a3b-oq3e-mtp-minirun")
+        let staleOQ3e = ModelDescriptor(
+            id: staleID,
+            displayName: "Qwen4-35B-A3B-oQ3e-mtp",
+            precisionTag: nil,
+            architecture: .unrecognized,
+            layout: .unrecognized,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: Qwen4OQ3EPublication.repository,
+                    revision: oldRevision)),
+            payloadBytes: 111_222_333,
+            metadataBytes: 444,
+            payloadFileCount: 10,
+            metadataFileCount: 2,
+            largestFileBytes: 100_000_000,
+            minimumBudgetBytes: nil,
+            runner: .none,
+            licenseName: "unstated",
+            licenseAcknowledgementRequired: true,
+            notes: [])
+        let otherModels = CatalogFixtures.snapshot.models.filter { $0.id != .qwen4_35BA3B_oQ3e }
+        try cache.save(
+            ModelCatalogSnapshot(
+                generatedAt: Date(), origin: .live, models: otherModels + [staleOQ3e]))
+
+        let source = CatalogFetchSpy(snapshot: CatalogFixtures.snapshot.labelled(.live))
+        let empty = ModelCatalogSnapshot(generatedAt: Date(), origin: .bundled, models: [])
+        let model = AppModel.live(
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            catalogService: ModelCatalog(live: source, bundled: empty, cache: cache),
+            catalogCache: cache,
+            conversationFactory: { .ephemeral() },
+            downloadServicesFactory: { _ in .unavailable("test download service") },
+            storageFactory: { StorageManager(bookmarkLedger: InMemoryBookmarkLedger()) },
+            startDiscovery: false)
+
+        for _ in 0..<200 {
+            if source.listCount >= 1 && model.publishedModelsOrigin == .live { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let published = try XCTUnwrap(
+            model.publishedModelsForPresentation.first { $0.id == .qwen4_35BA3B_oQ3e })
+        XCTAssertEqual(published.repository.revision, Qwen4OQ3EPublication.revision)
+        XCTAssertEqual(model.entry(.qwen4_35BA3B_oQ3e)?.descriptor.source.repo?.revision, oldRevision)
+
+        // Exact-commit resolution must be nil while only C_old is cached, so the
+        // Available row routes through RemoteModelDetailLoader rather than
+        // directly to ModelDetailView with C_old's stale tree/sizes.
+        XCTAssertNil(model.resolvedEntry(for: published))
+        let beforeResolve = ModelCatalogList.availableDestination(for: published, in: model)
+        XCTAssertEqual(beforeResolve.destination, .published(published))
+        XCTAssertNil(beforeResolve.resolved)
+
+        // Resolving the published row replaces C_old with the live pinned commit.
+        let resolvedEntry = try await model.resolvePublishedModel(published)
+        XCTAssertEqual(resolvedEntry.descriptor.source.repo?.revision, Qwen4OQ3EPublication.revision)
+        XCTAssertEqual(
+            model.resolvedEntry(for: published)?.descriptor.source.repo?.revision,
+            Qwen4OQ3EPublication.revision)
+        let afterResolve = ModelCatalogList.availableDestination(for: published, in: model)
+        XCTAssertEqual(afterResolve.destination, .model(.qwen4_35BA3B_oQ3e))
+        XCTAssertEqual(
+            afterResolve.resolved?.descriptor.source.repo?.revision,
+            Qwen4OQ3EPublication.revision)
+    }
+
+    @MainActor
+    func testProductCatalogPolicyDeduplicatesPromotedEntryAgainstRecognizedEntry() throws {
+        let recognized = try XCTUnwrap(ModelCatalog.bundled.descriptor(.qwen4_35BA3B_oQ3e))
+        let stale = ModelDescriptor(
+            id: ModelID("hf-nanguoyu-qwen4-35b-a3b-oq3e-mtp-minirun"),
+            displayName: "Qwen4-35B-A3B-oQ3e-mtp",
+            precisionTag: nil,
+            architecture: .unrecognized,
+            layout: .unrecognized,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: Qwen4OQ3EPublication.repository,
+                    revision: String(repeating: "1", count: 40))),
+            payloadBytes: 1, metadataBytes: 1, payloadFileCount: 1, metadataFileCount: 1,
+            largestFileBytes: 1, minimumBudgetBytes: nil, runner: .none,
+            licenseName: "unstated", licenseAcknowledgementRequired: true, notes: [])
+
+        let staleFirst = ProductCatalogPolicy.applying(
+            to: ModelCatalogSnapshot(generatedAt: Date(), origin: .cached, models: [stale, recognized]))
+        XCTAssertEqual(staleFirst.models.count, 1)
+        XCTAssertEqual(staleFirst.models.first, recognized)
+
+        let recognizedFirst = ProductCatalogPolicy.applying(
+            to: ModelCatalogSnapshot(generatedAt: Date(), origin: .cached, models: [recognized, stale]))
+        XCTAssertEqual(recognizedFirst.models.count, 1)
+        XCTAssertEqual(recognizedFirst.models.first, recognized)
+    }
+
+    @MainActor
+    func testLiveLaunchRefreshesPublishedModelsWhenSavedCacheMissesABundledRecognizedRepo()
+        async throws
+    {
+        let olderModels = CatalogFixtures.snapshot.models.filter { $0.id != .qwen4_35BA3B_oQ3e }
+        let cached = ModelCatalogSnapshot(generatedAt: Date(), origin: .live, models: olderModels)
+        let cache = StaticCatalogCache(snapshot: cached)
+        let source = CatalogFetchSpy(snapshot: CatalogFixtures.snapshot.labelled(.live))
+        let empty = ModelCatalogSnapshot(generatedAt: Date(), origin: .bundled, models: [])
+        let defaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!
+        let model = AppModel.live(
+            userDefaults: defaults,
+            catalogService: ModelCatalog(live: source, bundled: empty, cache: cache),
+            catalogCache: cache,
+            conversationFactory: { .ephemeral() },
+            downloadServicesFactory: { _ in .unavailable("test download service") },
+            storageFactory: { StorageManager(bookmarkLedger: InMemoryBookmarkLedger()) },
+            startDiscovery: false)
+
+        for _ in 0..<200 {
+            if source.listCount >= 1 && model.publishedModelsOrigin == .live { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(source.listCount, 1)
+        XCTAssertTrue(model.publishedModelsForPresentation.contains { $0.id == .qwen4_35BA3B_oQ3e })
+
+        // Subsequent ordinary launches of the same build must not repeat
+        // launch-time Hugging Face work even if the user never downloads oQ3e.
+        let secondSource = CatalogFetchSpy(snapshot: CatalogFixtures.snapshot.labelled(.live))
+        _ = AppModel.live(
+            userDefaults: defaults,
+            catalogService: ModelCatalog(live: secondSource, bundled: empty, cache: cache),
+            catalogCache: cache,
+            conversationFactory: { .ephemeral() },
+            downloadServicesFactory: { _ in .unavailable("test download service") },
+            storageFactory: { StorageManager(bookmarkLedger: InMemoryBookmarkLedger()) },
+            startDiscovery: false)
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(secondSource.listCount, 0)
+        XCTAssertEqual(secondSource.fetchCount, 0)
     }
 
     @MainActor
@@ -904,7 +1425,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertFalse(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
         XCTAssertEqual(
             model.blockingNotice(for: launch.chat)?.text,
-            "Qwen4 35B-A3B (4-bit) isn't on this device.")
+            "Qwen4 35B-A3B (oQ4e-mtp) isn't on this device.")
         XCTAssertFalse(model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
     }
 
@@ -927,7 +1448,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertNil(model.entry(.qwen4_35BA3B))
         XCTAssertEqual(
             model.blockingNotice(for: launch.chat)?.text,
-            UserNotice.cannotUse(model: "Qwen4 35B-A3B (4-bit)").text)
+            UserNotice.cannotUse(model: "Qwen4 35B-A3B (oQ4e-mtp)").text)
         XCTAssertTrue(model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
     }
 
@@ -946,7 +1467,7 @@ final class CatalogNamingTests: XCTestCase {
         await model.refreshPublishedModels()
         XCTAssertTrue(model.isAwaitingCatalogEntry(for: .qwen4_35BA3B))
 
-        XCTAssertEqual(model.displayName(of: .qwen4_35BA3B), "Qwen4 35B-A3B (4-bit)")
+        XCTAssertEqual(model.displayName(of: .qwen4_35BA3B), "Qwen4 35B-A3B (oQ4e-mtp)")
         let unknown = ModelID.discoveredHuggingFaceRepository("someone/unpublished")
         XCTAssertEqual(model.displayName(of: unknown), unknown.rawValue)
 
@@ -954,7 +1475,7 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertEqual(waiting.title, ChatSettingsText.loading)
         XCTAssertEqual(
             waiting.unavailable.first { $0.id == .qwen4_35BA3B },
-            .init(id: .qwen4_35BA3B, name: "Qwen4 35B-A3B (4-bit)", reason: ChatSettingsText.loading))
+            .init(id: .qwen4_35BA3B, name: "Qwen4 35B-A3B (oQ4e-mtp)", reason: ChatSettingsText.loading))
         XCTAssertFalse(waiting.unavailable.contains { $0.reason == "Not supported" })
 
         await gate.release()
@@ -967,8 +1488,8 @@ final class CatalogNamingTests: XCTestCase {
         XCTAssertFalse(settled.opens)
         XCTAssertEqual(
             model.blockingNotice(for: launch.chat),
-            UserNotice.cannotUse(model: "Qwen4 35B-A3B (4-bit)").with(
-                details: "Qwen4 35B-A3B (4-bit): \(ModelRunAvailability.missingFromCatalog.reason)"))
+            UserNotice.cannotUse(model: "Qwen4 35B-A3B (oQ4e-mtp)").with(
+                details: "Qwen4 35B-A3B (oQ4e-mtp): \(ModelRunAvailability.missingFromCatalog.reason)"))
     }
 
     /// A later launch over a saved list. With the entry an earlier launch
@@ -1015,6 +1536,71 @@ final class CatalogNamingTests: XCTestCase {
         }
         XCTAssertNotEqual(fresh.model.blockingNotice(for: fresh.chat), .loadingModels)
         XCTAssertFalse(fresh.model.thinkingLevels(for: .qwen4_35BA3B).isEmpty)
+    }
+
+    /// Upgrading from 0.8.0 (`"Qwen4 35B-A3B (4-bit)"`) or 0.8.1
+    /// (`"Qwen4-35B-A3B-oQ4e-mtp"`, without `precisionTag` in JSON) remembered
+    /// in UserDefaults at the same promoted revision migrates immediately to
+    /// Option A `baseName` + `precisionTag` + `compactName`, including offline.
+    @MainActor
+    func testRememberedLegacyQwen4EntryMigratesDisplayNameOffline() async throws {
+        let suite = "minirun.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let promoted = try XCTUnwrap(Qwen4Publication.promotedRevision)
+        for legacyName in ["Qwen4 35B-A3B (4-bit)", "Qwen4-35B-A3B-oQ4e-mtp"] {
+            let legacy = ModelDescriptor(
+                id: .qwen4_35BA3B,
+                displayName: legacyName,
+                architecture: .qwen4MoE,
+                layout: .qwen4Container,
+                source: .huggingFaceRepo(
+                    HuggingFaceRepoRef(repoID: Qwen4Publication.repository, revision: promoted)),
+                payloadBytes: 34_382_716_928,
+                metadataBytes: 7_326_737,
+                payloadFileCount: 167,
+                metadataFileCount: 8,
+                largestFileBytes: 12_850_503_680,
+                minimumBudgetBytes: nil,
+                runner: .decodeRunner,
+                licenseName: "Apache 2.0",
+                licenseAcknowledgementRequired: true,
+                notes: [])
+            // Encode without precisionTag, matching 0.8.0 / 0.8.1 persisted JSON.
+            defaults.set(try JSONEncoder().encode(legacy), forKey: Qwen4Binding.rememberedEntryKey)
+
+            let remembered = try XCTUnwrap(Qwen4Binding.remembered(in: defaults))
+            XCTAssertEqual(remembered.baseName, "Qwen4 35B-A3B")
+            XCTAssertEqual(remembered.precisionTag, "4-bit (oQ4e-mtp)")
+            XCTAssertEqual(remembered.compactName, "Qwen4 35B-A3B (oQ4e-mtp)")
+        }
+
+        let saved = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .cached,
+            models: ProductCatalogPolicy.applying(to: ModelCatalog.bundled).models)
+        let offline = CatalogFetchGate()
+        let launch = try FirstLaunch(
+            qwen4Trees: GatedQwen4Hub(gate: offline, fails: true), defaults: defaults,
+            snapshot: saved)
+        XCTAssertEqual(
+            launch.model.entry(.qwen4_35BA3B)?.descriptor.baseName,
+            "Qwen4 35B-A3B")
+        XCTAssertEqual(
+            launch.model.entry(.qwen4_35BA3B)?.descriptor.precisionTag,
+            "4-bit (oQ4e-mtp)")
+        XCTAssertEqual(
+            launch.model.displayName(of: .qwen4_35BA3B),
+            "Qwen4 35B-A3B (oQ4e-mtp)")
+
+        await offline.release()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(
+            launch.model.entry(.qwen4_35BA3B)?.descriptor.baseName,
+            "Qwen4 35B-A3B")
+        XCTAssertEqual(
+            launch.model.entry(.qwen4_35BA3B)?.descriptor.precisionTag,
+            "4-bit (oQ4e-mtp)")
     }
 
     /// The invariant behind the fix above, at the seam that would have to break
@@ -1502,7 +2088,7 @@ private final class CatalogFetchSpy: PublishedModelSource, @unchecked Sendable {
             guard let repository = descriptor.source.repo else { return nil }
             return PublishedModelReference(
                 id: descriptor.id, displayName: descriptor.displayName,
-                repository: repository)
+                precisionTag: descriptor.precisionTag, repository: repository)
         }
     }
 
@@ -1610,7 +2196,7 @@ private final class BlockingCatalogSource: PublishedModelSource, @unchecked Send
             guard let repository = descriptor.source.repo else { return nil }
             return PublishedModelReference(
                 id: descriptor.id, displayName: descriptor.displayName,
-                repository: repository)
+                precisionTag: descriptor.precisionTag, repository: repository)
         }
     }
 

@@ -340,9 +340,7 @@ public final class Qwen4ChatSession {
             try model.setHeldExpertsPerLayer(heldExpertsPerLayer)
         }
         let startPosition = state.position
-        // Greedy-only MTP/SAM speculative verification is disabled when sampling with temperature > 0.
-        let requestedDepth = sampling.isGreedy ? mtpDepth : 0
-        let depth = Qwen4MTPDecoding.depth(requestedDepth, model: model, state: state)
+        let depth = Qwen4MTPDecoding.depth(mtpDepth, model: model, state: state)
         let hasMTPHead = model.mtpHead != nil
         if depth > 0 && hasMTPHead {
             if mtpState == nil || mtpGiven != state.position || mtpState!.depthCapacity < depth {
@@ -402,9 +400,12 @@ public final class Qwen4ChatSession {
         }
         // The fed ids closed the previous answer.
         pendingTokenID = nil
+        let sampler = HostTokenSampler(parameters: sampling)
+        let firstToken = sampler.sample(
+            atPosition: 0, logits: current.logitsProvider(), greedyTokenID: current.greedyTokenID)
         if depth > 0 {
             if hasMTPHead {
-                model.mtpResolve(&mtpState!, next: current.greedyTokenID)
+                model.mtpResolve(&mtpState!, next: firstToken)
                 mtpGiven = state.position
             }
             if samDrafter.totalExtended != startPosition {
@@ -426,21 +427,19 @@ public final class Qwen4ChatSession {
         defer { model.requestNativeDispatchProfile(false) }
         if depth > 0 {
             return try respondDrafting(
-                model: model, first: current, depth: depth, maxNewTokens: maxNewTokens,
+                model: model, firstToken: firstToken, depth: depth, maxNewTokens: maxNewTokens,
                 fed: fed, startPosition: startPosition, passes: passes,
-                prefillSeconds: prefillSeconds, observer: observer)
+                prefillSeconds: prefillSeconds, sampler: sampler, observer: observer)
         }
 
         var generated = [Int]()
         var decodeSeconds = [Double]()
         var finishReason = "length"
         var seconds = prefillSeconds
-        var sampler = HostTokenSampler(parameters: sampling)
+        var token = firstToken
         while true {
             var shouldBreak = false
             try autoreleasepool {
-                let token = sampler.sample(
-                    logits: current.logitsProvider(), greedyTokenID: current.greedyTokenID)
                 generated.append(token)
                 observer.token(generated.count - 1, token, seconds)
                 // The reference's order: a stop id ends the turn as `eos` even when
@@ -477,6 +476,10 @@ public final class Qwen4ChatSession {
                 } else {
                     observer.passCompleted(false, 1, current.seconds, current.timings, current.logits)
                 }
+                token = sampler.sample(
+                    atPosition: generated.count,
+                    logits: current.logitsProvider(),
+                    greedyTokenID: current.greedyTokenID)
             }
             if shouldBreak { break }
         }
@@ -496,15 +499,16 @@ public final class Qwen4ChatSession {
     /// its verify pass, in order; the observer's checkpoint runs before each
     /// cycle, where the state is whole.
     private func respondDrafting(
-        model: Qwen4Model, first: Qwen4Step, depth: Int, maxNewTokens: Int, fed: [Int],
-        startPosition: Int, passes: [Int], prefillSeconds: Double, observer: Observer
+        model: Qwen4Model, firstToken: Int, depth: Int, maxNewTokens: Int, fed: [Int],
+        startPosition: Int, passes: [Int], prefillSeconds: Double,
+        sampler: HostTokenSampler, observer: Observer
     ) throws -> Turn {
-        var generated = [first.greedyTokenID]
+        var generated = [firstToken]
         var decodeSeconds = [Double]()
         var cycles = [Qwen4MTPCycle]()
         var finishReason = "length"
-        observer.token(0, first.greedyTokenID, prefillSeconds)
-        var token = first.greedyTokenID
+        observer.token(0, firstToken, prefillSeconds)
+        var token = firstToken
         var stopped = stopTokenIDs.contains(token)
         if stopped { finishReason = "eos" }
         while !stopped, generated.count < maxNewTokens {
@@ -527,7 +531,8 @@ public final class Qwen4ChatSession {
                     // head's one layer is not counted among them.
                     proposal = try Qwen4MTPDecoding.propose(
                         model: model, state: &state, head: &mtpState, sam: samDrafter, pending: token,
-                        depth: k, onLayerCompleted: observer.layer)
+                        depth: k, sampler: sampler, generationPosition: generated.count,
+                        onLayerCompleted: observer.layer)
                     for (index, candidate) in proposal.candidates.enumerated() {
                         kept = index + 1
                         if stopTokenIDs.contains(candidate) {

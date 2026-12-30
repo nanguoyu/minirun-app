@@ -51,12 +51,14 @@ enum ModelCopyState: Equatable {
 
 /// The line under a model's name in the Models list.
 ///
-/// Plain secondary text, then at most one orange word group when the model
-/// needs the person: "34.4 GB, needs a file check". After the size's comma
-/// the words start in lower case, as every other part of the line does
-/// ("64.0 GB, not supported yet"); a drive's name keeps its own. A download
-/// or a check in progress replaces the line with its own words and puts a
-/// ring beside the row.
+/// Plain secondary text carrying size and precision ("34.4 GB, 4-bit (oQ4e-mtp)"),
+/// then at most one orange word group when the model needs the person
+/// ("34.4 GB, 4-bit (oQ4e-mtp), needs a file check"). After a comma the words
+/// start in lower case ("64.0 GB, not supported yet"); a drive's name keeps its
+/// own. A download or a check in progress replaces the size with its own words
+/// while keeping the precision tag in front ("4-bit (oQ4e-mtp), downloading,
+/// about 4 hours left") so variants of the same release stay distinct, and puts
+/// a ring beside the row.
 struct ModelRowLine: Equatable {
     var text: String
     /// The orange part after the text, when the model needs the person.
@@ -72,6 +74,7 @@ struct ModelRowLine: Equatable {
     /// The line for one model.
     ///
     /// - `size`: what the copy measured, or the published size.
+    /// - `precisionTag`: uniform precision label shown beside the size, or nil.
     /// - `phase`: the download as the row shows it, when there is one.
     /// - `copy`: what the scan found, when there is a copy.
     /// - `update`: the copy's update, when one was looked for.
@@ -79,20 +82,26 @@ struct ModelRowLine: Equatable {
     ///   look for one is not a failed update.
     /// - `limit`: why this device cannot use the model, in a few words.
     static func resolve(
-        size: UInt64?, phase: DownloadPhase?, copy: ModelCopyState?,
+        size: UInt64?, precisionTag: String? = nil, phase: DownloadPhase?, copy: ModelCopyState?,
         update: ModelUpdateState? = nil, updateStarted: Bool = false, limit: String? = nil,
         device: String = DownloadWords.platformDevice
     ) -> ModelRowLine {
-        let sizeText = size.map { MRFormat.size($0) } ?? ""
+        let sizePart = size.map { MRFormat.size($0) }
+        let cleanPrecision = precisionTag.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let prefix = [sizePart, cleanPrecision].compactMap { $0 }.joined(separator: ", ")
         if let phase {
             let line = DownloadWords.rowLine(phase, device: device)
             if line.needsPerson {
                 return ModelRowLine(
-                    text: sizeText,
+                    text: prefix,
                     attention: startsWithDriveName(phase)
-                        ? line.text : afterSize(line.text, size: sizeText))
+                        ? line.text : afterPrefix(line.text, prefix: prefix))
             }
-            return ModelRowLine(text: line.text, ring: ring(phase))
+            return ModelRowLine(
+                text: withPrecision(line.text, precisionTag: cleanPrecision), ring: ring(phase))
         }
         let copyIsHere: Bool
         switch copy {
@@ -102,37 +111,44 @@ struct ModelRowLine: Equatable {
         switch update {
         case .updating(let bytes, let total)? where copyIsHere:
             return ModelRowLine(
-                text: "Updating", ring: total > 0 ? min(1, Double(bytes) / Double(total)) : 0)
+                text: withPrecision("Updating", precisionTag: cleanPrecision),
+                ring: total > 0 ? min(1, Double(bytes) / Double(total)) : 0)
         case .paused? where copyIsHere:
-            return ModelRowLine(text: "Update paused")
+            return ModelRowLine(text: withPrecision("Update paused", precisionTag: cleanPrecision))
         case .verifying? where copyIsHere:
-            return ModelRowLine(text: "Checking files…")
+            return ModelRowLine(
+                text: withPrecision("Checking files…", precisionTag: cleanPrecision))
         case .unfinished? where copyIsHere:
             return ModelRowLine(
-                text: sizeText, attention: afterSize("Update didn't finish", size: sizeText))
+                text: prefix, attention: afterPrefix("Update didn't finish", prefix: prefix))
         case .failed? where copyIsHere && updateStarted:
             return ModelRowLine(
-                text: sizeText, attention: afterSize("Update failed", size: sizeText))
+                text: prefix, attention: afterPrefix("Update failed", prefix: prefix))
         default:
             break
         }
         switch copy {
         case .needsCheck?:
             // The page offers the update first, and updating checks the files.
-            if case .available? = update { return ModelRowLine(text: "\(sizeText), update available") }
+            if case .available? = update {
+                return ModelRowLine(text: join(prefix, "update available"))
+            }
             return ModelRowLine(
-                text: sizeText, attention: afterSize("Needs a file check", size: sizeText))
+                text: prefix, attention: afterPrefix("Needs a file check", prefix: prefix))
         case .driveAway(let drive)?:
-            return ModelRowLine(text: sizeText, attention: "\(drive) not connected")
+            return ModelRowLine(text: prefix, attention: "\(drive) not connected")
         case .incomplete?:
-            return ModelRowLine(text: sizeText, attention: afterSize("Incomplete", size: sizeText))
+            return ModelRowLine(
+                text: prefix, attention: afterPrefix("Incomplete", prefix: prefix))
         case .ready?:
-            if case .available? = update { return ModelRowLine(text: "\(sizeText), update available") }
+            if case .available? = update {
+                return ModelRowLine(text: join(prefix, "update available"))
+            }
         case nil:
             break
         }
-        if let limit, !sizeText.isEmpty { return ModelRowLine(text: "\(sizeText), \(limit)") }
-        return ModelRowLine(text: limit ?? sizeText)
+        if let limit { return ModelRowLine(text: join(prefix, limit)) }
+        return ModelRowLine(text: prefix)
     }
 
     /// Why a device cannot use a model, as the row says it: "needs 8 GB of
@@ -146,11 +162,23 @@ struct ModelRowLine: Equatable {
         }
     }
 
-    /// Words that follow the size and its comma start in lower case; with no
-    /// size they start the line and keep their capital.
-    private static func afterSize(_ words: String, size: String) -> String {
-        guard !size.isEmpty, let first = words.first else { return words }
+    /// Words that follow the size or precision prefix start in lower case; with
+    /// no prefix they start the line and keep their capital.
+    private static func afterPrefix(_ words: String, prefix: String) -> String {
+        guard !prefix.isEmpty, let first = words.first else { return words }
         return first.lowercased() + words.dropFirst()
+    }
+
+    /// Keeps the precision tag in front of active transfer or checking words so
+    /// two variants of the same release stay distinct while size is replaced.
+    private static func withPrecision(_ status: String, precisionTag: String?) -> String {
+        guard let precisionTag else { return status }
+        return "\(precisionTag), \(afterPrefix(status, prefix: precisionTag))"
+    }
+
+    private static func join(_ prefix: String, _ tail: String) -> String {
+        guard !prefix.isEmpty else { return tail }
+        return "\(prefix), \(tail)"
     }
 
     /// Whether the download's words begin with a drive's name, which keeps
@@ -193,7 +221,11 @@ enum ModelPublisherIdentity: Equatable {
         {
             return .deepSeek
         }
-        if modelID == .qwen4_35BA3B || modelID == .qwen4_35BA3B_GSQRCO { return .qwen }
+        if modelID == .qwen4_35BA3B || modelID == .qwen4_35BA3B_oQ3e
+            || modelID == .qwen4_35BA3B_GSQRCO
+        {
+            return .qwen
+        }
         if modelID == .minimaxH3 { return .miniMax }
 
         let tokens = [modelID.rawValue, displayName, repositoryID ?? ""]
@@ -315,9 +347,10 @@ struct ModelListRow: View {
                 identity: .resolve(modelID: modelID, displayName: name, repositoryID: repositoryID),
                 fallbackSystemName: "cube", fallbackColor: .secondary, size: Self.markSize)
             VStack(alignment: .leading, spacing: 2) {
-                Text(name)
+                Text(wrappableName)
                     .mrTextStyle(.headline)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 // Each part of the line sets its own colour.
                 lineText
                     .font(MRTextStyle.secondary.font)
@@ -333,6 +366,7 @@ struct ModelListRow: View {
                         .font(MRTextStyle.footnote.font.monospacedDigit())
                         .foregroundStyle(secondaryStyle)
                 }
+                .fixedSize()
                 .accessibilityHidden(true)
             }
         }
@@ -353,6 +387,63 @@ struct ModelListRow: View {
             text = text + Text(attention).foregroundStyle(attentionStyle)
         }
         return text
+    }
+
+    /// Permits line breaks after hyphens in long unrecognized repository slugs
+    /// without altering the spoken label, while keeping short uppercase/digit
+    /// acronym pairs (such as `GSQ-RCO` or `35B-A3B`) intact on one line.
+    private var wrappableName: String {
+        Self.wrappableName(for: name)
+    }
+
+    static func wrappableName(for name: String) -> String {
+        guard name.contains("-") else { return name }
+        let chars = Array(name)
+        var result = ""
+        result.reserveCapacity(name.count + 8)
+        for index in chars.indices {
+            let ch = chars[index]
+            result.append(ch)
+            guard ch == "-" else { continue }
+            let left = tokenBefore(index, in: chars)
+            let right = tokenAfter(index, in: chars)
+            if !left.isEmpty, !right.isEmpty,
+                !(isShortAcronymToken(left) && isShortAcronymToken(right))
+            {
+                result.append("\u{200B}")
+            }
+        }
+        return result
+    }
+
+    private static func tokenBefore(_ hyphenIndex: Int, in chars: [Character]) -> String {
+        var start = hyphenIndex
+        while start > 0, !chars[start - 1].isWhitespace, chars[start - 1] != "-" {
+            start -= 1
+        }
+        return String(chars[start..<hyphenIndex])
+    }
+
+    private static func tokenAfter(_ hyphenIndex: Int, in chars: [Character]) -> String {
+        var end = hyphenIndex + 1
+        while end < chars.count, !chars[end].isWhitespace, chars[end] != "-" {
+            end += 1
+        }
+        return String(chars[(hyphenIndex + 1)..<end])
+    }
+
+    private static func isShortAcronymToken(_ token: String) -> Bool {
+        guard !token.isEmpty, token.count <= 4 else { return false }
+        var hasUppercase = false
+        for ch in token {
+            guard ch.isASCII else { return false }
+            if ch.isUppercase {
+                hasUppercase = true
+            } else if !ch.isNumber {
+                return false
+            }
+        }
+        return hasUppercase
     }
 
     private var secondaryStyle: AnyShapeStyle { AnyShapeStyle(.secondary) }

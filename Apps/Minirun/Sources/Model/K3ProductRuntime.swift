@@ -195,6 +195,7 @@ enum ProductRuntimeProviders {
                 DeepSeekV41ProductRuntimeProvider.registration,
                 DeepSeekV41GGMLProductRuntimeProvider.registration,
                 Qwen4ProductRuntimeProvider.registration,
+                Qwen4ProductRuntimeProvider.oq3eRegistration,
                 Qwen4GGMLProductRuntimeProvider.registration,
             ]
         #else

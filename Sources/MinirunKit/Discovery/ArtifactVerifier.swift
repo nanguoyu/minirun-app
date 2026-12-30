@@ -328,7 +328,7 @@ public actor ArtifactVerifier {
                     model: model,
                     reason:
                         "\(repo.repoID) at \(repo.revision) does not publish the payload of "
-                        + retained.descriptor.displayName)
+                        + retained.descriptor.compactName)
             }
             descriptor = derived
         } else {

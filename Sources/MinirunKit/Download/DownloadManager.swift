@@ -9,10 +9,15 @@ public struct DownloadDestination: Sendable {
     /// whole transfer and released when the job reaches a terminal state — a
     /// closure-shaped bracket cannot span hours of `await`.
     public let scope: StorageScope?
+    /// The non-artifact parent folder the operator picked when `directory`
+    /// is a model subfolder inside it. Nil when the operator targeted
+    /// `directory` directly.
+    public let parentDirectory: URL?
 
-    public init(directory: URL, scope: StorageScope? = nil) {
+    public init(directory: URL, scope: StorageScope? = nil, parentDirectory: URL? = nil) {
         self.directory = directory
         self.scope = scope
+        self.parentDirectory = parentDirectory
     }
 }
 
@@ -712,6 +717,19 @@ public actor DownloadManager: DownloadManaging {
         // call itself resumable. Refuse before a task or network request exists
         // instead of saving a plain path as a silent fallback.
         let bookmark = try storage.bookmarkData(for: destination.directory)
+        let parentDirectory = destination.parentDirectory?.standardizedFileURL
+        let parentPath: String?
+        let parentBookmark: Data?
+        if let parentDirectory,
+            parentDirectory != destination.directory.standardizedFileURL,
+            let data = try? storage.bookmarkData(for: parentDirectory)
+        {
+            parentPath = parentDirectory.path
+            parentBookmark = data
+        } else {
+            parentPath = nil
+            parentBookmark = nil
+        }
         let rebound = try Self.validate(
             plan, at: destination.directory,
             expectedPhysicalRoot: validated.physicalRoot,
@@ -719,6 +737,7 @@ public actor DownloadManager: DownloadManaging {
         let state = DownloadJobState(
             job: id, plan: plan, destinationPath: destination.directory.path,
             destinationBookmark: bookmark,
+            parentPath: parentPath, parentBookmark: parentBookmark,
             artifactRootPath: validated.physicalRoot.path,
             artifactRootDevice: rootIdentity.device,
             artifactRootInode: rootIdentity.inode,
@@ -858,6 +877,7 @@ public actor DownloadManager: DownloadManaging {
                 let restoredState = DownloadJobState(
                     job: saved.job, plan: saved.plan, destinationPath: resolvedPath,
                     destinationBookmark: resolved.bookmarkData,
+                    parentPath: saved.parentPath, parentBookmark: saved.parentBookmark,
                     artifactRootPath: savedPhysicalRoot.path,
                     artifactRootDevice: rootIdentity.device,
                     artifactRootInode: rootIdentity.inode,
@@ -966,6 +986,7 @@ public actor DownloadManager: DownloadManaging {
             job.state = DownloadJobState(
                 job: job.state.job, plan: job.state.plan,
                 destinationPath: resolvedPath, destinationBookmark: bookmark,
+                parentPath: job.state.parentPath, parentBookmark: job.state.parentBookmark,
                 artifactRootPath: job.artifactRoot.path,
                 artifactRootDevice: job.artifactRootIdentity.device,
                 artifactRootInode: job.artifactRootIdentity.inode,
@@ -2224,6 +2245,7 @@ public actor DownloadManager: DownloadManaging {
             job: scoped.state.job, plan: scoped.state.plan,
             destinationPath: resolved.scope.url.standardizedFileURL.path,
             destinationBookmark: resolved.bookmarkData,
+            parentPath: scoped.state.parentPath, parentBookmark: scoped.state.parentBookmark,
             artifactRootPath: scoped.state.artifactRootPath,
             artifactRootDevice: scoped.state.artifactRootDevice,
             artifactRootInode: scoped.state.artifactRootInode,
@@ -2251,6 +2273,7 @@ public actor DownloadManager: DownloadManaging {
             job: scoped.state.job, plan: scoped.state.plan,
             destinationPath: scoped.state.destinationPath,
             destinationBookmark: scoped.state.destinationBookmark,
+            parentPath: scoped.state.parentPath, parentBookmark: scoped.state.parentBookmark,
             artifactRootPath: scoped.state.artifactRootPath,
             artifactRootDevice: scoped.state.artifactRootDevice,
             artifactRootInode: scoped.state.artifactRootInode,
@@ -3047,6 +3070,7 @@ public actor DownloadManager: DownloadManaging {
         DownloadJobState(
             job: state.job, plan: state.plan, destinationPath: state.destinationPath,
             destinationBookmark: state.destinationBookmark,
+            parentPath: state.parentPath, parentBookmark: state.parentBookmark,
             artifactRootPath: state.artifactRootPath,
             artifactRootDevice: state.artifactRootDevice,
             artifactRootInode: state.artifactRootInode,
@@ -3060,6 +3084,7 @@ public actor DownloadManager: DownloadManaging {
             job: job.state.job, plan: job.state.plan,
             destinationPath: job.state.destinationPath,
             destinationBookmark: job.state.destinationBookmark,
+            parentPath: job.state.parentPath, parentBookmark: job.state.parentBookmark,
             artifactRootPath: job.state.artifactRootPath,
             artifactRootDevice: job.state.artifactRootDevice,
             artifactRootInode: job.state.artifactRootInode,
@@ -3132,6 +3157,7 @@ public actor DownloadManager: DownloadManaging {
             job: active.state.job, plan: active.state.plan,
             destinationPath: resolved.scope.url.standardizedFileURL.path,
             destinationBookmark: resolved.bookmarkData,
+            parentPath: active.state.parentPath, parentBookmark: active.state.parentBookmark,
             artifactRootPath: active.state.artifactRootPath,
             artifactRootDevice: active.state.artifactRootDevice,
             artifactRootInode: active.state.artifactRootInode,

@@ -223,4 +223,22 @@ final class DesignFoundationTests: XCTestCase {
             XCTAssertEqual(kind.color == nil, kind.systemImage == nil, "\(kind)")
         }
     }
+
+    func testNoticeTapMenuForDetailsMatchesPlatformAndDetailsPresence() {
+        let withDetails = MRNotice("Couldn't remove this model.", kind: .failure, details: "errno 1")
+        let withActionAndDetails = MRNotice(
+            "The file check couldn't finish. Try again.", kind: .failure,
+            action: .init("Check Files") {}, details: "digest mismatch")
+        let withoutDetails = MRNotice("Stopped", kind: .plain)
+
+        #if os(iOS)
+            XCTAssertTrue(withDetails.presentsTapMenuForDetails)
+            XCTAssertTrue(withActionAndDetails.presentsTapMenuForDetails)
+            XCTAssertFalse(withoutDetails.presentsTapMenuForDetails)
+        #else
+            XCTAssertFalse(withDetails.presentsTapMenuForDetails)
+            XCTAssertFalse(withActionAndDetails.presentsTapMenuForDetails)
+            XCTAssertFalse(withoutDetails.presentsTapMenuForDetails)
+        #endif
+    }
 }

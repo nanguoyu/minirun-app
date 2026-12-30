@@ -734,38 +734,131 @@ public enum Qwen4SessionState {
             tokenSHA256: tokenDigest)
     }
 
-    // MARK: - Restore
+    // MARK: - Validate & Restore
 
-    /// Rebuild a Qwen4 generation state and chat metadata for `model` from `url`.
-    public static func restore(
-        from url: URL,
-        model: Qwen4Model,
-        binding: Qwen4SessionBinding
-    ) throws -> Qwen4RestoredSession {
-        try restore(
-            from: url,
-            container: model.container,
-            binding: binding,
-            activationDType: model.options.activationDType,
-            rowDequantization: model.options.rowDequantization,
-            rollbackWindow: model.options.rollbackWindow,
-            attentionRollbackWindow: model.attentionRollbackWindow,
-            kvQuantMode: model.options.kvQuantMode)
-    }
-
-    /// Rebuild a Qwen4 generation state and chat metadata from `url` against
-    /// `container` without requiring a constructed ``Qwen4Model`` first.
-    public static func restore(
-        from url: URL,
+    /// Validate a Qwen4 session state snapshot file on disk without allocating any
+    /// GPU/MLX tensors: verifies regular file, magic, header, format/version,
+    /// `binding`, `inferenceRevision`, `Geometry` (including `kvQuantMode`),
+    /// payload length & SHA-256, stored `tokens` digest, and every expected tensor
+    /// descriptor in the manifest.
+    public static func validate(
+        at url: URL,
         container: Qwen4Container,
         binding: Qwen4SessionBinding,
         activationDType: DType = .bfloat16,
         rowDequantization: Qwen4RowDequantization = .scaleDType,
-        rollbackWindow: Int = 0,
-        attentionRollbackWindow: Int = 0,
-        blockPositions: Int = Qwen4SparseAttentionCache.defaultBlockPositions,
         kvQuantMode: Qwen4KVQuantMode = .bf16
-    ) throws -> Qwen4RestoredSession {
+    ) throws -> (consumedTokenIDs: [Int], pendingTokenID: Int?, fileBytes: UInt64) {
+        var st = Darwin.stat()
+        guard Darwin.lstat(url.path, &st) == 0,
+            (st.st_mode & S_IFMT) == S_IFREG,
+            st.st_size > 0
+        else {
+            throw Qwen4SessionRefusal(
+                field: "file", detail: "\(url.path) is not a non-empty regular file")
+        }
+        let validated = try loadAndValidateEnvelope(
+            from: url,
+            container: container,
+            binding: binding,
+            activationDType: activationDType,
+            rowDequantization: rowDequantization,
+            kvQuantMode: kvQuantMode)
+        let header = validated.header
+        let reader = validated.reader
+        let config = container.config
+        let rawStartsByLayer = Dictionary(
+            uniqueKeysWithValues: header.qsaLayers.map { ($0.layer, $0.rawIndexKeyStart) })
+
+        let activationDTypeName = try name(of: activationDType)
+        let gdnGeom = Qwen4GatedDeltaNet.Geometry(
+            hidden: config.hiddenSize, keyHeads: config.linearKeyHeadCount,
+            valueHeads: config.linearValueHeadCount, keyHeadDim: config.linearKeyHeadDimension,
+            valueHeadDim: config.linearValueHeadDimension,
+            convKernel: config.linearConvolutionKernel, eps: config.rmsNormEpsilon)
+        let qsaGeom = try Qwen4SparseAttentionGeometry(
+            hiddenSize: config.hiddenSize, heads: config.attentionHeadCount,
+            keyValueHeads: config.keyValueHeadCount, headDimension: config.attentionHeadDimension,
+            rotaryDimension: config.rotaryDimension, ropeTheta: config.ropeTheta,
+            indexerHeads: config.indexerHeadCount, indexerHeadDimension: config.indexerHeadDimension,
+            indexerBudget: config.indexerBudget, compressRatio: config.indexerCompressRatio,
+            normEpsilon: config.rmsNormEpsilon,
+            normConvention: container.behaviour.sparseAttentionNormConvention,
+            tieRule: container.behaviour.tieRule)
+
+        let convShape = [gdnGeom.convKernel - 1, gdnGeom.convChannels]
+        let recShape = [gdnGeom.valueHeads, gdnGeom.keyHeadDim, gdnGeom.valueHeadDim]
+        let completeGroups = header.positions / qsaGeom.compressRatio
+        let openGroupStart = completeGroups * qsaGeom.compressRatio
+
+        for (layerIndex, kind) in config.layerKinds.enumerated() {
+            switch kind {
+            case .gatedDeltaNet:
+                try reader.verifyArray(
+                    "layer.\(layerIndex).gdn.conv", dtype: activationDTypeName, shape: convShape)
+                try reader.verifyArray(
+                    "layer.\(layerIndex).gdn.recurrent", dtype: "float32", shape: recShape)
+            case .sparseAttention:
+                let rawStart = rawStartsByLayer[layerIndex]!
+                guard rawStart >= 0 && rawStart <= openGroupStart
+                    && rawStart.isMultiple(of: qsaGeom.compressRatio)
+                else {
+                    throw Qwen4SessionRefusal(
+                        field: "layer.\(layerIndex).qsa.rawIndexKeyStart",
+                        detail: "rawIndexKeyStart \(rawStart) is invalid for position \(header.positions)")
+                }
+                let kvDTypeName = kvQuantMode == .bf16 ? activationDTypeName : "uint8"
+                let kvLastDim =
+                    kvQuantMode == .bf16
+                    ? qsaGeom.headDimension
+                    : kvQuantMode.packedHeadBytes(headDimension: qsaGeom.headDimension)
+                try reader.verifyArray(
+                    "layer.\(layerIndex).qsa.keys", dtype: kvDTypeName,
+                    shape: [header.positions, qsaGeom.keyValueHeads, kvLastDim])
+                try reader.verifyArray(
+                    "layer.\(layerIndex).qsa.values", dtype: kvDTypeName,
+                    shape: [header.positions, qsaGeom.keyValueHeads, kvLastDim])
+                if completeGroups > 0 {
+                    try reader.verifyArray(
+                        "layer.\(layerIndex).qsa.groupKeys", dtype: activationDTypeName,
+                        shape: [completeGroups, qsaGeom.indexerHeadDimension])
+                } else {
+                    try reader.requireAbsent("layer.\(layerIndex).qsa.groupKeys")
+                }
+                if rawStart < header.positions {
+                    try reader.verifyArray(
+                        "layer.\(layerIndex).qsa.rawIndexKeys", dtype: activationDTypeName,
+                        shape: [header.positions - rawStart, qsaGeom.indexerHeadDimension])
+                } else {
+                    try reader.requireAbsent("layer.\(layerIndex).qsa.rawIndexKeys")
+                }
+            }
+        }
+
+        let pleStateLength = (config.pleConvolutionKernel - 1) * config.ngramSize
+        try reader.verifyArray(
+            "ple.convolution", dtype: activationDTypeName,
+            shape: [pleStateLength, config.streamWidth])
+        try reader.requireAllConsumed()
+
+        return (validated.tokens, header.pendingTokenID, validated.fileBytes)
+    }
+
+    private struct ValidatedEnvelope {
+        let header: Header
+        let reader: PayloadReader
+        let tokens: [Int]
+        let fileBytes: UInt64
+    }
+
+    private static func loadAndValidateEnvelope(
+        from url: URL,
+        container: Qwen4Container,
+        binding: Qwen4SessionBinding,
+        activationDType: DType,
+        rowDequantization: Qwen4RowDequantization,
+        kvQuantMode: Qwen4KVQuantMode
+    ) throws -> ValidatedEnvelope {
         try requireLittleEndian()
         let file: Data
         do {
@@ -904,6 +997,56 @@ public enum Qwen4SessionState {
         try require(
             headerQSALayers == expectedQSALayers, "qsaLayers",
             "stored QSA layers \(headerQSALayers) do not match model \(expectedQSALayers)")
+
+        return ValidatedEnvelope(
+            header: header, reader: reader, tokens: tokens, fileBytes: UInt64(file.count))
+    }
+
+    /// Rebuild a Qwen4 generation state and chat metadata for `model` from `url`.
+    public static func restore(
+        from url: URL,
+        model: Qwen4Model,
+        binding: Qwen4SessionBinding
+    ) throws -> Qwen4RestoredSession {
+        try restore(
+            from: url,
+            container: model.container,
+            binding: binding,
+            activationDType: model.options.activationDType,
+            rowDequantization: model.options.rowDequantization,
+            rollbackWindow: model.options.rollbackWindow,
+            attentionRollbackWindow: model.attentionRollbackWindow,
+            kvQuantMode: model.options.kvQuantMode)
+    }
+
+    /// Rebuild a Qwen4 generation state and chat metadata from `url` against
+    /// `container` without requiring a constructed ``Qwen4Model`` first.
+    public static func restore(
+        from url: URL,
+        container: Qwen4Container,
+        binding: Qwen4SessionBinding,
+        activationDType: DType = .bfloat16,
+        rowDequantization: Qwen4RowDequantization = .scaleDType,
+        rollbackWindow: Int = 0,
+        attentionRollbackWindow: Int = 0,
+        blockPositions: Int = Qwen4SparseAttentionCache.defaultBlockPositions,
+        kvQuantMode: Qwen4KVQuantMode = .bf16
+    ) throws -> Qwen4RestoredSession {
+        let validated = try loadAndValidateEnvelope(
+            from: url,
+            container: container,
+            binding: binding,
+            activationDType: activationDType,
+            rowDequantization: rowDequantization,
+            kvQuantMode: kvQuantMode)
+        let header = validated.header
+        let reader = validated.reader
+        let tokens = validated.tokens
+        let config = container.config
+
+        func require(_ condition: Bool, _ field: String, _ detail: @autoclosure () -> String) throws {
+            if !condition { throw Qwen4SessionRefusal(field: field, detail: detail()) }
+        }
         let rawStartsByLayer = Dictionary(
             uniqueKeysWithValues: header.qsaLayers.map { ($0.layer, $0.rawIndexKeyStart) })
 
@@ -1149,6 +1292,27 @@ public enum Qwen4SessionState {
             let start = payloadStart + Int(entry.offset)
             let end = start + Int(entry.bytes)
             return (entry.shape, file.subdata(in: start..<end))
+        }
+
+        func verifyArray(_ name: String, dtype: String, shape: [Int]) throws {
+            guard let entry = entries[name] else {
+                throw Qwen4SessionRefusal(field: name, detail: "missing")
+            }
+            guard entry.shape == shape else {
+                throw Qwen4SessionRefusal(
+                    field: name, detail: "stored shape \(entry.shape), expected \(shape)")
+            }
+            guard entry.dtype == dtype else {
+                throw Qwen4SessionRefusal(
+                    field: name, detail: "stored as \(entry.dtype), expected \(dtype)")
+            }
+            guard Qwen4SessionState.dtypeNames[entry.dtype] != nil,
+                !shape.isEmpty, shape.allSatisfy({ $0 > 0 })
+            else {
+                throw Qwen4SessionRefusal(
+                    field: name, detail: "\(entry.dtype) \(shape) is not a non-empty array")
+            }
+            consumed.insert(name)
         }
 
         func array(_ name: String, dtype: String, shape: [Int]) throws -> MLXArray {

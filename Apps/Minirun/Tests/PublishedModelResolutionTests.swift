@@ -87,7 +87,7 @@ final class PublishedModelResolutionTests: XCTestCase {
                     revision: String(repeating: "b", count: 40))),
             PublishedModelReference(
                 id: .discoveredHuggingFaceRepository(pinned.repository.repoID),
-                displayName: "Qwen4-35B-A3B-oQ4e-mtp", repository: pinned.repository),
+                displayName: "Qwen4 35B-A3B", repository: pinned.repository),
         ]
         for other in others {
             do {
@@ -96,6 +96,105 @@ final class PublishedModelResolutionTests: XCTestCase {
             } catch {}
         }
         XCTAssertNil(model.entry(.discoveredHuggingFaceRepository(pinned.repository.repoID)))
+    }
+
+    /// A stale catalog cache from 0.7.5-0.8.2 containing retired 1017 (or
+    /// original V4.1) must never offer that retired repository for a fresh
+    /// download in `publishedReferences(from:)`, and when live 1214 arrives
+    /// with a different `repoID`, `publishedReferenceNeedsResolution` must
+    /// trigger resolution even when a 1017 copy is mounted.
+    func testCachedRetired1017IsNeverOfferedForDownloadAndTriggers1214Resolution() throws {
+        let kimi = try XCTUnwrap(ModelCatalog.bundled.descriptor(.kimiK3))
+        let retired1017 = RetainedPublications.deepseekV41Flash1017.descriptor
+        let retiredOriginal = RetainedPublications.deepseekV41FlashOriginal.descriptor
+        let staleCache = ModelCatalogSnapshot(
+            generatedAt: .distantPast, origin: .cached,
+            models: [kimi, retired1017, retiredOriginal])
+
+        let refs = AppModel.publishedReferences(from: staleCache)
+        XCTAssertEqual(refs.map(\.id), [.kimiK3])
+        XCTAssertFalse(
+            refs.contains {
+                RetainedPublications.isRetained(repositoryID: $0.repository.repoID)
+            })
+
+        let listed1214 = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV41Flash))
+        let live1214Ref = PublishedModelReference(
+            id: .deepseekV41Flash, displayName: listed1214.displayName,
+            precisionTag: listed1214.precisionTag,
+            repository: try XCTUnwrap(listed1214.source.repo))
+        let index1017 = ArtifactIndexIdentity.parse(
+            Data(
+                #"{"source_repo":"\#(RetainedPublications.deepseekV41Flash1017.sourceRepository)","source_revision":"\#(RetainedPublications.deepseekV41Flash1017.sourceRevision)","units":[]}"#
+                    .utf8))
+        let mounted1017 = DiscoveredArtifact(
+            rootPath: "/Volumes/K3NVME/DeepSeek-V4.1-Flash-1017-minirun",
+            locationPath: "/Volumes/K3NVME",
+            index: index1017, model: .deepseekV41Flash,
+            displayName: retired1017.displayName,
+            bytesOnDisk: retired1017.totalBytes, fileCount: retired1017.totalFileCount,
+            expectedFileCount: retired1017.totalFileCount, expectedBytes: retired1017.totalBytes,
+            verification: .fullyVerified, verifiedAt: Date(), scannedAt: Date())
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: "/Volumes/K3NVME", displayName: "K3NVME", isMounted: true,
+                    storageKey: nil, artifacts: [mounted1017], unreadable: [:], scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let cacheWith1017 = ModelCatalogSnapshot(
+            generatedAt: .distantPast, origin: .cached, models: [kimi, retired1017])
+
+        XCTAssertTrue(
+            AppModel.publishedReferenceNeedsResolution(
+                live1214Ref, snapshot: cacheWith1017, report: report),
+            "live 1214 differs by repoID from cached 1017 and must resolve")
+    }
+
+    /// Launching with a stale cache containing retired 1017 immediately filters
+    /// 1017 out of Available and triggers a live refresh so 1214 appears.
+    func testLiveLaunchWithStaleRetired1017CacheRefreshesTo1214() async throws {
+        let recording = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("UITests/RecordedHub.json")
+        let transport = try RecordedHubTransport(contentsOf: recording)
+        let kimi = try XCTUnwrap(ModelCatalog.bundled.descriptor(.kimiK3))
+        let staleCache = SeededCatalogCache(
+            snapshot: ModelCatalogSnapshot(
+                generatedAt: .distantPast, origin: .cached,
+                models: [kimi, RetainedPublications.deepseekV41Flash1017.descriptor]))
+        let defaults = UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!
+
+        let model = AppModel.live(
+            userDefaults: defaults,
+            catalogCache: staleCache,
+            conversationFactory: { .ephemeral() },
+            downloadServicesFactory: { _ in .preview(entries: []) },
+            storageFactory: { StorageManager(bookmarkLedger: InMemoryBookmarkLedger()) },
+            startDiscovery: false,
+            hubTransport: transport)
+
+        XCTAssertFalse(
+            model.publishedModelsForPresentation.contains {
+                RetainedPublications.isRetained(repositoryID: $0.repository.repoID)
+            }, "retired 1017 must never appear in Available from a stale cache")
+
+        let deadline = Date().addingTimeInterval(5)
+        while !model.publishedModelsForPresentation.contains(where: {
+            $0.repository.repoID.caseInsensitiveCompare("nanguoyu/DeepSeek-V4.1-Flash-1214-minirun")
+                == .orderedSame
+        }), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(
+            model.publishedModelsForPresentation.contains {
+                $0.repository.repoID.caseInsensitiveCompare(
+                    "nanguoyu/DeepSeek-V4.1-Flash-1214-minirun") == .orderedSame
+            })
+        XCTAssertFalse(
+            model.publishedModelsForPresentation.contains {
+                RetainedPublications.isRetained(repositoryID: $0.repository.repoID)
+            })
     }
 
     // MARK: Helpers
@@ -148,7 +247,9 @@ final class PublishedModelResolutionTests: XCTestCase {
         let repository = try XCTUnwrap(entry.descriptor.source.repo)
         XCTAssertTrue(Qwen4Publication.isPinnedPublication(repository))
         XCTAssertEqual(repository.revision, "6426c575ca44ebeb1aa7817eb5a8039575a81d88")
-        XCTAssertEqual(entry.descriptor.displayName, "Qwen4 35B-A3B (4-bit)")
+        XCTAssertEqual(entry.descriptor.displayName, "Qwen4 35B-A3B")
+        XCTAssertEqual(entry.descriptor.precisionTag, "4-bit (oQ4e-mtp)")
+        XCTAssertEqual(entry.descriptor.compactName, "Qwen4 35B-A3B (oQ4e-mtp)")
         XCTAssertEqual(entry.descriptor.architecture, .qwen4MoE)
         XCTAssertEqual(entry.descriptor.layout, .qwen4Container)
         XCTAssertEqual(entry.descriptor.totalFileCount, qwen4Files)
@@ -161,5 +262,24 @@ final class PublishedModelResolutionTests: XCTestCase {
             }.map(\.id),
             [.qwen4_35BA3B])
         XCTAssertTrue(ModelRuntimeRegistry.product.registeredModelIDs.contains(.qwen4_35BA3B))
+    }
+}
+
+private final class SeededCatalogCache: CatalogCache, @unchecked Sendable {
+    private var snapshot: ModelCatalogSnapshot?
+    private let lock = NSLock()
+
+    init(snapshot: ModelCatalogSnapshot?) { self.snapshot = snapshot }
+
+    func load() throws -> ModelCatalogSnapshot? {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    func save(_ snapshot: ModelCatalogSnapshot) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        self.snapshot = snapshot
     }
 }

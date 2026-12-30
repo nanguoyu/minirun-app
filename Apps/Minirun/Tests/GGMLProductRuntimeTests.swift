@@ -241,7 +241,7 @@ final class GGMLProductRuntimeTests: XCTestCase {
         // Below floor is refused.
         let refused = BudgetPlan(
             model: .qwen4_35BA3B_GSQRCO,
-            modelName: "Qwen4 35B-A3B (3-bit)",
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
             profile: memory,
             budgetBytes: expectedFloor - 1,
             maximumNewTokens: 4_096,
@@ -257,7 +257,7 @@ final class GGMLProductRuntimeTests: XCTestCase {
         for point in expectedSnaps {
             let plan = BudgetPlan(
                 model: .qwen4_35BA3B_GSQRCO,
-                modelName: "Qwen4 35B-A3B (3-bit)",
+                modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
                 profile: memory,
                 budgetBytes: point.bytes,
                 maximumNewTokens: 4_096,
@@ -277,7 +277,7 @@ final class GGMLProductRuntimeTests: XCTestCase {
         // Presets are monotonic and runnable on 64 GB Mac.
         let atFloor = BudgetPlan(
             model: .qwen4_35BA3B_GSQRCO,
-            modelName: "Qwen4 35B-A3B (3-bit)",
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
             profile: memory,
             budgetBytes: expectedFloor,
             maximumNewTokens: 4_096,
@@ -320,7 +320,7 @@ final class GGMLProductRuntimeTests: XCTestCase {
         // Floor streams dense weights and head (Rung 4), so Kept in memory is "Nothing".
         let floorPlan = BudgetPlan(
             model: .deepseekV41Flash_GSQRCO,
-            modelName: "DeepSeek V4.1 Flash (2-bit)",
+            modelName: "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)",
             profile: memory,
             budgetBytes: expectedFloor,
             maximumNewTokens: 4_096,
@@ -333,14 +333,19 @@ final class GGMLProductRuntimeTests: XCTestCase {
         XCTAssertEqual(floorPlan.pinnedLayerCount, 0)
         XCTAssertFalse(floorPlan.pinsOutputHead)
 
-        // Balanced fits deterministic layers + output head under 3/5 of 64 GB.
+        // Balanced spends 3/5 of 64 GB (38.4 GB) on deterministic layers, output head, and SLRU experts.
         let balanced = floorPlan.budget(for: .balanced)
+        XCTAssertEqual(balanced, floorPlan.balancedShareBytes)
         let balancedPlan = floorPlan.with(budgetBytes: balanced)
         XCTAssertTrue(balancedPlan.isRunnable)
         XCTAssertTrue(balancedPlan.tiersAccountForBudget)
         XCTAssertEqual(balancedPlan.pinnedLayerCount, 40)
         XCTAssertTrue(balancedPlan.pinsOutputHead)
-        XCTAssertEqual(balancedPlan.residentUnitsLabel, "All 40 layers")
+        XCTAssertGreaterThan(balancedPlan.ggmlHeldExpertsPerLayer, 6)
+        XCTAssertTrue(
+            balancedPlan.residentUnitsLabel.hasPrefix("All 40 layers and ")
+                && balancedPlan.residentUnitsLabel.hasSuffix(" percent of experts"),
+            "unexpected label: \(balancedPlan.residentUnitsLabel)")
     }
 
     /// A1: Product fitness enforces the published GSQ-RCO minimum budgets
@@ -425,7 +430,7 @@ final class GGMLProductRuntimeTests: XCTestCase {
 
         let rung4Expanded = BudgetPlan(
             model: .deepseekV41Flash_GSQRCO,
-            modelName: "DeepSeek V4.1 Flash (2-bit)",
+            modelName: "DeepSeek V4.1 Flash 1214 (GSQ-RCO IQ1_M)",
             profile: memory,
             budgetBytes: 5_000_000_000,
             maximumNewTokens: 4_096,
@@ -463,7 +468,7 @@ final class GGMLProductRuntimeTests: XCTestCase {
 
         let plan = BudgetPlan(
             model: .qwen4_35BA3B_GSQRCO,
-            modelName: "Qwen4 35B-A3B (3-bit)",
+            modelName: "Qwen4 35B-A3B (GSQ-RCO IQ3_XXS)",
             profile: memory,
             budgetBytes: dialProfile.floorBytes,
             maximumNewTokens: 4_096,

@@ -228,7 +228,7 @@ enum DownloadFilesPresentation {
     static func report(for id: ModelID, in model: AppModel) -> String? {
         guard let plan = model.downloadPlanForPresentation(id) else { return nil }
         return report(
-            name: model.entry(id)?.descriptor.displayName ?? id.rawValue, plan: plan,
+            name: model.entry(id)?.descriptor.compactName ?? id.rawValue, plan: plan,
             states: states(for: id, in: model))
     }
 

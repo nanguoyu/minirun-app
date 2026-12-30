@@ -26,6 +26,7 @@ struct ConversationRow: View {
                     .font(MRTextStyle.secondary.font)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if isRunning {
@@ -444,12 +445,18 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         /// The screen's primary action. With several models ready, a long
         /// press lists them.
         @ViewBuilder private var newChatButton: some View {
-            let ready = readyModels
+            let ready = model.readyModelChoices
             if ready.count > 1 {
                 Menu {
-                    ForEach(ready, id: \.id) { entry in
-                        Button(entry.descriptor.displayName) {
-                            _ = model.newConversation(modelID: entry.id)
+                    ForEach(ready) { choice in
+                        if let id = choice.modelID {
+                            Button {
+                                _ = model.newConversation(modelID: id)
+                            } label: {
+                                ModelPickerMenuItemLabel(
+                                    baseName: choice.baseName,
+                                    precisionTag: choice.precisionTag)
+                            }
                         }
                     }
                 } label: {
@@ -467,10 +474,6 @@ struct EmptyChatsPresentation: Equatable, Sendable {
                 .disabled(!model.canCreateReadyConversation)
                 .accessibilityIdentifier("chats-new-chat")
             }
-        }
-
-        private var readyModels: [CatalogEntry] {
-            model.entries.filter { model.modelAvailability(for: $0.id).isAvailable }
         }
 
         // MARK: Rename and delete
@@ -628,7 +631,7 @@ struct EmptyChatsPresentation: Equatable, Sendable {
         var body: some View {
             let presentation = EmptyChatsPresentation(
                 readiness: model.chatReadiness,
-                modelName: { id in model.entry(id)?.descriptor.displayName ?? id.rawValue })
+                modelName: { id in model.displayName(of: id) })
             ContentUnavailableView {
                 VStack(spacing: MRSpace.s3) {
                     figure(presentation.figure)

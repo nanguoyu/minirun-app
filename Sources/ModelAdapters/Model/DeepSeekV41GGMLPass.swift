@@ -127,6 +127,16 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         public var residentDenseStreams: Bool
         /// Resident full head or streamed row windows.
         public var headMode: HeadMode
+        /// Number of pre-allocated reusable dense-stream Metal buffers when
+        /// `residentDenseStreams == false` (`1` = single reusable buffer,
+        /// `2` = ping-pong double buffer with async background read-ahead).
+        /// Ignored when `residentDenseStreams == true`.
+        public var streamedDenseReadAheadDepth: Int
+        /// Number of pre-allocated reusable output-head window Metal buffers when
+        /// `headMode` is `.streamed` (`1` = single reusable buffer,
+        /// `2` = ping-pong double buffer with async background read-ahead).
+        /// Ignored when `headMode == .resident`.
+        public var streamedHeadReadAheadDepth: Int
         /// Initial compressed KV / indexer cache token capacity per KV-source layer
         /// (grows dynamically, clamped to `config.maximumPositionCount`).
         public var initialKVCapacity: Int
@@ -169,11 +179,18 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         /// (`docs/experiments/2026-12-28-v41-first-reply-at-32gb.md`). If the system refuses any
         /// slab, none is wired. No effect at full residency.
         public var locksExpertSlabs: Bool
+        /// Whether later Engram layers (e.g. layer 1 and layer 14) are prefetched asynchronously
+        /// from step start while earlier layers execute (`MINIRUN_V41_GGML_ASYNC_ENGRAM_PREFETCH=0|1`,
+        /// default `true`). Produces bit-identical outputs (`DECISIONS.md` entry 4) and stays within
+        /// `transientStepBytes`.
+        public var enableAsyncEngramPrefetch: Bool
 
         public init(
             expertSlabWidth: Int? = nil,
             residentDenseStreams: Bool = true,
             headMode: HeadMode = .resident,
+            streamedDenseReadAheadDepth: Int = 2,
+            streamedHeadReadAheadDepth: Int = 2,
             initialKVCapacity: Int = 256,
             verifiesExpertDigests: Bool = false,
             bypassesFileCache: Bool = false,
@@ -184,11 +201,15 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             pollsRouterSignal: Bool = Configuration.defaultPollsRouterSignal,
             fillsGPUGaps: Bool = Configuration.defaultFillsGPUGaps,
             expertGuessesPerLayer: Int = Configuration.defaultExpertGuessesPerLayer,
-            locksExpertSlabs: Bool = false
+            locksExpertSlabs: Bool = false,
+            enableAsyncEngramPrefetch: Bool =
+                ProcessInfo.processInfo.environment["MINIRUN_V41_GGML_ASYNC_ENGRAM_PREFETCH"] != "0"
         ) {
             self.expertSlabWidth = expertSlabWidth
             self.residentDenseStreams = residentDenseStreams
             self.headMode = headMode
+            self.streamedDenseReadAheadDepth = streamedDenseReadAheadDepth
+            self.streamedHeadReadAheadDepth = streamedHeadReadAheadDepth
             self.initialKVCapacity = initialKVCapacity
             self.verifiesExpertDigests = verifiesExpertDigests
             self.bypassesFileCache = bypassesFileCache
@@ -200,6 +221,7 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             self.fillsGPUGaps = fillsGPUGaps
             self.expertGuessesPerLayer = expertGuessesPerLayer
             self.locksExpertSlabs = locksExpertSlabs
+            self.enableAsyncEngramPrefetch = enableAsyncEngramPrefetch
         }
     }
 
@@ -727,7 +749,69 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
     private var plainRoPEFreqsBuf: MTLBuffer?
     private var compRoPEFreqsBuf: MTLBuffer?
 
+    private struct ReusableBufferSlot: @unchecked Sendable {
+        let buffer: MTLBuffer
+        let region: LockableRegion
+    }
+
+    private final class PrefetchHandle<Value>: @unchecked Sendable {
+        private let group = DispatchGroup()
+        private let lock = NSLock()
+        private var cancelled = false
+        private var result: Result<Value, Error>?
+
+        init(
+            queue: DispatchQueue,
+            work: @escaping @Sendable (_ isCancelled: @escaping @Sendable () -> Bool) throws -> Value?
+        ) {
+            group.enter()
+            queue.async { [self] in
+                defer { group.leave() }
+                let checkCancelled: @Sendable () -> Bool = { [self] in
+                    self.lock.withLock { self.cancelled }
+                }
+                guard !checkCancelled() else { return }
+                let outcome: Result<Value, Error>?
+                do {
+                    if let value = try autoreleasepool(invoking: { try work(checkCancelled) }) {
+                        outcome = .success(value)
+                    } else {
+                        outcome = nil
+                    }
+                } catch {
+                    outcome = .failure(error)
+                }
+                if let outcome {
+                    lock.withLock { result = outcome }
+                }
+            }
+        }
+
+        func wait() throws -> Value {
+            group.wait()
+            let outcome = lock.withLock { result }
+            guard let outcome else {
+                throw DeepSeekV41GGMLPassError.commandBufferFailed(
+                    "background prefetch cancelled before completion")
+            }
+            return try outcome.get()
+        }
+
+        func cancelAndWait() {
+            lock.withLock { cancelled = true }
+            group.wait()
+        }
+    }
+
     private var residentLayers: [LayerWeights]
+    private var streamedDenseSlots: [ReusableBufferSlot]
+    private var streamedHeadSlots: [ReusableBufferSlot]
+    private let densePrefetchQueue = DispatchQueue(
+        label: "minirun.v41ggml.dense_prefetch", qos: .userInteractive)
+    private let headPrefetchQueue = DispatchQueue(
+        label: "minirun.v41ggml.head_prefetch", qos: .userInteractive)
+    private let engramPrefetchQueue = DispatchQueue(
+        label: "minirun.v41ggml.engram_prefetch", qos: .userInteractive, attributes: .concurrent)
     private var globalNormStream: DeepSeekV41GGMLUnitStreamBuffer?
     private var outputNormWeight: DeepSeekV41GGMLTensorBuffer?
     private var residentHead: GGMLHeadWindowBuffer?
@@ -762,6 +846,9 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
     internal private(set) var lastForwardSplitMoELayerCount: Int = 0
     /// Number of leading layers the most recent `forward` call executed (for unit tests).
     internal private(set) var lastForwardLayerCount: Int = 0
+    /// Number of Engram layers served from step-start/deferred async background prefetch during
+    /// the most recent `forward` call (for unit tests).
+    internal private(set) var lastForwardAsyncEngramPrefetchCount: Int = 0
     /// Whether the most recent multi-token `forward` activated short follow-up `.protected` preservation.
     internal private(set) var lastPrefillUsedShortFollowUpProtection: Bool = false
     /// Makes the compute encoders in place of ``makeComputeEncoder(on:)`` (for unit tests).
@@ -781,10 +868,25 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         kvSourceStates.mapValues(\.capacity)
     }
 
+    /// Number of pre-allocated reusable dense-stream Metal buffers (0 when resident).
+    internal var streamedDenseSlotCount: Int { streamedDenseSlots.count }
+    /// Number of pre-allocated reusable streamed-head window Metal buffers (0 when resident).
+    internal var streamedHeadSlotCount: Int { streamedHeadSlots.count }
+    /// Backing addresses of reusable streamed dense slots (for unit tests verifying reuse).
+    internal var streamedDenseBufferPointersForTesting: [UnsafeMutableRawPointer] {
+        streamedDenseSlots.map(\.region.pointer)
+    }
+    /// Backing addresses of reusable streamed head slots (for unit tests verifying reuse).
+    internal var streamedHeadBufferPointersForTesting: [UnsafeMutableRawPointer] {
+        streamedHeadSlots.map(\.region.pointer)
+    }
+
     /// Exact live resident Metal buffer accounting. Drops to `0` on ``shutdown()``.
     public var memoryAccounting: MemoryAccounting {
         let denseLayersBytes = residentLayers.reduce(0) { $0 + $1.stream.buffer.length }
+        let streamedDenseBytes = streamedDenseSlots.reduce(0) { $0 + $1.buffer.length }
         let globalNormBytes = globalNormStream?.buffer.length ?? 0
+        let streamedHeadBytes = streamedHeadSlots.reduce(0) { $0 + $1.buffer.length }
         let stateBytes =
             windowRings.values.reduce(0) { $0 + $1.length }
             + kvSourceStates.values.reduce(0) { $0 + $1.byteCount }
@@ -797,9 +899,9 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             + (gapFiller == nil ? 0 : DeepSeekV41GGMLGapFiller.bufferBytes)
             + (guessedExperts?.length ?? 0)
         return MemoryAccounting(
-            denseStreamBytes: denseLayersBytes + globalNormBytes,
+            denseStreamBytes: denseLayersBytes + globalNormBytes + streamedDenseBytes,
             expertSlabBytes: expertPool.residentBufferBytes,
-            headBufferBytes: residentHead?.buffer.length ?? 0,
+            headBufferBytes: (residentHead?.buffer.length ?? 0) + streamedHeadBytes,
             workspaceBytes: wsBytes,
             stateBufferBytes: stateBytes,
             quantKernelResidentBytes: _quantKernels?.residentBufferBytes ?? 0)
@@ -869,6 +971,14 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         }
         guard (0...2).contains(configuration.expertGuessesPerLayer) else {
             throw DeepSeekV41GGMLPassError.configuration("expertGuessesPerLayer must be in 0...2")
+        }
+        guard (1...2).contains(configuration.streamedDenseReadAheadDepth) else {
+            throw DeepSeekV41GGMLPassError.configuration(
+                "streamedDenseReadAheadDepth must be in 1...2")
+        }
+        guard (1...2).contains(configuration.streamedHeadReadAheadDepth) else {
+            throw DeepSeekV41GGMLPassError.configuration(
+                "streamedHeadReadAheadDepth must be in 1...2")
         }
         if case .streamed(let winRows) = configuration.headMode {
             guard winRows >= 1 else {
@@ -950,6 +1060,7 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             globalNormStream, name: "output_norm.weight", expectedDims: [c.hiddenSize])
 
         var residentLayers: [LayerWeights] = []
+        var streamedDenseSlots: [ReusableBufferSlot] = []
         if configuration.residentDenseStreams {
             residentLayers.reserveCapacity(c.numberOfLayers)
             for il in 0..<c.numberOfLayers {
@@ -959,16 +1070,43 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                     category: .layerDense, uncached: false)
                 residentLayers.append(try Self.bindLayerWeights(index: il, stream: stream, config: c))
             }
+        } else {
+            let denseDepth = c.numberOfLayers > 1 ? configuration.streamedDenseReadAheadDepth : 1
+            let maxDenseBytes = try container.maxLayerDenseStreamByteCount()
+            streamedDenseSlots.reserveCapacity(denseDepth)
+            for slot in 0..<denseDepth {
+                let allocated = try DeepSeekV41GGMLContainer.allocateReusableMetalBuffer(
+                    device: resolvedDevice,
+                    byteCount: maxDenseBytes,
+                    kind: "v41GgmlStreamedDenseSlot",
+                    label: "minirun.v41ggml.streamed_dense.\(slot)")
+                streamedDenseSlots.append(
+                    ReusableBufferSlot(buffer: allocated.buffer, region: allocated.region))
+            }
         }
 
-        // 5. Resident Q5_K output head (or deferred streamed row windows).
+        // 5. Resident Q5_K output head (or pre-allocated reusable streamed row-window buffers).
         let residentHead: GGMLHeadWindowBuffer?
+        var streamedHeadSlots: [ReusableBufferSlot] = []
         switch configuration.headMode {
         case .resident:
             residentHead = try container.loadFullHead(
                 device: resolvedDevice, uncached: false)
-        case .streamed:
+        case .streamed(let windowRows):
             residentHead = nil
+            let clampedRows = Swift.min(Swift.max(1, windowRows), c.vocabularySize)
+            let headDepth = clampedRows < c.vocabularySize ? configuration.streamedHeadReadAheadDepth : 1
+            let headWinBytes = try container.headWindowByteCount(windowRows: clampedRows)
+            streamedHeadSlots.reserveCapacity(headDepth)
+            for slot in 0..<headDepth {
+                let allocated = try DeepSeekV41GGMLContainer.allocateReusableMetalBuffer(
+                    device: resolvedDevice,
+                    byteCount: headWinBytes,
+                    kind: "v41GgmlStreamedHeadSlot",
+                    label: "minirun.v41ggml.streamed_head.\(slot)")
+                streamedHeadSlots.append(
+                    ReusableBufferSlot(buffer: allocated.buffer, region: allocated.region))
+            }
         }
 
         // 6. EXPB v3 routed-expert slab pool (auto-preloaded when full residency;
@@ -1067,8 +1205,14 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         for layer in residentLayers {
             permanentBuffers.append(layer.stream.buffer)
         }
+        for slot in streamedDenseSlots {
+            permanentBuffers.append(slot.buffer)
+        }
         if let head = residentHead {
             permanentBuffers.append(head.buffer)
+        }
+        for slot in streamedHeadSlots {
+            permanentBuffers.append(slot.buffer)
         }
         permanentBuffers.append(contentsOf: workspace.allBuffers)
         if let guessedExperts {
@@ -1113,6 +1257,8 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         self.plainRoPEFreqsBuf = plainRoPEBuf
         self.compRoPEFreqsBuf = compRoPEBuf
         self.residentLayers = residentLayers
+        self.streamedDenseSlots = streamedDenseSlots
+        self.streamedHeadSlots = streamedHeadSlots
         self.globalNormStream = globalNormStream
         self.outputNormWeight = outputNormWeight
         self.residentHead = residentHead
@@ -1266,6 +1412,8 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         }
         expertPool.shutdown()
         residentLayers.removeAll(keepingCapacity: false)
+        streamedDenseSlots.removeAll(keepingCapacity: false)
+        streamedHeadSlots.removeAll(keepingCapacity: false)
         globalNormStream = nil
         outputNormWeight = nil
         residentHead = nil
@@ -1401,6 +1549,7 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             lastForwardRouterEventSignalCount = 0
             lastForwardGuesses.removeAll(keepingCapacity: true)
             lastForwardSplitMoELayerCount = 0
+            lastForwardAsyncEngramPrefetchCount = 0
 
             if T > activeWorkspace.tokenCapacity {
                 let oldWorkspaceBuffers = activeWorkspace.allBuffers
@@ -1518,31 +1667,81 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             }
 
             // 2. Execute trunk layers blk.0 ..< blk.(layerCount-1).
+            var nextPrefillDensePrefetch: PrefetchHandle<LayerWeights>? = nil
+            var nextPrefillEngramPrefetch: (layer: Int, handle: PrefetchHandle<PreloadedEngram>)? = nil
+            defer {
+                nextPrefillDensePrefetch?.cancelAndWait()
+                nextPrefillEngramPrefetch?.handle.cancelAndWait()
+            }
+            if configuration.enableAsyncEngramPrefetch,
+                !c.engramLayerIDs.contains(0),
+                let firstDeferredEngram = c.engramLayerIDs.filter({ $0 > 0 && $0 < layerCount }).min()
+            {
+                nextPrefillEngramPrefetch = (
+                    layer: firstDeferredEngram,
+                    handle: startEngramPrefetch(
+                        layer: firstDeferredEngram, tokens: tokens,
+                        startPos: startPos, prevTokens: prevHistory))
+            }
+            let usePingPongPrefillDense =
+                !configuration.residentDenseStreams && streamedDenseSlots.count >= 2 && layerCount > 1
+
             for il in 0..<layerCount {
                 try autoreleasepool { () throws -> Void in
-                    // Resident mode reuses preloaded stream; streamed-dense mode reads one layer
-                    // stream on demand and drops it at the end of this iteration.
+                    // Resident mode reuses preloaded stream; streamed-dense mode reuses pre-allocated
+                    // ping-pong buffer(s) and prefetches layer `il + 1` in the background while
+                    // layer `il` executes on GPU + expert pool.
                     let layer: LayerWeights
                     if configuration.residentDenseStreams {
                         layer = residentLayers[il]
+                    } else if usePingPongPrefillDense {
+                        if let pf = nextPrefillDensePrefetch {
+                            nextPrefillDensePrefetch = nil
+                            layer = try pf.wait()
+                        } else {
+                            layer = try loadStreamedDenseLayerSync(layerIndex: il, slotIndex: il % 2)
+                        }
+                        if il + 1 < layerCount {
+                            nextPrefillDensePrefetch = startDensePrefetch(
+                                layerIndex: il + 1,
+                                slotIndex: (il + 1) % 2,
+                                waitForCB: nil)
+                        }
                     } else {
-                        let unit = DeepSeekV41GGMLManifest.layerUnit(il)
-                        let stream = try container.loadUnitStream(
-                            unit: unit, device: device,
-                            category: .layerDense, uncached: configuration.bypassesFileCache)
-                        layer = try Self.bindLayerWeights(index: il, stream: stream, config: c)
+                        layer = try loadStreamedDenseLayerSync(layerIndex: il, slotIndex: 0)
                     }
 
                     // 2a. Split MNRNENG1 v3 IQ4_NL Engram injection (when present on this layer).
                     if let engramW = layer.engram {
                         let curHidden = hiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
-                        try runEngram(
-                            hidden: curHidden,
-                            tokens: tokens,
-                            startPos: startPos,
-                            prevTokens: prevHistory,
-                            layer: il,
-                            weights: engramW)
+                        try autoreleasepool { () throws -> Void in
+                            let preloaded: PreloadedEngram
+                            if let pf = nextPrefillEngramPrefetch, pf.layer == il {
+                                nextPrefillEngramPrefetch = nil
+                                preloaded = try pf.handle.wait()
+                                lastForwardAsyncEngramPrefetchCount += 1
+                            } else {
+                                preloaded = try preloadEngram(
+                                    layer: il, tokens: tokens, startPos: startPos, prevTokens: prevHistory)
+                            }
+                            try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                try encodeEngram(
+                                    encoder: encoder, hidden: curHidden, preloaded: preloaded,
+                                    tokens: tokens.count, weights: engramW)
+                            }
+                        }
+                        // At most one multi-token Engram buffer live at a time (bounded by `transientStepBytes`):
+                        // launch the next Engram layer's async prefetch only after this layer's buffer is freed.
+                        if configuration.enableAsyncEngramPrefetch,
+                            nextPrefillEngramPrefetch == nil,
+                            let nextEng = c.engramLayerIDs.filter({ $0 > il && $0 < layerCount }).min()
+                        {
+                            nextPrefillEngramPrefetch = (
+                                layer: nextEng,
+                                handle: startEngramPrefetch(
+                                    layer: nextEng, tokens: tokens,
+                                    startPos: startPos, prevTokens: prevHistory))
+                        }
                     }
 
                     // 2b. Single-pass mHC attention sublayer + CSA2/MLA + FFN prep
@@ -2049,6 +2248,15 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         let prevHistory = engramPrevTokens
         let useGPUArgmax = !copyLogitsToHost
 
+        // Step-start async Engram prefetch for all later Engram layers (e.g. layer 1 and layer 14)
+        // while earlier layers execute; priced within `singleTokenAllLayers` in `transientStepBytes`.
+        var engramPrefetches = startStepEngramPrefetches(
+            tokens: [token], startPos: startPos, prevTokens: prevHistory, layerCount: c.numberOfLayers)
+        defer {
+            for pf in engramPrefetches.values { pf.cancelAndWait() }
+            engramPrefetches.removeAll(keepingCapacity: false)
+        }
+
         var hiddenIsA = true
         var activeKVSourceLayer: Int? = nil
         var activeCompIndices: (idxs: MTLBuffer, offs: MTLBuffer, counts: MTLBuffer)? = nil
@@ -2275,8 +2483,9 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                         }
                         try writeCanonicalRoutedSlots(expertIDs: currentExpertIDs, lease: hitLease)
                         let engNext: PreloadedEngram? = residentLayers[nextLayer].engram != nil
-                            ? try preloadEngram(
-                                layer: nextLayer, tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                            ? try consumeOrPreloadEngram(
+                                layer: nextLayer, prefetches: &engramPrefetches,
+                                tokens: [token], startPos: startPos, prevTokens: prevHistory)
                             : nil
                         var pendingFront = PendingFront(
                             kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
@@ -2332,10 +2541,11 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                             hasDispatchedPartial = true
                         }
 
-                        // Preload next layer's Engram pages while sharedExpert + hit experts + SSD reads run.
+                        // Consume step-start async Engram prefetch (or load while sharedExpert + hit experts + SSD reads run).
                         let engNext: PreloadedEngram? = residentLayers[nextLayer].engram != nil
-                            ? try preloadEngram(
-                                layer: nextLayer, tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                            ? try consumeOrPreloadEngram(
+                                layer: nextLayer, prefetches: &engramPrefetches,
+                                tokens: [token], startPos: startPos, prevTokens: prevHistory)
                             : nil
 
                         var remaining = pendingExperts
@@ -2430,6 +2640,8 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             // (+ resident head + GPU 2-stage argmax in the closing CB).
             let lastLayer = c.numberOfLayers - 1
             let (logits, argmax): ([Float], Int) = try autoreleasepool { () throws -> ([Float], Int) in
+                var headWindow0Prefetch = startFirstHeadWindowPrefetchIfStreamed()
+                defer { headWindow0Prefetch?.cancelAndWait() }
                 let (hitLease, pendingExperts) = try expertPool.acquireImmediateHits(
                     layer: lastLayer,
                     experts: currentExpertIDs,
@@ -2570,10 +2782,13 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                     }
 
                 case .streamed(let windowRows):
+                    let pf0 = headWindow0Prefetch
+                    headWindow0Prefetch = nil
                     let hostLogits = try runStreamedHead(
                         windowRows: windowRows, headTokenCount: 1,
                         headInputByteOffset: 0, outLogitsBuf: outLogitsBuf,
-                        runGPUArgmax: useGPUArgmax, copyLogitsToHost: copyLogitsToHost)
+                        runGPUArgmax: useGPUArgmax, copyLogitsToHost: copyLogitsToHost,
+                        prefetchedFirstWindow: pf0)
                     lastLogitsElemOffset = 0
                     hasValidLastLogits = true
                     let best = copyLogitsToHost ? Self.argmax(hostLogits) : readArgmaxResult().index
@@ -2617,8 +2832,9 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             try autoreleasepool { () throws -> Void in
                 let nextLayer = il + 1
                 let engNext: PreloadedEngram? = residentLayers[nextLayer].engram != nil
-                    ? try preloadEngram(
-                        layer: nextLayer, tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                    ? try consumeOrPreloadEngram(
+                        layer: nextLayer, prefetches: &engramPrefetches,
+                        tokens: [token], startPos: startPos, prevTokens: prevHistory)
                     : nil
                 let lease = try expertPool.acquire(layer: il, experts: currentExpertIDs)
                 defer { lease.complete() }
@@ -2748,11 +2964,76 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             trace: nil)
     }
 
+    // MARK: - Streamed Dense & Head Prefetch Helpers
+
+    private func loadStreamedDenseLayerSync(
+        layerIndex il: Int,
+        slotIndex: Int
+    ) throws -> LayerWeights {
+        let slot = streamedDenseSlots[slotIndex]
+        let unit = DeepSeekV41GGMLManifest.layerUnit(il)
+        let stream = try container.loadUnitStream(
+            unit: unit, into: slot.buffer, region: slot.region,
+            category: .layerDense, uncached: configuration.bypassesFileCache)
+        return try Self.bindLayerWeights(index: il, stream: stream, config: config)
+    }
+
+    private func startDensePrefetch(
+        layerIndex il: Int,
+        slotIndex: Int,
+        waitForCB: MTLCommandBuffer?
+    ) -> PrefetchHandle<LayerWeights> {
+        let slot = streamedDenseSlots[slotIndex]
+        let container = self.container
+        let c = self.config
+        let uncached = self.configuration.bypassesFileCache
+        return PrefetchHandle(queue: densePrefetchQueue) { isCancelled in
+            waitForCB?.waitUntilCompleted()
+            if isCancelled() { return nil }
+            let unit = DeepSeekV41GGMLManifest.layerUnit(il)
+            let stream = try container.loadUnitStream(
+                unit: unit, into: slot.buffer, region: slot.region,
+                category: .layerDense, uncached: uncached)
+            if isCancelled() { return nil }
+            return try Self.bindLayerWeights(index: il, stream: stream, config: c)
+        }
+    }
+
+    private func startHeadWindowPrefetch(
+        rowStart: Int,
+        rowCount: Int,
+        slotIndex: Int,
+        waitForCB: MTLCommandBuffer?
+    ) -> PrefetchHandle<GGMLHeadWindowBuffer> {
+        let slot = streamedHeadSlots[slotIndex]
+        let container = self.container
+        let uncached = self.configuration.bypassesFileCache
+        return PrefetchHandle(queue: headPrefetchQueue) { isCancelled in
+            waitForCB?.waitUntilCompleted()
+            if isCancelled() { return nil }
+            return try container.loadHeadWindow(
+                rowStart: rowStart, rowCount: rowCount,
+                into: slot.buffer, region: slot.region,
+                uncached: uncached)
+        }
+    }
+
+    private func startFirstHeadWindowPrefetchIfStreamed() -> PrefetchHandle<GGMLHeadWindowBuffer>? {
+        guard case .streamed(let windowRows) = configuration.headMode,
+            !streamedHeadSlots.isEmpty
+        else { return nil }
+        let firstCount = Swift.min(Swift.max(1, windowRows), config.vocabularySize)
+        return startHeadWindowPrefetch(
+            rowStart: 0, rowCount: firstCount, slotIndex: 0, waitForCB: nil)
+    }
+
     /// Path B2 — Streamed Dense (`!configuration.residentDenseStreams`, e.g., 3.41 GB Rung 4):
-    /// strictly scopes each layer's `loadUnitStream` inside its own per-layer `autoreleasepool`
-    /// so NEVER two streamed layer dense streams are alive simultaneously, while using native GPU
-    /// sparse-indexer top-K selection (0 CPU syncs!) + GPU `v41_ggml_route_topk` + batched K-expert
-    /// MoE + GPU 2-stage argmax and fusing embedding (layer 0), Engram, and final collapse.
+    /// reuses pre-allocated dense-stream `MTLBuffer`(s) (zero per-layer alloc/page-fault/dealloc
+    /// churn). When `streamedDenseSlots.count >= 2` (ping-pong depth 2), overlaps background
+    /// `pread` of layer `il + 1` with layer `il` GPU + expert I/O, fuses layer `il`'s MoE tail
+    /// with layer `il + 1`'s dense front (`L + 1` CBs on 100%-hit steps), waits strictly on
+    /// `slotLastCB[slot]` before overwriting any slot, and starts streamed-head window 0 prefetch
+    /// during the final layer's MoE. Falls back cleanly to depth 1 reusable buffer on tight budgets.
     private func forwardSingleTokenStreamedDense(
         token: Int,
         startPos: Int,
@@ -2770,146 +3051,796 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         let prevHistory = engramPrevTokens
         let useGPUArgmax = !copyLogitsToHost
 
+        // Step-start async Engram prefetch for all later Engram layers (e.g. layer 1 and layer 14)
+        // while earlier streamed-dense layers execute; priced in `transientStepBytes`.
+        var engramPrefetches = startStepEngramPrefetches(
+            tokens: [token], startPos: startPos, prevTokens: prevHistory, layerCount: c.numberOfLayers)
+        defer {
+            for pf in engramPrefetches.values { pf.cancelAndWait() }
+            engramPrefetches.removeAll(keepingCapacity: false)
+        }
+
         var hiddenIsA = true
         var activeKVSourceLayer: Int? = nil
         var activeCompIndices: (idxs: MTLBuffer, offs: MTLBuffer, counts: MTLBuffer)? = nil
         var gpuCandidateNComp: Int = 0
-        var fullResidencyHits = 0
+
+        struct PendingFront {
+            let kvFlip: KVSourceState?
+            let kvSourceLayer: Int?
+            let setActiveCompIndices: Bool
+        }
+
+        func encodeLayerInput(
+            layer: LayerWeights,
+            encoder: MTLComputeCommandEncoder,
+            preparedEmb: PreparedEmbedding?,
+            preloadedEngram: PreloadedEngram?,
+            inputHiddenIsA: Bool
+        ) throws {
+            if let emb = preparedEmb {
+                try encodeEmbeddingToHC(
+                    encoder: encoder, prepared: emb, tokens: 1,
+                    dstHidden: activeWorkspace.hiddenA)
+            }
+            if let engramW = layer.engram, let pre = preloadedEngram {
+                let curH = inputHiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
+                try encodeEngram(
+                    encoder: encoder, hidden: curH, preloaded: pre,
+                    tokens: 1, weights: engramW)
+            }
+            try encodeAttentionInput(
+                encoder: encoder, layer: layer, tokens: 1, hiddenIsA: inputHiddenIsA)
+        }
+
+        func encodeLayerFront(
+            layer: LayerWeights,
+            encoder: MTLComputeCommandEncoder,
+            inputHiddenIsA: Bool,
+            includeSharedExpert: Bool = true
+        ) throws -> PendingFront {
+            let il = layer.index
+            let ratio = try c.compressionRatio(block: il)
+            let isKVSource = c.keyValueSourceLayers.contains(il)
+            let isIndexSource = c.indexSourceLayers.contains(il)
+            let nComp = ratio > 0 ? ((startPos + 1) / ratio) : 0
+            let needsIndexerRun = (ratio > 0 && isIndexSource && nComp > 0)
+
+            if !needsIndexerRun {
+                let kvFlip = try encodeLayerNonIndexerFrontAndMoEPrep(
+                    encoder: encoder, layer: layer, tokens: 1, startPos: startPos,
+                    ratio: ratio, isKVSource: isKVSource, nComp: nComp,
+                    plainRoPE: plainRoPE, compRoPE: compRoPE,
+                    hiddenIsA: inputHiddenIsA, inputEncoded: true,
+                    activeKVSourceLayer: activeKVSourceLayer,
+                    activeCompIndices: activeCompIndices,
+                    includeSharedExpert: includeSharedExpert)
+                encodeRouteTopK(encoder: encoder, moe: layer.moe, logitsByteOffset: 0)
+                return PendingFront(
+                    kvFlip: kvFlip,
+                    kvSourceLayer: (ratio > 0 && isKVSource) ? il : nil,
+                    setActiveCompIndices: false)
+            } else {
+                guard let idxState = indexerState else {
+                    throw DeepSeekV41Error.configuration(
+                        "missing GPUIndexerState for index source layer \(il)")
+                }
+                let (kvFlip, kvState) = try encodeLayerIndexerPhase1(
+                    encoder: encoder, layer: layer, scoresBuf: idxState.scoresBuf,
+                    tokens: 1, startPos: startPos, ratio: ratio,
+                    isKVSource: isKVSource, nComp: nComp,
+                    plainRoPE: plainRoPE, compRoPE: compRoPE,
+                    hiddenIsA: inputHiddenIsA, inputEncoded: true,
+                    activeKVSourceLayer: activeKVSourceLayer)
+                try encodeGPUIndexerSelect(
+                    encoder: encoder, layer: il, state: idxState,
+                    startPos: startPos, ratio: ratio, nComp: nComp,
+                    candidateNComp: &gpuCandidateNComp)
+                try encodeLayerIndexerPhase2AndMoEPrep(
+                    encoder: encoder, layer: layer, kvState: kvState,
+                    compSelection: idxState.selection, tokens: 1, startPos: startPos,
+                    ratio: ratio, plainRoPE: plainRoPE, compRoPE: compRoPE,
+                    hiddenIsA: inputHiddenIsA,
+                    includeSharedExpert: includeSharedExpert)
+                encodeRouteTopK(encoder: encoder, moe: layer.moe, logitsByteOffset: 0)
+                return PendingFront(
+                    kvFlip: kvFlip,
+                    kvSourceLayer: isKVSource ? il : nil,
+                    setActiveCompIndices: true)
+            }
+        }
+
+        func completeFront(_ pending: PendingFront) {
+            pending.kvFlip?.flipPending()
+            if let kvSrc = pending.kvSourceLayer {
+                activeKVSourceLayer = kvSrc
+            }
+            if pending.setActiveCompIndices, let idxState = indexerState {
+                activeCompIndices = idxState.selection
+            }
+            hiddenIsA.toggle()
+        }
+
+        func encodeClosingOutput(
+            encoder: MTLComputeCommandEncoder, finalHidden: MTLBuffer
+        ) throws {
+            barrier(encoder)
+            encodeHCPre(
+                encoder: encoder, hidden: finalHidden, preMix: activeWorkspace.prePrev,
+                output: activeWorkspace.cur, tokens: 1, useCopy0: false)
+            barrier(encoder)
+            encodeRMSNorm(
+                encoder: encoder, input: activeWorkspace.cur, weight: outputNormWeight,
+                output: activeWorkspace.normed, numRows: 1, cols: D, eps: eps)
+            if case .resident = configuration.headMode, let head = residentHead {
+                try encodeHeadSlice(
+                    encoder: encoder, headWindow: head, inputByteOffset: 0,
+                    output: outLogitsBuf, outputByteOffset: 0, batchSize: 1)
+                if useGPUArgmax {
+                    encodeArgmax(
+                        encoder: encoder,
+                        logits: outLogitsBuf,
+                        count: V,
+                        inputElemOffset: 0)
+                }
+            }
+        }
+
+        // Check if every layer has a preloaded full-residency expert slab.
+        var fullSlabs: [(buffer: MTLBuffer, layout: ExpertBundleContainer.GGMLLayout)]? = nil
+        if expertPool.isFullResidency {
+            var collected: [(buffer: MTLBuffer, layout: ExpertBundleContainer.GGMLLayout)] = []
+            collected.reserveCapacity(c.numberOfLayers)
+            var allPreloaded = true
+            for il in 0..<c.numberOfLayers {
+                if let slab = expertPool.fullResidencySlab(layer: il) {
+                    collected.append(slab)
+                } else {
+                    allPreloaded = false
+                    break
+                }
+            }
+            if allPreloaded { fullSlabs = collected }
+        }
+
+        // Regime 1: Full-residency experts + streamed dense.
+        if let fullSlabs {
+            let usePingPong = streamedDenseSlots.count >= 2 && c.numberOfLayers > 1
+            var slotLastCB: [MTLCommandBuffer?] = [nil, nil]
+            var inFlightCBs: [MTLCommandBuffer] = []
+            inFlightCBs.reserveCapacity(c.numberOfLayers)
+            var nextPrefetch: PrefetchHandle<LayerWeights>? = nil
+            var headWindow0Prefetch: PrefetchHandle<GGMLHeadWindowBuffer>? = nil
+            defer {
+                nextPrefetch?.cancelAndWait()
+                headWindow0Prefetch?.cancelAndWait()
+                for cmd in inFlightCBs {
+                    cmd.waitUntilCompleted()
+                }
+            }
+
+            for il in 0..<c.numberOfLayers {
+                try autoreleasepool { () throws -> Void in
+                    let isFirst = (il == 0)
+                    let isLast = (il == c.numberOfLayers - 1)
+                    let curSlot = usePingPong ? (il % 2) : 0
+                    let preparedEmb: PreparedEmbedding? =
+                        isFirst ? try prepareEmbedding(tokens: [token]) : nil
+                    let layer: LayerWeights
+                    if usePingPong, let pf = nextPrefetch {
+                        nextPrefetch = nil
+                        layer = try pf.wait()
+                    } else {
+                        layer = try loadStreamedDenseLayerSync(layerIndex: il, slotIndex: curSlot)
+                    }
+                    let preloadedEngram: PreloadedEngram? = layer.engram != nil
+                        ? try consumeOrPreloadEngram(
+                            layer: il, prefetches: &engramPrefetches,
+                            tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                        : nil
+
+                    if usePingPong, il + 1 < c.numberOfLayers {
+                        let nextSlot = (il + 1) % 2
+                        nextPrefetch = startDensePrefetch(
+                            layerIndex: il + 1, slotIndex: nextSlot, waitForCB: slotLastCB[nextSlot])
+                    } else if isLast {
+                        headWindow0Prefetch = startFirstHeadWindowPrefetchIfStreamed()
+                    }
+
+                    let slab = fullSlabs[il]
+                    let inputHiddenIsA = hiddenIsA
+                    let hiddenInFFN = !inputHiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
+                    let hiddenOutFFN = !inputHiddenIsA ? activeWorkspace.hiddenB : activeWorkspace.hiddenA
+                    var pending = PendingFront(
+                        kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
+
+                    if usePingPong {
+                        let cmd = try commitNonBlockingPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                            try encodeLayerInput(
+                                layer: layer, encoder: encoder, preparedEmb: preparedEmb,
+                                preloadedEngram: preloadedEngram, inputHiddenIsA: inputHiddenIsA)
+                            pending = try encodeLayerFront(
+                                layer: layer, encoder: encoder, inputHiddenIsA: inputHiddenIsA)
+                            try encodeBatchedRoutedExperts(
+                                encoder: encoder, slabBuffer: slab.buffer, layout: slab.layout,
+                                inputByteOffset: 0, dstElemOffset: 0)
+                            encodeHCPost(
+                                encoder: encoder, branch: activeWorkspace.branchOut,
+                                residual: hiddenInFFN, hiddenOut: hiddenOutFFN, tokens: 1)
+                            if isLast {
+                                try encodeClosingOutput(encoder: encoder, finalHidden: hiddenOutFFN)
+                            }
+                        }
+                        slotLastCB[curSlot] = cmd
+                        inFlightCBs.append(cmd)
+                    } else {
+                        try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                            try encodeLayerInput(
+                                layer: layer, encoder: encoder, preparedEmb: preparedEmb,
+                                preloadedEngram: preloadedEngram, inputHiddenIsA: inputHiddenIsA)
+                            pending = try encodeLayerFront(
+                                layer: layer, encoder: encoder, inputHiddenIsA: inputHiddenIsA)
+                            try encodeBatchedRoutedExperts(
+                                encoder: encoder, slabBuffer: slab.buffer, layout: slab.layout,
+                                inputByteOffset: 0, dstElemOffset: 0)
+                            encodeHCPost(
+                                encoder: encoder, branch: activeWorkspace.branchOut,
+                                residual: hiddenInFFN, hiddenOut: hiddenOutFFN, tokens: 1)
+                            if isLast {
+                                try encodeClosingOutput(encoder: encoder, finalHidden: hiddenOutFFN)
+                            }
+                        }
+                    }
+                    completeFront(pending)
+                    hiddenIsA.toggle()
+                }
+            }
+
+            if !inFlightCBs.isEmpty {
+                var firstError: Error? = nil
+                for cmd in inFlightCBs {
+                    cmd.waitUntilCompleted()
+                    if firstError == nil, let err = cmd.error {
+                        firstError = DeepSeekV41GGMLPassError.commandBufferFailed(
+                            err.localizedDescription)
+                    }
+                }
+                inFlightCBs.removeAll(keepingCapacity: false)
+                if let err = firstError { throw err }
+            }
+
+            activeCompIndices = nil
+            let logits: [Float]
+            let argmax: Int
+            switch configuration.headMode {
+            case .resident:
+                lastLogitsElemOffset = 0
+                hasValidLastLogits = true
+                if copyLogitsToHost {
+                    logits = readFloatBuffer(outLogitsBuf, count: V)
+                    argmax = Self.argmax(logits)
+                } else {
+                    logits = []
+                    argmax = readArgmaxResult().index
+                }
+            case .streamed(let windowRows):
+                let pf0 = headWindow0Prefetch
+                headWindow0Prefetch = nil
+                logits = try runStreamedHead(
+                    windowRows: windowRows, headTokenCount: 1,
+                    headInputByteOffset: 0, outLogitsBuf: outLogitsBuf,
+                    runGPUArgmax: useGPUArgmax, copyLogitsToHost: copyLogitsToHost,
+                    prefetchedFirstWindow: pf0)
+                lastLogitsElemOffset = 0
+                hasValidLastLogits = true
+                argmax = copyLogitsToHost ? Self.argmax(logits) : readArgmaxResult().index
+            }
+
+            expertPool.recordFullResidencyHits(count: c.numberOfLayers * K)
+            advanceSequenceState(tokens: [token])
+            return ForwardOutput(
+                logits: logits,
+                lastTokenLogits: logits,
+                lastTokenArgmax: argmax,
+                trace: nil)
+        }
+
+        // Regime 2: Streaming SLRU + ping-pong depth 2 dense read-ahead + cross-layer MoE-tail
+        // + next-layer-front CB fusion (`L + 1` CBs on 100%-hit steps, matching resident-dense SLRU).
+        if configuration.enableSLRUOverlap,
+            let event = routerEvent,
+            let listener = routerEventListener,
+            streamedDenseSlots.count >= 2
+        {
+            struct InFlightCB {
+                let cmd: MTLCommandBuffer
+                let leases: [GGMLExpertSlabPool.Lease]
+            }
+            var inFlightCBs: [InFlightCB] = []
+            inFlightCBs.reserveCapacity(8)
+            var lastCommittedCB: MTLCommandBuffer? = nil
+            var slotPrefetch: [PrefetchHandle<LayerWeights>?] = [nil, nil]
+            var headWindow0Prefetch: PrefetchHandle<GGMLHeadWindowBuffer>? = nil
+
+            defer {
+                slotPrefetch[0]?.cancelAndWait()
+                slotPrefetch[1]?.cancelAndWait()
+                headWindow0Prefetch?.cancelAndWait()
+                lastCommittedCB?.waitUntilCompleted()
+                for item in inFlightCBs {
+                    item.cmd.waitUntilCompleted()
+                    for lease in item.leases {
+                        lease.complete()
+                    }
+                }
+                inFlightCBs.removeAll(keepingCapacity: false)
+            }
+
+            func drainCompletedPrefix(keepingTailCount: Int) throws {
+                let drainCount = inFlightCBs.count - keepingTailCount
+                guard drainCount > 0 else { return }
+                var firstError: Error? = nil
+                for i in 0..<drainCount {
+                    let item = inFlightCBs[i]
+                    item.cmd.waitUntilCompleted()
+                    for lease in item.leases {
+                        lease.complete()
+                    }
+                    if firstError == nil, let err = item.cmd.error {
+                        firstError = DeepSeekV41GGMLPassError.commandBufferFailed(
+                            err.localizedDescription)
+                    }
+                }
+                inFlightCBs.removeFirst(drainCount)
+                if let err = firstError {
+                    throw err
+                }
+            }
+
+            // CB 0: embedding -> layer 0 (slot 0) front -> routeTopK -> signal -> sharedExpert.
+            // Starts layer 1 prefetch into slot 1 before CB 0 commits, and queues layer 2 into
+            // slot 0 (waiting on cb0) immediately after CB 0 commits so the dense reader stays
+            // continuously pipelined while layer 0's experts stream from SSD.
+            var currentExpertIDs: [Int] = []
+            try autoreleasepool { () throws -> Void in
+                let preparedEmb = try prepareEmbedding(tokens: [token])
+                let layer0 = try loadStreamedDenseLayerSync(layerIndex: 0, slotIndex: 0)
+                let eng0: PreloadedEngram? = layer0.engram != nil
+                    ? try preloadEngram(
+                        layer: 0, tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                    : nil
+                if c.numberOfLayers > 1 {
+                    slotPrefetch[1] = startDensePrefetch(layerIndex: 1, slotIndex: 1, waitForCB: nil)
+                }
+                var pending = PendingFront(
+                    kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
+                let cb0 = try commitWithMidCBRouterSignal(
+                    routerEvent: event,
+                    listener: listener,
+                    layer: layer0,
+                    hiddenIsA: hiddenIsA,
+                    onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                        lastCommittedCB = cmd
+                        inFlightCBs.append(InFlightCB(cmd: cmd, leases: []))
+                    },
+                    encodeInput: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                        try encodeLayerInput(
+                            layer: layer0, encoder: encoder, preparedEmb: preparedEmb,
+                            preloadedEngram: eng0, inputHiddenIsA: hiddenIsA)
+                    },
+                    encodeBeforeSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                        pending = try encodeLayerFront(
+                            layer: layer0, encoder: encoder,
+                            inputHiddenIsA: hiddenIsA, includeSharedExpert: false)
+                    },
+                    encodeAfterSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                        try encodeSharedExpert(encoder: encoder, moe: layer0.moe, tokens: 1)
+                    })
+                if c.numberOfLayers > 2 {
+                    slotPrefetch[0] = startDensePrefetch(layerIndex: 2, slotIndex: 0, waitForCB: cb0)
+                }
+                completeFront(pending)
+                currentExpertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K)
+                    .map { Int($0) }
+            }
+
+            // Fused cross-layer loop: layer `il` MoE tail (uses only expertPool + workspace)
+            // fused with layer `il + 1` dense front (from slot `(il + 1) % 2`), while background
+            // `densePrefetchQueue` continuously pipelines layer `il + 2` (waiting on layer `il`'s
+            // front CB) and layer `il + 3` (waiting on layer `il + 1`'s fused front CB).
+            for il in 0..<(c.numberOfLayers - 1) {
+                try autoreleasepool { () throws -> Void in
+                    let nextLayer = il + 1
+                    let nextSlot = nextLayer % 2
+
+                    let (hitLease, pendingExperts) = try expertPool.acquireImmediateHits(
+                        layer: il,
+                        experts: currentExpertIDs,
+                        keepExperts: currentExpertIDs,
+                        scheduleDemandMisses: true)
+                    var hitTransferred = false
+                    defer {
+                        if !hitTransferred { hitLease?.complete() }
+                    }
+
+                    let hiddenInFFN = hiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
+                    let hiddenAfterFFN = hiddenIsA ? activeWorkspace.hiddenB : activeWorkspace.hiddenA
+                    let nextHiddenIsA = !hiddenIsA
+
+                    func consumeNextLayer() throws -> LayerWeights {
+                        let pf = slotPrefetch[nextSlot]
+                        slotPrefetch[nextSlot] = nil
+                        if let pf {
+                            return try pf.wait()
+                        }
+                        return try loadStreamedDenseLayerSync(
+                            layerIndex: nextLayer, slotIndex: nextSlot)
+                    }
+
+                    func enqueueLookahead(afterFrontCB cmd: MTLCommandBuffer) {
+                        if nextLayer + 2 < c.numberOfLayers {
+                            slotPrefetch[nextSlot] = startDensePrefetch(
+                                layerIndex: nextLayer + 2,
+                                slotIndex: nextSlot,
+                                waitForCB: cmd)
+                        }
+                    }
+
+                    if pendingExperts.isEmpty {
+                        // 100%-hit fast path: 1 fused CB zero-split!
+                        guard let hitLease else {
+                            throw DeepSeekV41GGMLPassError.configuration(
+                                "acquireImmediateHits returned nil lease with empty pending for layer \(il)")
+                        }
+                        try writeCanonicalRoutedSlots(expertIDs: currentExpertIDs, lease: hitLease)
+                        let engNext: PreloadedEngram? = c.hasEngram(block: nextLayer)
+                            ? try consumeOrPreloadEngram(
+                                layer: nextLayer, prefetches: &engramPrefetches,
+                                tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                            : nil
+                        let layerNext = try consumeNextLayer()
+                        var pendingFront = PendingFront(
+                            kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
+                        let fusedCmd = try commitWithMidCBRouterSignal(
+                            routerEvent: event,
+                            listener: listener,
+                            layer: layerNext,
+                            hiddenIsA: nextHiddenIsA,
+                            onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                                hitLease.completeOnCommandBuffer(cmd)
+                                hitTransferred = true
+                                lastCommittedCB = cmd
+                                inFlightCBs.append(InFlightCB(cmd: cmd, leases: [hitLease]))
+                            },
+                            encodeInput: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                try encodeBatchedRoutedExperts(
+                                    encoder: encoder, slabBuffer: hitLease.buffer,
+                                    layout: hitLease.layout,
+                                    inputByteOffset: 0, dstElemOffset: 0)
+                                encodeHCPost(
+                                    encoder: encoder, branch: activeWorkspace.branchOut,
+                                    residual: hiddenInFFN, hiddenOut: hiddenAfterFFN, tokens: 1)
+                                try encodeLayerInput(
+                                    layer: layerNext, encoder: encoder, preparedEmb: nil,
+                                    preloadedEngram: engNext, inputHiddenIsA: nextHiddenIsA)
+                            },
+                            encodeBeforeSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                pendingFront = try encodeLayerFront(
+                                    layer: layerNext, encoder: encoder,
+                                    inputHiddenIsA: nextHiddenIsA, includeSharedExpert: false)
+                            },
+                            encodeAfterSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                try encodeSharedExpert(
+                                    encoder: encoder, moe: layerNext.moe, tokens: 1)
+                            })
+                        enqueueLookahead(afterFrontCB: fusedCmd)
+                        try drainCompletedPrefix(keepingTailCount: 1)
+                        hiddenIsA = nextHiddenIsA
+                        completeFront(pendingFront)
+                        currentExpertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K)
+                            .map { Int($0) }
+                    } else {
+                        // Partial-hit / all-miss streaming overlap path.
+                        var hasDispatchedPartial = false
+                        if let hitLease {
+                            try commitNonBlockingPass(onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                                hitLease.completeOnCommandBuffer(cmd)
+                                hitTransferred = true
+                                lastCommittedCB = cmd
+                                inFlightCBs.append(InFlightCB(cmd: cmd, leases: [hitLease]))
+                            }) { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                try encodePartialRoutedExperts(
+                                    encoder: encoder, lease: hitLease, expertIDs: currentExpertIDs)
+                            }
+                            hasDispatchedPartial = true
+                        }
+
+                        // Consume step-start async Engram prefetch (or load while sharedExpert + hit experts + SSD reads run).
+                        let engNext: PreloadedEngram? = c.hasEngram(block: nextLayer)
+                            ? try consumeOrPreloadEngram(
+                                layer: nextLayer, prefetches: &engramPrefetches,
+                                tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                            : nil
+
+                        var remaining = pendingExperts
+                        while !remaining.isEmpty {
+                            let (batchLease, nextRemaining) = try expertPool.acquireNextReady(
+                                layer: il,
+                                experts: remaining,
+                                keepExperts: currentExpertIDs)
+                            var batchTransferred = false
+                            defer {
+                                if !batchTransferred { batchLease.complete() }
+                            }
+                            if !nextRemaining.isEmpty {
+                                try commitNonBlockingPass(onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                                    batchLease.completeOnCommandBuffer(cmd)
+                                    batchTransferred = true
+                                    lastCommittedCB = cmd
+                                    inFlightCBs.append(InFlightCB(cmd: cmd, leases: [batchLease]))
+                                }) { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                    try encodePartialRoutedExperts(
+                                        encoder: encoder, lease: batchLease, expertIDs: currentExpertIDs)
+                                }
+                                hasDispatchedPartial = true
+                                remaining = nextRemaining
+                            } else {
+                                // Closing batch for layer `il` fused with layer `nextLayer` front!
+                                if !hasDispatchedPartial {
+                                    try writeCanonicalRoutedSlots(
+                                        expertIDs: currentExpertIDs, lease: batchLease)
+                                }
+                                let layerNext = try consumeNextLayer()
+                                var pendingFront = PendingFront(
+                                    kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
+                                let fusedCmd = try commitWithMidCBRouterSignal(
+                                    routerEvent: event,
+                                    listener: listener,
+                                    layer: layerNext,
+                                    hiddenIsA: nextHiddenIsA,
+                                    onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                                        batchLease.completeOnCommandBuffer(cmd)
+                                        batchTransferred = true
+                                        lastCommittedCB = cmd
+                                        inFlightCBs.append(InFlightCB(cmd: cmd, leases: [batchLease]))
+                                    },
+                                    encodeInput: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                        if !hasDispatchedPartial {
+                                            try encodeBatchedRoutedExperts(
+                                                encoder: encoder, slabBuffer: batchLease.buffer,
+                                                layout: batchLease.layout,
+                                                inputByteOffset: 0, dstElemOffset: 0)
+                                        } else {
+                                            try encodePartialRoutedExperts(
+                                                encoder: encoder, lease: batchLease,
+                                                expertIDs: currentExpertIDs)
+                                            encodeWeightedReduceAdd(
+                                                encoder: encoder, dstElemOffset: 0)
+                                        }
+                                        encodeHCPost(
+                                            encoder: encoder, branch: activeWorkspace.branchOut,
+                                            residual: hiddenInFFN, hiddenOut: hiddenAfterFFN, tokens: 1)
+                                        try encodeLayerInput(
+                                            layer: layerNext, encoder: encoder, preparedEmb: nil,
+                                            preloadedEngram: engNext, inputHiddenIsA: nextHiddenIsA)
+                                    },
+                                    encodeBeforeSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                        pendingFront = try encodeLayerFront(
+                                            layer: layerNext, encoder: encoder,
+                                            inputHiddenIsA: nextHiddenIsA, includeSharedExpert: false)
+                                    },
+                                    encodeAfterSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                        try encodeSharedExpert(
+                                            encoder: encoder, moe: layerNext.moe, tokens: 1)
+                                    })
+                                enqueueLookahead(afterFrontCB: fusedCmd)
+                                try drainCompletedPrefix(keepingTailCount: 1)
+                                hiddenIsA = nextHiddenIsA
+                                completeFront(pendingFront)
+                                currentExpertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K)
+                                    .map { Int($0) }
+                                remaining = []
+                            }
+                        }
+
+                        if hasDispatchedPartial {
+                            lastForwardSplitMoELayerCount += 1
+                        }
+                    }
+                }
+            }
+
+            // Release cross-layer compressed index reference before final collapse + head.
+            activeCompIndices = nil
+
+            // Closing layer: start head window 0 prefetch during layer `lastLayer`'s MoE!
+            let lastLayer = c.numberOfLayers - 1
+            let (logits, argmax): ([Float], Int) = try autoreleasepool { () throws -> ([Float], Int) in
+                headWindow0Prefetch = startFirstHeadWindowPrefetchIfStreamed()
+                let (hitLease, pendingExperts) = try expertPool.acquireImmediateHits(
+                    layer: lastLayer,
+                    experts: currentExpertIDs,
+                    keepExperts: currentExpertIDs,
+                    scheduleDemandMisses: true)
+                var hitTransferred = false
+                defer {
+                    if !hitTransferred { hitLease?.complete() }
+                }
+
+                let hiddenInFFN = hiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
+                let hiddenAfterFFN = hiddenIsA ? activeWorkspace.hiddenB : activeWorkspace.hiddenA
+
+                func encodeFinalClosing(encoder: MTLComputeCommandEncoder) throws {
+                    encodeHCPost(
+                        encoder: encoder, branch: activeWorkspace.branchOut,
+                        residual: hiddenInFFN, hiddenOut: hiddenAfterFFN, tokens: 1)
+                    try encodeClosingOutput(encoder: encoder, finalHidden: hiddenAfterFFN)
+                }
+
+                if pendingExperts.isEmpty {
+                    guard let hitLease else {
+                        throw DeepSeekV41GGMLPassError.configuration(
+                            "acquireImmediateHits returned nil lease with empty pending for layer \(lastLayer)")
+                    }
+                    try writeCanonicalRoutedSlots(expertIDs: currentExpertIDs, lease: hitLease)
+                    try runPass(onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                        hitLease.completeOnCommandBuffer(cmd)
+                        hitTransferred = true
+                        lastCommittedCB = cmd
+                        inFlightCBs.append(InFlightCB(cmd: cmd, leases: [hitLease]))
+                    }) { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                        try encodeBatchedRoutedExperts(
+                            encoder: encoder, slabBuffer: hitLease.buffer, layout: hitLease.layout,
+                            inputByteOffset: 0, dstElemOffset: 0)
+                        try encodeFinalClosing(encoder: encoder)
+                    }
+                    try drainCompletedPrefix(keepingTailCount: 0)
+                } else {
+                    var hasDispatchedPartial = false
+                    if let hitLease {
+                        try commitNonBlockingPass(onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                            hitLease.completeOnCommandBuffer(cmd)
+                            hitTransferred = true
+                            lastCommittedCB = cmd
+                            inFlightCBs.append(InFlightCB(cmd: cmd, leases: [hitLease]))
+                        }) { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                            try encodePartialRoutedExperts(
+                                encoder: encoder, lease: hitLease, expertIDs: currentExpertIDs)
+                        }
+                        hasDispatchedPartial = true
+                    }
+
+                    var remaining = pendingExperts
+                    while !remaining.isEmpty {
+                        let (batchLease, nextRemaining) = try expertPool.acquireNextReady(
+                            layer: lastLayer,
+                            experts: remaining,
+                            keepExperts: currentExpertIDs)
+                        var batchTransferred = false
+                        defer {
+                            if !batchTransferred { batchLease.complete() }
+                        }
+                        if !nextRemaining.isEmpty {
+                            try commitNonBlockingPass(onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                                batchLease.completeOnCommandBuffer(cmd)
+                                batchTransferred = true
+                                lastCommittedCB = cmd
+                                inFlightCBs.append(InFlightCB(cmd: cmd, leases: [batchLease]))
+                            }) { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                try encodePartialRoutedExperts(
+                                    encoder: encoder, lease: batchLease, expertIDs: currentExpertIDs)
+                            }
+                            hasDispatchedPartial = true
+                            remaining = nextRemaining
+                        } else {
+                            if !hasDispatchedPartial {
+                                try writeCanonicalRoutedSlots(
+                                    expertIDs: currentExpertIDs, lease: batchLease)
+                            }
+                            try runPass(onCommit: { (cmd: MTLCommandBuffer) -> Void in
+                                batchLease.completeOnCommandBuffer(cmd)
+                                batchTransferred = true
+                                lastCommittedCB = cmd
+                                inFlightCBs.append(InFlightCB(cmd: cmd, leases: [batchLease]))
+                            }) { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                                if !hasDispatchedPartial {
+                                    try encodeBatchedRoutedExperts(
+                                        encoder: encoder, slabBuffer: batchLease.buffer,
+                                        layout: batchLease.layout,
+                                        inputByteOffset: 0, dstElemOffset: 0)
+                                } else {
+                                    try encodePartialRoutedExperts(
+                                        encoder: encoder, lease: batchLease,
+                                        expertIDs: currentExpertIDs)
+                                    encodeWeightedReduceAdd(encoder: encoder, dstElemOffset: 0)
+                                }
+                                try encodeFinalClosing(encoder: encoder)
+                            }
+                            try drainCompletedPrefix(keepingTailCount: 0)
+                            remaining = []
+                        }
+                    }
+
+                    if hasDispatchedPartial {
+                        lastForwardSplitMoELayerCount += 1
+                    }
+                }
+
+                switch configuration.headMode {
+                case .resident:
+                    lastLogitsElemOffset = 0
+                    hasValidLastLogits = true
+                    if copyLogitsToHost {
+                        let hostLogits = readFloatBuffer(outLogitsBuf, count: V)
+                        return (hostLogits, Self.argmax(hostLogits))
+                    } else {
+                        return ([], readArgmaxResult().index)
+                    }
+
+                case .streamed(let windowRows):
+                    let pf0 = headWindow0Prefetch
+                    headWindow0Prefetch = nil
+                    let hostLogits = try runStreamedHead(
+                        windowRows: windowRows, headTokenCount: 1,
+                        headInputByteOffset: 0, outLogitsBuf: outLogitsBuf,
+                        runGPUArgmax: useGPUArgmax, copyLogitsToHost: copyLogitsToHost,
+                        prefetchedFirstWindow: pf0)
+                    lastLogitsElemOffset = 0
+                    hasValidLastLogits = true
+                    let best = copyLogitsToHost ? Self.argmax(hostLogits) : readArgmaxResult().index
+                    return (hostLogits, best)
+                }
+            }
+
+            advanceSequenceState(tokens: [token])
+            return ForwardOutput(
+                logits: logits,
+                lastTokenLogits: logits,
+                lastTokenArgmax: argmax,
+                trace: nil)
+        }
+
+        // Regime 3 (depth 1 SLRU overlap fallback) & Regime 4 (synchronous `MINIRUN_GGML_OVERLAP=0`):
+        // reuses pre-allocated dense slot(s) (with async read-ahead in Regime 4 when depth == 2).
+        let useSyncPingPong =
+            !configuration.enableSLRUOverlap && streamedDenseSlots.count >= 2 && c.numberOfLayers > 1
+        var nextSyncPrefetch: PrefetchHandle<LayerWeights>? = nil
+        var headWindow0Prefetch: PrefetchHandle<GGMLHeadWindowBuffer>? = nil
+        defer {
+            nextSyncPrefetch?.cancelAndWait()
+            headWindow0Prefetch?.cancelAndWait()
+        }
 
         for il in 0..<c.numberOfLayers {
             try autoreleasepool { () throws -> Void in
                 let isFirst = (il == 0)
                 let isLast = (il == c.numberOfLayers - 1)
-                let preparedEmb: PreparedEmbedding? = isFirst ? try prepareEmbedding(tokens: [token]) : nil
+                let preparedEmb: PreparedEmbedding? =
+                    isFirst ? try prepareEmbedding(tokens: [token]) : nil
 
-                let unit = DeepSeekV41GGMLManifest.layerUnit(il)
-                let stream = try container.loadUnitStream(
-                    unit: unit, device: device,
-                    category: .layerDense, uncached: configuration.bypassesFileCache)
-                let layer = try Self.bindLayerWeights(index: il, stream: stream, config: c)
+                let layer: LayerWeights
+                if useSyncPingPong, let pf = nextSyncPrefetch {
+                    nextSyncPrefetch = nil
+                    layer = try pf.wait()
+                } else {
+                    layer = try loadStreamedDenseLayerSync(
+                        layerIndex: il, slotIndex: useSyncPingPong ? (il % 2) : 0)
+                }
+                if useSyncPingPong, il + 1 < c.numberOfLayers {
+                    nextSyncPrefetch = startDensePrefetch(
+                        layerIndex: il + 1, slotIndex: (il + 1) % 2, waitForCB: nil)
+                }
                 let preloadedEngram: PreloadedEngram? = layer.engram != nil
-                    ? try preloadEngram(layer: il, tokens: [token], startPos: startPos, prevTokens: prevHistory)
+                    ? try consumeOrPreloadEngram(
+                        layer: il, prefetches: &engramPrefetches,
+                        tokens: [token], startPos: startPos, prevTokens: prevHistory)
                     : nil
 
-                let ratio = try c.compressionRatio(block: il)
-                let isKVSource = c.keyValueSourceLayers.contains(il)
-                let isIndexSource = c.indexSourceLayers.contains(il)
-                let nComp = ratio > 0 ? ((startPos + 1) / ratio) : 0
-                let needsIndexerRun = (ratio > 0 && isIndexSource && nComp > 0)
-                let fullSlab = expertPool.isFullResidency ? expertPool.fullResidencySlab(layer: il) : nil
-
-                func encodeClosingIfLast(
-                    encoder: MTLComputeCommandEncoder, finalHidden: MTLBuffer
-                ) throws {
-                    guard isLast else { return }
-                    barrier(encoder)
-                    encodeHCPre(
-                        encoder: encoder, hidden: finalHidden, preMix: activeWorkspace.prePrev,
-                        output: activeWorkspace.cur, tokens: 1, useCopy0: false)
-                    barrier(encoder)
-                    encodeRMSNorm(
-                        encoder: encoder, input: activeWorkspace.cur, weight: outputNormWeight,
-                        output: activeWorkspace.normed, numRows: 1, cols: D, eps: eps)
-                    if case .resident = configuration.headMode, let head = residentHead {
-                        try encodeHeadSlice(
-                            encoder: encoder, headWindow: head, inputByteOffset: 0,
-                            output: outLogitsBuf, outputByteOffset: 0, batchSize: 1)
-                        if useGPUArgmax {
-                            encodeArgmax(
-                                encoder: encoder,
-                                logits: outLogitsBuf,
-                                count: V,
-                                inputElemOffset: 0)
-                        }
-                    }
-                }
-
-                func encodeInput(encoder: MTLComputeCommandEncoder) throws {
-                    if let emb = preparedEmb {
-                        try encodeEmbeddingToHC(
-                            encoder: encoder, prepared: emb, tokens: 1,
-                            dstHidden: activeWorkspace.hiddenA)
-                    }
-                    if let engramW = layer.engram, let pre = preloadedEngram {
-                        let curH = hiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
-                        try encodeEngram(
-                            encoder: encoder, hidden: curH, preloaded: pre,
-                            tokens: 1, weights: engramW)
-                    }
-                    try encodeAttentionInput(
-                        encoder: encoder, layer: layer, tokens: 1, hiddenIsA: hiddenIsA)
-                }
-
-                func encodeFrontAndRoute(
-                    encoder: MTLComputeCommandEncoder,
-                    includeSharedExpert: Bool = true
-                ) throws -> KVSourceState? {
-                    if !needsIndexerRun {
-                        let kvFlip = try encodeLayerNonIndexerFrontAndMoEPrep(
-                            encoder: encoder, layer: layer, tokens: 1, startPos: startPos,
-                            ratio: ratio, isKVSource: isKVSource, nComp: nComp,
-                            plainRoPE: plainRoPE, compRoPE: compRoPE,
-                            hiddenIsA: hiddenIsA, inputEncoded: true,
-                            activeKVSourceLayer: activeKVSourceLayer,
-                            activeCompIndices: activeCompIndices,
-                            includeSharedExpert: includeSharedExpert)
-                        encodeRouteTopK(encoder: encoder, moe: layer.moe, logitsByteOffset: 0)
-                        return kvFlip
-                    } else {
-                        guard let idxState = indexerState else {
-                            throw DeepSeekV41Error.configuration(
-                                "missing GPUIndexerState for index source layer \(il)")
-                        }
-                        let (kvFlip, kvState) = try encodeLayerIndexerPhase1(
-                            encoder: encoder, layer: layer, scoresBuf: idxState.scoresBuf,
-                            tokens: 1, startPos: startPos, ratio: ratio,
-                            isKVSource: isKVSource, nComp: nComp,
-                            plainRoPE: plainRoPE, compRoPE: compRoPE,
-                            hiddenIsA: hiddenIsA, inputEncoded: true,
-                            activeKVSourceLayer: activeKVSourceLayer)
-                        try encodeGPUIndexerSelect(
-                            encoder: encoder, layer: il, state: idxState,
-                            startPos: startPos, ratio: ratio, nComp: nComp,
-                            candidateNComp: &gpuCandidateNComp)
-                        activeCompIndices = idxState.selection
-                        try encodeLayerIndexerPhase2AndMoEPrep(
-                            encoder: encoder, layer: layer, kvState: kvState,
-                            compSelection: idxState.selection, tokens: 1, startPos: startPos,
-                            ratio: ratio, plainRoPE: plainRoPE, compRoPE: compRoPE,
-                            hiddenIsA: hiddenIsA,
-                            includeSharedExpert: includeSharedExpert)
-                        encodeRouteTopK(encoder: encoder, moe: layer.moe, logitsByteOffset: 0)
-                        return kvFlip
-                    }
-                }
-
-                if let slab = fullSlab {
-                    // Full-residency experts + streamed dense: entire layer in 1 single CB (0 indexer syncs!).
-                    var kvFlip: KVSourceState? = nil
-                    let hiddenInFFN = !hiddenIsA ? activeWorkspace.hiddenA : activeWorkspace.hiddenB
-                    let hiddenOutFFN = !hiddenIsA ? activeWorkspace.hiddenB : activeWorkspace.hiddenA
-                    try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
-                        try encodeInput(encoder: encoder)
-                        kvFlip = try encodeFrontAndRoute(encoder: encoder)
-                        try encodeBatchedRoutedExperts(
-                            encoder: encoder, slabBuffer: slab.buffer, layout: slab.layout,
-                            inputByteOffset: 0, dstElemOffset: 0)
-                        encodeHCPost(
-                            encoder: encoder, branch: activeWorkspace.branchOut,
-                            residual: hiddenInFFN, hiddenOut: hiddenOutFFN, tokens: 1)
-                        try encodeClosingIfLast(encoder: encoder, finalHidden: hiddenOutFFN)
-                    }
-                    kvFlip?.flipPending()
-                    if ratio > 0 && isKVSource { activeKVSourceLayer = il }
-                    fullResidencyHits += K
-                } else if configuration.enableSLRUOverlap,
+                if configuration.enableSLRUOverlap,
                     let event = routerEvent,
                     let listener = routerEventListener
                 {
-                    // Streaming SLRU + streamed dense (3.41 GB Rung 4) with mid-CB router signaling
-                    // and Hit-first + acquireNextReady streaming-miss overlap.
-                    // All CBs for layer `il` are waited/drained BEFORE leaving this `autoreleasepool`
-                    // so NEVER two streamed layer dense streams are alive simultaneously!
+                    // Depth-1 SLRU overlap fallback: single reusable dense buffer, drained per layer.
                     var layerInFlightCBs: [(cmd: MTLCommandBuffer, leases: [GGMLExpertSlabPool.Lease])] = []
                     layerInFlightCBs.reserveCapacity(4)
                     var layerLastCB: MTLCommandBuffer? = nil
@@ -2942,7 +3873,8 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                         }
                     }
 
-                    var kvFlip: KVSourceState? = nil
+                    var pending = PendingFront(
+                        kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
                     try commitWithMidCBRouterSignal(
                         routerEvent: event,
                         listener: listener,
@@ -2952,17 +3884,24 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                             layerLastCB = cmd
                             layerInFlightCBs.append((cmd: cmd, leases: []))
                         },
-                        encodeInput: encodeInput,
+                        encodeInput: { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                            try encodeLayerInput(
+                                layer: layer, encoder: encoder, preparedEmb: preparedEmb,
+                                preloadedEngram: preloadedEngram, inputHiddenIsA: hiddenIsA)
+                        },
                         encodeBeforeSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
-                            kvFlip = try encodeFrontAndRoute(
-                                encoder: encoder, includeSharedExpert: false)
+                            pending = try encodeLayerFront(
+                                layer: layer, encoder: encoder,
+                                inputHiddenIsA: hiddenIsA, includeSharedExpert: false)
                         },
                         encodeAfterSignal: { (encoder: MTLComputeCommandEncoder) throws -> Void in
                             try encodeSharedExpert(encoder: encoder, moe: layer.moe, tokens: 1)
                         })
-                    kvFlip?.flipPending()
-                    if ratio > 0 && isKVSource { activeKVSourceLayer = il }
-                    hiddenIsA.toggle()
+                    completeFront(pending)
+
+                    if isLast {
+                        headWindow0Prefetch = startFirstHeadWindowPrefetchIfStreamed()
+                    }
 
                     let expertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K)
                         .map { Int($0) }
@@ -2980,7 +3919,6 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                     let hiddenOutFFN = hiddenIsA ? activeWorkspace.hiddenB : activeWorkspace.hiddenA
 
                     if pendingExperts.isEmpty {
-                        // 100%-hit fast path: 1 MoE CB zero-split!
                         guard let hitLease else {
                             throw DeepSeekV41GGMLPassError.configuration(
                                 "acquireImmediateHits returned nil lease with empty pending for layer \(il)")
@@ -2998,7 +3936,9 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                             encodeHCPost(
                                 encoder: encoder, branch: activeWorkspace.branchOut,
                                 residual: hiddenInFFN, hiddenOut: hiddenOutFFN, tokens: 1)
-                            try encodeClosingIfLast(encoder: encoder, finalHidden: hiddenOutFFN)
+                            if isLast {
+                                try encodeClosingOutput(encoder: encoder, finalHidden: hiddenOutFFN)
+                            }
                         }
                         try drainLayerCBs()
                     } else {
@@ -3062,7 +4002,10 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                                     encodeHCPost(
                                         encoder: encoder, branch: activeWorkspace.branchOut,
                                         residual: hiddenInFFN, hiddenOut: hiddenOutFFN, tokens: 1)
-                                    try encodeClosingIfLast(encoder: encoder, finalHidden: hiddenOutFFN)
+                                    if isLast {
+                                        try encodeClosingOutput(
+                                            encoder: encoder, finalHidden: hiddenOutFFN)
+                                    }
                                 }
                                 try drainLayerCBs()
                                 remaining = []
@@ -3077,16 +4020,23 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                 } else {
                     // Synchronous Wave B-2 baseline (`MINIRUN_GGML_OVERLAP=0`):
                     // 1 front CB (with GPU sparse indexer) -> SLRU acquire -> 1 batched MoE CB.
-                    var kvFlip: KVSourceState? = nil
+                    var pending = PendingFront(
+                        kvFlip: nil, kvSourceLayer: nil, setActiveCompIndices: false)
                     try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
-                        try encodeInput(encoder: encoder)
-                        kvFlip = try encodeFrontAndRoute(encoder: encoder)
+                        try encodeLayerInput(
+                            layer: layer, encoder: encoder, preparedEmb: preparedEmb,
+                            preloadedEngram: preloadedEngram, inputHiddenIsA: hiddenIsA)
+                        pending = try encodeLayerFront(
+                            layer: layer, encoder: encoder, inputHiddenIsA: hiddenIsA)
                     }
-                    kvFlip?.flipPending()
-                    if ratio > 0 && isKVSource { activeKVSourceLayer = il }
-                    hiddenIsA.toggle()
+                    completeFront(pending)
 
-                    let expertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K).map { Int($0) }
+                    if isLast {
+                        headWindow0Prefetch = startFirstHeadWindowPrefetchIfStreamed()
+                    }
+
+                    let expertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K)
+                        .map { Int($0) }
                     let lease = try expertPool.acquire(layer: il, experts: expertIDs)
                     defer { lease.complete() }
                     writeUInt32Buffer(
@@ -3104,7 +4054,9 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                         encodeHCPost(
                             encoder: encoder, branch: activeWorkspace.branchOut,
                             residual: hiddenInFFN, hiddenOut: hiddenOutFFN, tokens: 1)
-                        try encodeClosingIfLast(encoder: encoder, finalHidden: hiddenOutFFN)
+                        if isLast {
+                            try encodeClosingOutput(encoder: encoder, finalHidden: hiddenOutFFN)
+                        }
                     }
                     hiddenIsA.toggle()
                 }
@@ -3127,18 +4079,18 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                 argmax = readArgmaxResult().index
             }
         case .streamed(let windowRows):
+            let pf0 = headWindow0Prefetch
+            headWindow0Prefetch = nil
             logits = try runStreamedHead(
                 windowRows: windowRows, headTokenCount: 1,
                 headInputByteOffset: 0, outLogitsBuf: outLogitsBuf,
-                runGPUArgmax: useGPUArgmax, copyLogitsToHost: copyLogitsToHost)
+                runGPUArgmax: useGPUArgmax, copyLogitsToHost: copyLogitsToHost,
+                prefetchedFirstWindow: pf0)
             lastLogitsElemOffset = 0
             hasValidLastLogits = true
             argmax = copyLogitsToHost ? Self.argmax(logits) : readArgmaxResult().index
         }
 
-        if fullResidencyHits > 0 {
-            expertPool.recordFullResidencyHits(count: fullResidencyHits)
-        }
         advanceSequenceState(tokens: [token])
 
         return ForwardOutput(
@@ -3154,38 +4106,100 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         headInputByteOffset: Int,
         outLogitsBuf: MTLBuffer,
         runGPUArgmax: Bool = false,
-        copyLogitsToHost: Bool = true
+        copyLogitsToHost: Bool = true,
+        prefetchedFirstWindow: PrefetchHandle<GGMLHeadWindowBuffer>? = nil
     ) throws -> [Float] {
         let V = config.vocabularySize
+        var slotPrefetch: [PrefetchHandle<GGMLHeadWindowBuffer>?] = [prefetchedFirstWindow, nil]
+        var inFlightCBs: [MTLCommandBuffer] = []
+        defer {
+            slotPrefetch[0]?.cancelAndWait()
+            slotPrefetch[1]?.cancelAndWait()
+            for cmd in inFlightCBs {
+                cmd.waitUntilCompleted()
+            }
+        }
+
+        var windows: [(rowStart: Int, count: Int)] = []
+        var cursor = 0
+        while cursor < V {
+            let count = Swift.min(windowRows, V - cursor)
+            windows.append((rowStart: cursor, count: count))
+            cursor += count
+        }
+
+        let usePingPong = streamedHeadSlots.count >= 2 && windows.count > 1
         var assembled = [Float](repeating: 0, count: headTokenCount == 1 ? 0 : headTokenCount * V)
         var winOutBuf: MTLBuffer?
-        var rowStart = 0
-        while rowStart < V {
-            let count = Swift.min(windowRows, V - rowStart)
-            let isFinalWindow = (rowStart + count == V)
+
+        if usePingPong && windows.count > 1 {
+            // Queue window 1 into slot 1 immediately (window 0 is already prefetched or loaded into slot 0).
+            let win1 = windows[1]
+            slotPrefetch[1] = startHeadWindowPrefetch(
+                rowStart: win1.rowStart, rowCount: win1.count, slotIndex: 1, waitForCB: nil)
+        }
+
+        for (w, win) in windows.enumerated() {
+            let isFinalWindow = (w == windows.count - 1)
+            let slotIdx = usePingPong ? (w % 2) : 0
             try autoreleasepool { () throws -> Void in
-                let headWin = try container.loadHeadWindow(
-                    rowStart: rowStart, rowCount: count, device: device,
-                    uncached: configuration.bypassesFileCache)
+                let headWin: GGMLHeadWindowBuffer
+                if let pf = slotPrefetch[slotIdx] {
+                    slotPrefetch[slotIdx] = nil
+                    headWin = try pf.wait()
+                } else {
+                    let slot = streamedHeadSlots[slotIdx]
+                    headWin = try container.loadHeadWindow(
+                        rowStart: win.rowStart, rowCount: win.count,
+                        into: slot.buffer, region: slot.region,
+                        uncached: configuration.bypassesFileCache)
+                }
+
                 if headTokenCount == 1 {
-                    try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
-                        try encodeHeadSlice(
-                            encoder: encoder,
-                            headWindow: headWin,
-                            inputByteOffset: headInputByteOffset,
-                            output: outLogitsBuf,
-                            outputByteOffset: rowStart * MemoryLayout<Float>.stride,
-                            batchSize: 1)
-                        if isFinalWindow && runGPUArgmax {
-                            encodeArgmax(
+                    if usePingPong {
+                        let cmd = try commitNonBlockingPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                            try encodeHeadSlice(
                                 encoder: encoder,
-                                logits: outLogitsBuf,
-                                count: V,
-                                inputElemOffset: 0)
+                                headWindow: headWin,
+                                inputByteOffset: headInputByteOffset,
+                                output: outLogitsBuf,
+                                outputByteOffset: win.rowStart * MemoryLayout<Float>.stride,
+                                batchSize: 1)
+                            if isFinalWindow && runGPUArgmax {
+                                encodeArgmax(
+                                    encoder: encoder,
+                                    logits: outLogitsBuf,
+                                    count: V,
+                                    inputElemOffset: 0)
+                            }
+                        }
+                        inFlightCBs.append(cmd)
+                        if w + 2 < windows.count {
+                            let lookaheadWin = windows[w + 2]
+                            slotPrefetch[slotIdx] = startHeadWindowPrefetch(
+                                rowStart: lookaheadWin.rowStart, rowCount: lookaheadWin.count,
+                                slotIndex: slotIdx, waitForCB: cmd)
+                        }
+                    } else {
+                        try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
+                            try encodeHeadSlice(
+                                encoder: encoder,
+                                headWindow: headWin,
+                                inputByteOffset: headInputByteOffset,
+                                output: outLogitsBuf,
+                                outputByteOffset: win.rowStart * MemoryLayout<Float>.stride,
+                                batchSize: 1)
+                            if isFinalWindow && runGPUArgmax {
+                                encodeArgmax(
+                                    encoder: encoder,
+                                    logits: outLogitsBuf,
+                                    count: V,
+                                    inputElemOffset: 0)
+                            }
                         }
                     }
                 } else {
-                    let needed = headTokenCount * count * MemoryLayout<Float>.stride
+                    let needed = headTokenCount * win.count * MemoryLayout<Float>.stride
                     if winOutBuf == nil || winOutBuf!.length < needed {
                         winOutBuf = try Self.makeBuffer(
                             device: device, byteCount: needed,
@@ -3201,18 +4215,37 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
                             outputByteOffset: 0,
                             batchSize: headTokenCount)
                     }
-                    let slice = readFloatBuffer(outBuf, count: headTokenCount * count)
+                    if usePingPong, w + 2 < windows.count {
+                        let lookaheadWin = windows[w + 2]
+                        slotPrefetch[slotIdx] = startHeadWindowPrefetch(
+                            rowStart: lookaheadWin.rowStart, rowCount: lookaheadWin.count,
+                            slotIndex: slotIdx, waitForCB: nil)
+                    }
+                    let slice = readFloatBuffer(outBuf, count: headTokenCount * win.count)
                     for t in 0..<headTokenCount {
-                        let srcBase = t * count
-                        let dstBase = t * V + rowStart
-                        for r in 0..<count {
+                        let srcBase = t * win.count
+                        let dstBase = t * V + win.rowStart
+                        for r in 0..<win.count {
                             assembled[dstBase + r] = slice[srcBase + r]
                         }
                     }
                 }
             }
-            rowStart += count
         }
+
+        if !inFlightCBs.isEmpty {
+            var firstError: Error? = nil
+            for cmd in inFlightCBs {
+                cmd.waitUntilCompleted()
+                if firstError == nil, let err = cmd.error {
+                    firstError = DeepSeekV41GGMLPassError.commandBufferFailed(
+                        err.localizedDescription)
+                }
+            }
+            inFlightCBs.removeAll(keepingCapacity: false)
+            if let err = firstError { throw err }
+        }
+
         if headTokenCount == 1 {
             return copyLogitsToHost ? readFloatBuffer(outLogitsBuf, count: V) : []
         }
@@ -3329,17 +4362,21 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
 
     // MARK: - Split MNRNENG1 v3 IQ4_NL Engram Injection
 
-    private struct PreloadedEngram {
+    private struct PreloadedEngram: @unchecked Sendable {
         let paged: GGMLEngramPagesBuffer?
         let packed: GGMLEngramRowsBuffer?
         let rowCount: Int
     }
 
-    private func preloadEngram(
+    private static func preloadEngramSync(
         layer il: Int,
         tokens: [Int],
         startPos: Int,
-        prevTokens: [Int]
+        prevTokens: [Int],
+        config c: DeepSeekV41Config,
+        container: DeepSeekV41GGMLContainer,
+        device: MTLDevice,
+        engramTokenMap: DeepSeekV41GGMLEngramTokenMap?
     ) throws -> PreloadedEngram {
         guard let tokenMap = engramTokenMap,
             let slice = container.engramSlices[il],
@@ -3347,7 +4384,6 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         else {
             throw DeepSeekV41Error.engram("layer \(il) missing split Engram layout or token map")
         }
-        let c = config
         let localRows = DeepSeekV41GGMLReference.engramLocalRows(
             tokens: tokens,
             startPos: startPos,
@@ -3364,6 +4400,82 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
             let packed = try container.loadEngramRowsBuffer(layer: il, rows: localRows, device: device)
             return PreloadedEngram(paged: nil, packed: packed, rowCount: localRows.count)
         }
+    }
+
+    private func preloadEngram(
+        layer il: Int,
+        tokens: [Int],
+        startPos: Int,
+        prevTokens: [Int]
+    ) throws -> PreloadedEngram {
+        try Self.preloadEngramSync(
+            layer: il,
+            tokens: tokens,
+            startPos: startPos,
+            prevTokens: prevTokens,
+            config: config,
+            container: container,
+            device: device,
+            engramTokenMap: engramTokenMap)
+    }
+
+    private func startEngramPrefetch(
+        layer il: Int,
+        tokens: [Int],
+        startPos: Int,
+        prevTokens: [Int]
+    ) -> PrefetchHandle<PreloadedEngram> {
+        let c = self.config
+        let container = self.container
+        let device = self.device
+        let tokenMap = self.engramTokenMap
+        return PrefetchHandle(queue: engramPrefetchQueue) { isCancelled in
+            if isCancelled() { return nil }
+            let preloaded = try Self.preloadEngramSync(
+                layer: il,
+                tokens: tokens,
+                startPos: startPos,
+                prevTokens: prevTokens,
+                config: c,
+                container: container,
+                device: device,
+                engramTokenMap: tokenMap)
+            if isCancelled() { return nil }
+            return preloaded
+        }
+    }
+
+    private func startStepEngramPrefetches(
+        tokens: [Int],
+        startPos: Int,
+        prevTokens: [Int],
+        layerCount: Int
+    ) -> [Int: PrefetchHandle<PreloadedEngram>] {
+        guard configuration.enableAsyncEngramPrefetch, !config.engramLayerIDs.isEmpty else {
+            return [:]
+        }
+        var handles = [Int: PrefetchHandle<PreloadedEngram>]()
+        for engLayer in config.engramLayerIDs where engLayer > 0 && engLayer < layerCount {
+            handles[engLayer] = startEngramPrefetch(
+                layer: engLayer, tokens: tokens, startPos: startPos, prevTokens: prevTokens)
+        }
+        return handles
+    }
+
+    private func consumeOrPreloadEngram(
+        layer il: Int,
+        prefetches: inout [Int: PrefetchHandle<PreloadedEngram>],
+        tokens: [Int],
+        startPos: Int,
+        prevTokens: [Int]
+    ) throws -> PreloadedEngram {
+        if let pf = prefetches.removeValue(forKey: il) {
+            let loaded = try pf.wait()
+            lastForwardAsyncEngramPrefetchCount += 1
+            return loaded
+        }
+        return try preloadEngram(
+            layer: il, tokens: tokens, startPos: startPos, prevTokens: prevTokens)
     }
 
     /// The row gather touches nothing the step before wrote, so it runs beside it; `hidden` is
@@ -3426,25 +4538,6 @@ public final class DeepSeekV41GGMLPass: @unchecked Sendable {
         encoder.dispatchThreadgroups(
             MTLSize(width: T * hc, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-    }
-
-    private func runEngram(
-        hidden: MTLBuffer,
-        tokens: [Int],
-        startPos: Int,
-        prevTokens: [Int],
-        layer il: Int,
-        weights: EngramWeights
-    ) throws {
-        try autoreleasepool { () throws -> Void in
-            let preloaded = try preloadEngram(
-                layer: il, tokens: tokens, startPos: startPos, prevTokens: prevTokens)
-            try runPass { (encoder: MTLComputeCommandEncoder) throws -> Void in
-                try encodeEngram(
-                    encoder: encoder, hidden: hidden, preloaded: preloaded,
-                    tokens: tokens.count, weights: weights)
-            }
-        }
     }
 
     // MARK: - Attention + MoE Prep (HC Attn -> CSA2/MLA -> HC Post -> HC FFN -> Router + Shared)

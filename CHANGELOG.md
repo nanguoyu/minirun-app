@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.8.5 (2026123003), 2026-12-30
+
+- Native 3-bit **Qwen4 35B-A3B (`oQ3e-mtp`, 30.0 GB)** support: adds native
+  3/5/6-bit and mixed-projection Metal kernels, mixed-bit expert slab staging
+  (`4-bit` `mtp00` draft head alongside `3-bit` decoder layers), exact
+  speculative rejection sampling for `temperature > 0` MTP generation, and
+  first-class catalog/runtime integration. Measured on iPhone 16 Pro (8 GB,
+  `3.48 GB` Balanced): `6.65-7.38 tok/s`, `88.9%` MTP draft acceptance
+  (`2.64 tok/main-pass`), `2.38 GB` peak footprint, `74-82 MB` compressed pages.
+- Option A model naming and catalog upgrade fixes: model rows and detail pages
+  display clean base names with precision tags beside file size; upgrading over
+  an earlier catalog cache automatically promotes newly recognized Hugging Face
+  repositories and filters retired `1017` descriptors from fresh download offers.
+- iOS GGML working-set `1/4` process-limit margin and reply-scoped `mlock`:
+  caps `Qwen4GGMLMemoryPlan` and `DeepSeekV41GGMLMemoryPlan` total working set
+  at `min(processLimit, physicalMemory) * 3/4 - entryFootprint` under OS
+  process limits and wires streamed expert slabs only during active replies
+  (unwiring immediately on completion, cancellation, error, or memory pressure).
+- Storage, deletion, and continuation fixes: supports removing directly-registered
+  artifact roots with bookmark retirement, resuming custom-named and
+  Finder-deduplicated incomplete copies in place, preserving true release names
+  on retained DeepSeek V4.1 `1017` / original copies while keeping `1214`
+  downloadable, and tapping iOS `MRNotice` for `Copy Details`.
+- OpenAI Local Server L2 disk prefix cache alignment fix: decouples `.q4prefix`
+  alignment (`256`-token fixed grid) from single-pass and budget-chunked
+  `passTokens`, adds zero-GPU-allocation pre-ladder snapshot validation and
+  self-healing, and adds monotonic pre-model convergence on rung/headroom shifts.
+- DeepSeek V4.1 held-session reuse fix and `Apps/Minirun/DESIGN.md`
+  consolidation (`247 <= 400` lines, preserving §12 verbatim).
+
 ## 0.8.0 (2026122901), 2026-12-29
 
 - Ultra-low-bit GSQ-RCO models (native Metal GGML superblock runtime): adds

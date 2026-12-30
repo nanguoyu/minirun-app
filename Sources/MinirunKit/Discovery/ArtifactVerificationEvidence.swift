@@ -551,6 +551,11 @@ public final class ArtifactVerificationRoot: @unchecked Sendable {
         _ = close(registeredLocationDescriptor)
     }
 
+    /// Whether this capability points directly at the registered storage
+    /// location itself (`relativeComponents.isEmpty`) rather than a nested
+    /// child directory.
+    public var isRegisteredRoot: Bool { relativeComponents.isEmpty }
+
     func duplicateArtifactDescriptor() throws -> Int32 {
         try ArtifactFilesystemEvidence.duplicate(
             artifactDescriptor, path: rootURL.path)
@@ -670,18 +675,54 @@ public final class ArtifactVerificationRoot: @unchecked Sendable {
             }
         }
 
-        let swapResult = leaf.withCString { leafPath in
-            quarantine.withCString { quarantinePath in
-                renameatx_np(
-                    parentDescriptor, leafPath, parentDescriptor, quarantinePath,
-                    UInt32(RENAME_SWAP))
+        let swapOutcome: (result: Int32, code: Int32)
+        if let simulated = hooks.simulatedSwapFailureErrno {
+            swapOutcome = (-1, simulated)
+        } else {
+            let result = leaf.withCString { leafPath in
+                quarantine.withCString { quarantinePath in
+                    renameatx_np(
+                        parentDescriptor, leafPath, parentDescriptor, quarantinePath,
+                        UInt32(RENAME_SWAP))
+                }
             }
+            swapOutcome = (result, errno)
         }
-        guard swapResult == 0 else {
-            throw ArtifactRemovalError.atomicIsolationUnavailable(
-                path: rootURL.path, code: errno)
+
+        var usedExclusiveFallback = false
+        if swapOutcome.result != 0 {
+            let swapCode = swapOutcome.code
+            guard swapCode == ENOTSUP || swapCode == EOPNOTSUPP || swapCode == EINVAL else {
+                throw ArtifactRemovalError.atomicIsolationUnavailable(
+                    path: rootURL.path, code: swapCode)
+            }
+            // Some volumes and FileProvider mounts do not support RENAME_SWAP.
+            // Cleanly remove the empty placeholder and isolate the directory
+            // with atomic RENAME_EXCL instead, preserving the same identity
+            // verification and rollback guarantees.
+            let removedPlaceholder = quarantine.withCString {
+                unlinkat(parentDescriptor, $0, AT_REMOVEDIR)
+            }
+            guard removedPlaceholder == 0 else {
+                throw ArtifactRemovalError.cannotPrepare(path: rootURL.path, code: errno)
+            }
+            placeholderAtQuarantine = false
+
+            let exclResult = leaf.withCString { leafPath in
+                quarantine.withCString { quarantinePath in
+                    renameatx_np(
+                        parentDescriptor, leafPath, parentDescriptor, quarantinePath,
+                        UInt32(RENAME_EXCL))
+                }
+            }
+            guard exclResult == 0 else {
+                throw ArtifactRemovalError.atomicIsolationUnavailable(
+                    path: rootURL.path, code: errno)
+            }
+            usedExclusiveFallback = true
+        } else {
+            placeholderAtQuarantine = false
         }
-        placeholderAtQuarantine = false
 
         do {
             let isolated = try ArtifactRemovalFilesystem.identity(
@@ -689,19 +730,27 @@ public final class ArtifactVerificationRoot: @unchecked Sendable {
             guard isolated.device == artifactIdentity.device,
                 isolated.inode == artifactIdentity.inode
             else {
-                try ArtifactRemovalFilesystem.reverseSwap(
-                    leaf: leaf, quarantine: quarantine, parent: parentDescriptor,
-                    displayPath: rootURL.path)
-                placeholderAtQuarantine = true
+                if usedExclusiveFallback {
+                    try ArtifactRemovalFilesystem.reverseExclusiveRename(
+                        leaf: leaf, quarantine: quarantine, parent: parentDescriptor,
+                        displayPath: rootURL.path)
+                } else {
+                    try ArtifactRemovalFilesystem.reverseSwap(
+                        leaf: leaf, quarantine: quarantine, parent: parentDescriptor,
+                        displayPath: rootURL.path)
+                    placeholderAtQuarantine = true
+                }
                 throw ArtifactRemovalError.changed(path: rootURL.path)
             }
 
-            // The visible artifact name currently holds only the empty
-            // placeholder we created. Removing it makes a concurrent scan see
-            // absence rather than an unidentified empty model directory.
-            try ArtifactRemovalFilesystem.unlink(
-                name: leaf, beneath: parentDescriptor, directory: true,
-                displayPath: rootURL.path)
+            if !usedExclusiveFallback {
+                // The visible artifact name currently holds only the empty
+                // placeholder we created. Removing it makes a concurrent scan see
+                // absence rather than an unidentified empty model directory.
+                try ArtifactRemovalFilesystem.unlink(
+                    name: leaf, beneath: parentDescriptor, directory: true,
+                    displayPath: rootURL.path)
+            }
 
             do {
                 try ArtifactRemovalFilesystem.removeContents(
@@ -737,6 +786,64 @@ public final class ArtifactVerificationRoot: @unchecked Sendable {
         return ArtifactRemovalReceipt(
             rootPath: rootURL.path, removedEntryCount: census.entryCount,
             removedRegularFileBytes: census.regularFileBytes)
+    }
+
+    /// Permanently remove all entries inside a directly-registered artifact
+    /// root after proving descriptor-relatively that the opened directory holds
+    /// a genuine Minirun artifact (`index.json` or container `manifest.json`).
+    ///
+    /// Unlike ``removeRecursively()``, this targets a location where the user
+    /// registered the artifact folder itself (for example via the iOS folder
+    /// picker, where the app has no security-scoped authority over the parent
+    /// directory). Any registered directory that does not carry a valid
+    /// descriptor-bound Minirun artifact identity is refused with
+    /// ``ArtifactRemovalError/refusesRegisteredLocation(path:)``.
+    public func removeRegisteredArtifactRootContents() throws -> ArtifactRemovalReceipt {
+        guard relativeComponents.isEmpty else {
+            throw ArtifactRemovalError.invalidTarget(path: rootURL.path)
+        }
+        try Task.checkCancellation()
+        try validateCurrentBinding()
+        guard hasDescriptorBoundArtifactIdentity() else {
+            throw ArtifactRemovalError.refusesRegisteredLocation(
+                path: registeredLocationURL.path)
+        }
+        let census = try ArtifactRemovalFilesystem.census(
+            beneath: artifactDescriptor, rootDevice: artifactIdentity.device,
+            displayPath: rootURL.path)
+        try Task.checkCancellation()
+        try validateCurrentBinding()
+        try ArtifactRemovalFilesystem.removeContents(
+            beneath: artifactDescriptor, rootDevice: artifactIdentity.device,
+            displayPath: rootURL.path)
+        return ArtifactRemovalReceipt(
+            rootPath: rootURL.path, removedEntryCount: census.entryCount,
+            removedRegularFileBytes: census.regularFileBytes)
+    }
+
+    private func hasDescriptorBoundArtifactIdentity() -> Bool {
+        if let indexData = ArtifactRemovalFilesystem.readRegularRootDocument(
+            named: ArtifactLocator.indexFilename,
+            beneath: artifactDescriptor,
+            rootDevice: artifactIdentity.device,
+            maximumBytes: ArtifactRemovalFilesystem.maximumIdentityDocumentBytes)
+        {
+            let identity = ArtifactIndexIdentity.parse(indexData)
+            if !identity.repositories.isEmpty {
+                return true
+            }
+        }
+        if let manifestData = ArtifactRemovalFilesystem.readRegularRootDocument(
+            named: ArtifactIndexIdentity.containerManifestFilename,
+            beneath: artifactDescriptor,
+            rootDevice: artifactIdentity.device,
+            maximumBytes: ArtifactRemovalFilesystem.maximumIdentityDocumentBytes),
+            let identity = ArtifactIndexIdentity.containerManifest(manifestData),
+            !identity.repositories.isEmpty
+        {
+            return true
+        }
+        return false
     }
 }
 
@@ -796,10 +903,15 @@ public enum ArtifactRemovalError: Error, Sendable, Equatable, CustomStringConver
 
 struct ArtifactRemovalHooks: Sendable {
     var beforeAtomicIsolation: @Sendable () -> Void
+    var simulatedSwapFailureErrno: Int32? = nil
     static let none = ArtifactRemovalHooks(beforeAtomicIsolation: {})
 }
 
 private enum ArtifactRemovalFilesystem {
+    /// Upper bound for descriptor-relative `index.json` / `manifest.json` reads
+    /// when proving that a directly-registered folder is a Minirun artifact.
+    static let maximumIdentityDocumentBytes: UInt64 = 16 << 20
+
     struct Census {
         var entryCount: UInt64 = 0
         var regularFileBytes: UInt64 = 0
@@ -925,6 +1037,51 @@ private enum ArtifactRemovalFilesystem {
         guard result == 0 else {
             throw ArtifactRemovalError.cannotPrepare(path: displayPath, code: errno)
         }
+    }
+
+    static func reverseExclusiveRename(
+        leaf: String, quarantine: String, parent: Int32, displayPath: String
+    ) throws {
+        let result = quarantine.withCString { quarantinePath in
+            leaf.withCString { leafPath in
+                renameatx_np(
+                    parent, quarantinePath, parent, leafPath, UInt32(RENAME_EXCL))
+            }
+        }
+        guard result == 0 else {
+            throw ArtifactRemovalError.cannotPrepare(path: displayPath, code: errno)
+        }
+    }
+
+    static func readRegularRootDocument(
+        named filename: String, beneath rootDescriptor: Int32, rootDevice: UInt64,
+        maximumBytes: UInt64
+    ) -> Data? {
+        let fd = filename.withCString {
+            openat(rootDescriptor, $0, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+        var value = stat()
+        guard fstat(fd, &value) == 0,
+            UInt64(bitPattern: Int64(value.st_dev)) == rootDevice,
+            (value.st_mode & S_IFMT) == S_IFREG,
+            value.st_size > 0,
+            UInt64(value.st_size) <= maximumBytes,
+            let count = Int(exactly: value.st_size)
+        else { return nil }
+        var data = Data(count: count)
+        var offset = 0
+        while offset < count {
+            let readCount = data.withUnsafeMutableBytes { buffer -> Int in
+                guard let base = buffer.baseAddress else { return 0 }
+                return pread(fd, base.advanced(by: offset), count - offset, off_t(offset))
+            }
+            if readCount < 0 && errno == EINTR { continue }
+            guard readCount > 0 else { return nil }
+            offset += readCount
+        }
+        return data
     }
 
     static func unlink(

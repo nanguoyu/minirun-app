@@ -5,7 +5,8 @@
   "models" : [
     {
       "id" : "deepseek-v4-flash",
-      "displayName" : "DeepSeek V4 Flash (4-bit)",
+      "displayName" : "DeepSeek V4 Flash 0731",
+      "precisionTag" : "4-bit",
       "architecture" : "deepseekV4FlashMoE",
       "layout" : "v4FlashUnitBundle",
       "source" : {
@@ -31,7 +32,8 @@
     },
     {
       "id" : "deepseek-v41-flash",
-      "displayName" : "DeepSeek V4.1 Flash (4-bit)",
+      "displayName" : "DeepSeek V4.1 Flash 1214",
+      "precisionTag" : "4-bit",
       "architecture" : "deepseekV41FlashMoE",
       "layout" : "v41FlashUnitBundle",
       "source" : {
@@ -59,7 +61,8 @@
     },
     {
       "id" : "deepseek-v41-flash-gsq-rco",
-      "displayName" : "DeepSeek V4.1 Flash (2-bit)",
+      "displayName" : "DeepSeek V4.1 Flash 1214",
+      "precisionTag" : "2-bit (GSQ-RCO IQ1_M)",
       "architecture" : "deepseekV41FlashMoE",
       "layout" : "v41FlashGGMLContainer",
       "source" : {
@@ -85,7 +88,8 @@
     },
     {
       "id" : "kimi-k3",
-      "displayName" : "Kimi K3 (4-bit)",
+      "displayName" : "Kimi K3",
+      "precisionTag" : "4-bit",
       "architecture" : "kimiK3MoE",
       "layout" : "k3FlagshipLayerStreams",
       "source" : {
@@ -112,7 +116,7 @@
     },
     {
       "id" : "minimax-h3",
-      "displayName" : "MiniMax H3 (8-bit)",
+      "displayName" : "MiniMax H3",
       "architecture" : "minimaxH3Video",
       "layout" : "h3UnitBundle",
       "source" : {
@@ -138,7 +142,8 @@
     },
     {
       "id" : "qwen4-35b-a3b-gsq-rco",
-      "displayName" : "Qwen4 35B-A3B (3-bit)",
+      "displayName" : "Qwen4 35B-A3B",
+      "precisionTag" : "3-bit (GSQ-RCO IQ3_XXS)",
       "architecture" : "qwen4MoE",
       "layout" : "qwen4GGMLContainer",
       "source" : {
@@ -160,6 +165,33 @@
       "notes" : [
         "93 files: 85 payload, 8 metadata. Verbatim repack of ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF (IQ3_XXS routed experts, Q8_0 n-gram table, and mtp00 draft head) at 5b8788d17dd22efd7ba0b78c05ac2d02ce35a121.",
         "This build decodes it with the native Metal GGML runner. The stated minimum is 2.30 GB (streamed output head and SLRU expert slab pool); larger budgets keep the output head, MTP draft head, and routed experts resident through the memory dial."
+      ]
+    },
+    {
+      "id" : "qwen4-35b-a3b-oq3e",
+      "displayName" : "Qwen4 35B-A3B",
+      "precisionTag" : "3-bit (oQ3e-mtp)",
+      "architecture" : "qwen4MoE",
+      "layout" : "qwen4Container",
+      "source" : {
+        "kind" : "huggingFaceRepo",
+        "repo" : {
+          "repoId" : "nanguoyu/Qwen4-35B-A3B-oQ3e-mtp-minirun",
+          "revision" : "3e853d8b6746b9ffc7a52a17e38bfb318e193aca"
+        }
+      },
+      "payloadBytes" : 30022475776,
+      "metadataBytes" : 7321312,
+      "payloadFileCount" : 85,
+      "metadataFileCount" : 8,
+      "largestFileBytes" : 12850503680,
+      "minimumBudgetBytes" : null,
+      "runner" : "decodeRunner",
+      "licenseName" : "Apache-2.0 (repository tag license:apache-2.0)",
+      "licenseAcknowledgementRequired" : true,
+      "notes" : [
+        "93 files: 85 payload, 8 metadata. Byte-preserving repack of mlx-community/Qwen4-35B-A3B-oQ3e-mtp (3-bit affine routed experts, mixed-bit dense layers, and MTP draft head) at 1aec04a401ea582d5d6cd50a91e8b4acfe51516e in container format v2.",
+        "This build decodes it with the Qwen4 MLX and native Metal runner. Larger budgets keep the dense layers, output head, MTP draft head, and routed experts resident through the memory dial."
       ]
     }
   ]
