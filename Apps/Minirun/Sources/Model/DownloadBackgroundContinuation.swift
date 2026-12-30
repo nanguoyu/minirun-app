@@ -53,11 +53,15 @@ enum DownloadBackgroundPolicy {
 
 /// What the system's indicator shows for the downloads a continuation holds.
 ///
-/// The unit is the byte. Each download counts its bytes twice, once fetched
-/// and once checked, because its closing check reads every byte it fetched
-/// and the check of a 34 GB model is minutes of work the indicator must show
-/// moving, not a bar parked at its end.
+/// Progress tracks the active phase so the ring matches the subtitle:
+/// `fetched / toFetch` while downloads are fetching, `checked / total` while
+/// checking files, and `ready / ready` once done.
 struct DownloadContinuationProgress: Equatable, Sendable {
+    /// Fixed unit count reported to `BGContinuedProcessingTask.progress`
+    /// (0.01% resolution) so 30 GB to 1.56 TB byte totals never risk 32-bit
+    /// truncation in system Live Activity widgets.
+    static let progressUnitScale: Int64 = 10_000
+
     /// One download, as the indicator counts it.
     struct Download: Equatable, Sendable {
         let name: String
@@ -94,40 +98,44 @@ struct DownloadContinuationProgress: Equatable, Sendable {
     }
 
     init(_ downloads: [Download]) {
-        var completed: UInt64 = 0
-        var total: UInt64 = 0
         var fetched: UInt64 = 0
         var toFetch: UInt64 = 0
+        var checkedBytes: UInt64 = 0
+        var checkingTotal: UInt64 = 0
+        var readyBytes: UInt64 = 0
         var fetching = false
         var checking = false
         var names: [String] = []
         for download in downloads {
             if !names.contains(download.name) { names.append(download.name) }
-            let bytes: UInt64
-            let done: UInt64
             switch download.state {
             case .ready(let measured, _):
-                bytes = measured
-                done = Self.sum(measured, measured)
+                readyBytes = Self.sum(readyBytes, measured)
             case .verifying(let phase, let snapshot):
                 checking = true
-                bytes = snapshot.totalBytes
+                let bytes: UInt64
+                let checked: UInt64
                 switch phase {
                 case .fileDigests:
-                    done = bytes
-                case .checking(_, _, let checked, _):
-                    done = Self.sum(bytes, min(checked, bytes))
+                    bytes = snapshot.totalBytes > 0 ? snapshot.totalBytes : (download.planBytes ?? 0)
+                    checked = 0
+                case .checking(_, _, let done, let bytesTotal):
+                    bytes =
+                        snapshot.totalBytes > 0
+                        ? snapshot.totalBytes
+                        : (bytesTotal > 0 ? bytesTotal : (download.planBytes ?? 0))
+                    checked = min(done, bytes)
                 }
+                checkedBytes = Self.sum(checkedBytes, checked)
+                checkingTotal = Self.sum(checkingTotal, bytes)
             default:
                 fetching = true
                 let snapshot = download.state.progress
-                bytes = snapshot?.totalBytes ?? download.planBytes ?? 0
-                done = min(snapshot?.bytesOnDisk ?? 0, bytes)
+                let bytes = snapshot?.totalBytes ?? download.planBytes ?? 0
+                let done = min(snapshot?.bytesOnDisk ?? 0, bytes)
                 fetched = Self.sum(fetched, done)
                 toFetch = Self.sum(toFetch, bytes)
             }
-            completed = Self.sum(completed, done)
-            total = Self.sum(total, Self.sum(bytes, bytes))
         }
 
         switch names.count {
@@ -139,21 +147,37 @@ struct DownloadContinuationProgress: Equatable, Sendable {
             let figure = DownloadWords.runningFigure(fetched, of: toFetch)
             phase = .fetching
             subtitle = figure.value + " " + figure.detail
+            completedBytes = Int64(clamping: fetched)
+            totalBytes = Int64(clamping: toFetch)
         } else if checking {
             phase = .checking
             subtitle = "Checking files…"
+            completedBytes = Int64(clamping: checkedBytes)
+            totalBytes = Int64(clamping: checkingTotal)
         } else {
             phase = .done
             subtitle = "Ready"
+            completedBytes = Int64(clamping: readyBytes)
+            totalBytes = Int64(clamping: readyBytes)
         }
-        completedBytes = Int64(clamping: completed)
-        totalBytes = Int64(clamping: total)
+    }
+
+    /// Completed units out of ``progressUnitScale`` for `NSProgress`.
+    var scaledCompletedUnitCount: Int64 {
+        guard totalBytes > 0 else { return phase == .done ? Self.progressUnitScale : 0 }
+        if completedBytes <= 0 { return 0 }
+        if completedBytes >= totalBytes { return Self.progressUnitScale }
+        let fraction = Double(completedBytes) / Double(totalBytes)
+        let scaled = Int64((fraction * Double(Self.progressUnitScale)).rounded(.down))
+        return min(Self.progressUnitScale, max(0, scaled))
     }
 
     /// The share of the work done, for deciding when the indicator's words
     /// are worth changing.
     var wholePercent: Int {
-        totalBytes > 0 ? Int(Double(completedBytes) / Double(totalBytes) * 100) : 0
+        guard totalBytes > 0 else { return phase == .done ? 100 : 0 }
+        let fraction = min(1, max(0, Double(completedBytes) / Double(totalBytes)))
+        return Int(fraction * 100)
     }
 
     private static func sum(_ a: UInt64, _ b: UInt64) -> UInt64 {
@@ -249,8 +273,8 @@ final class UnavailableDownloadContinuation: DownloadBackgroundContinuation {
         func update(_ progress: DownloadContinuationProgress) {
             latest = progress
             guard let task else { return }
-            task.progress.totalUnitCount = max(progress.totalBytes, 1)
-            task.progress.completedUnitCount = min(progress.completedBytes, progress.totalBytes)
+            task.progress.totalUnitCount = DownloadContinuationProgress.progressUnitScale
+            task.progress.completedUnitCount = progress.scaledCompletedUnitCount
             // The system panel is not a log. Its words change with the title,
             // the phase, or a whole percentage point, not with every second.
             let now = (
@@ -291,8 +315,8 @@ final class UnavailableDownloadContinuation: DownloadBackgroundContinuation {
 
         private func adopt(_ task: BGContinuedProcessingTask) {
             self.task = task
-            task.progress.totalUnitCount = max(latest.totalBytes, 1)
-            task.progress.completedUnitCount = min(latest.completedBytes, latest.totalBytes)
+            task.progress.totalUnitCount = DownloadContinuationProgress.progressUnitScale
+            task.progress.completedUnitCount = latest.scaledCompletedUnitCount
             task.expirationHandler = { [weak self] in
                 Task { @MainActor in self?.expire() }
             }

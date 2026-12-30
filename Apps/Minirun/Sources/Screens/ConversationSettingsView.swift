@@ -101,9 +101,11 @@ struct ConversationSettingsView: View {
                 ) {
                     ForEach(row.choices) { choice in
                         if let id = choice.modelID {
-                            ModelPickerMenuItemLabel(
-                                baseName: choice.baseName, precisionTag: choice.precisionTag
-                            )
+                            Button {
+                            } label: {
+                                ModelPickerMenuItemLabel(
+                                    baseName: choice.baseName, precisionTag: choice.precisionTag)
+                            }
                             .tag(id)
                         }
                     }
@@ -336,11 +338,9 @@ struct ModelPickerMenuItemLabel: View {
     let precisionTag: String?
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text(baseName)
-            if let precisionTag {
-                Text(precisionTag)
-            }
+        Text(baseName)
+        if let precisionTag {
+            Text(precisionTag)
         }
     }
 }

@@ -888,6 +888,93 @@ final class ModelPageCopiesTests: XCTestCase {
             XCTAssertNil(rowLine.attention)
         #endif
     }
+
+    /// While a download is active, paused, or checking files, the model page
+    /// header subtitle shows the published total size rather than the partial
+    /// bytes already written on disk; once finished and verified it uses the
+    /// measured on-disk copy size.
+    @MainActor
+    func testHeaderSizeUsesPublishedTotalWhileTransferIsActive() throws {
+        #if DEBUG
+            let entry = try XCTUnwrap(CatalogFixtures.entry(.qwen4_35BA3B_oQ3e))
+            let publishedTotal = entry.descriptor.totalBytes
+            let partialOnDisk: UInt64 = 24_900_000_000
+            XCTAssertLessThan(partialOnDisk, publishedTotal)
+
+            let storage = StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
+            let locationPath = "/Volumes/DriveA"
+            let subfolder = try XCTUnwrap(
+                entry.descriptor.source.repo.flatMap(ArtifactFolderPolicy.subfolderName(for:)))
+            let now = Date()
+            let artifact = DiscoveredArtifact(
+                rootPath: "\(locationPath)/\(subfolder)",
+                locationPath: locationPath,
+                index: .unreadable,
+                model: entry.id,
+                displayName: entry.descriptor.compactName,
+                bytesOnDisk: partialOnDisk,
+                fileCount: max(1, entry.descriptor.totalFileCount - 1),
+                expectedFileCount: entry.descriptor.totalFileCount,
+                expectedBytes: publishedTotal,
+                verification: .unverified,
+                verifiedAt: nil,
+                scannedAt: now)
+            let report = DiscoveryReport(
+                locations: [
+                    LocationScan(
+                        rootPath: locationPath, displayName: "DriveA", isMounted: true,
+                        storageKey: nil, artifacts: [artifact], unreadable: [:], scannedAt: now)
+                ],
+                scannedAt: now)
+            let installed = InstalledModels(
+                storage: storage, catalog: CatalogFixtures.snapshot,
+                ledger: InMemoryVerificationLedger(),
+                initialReport: report,
+                scanOperation: { _, _, _ in report })
+            let model = AppModel(
+                entries: CatalogFixtures.all, catalogSnapshot: CatalogFixtures.snapshot,
+                store: .ephemeral(),
+                userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+                persistsDefaults: false, storage: storage,
+                downloadServices: .preview(entries: CatalogFixtures.all),
+                installed: installed,
+                seedRecordedRuns: false, startDiscovery: false)
+
+            // No active transfer yet: falls back to described copy's on-disk bytes.
+            XCTAssertEqual(
+                ModelPagePresentation.headerSize(for: entry, in: model), partialOnDisk)
+
+            // Active download: header shows published total matching "24.90 GB of 30.0 GB".
+            let controller = try XCTUnwrap(model.prepareDownload(for: entry.id))
+            var snapshot = ProgressSnapshot.empty(
+                totalBytes: publishedTotal, filesTotal: entry.descriptor.totalFileCount)
+            snapshot.verifiedBytes = partialOnDisk
+            controller.markStateForPreview(
+                .active(snapshot), destinationPath: artifact.rootPath, volumeName: "DriveA")
+            XCTAssertEqual(
+                ModelPagePresentation.headerSize(for: entry, in: model), publishedTotal)
+
+            // Paused download: still shows published total.
+            controller.markStateForPreview(
+                .paused(snapshot), destinationPath: artifact.rootPath, volumeName: "DriveA")
+            XCTAssertEqual(
+                ModelPagePresentation.headerSize(for: entry, in: model), publishedTotal)
+
+            // Checking files at end of download: still shows published total.
+            controller.markStateForPreview(
+                .verifying(.fileDigests, snapshot), destinationPath: artifact.rootPath,
+                volumeName: "DriveA")
+            XCTAssertEqual(
+                ModelPagePresentation.headerSize(for: entry, in: model), publishedTotal)
+
+            // Ready (no effective download phase): uses measured on-disk size.
+            controller.markStateForPreview(
+                .ready(measuredBytes: partialOnDisk, fileCount: entry.descriptor.totalFileCount),
+                destinationPath: artifact.rootPath, volumeName: "DriveA")
+            XCTAssertEqual(
+                ModelPagePresentation.headerSize(for: entry, in: model), partialOnDisk)
+        #endif
+    }
 }
 
 #if os(macOS)

@@ -1,5 +1,6 @@
 #if os(macOS)
     import AppKit
+    import MinirunKit
     import SwiftUI
     import XCTest
 
@@ -464,6 +465,319 @@
             for _ in 0..<6 { await Task.yield() }
             window.contentView?.layoutSubtreeIfNeeded()
         }
+
+        #if DEBUG
+            /// Reproduces the macOS window resize clipping and overlap defect
+            /// across default, minimum, and narrow/short (tiled) window sizes
+            /// with a blocking notice above the composer, transcript messages,
+            /// and inspector toggles.
+            func testMainWindowResizeKeepsSidebarFooterComposerAndInspectorInBounds() async throws {
+                let model = AppModel.visualReviewPreview(
+                    arguments: ["Minirun", "-MinirunReviewPreview", "YES", "-MinirunPanel", "none"])
+                if case .conversation(let id) = model.destination {
+                    model.update(id) {
+                        $0.settings.model = .qwen4_35BA3B
+                        $0.messages = [
+                            Message(role: .user, text: "what is the capital of austria"),
+                            Message(
+                                role: .assistant,
+                                text:
+                                    "The capital of Austria is **Vienna** (Wien in German). It is also the country's largest city and a major cultural, political, and economic center of Europe."
+                            ),
+                        ]
+                    }
+                }
+
+                let initialSize = NSSize(
+                    width: ConversationWorkspaceLayout.defaultWindowWidth,
+                    height: ConversationWorkspaceLayout.defaultWindowHeight)
+                let root = RootView()
+                    .environment(model)
+                    .macMainWindowFrame()
+                let controller = NSHostingController(rootView: root)
+                controller.sceneBridgingOptions = .all
+                let window = NSWindow(
+                    contentRect: NSRect(origin: NSPoint(x: 120, y: 120), size: initialSize),
+                    styleMask: [
+                        .titled, .closable, .miniaturizable, .resizable, .fullSizeContentView,
+                    ],
+                    backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                controller.view.frame = NSRect(origin: .zero, size: initialSize)
+                window.contentViewController = controller
+                window.orderFront(nil)
+                defer { window.orderOut(nil) }
+
+                func settleAndCheck(
+                    _ label: String,
+                    expectInspector: Bool = false,
+                    expectNotice: Bool = true
+                ) async throws {
+                    for _ in 0..<10 {
+                        try await Task.sleep(for: .milliseconds(60))
+                        window.contentView?.layoutSubtreeIfNeeded()
+                    }
+                    let contentBounds = try XCTUnwrap(window.contentView?.bounds)
+                    let layoutRect = window.contentLayoutRect
+                    let probes = Self.probeFrames(in: window)
+
+                    // Root split view host must never overflow the window frame.
+                    for subview in window.contentView?.subviews ?? [] {
+                        XCTAssertGreaterThanOrEqual(
+                            subview.frame.minY, contentBounds.minY - 1,
+                            "[\(label)] root subview overflows bottom: \(subview.frame) vs \(contentBounds)")
+                        XCTAssertLessThanOrEqual(
+                            subview.frame.maxY, contentBounds.maxY + 1,
+                            "[\(label)] root subview overflows top: \(subview.frame) vs \(contentBounds)")
+                        XCTAssertGreaterThanOrEqual(
+                            subview.frame.minX, contentBounds.minX - 1,
+                            "[\(label)] root subview overflows left: \(subview.frame) vs \(contentBounds)")
+                        XCTAssertLessThanOrEqual(
+                            subview.frame.maxX, contentBounds.maxX + 1,
+                            "[\(label)] root subview overflows right: \(subview.frame) vs \(contentBounds)")
+                    }
+
+                    // Sidebar first row must sit below the titlebar/traffic-light safe area.
+                    let firstRow = try XCTUnwrap(
+                        Self.firstSidebarRowFrame(in: window),
+                        "[\(label)] sidebar first row missing")
+                    XCTAssertLessThanOrEqual(
+                        firstRow.maxY, layoutRect.maxY + 2,
+                        "[\(label)] first sidebar row overlaps titlebar/traffic lights: \(firstRow) vs \(layoutRect)")
+
+                    // Settings footer must stay completely inside the window.
+                    let settingsFooter = try XCTUnwrap(
+                        probes["settings-button"], "[\(label)] settings-button probe missing")
+                    XCTAssertGreaterThanOrEqual(
+                        settingsFooter.minY, layoutRect.minY - 1,
+                        "[\(label)] SettingsFooter clipped below bottom edge: \(settingsFooter) vs \(layoutRect)")
+                    XCTAssertLessThanOrEqual(
+                        settingsFooter.maxY, layoutRect.maxY + 1,
+                        "[\(label)] SettingsFooter overlaps titlebar: \(settingsFooter) vs \(layoutRect)")
+
+                    if expectNotice {
+                        // Blocking notice above composer must stay completely inside the window.
+                        let notice = try XCTUnwrap(
+                            probes["composer-blocking-notice"],
+                            "[\(label)] composer-blocking-notice probe missing")
+                        XCTAssertGreaterThanOrEqual(
+                            notice.minY, layoutRect.minY - 1,
+                            "[\(label)] blocking notice clipped below bottom edge: \(notice) vs \(layoutRect)")
+                        XCTAssertLessThanOrEqual(
+                            notice.maxY, layoutRect.maxY + 1,
+                            "[\(label)] blocking notice overlaps titlebar: \(notice) vs \(layoutRect)")
+                    }
+
+                    // Composer bar must stay completely inside the window.
+                    let composer = try XCTUnwrap(
+                        probes["composer-bar"], "[\(label)] composer-bar probe missing")
+                    XCTAssertGreaterThanOrEqual(
+                        composer.minY, layoutRect.minY - 1,
+                        "[\(label)] composerArea clipped below bottom edge: \(composer) vs \(layoutRect)")
+                    XCTAssertLessThanOrEqual(
+                        composer.maxY, layoutRect.maxY + 1,
+                        "[\(label)] composerArea overlaps titlebar: \(composer) vs \(layoutRect)")
+                    XCTAssertGreaterThanOrEqual(
+                        composer.minX, layoutRect.minX - 1,
+                        "[\(label)] composerArea clipped off leading edge: \(composer) vs \(layoutRect)")
+                    XCTAssertLessThanOrEqual(
+                        composer.maxX, layoutRect.maxX + 1,
+                        "[\(label)] composerArea clipped off trailing edge: \(composer) vs \(layoutRect)")
+
+                    if expectInspector {
+                        let inspector = try XCTUnwrap(
+                            probes["inspector-content"],
+                            "[\(label)] inspector-content probe missing")
+                        XCTAssertGreaterThanOrEqual(
+                            inspector.minY, layoutRect.minY - 1,
+                            "[\(label)] inspector clipped below bottom: \(inspector) vs \(layoutRect)")
+                        XCTAssertLessThanOrEqual(
+                            inspector.maxX, contentBounds.maxX + 1,
+                            "[\(label)] inspector clipped off trailing edge: \(inspector) vs \(contentBounds)")
+                        if let panelBar = probes["inspector-panel-bar"] {
+                            XCTAssertGreaterThanOrEqual(
+                                panelBar.minX, contentBounds.minX - 1,
+                                "[\(label)] inspector toolbar clipped left: \(panelBar) vs \(contentBounds)")
+                            XCTAssertLessThanOrEqual(
+                                panelBar.maxX, contentBounds.maxX + 1,
+                                "[\(label)] inspector toolbar clipped right: \(panelBar) vs \(contentBounds)")
+                            XCTAssertLessThanOrEqual(
+                                panelBar.maxY, contentBounds.maxY + 1,
+                                "[\(label)] inspector toolbar clipped top: \(panelBar) vs \(contentBounds)")
+                        }
+                    }
+                }
+
+                // 1. Default window size (1120 x 720) and enforced minimum size
+                try await settleAndCheck("default-1120x720")
+                XCTAssertEqual(
+                    window.contentMinSize.width, ConversationWorkspaceLayout.minimumWindowWidth,
+                    accuracy: 1)
+                XCTAssertGreaterThanOrEqual(
+                    window.contentMinSize.height, ConversationWorkspaceLayout.minimumWindowHeight)
+
+                // 2. Minimum window size (960 x 612 = 560 content + 52 toolbar)
+                let minHeightWithToolbar = ConversationWorkspaceLayout.minimumWindowHeight + 52
+                window.setContentSize(
+                    NSSize(
+                        width: ConversationWorkspaceLayout.minimumWindowWidth,
+                        height: minHeightWithToolbar))
+                try await settleAndCheck("minimum-960x612")
+                let frameAtMin = window.frame
+
+                // 3. Inspector open at minimum size (Chat Settings, then Instruments, then closed)
+                model.conversationPanel = .chatSettings
+                try await settleAndCheck("minimum-inspector-chatSettings", expectInspector: true)
+                XCTAssertEqual(window.frame, frameAtMin)
+                model.conversationPanel = .instruments
+                try await settleAndCheck("minimum-inspector-instruments", expectInspector: true)
+                XCTAssertEqual(window.frame, frameAtMin)
+                model.conversationPanel = nil
+                try await settleAndCheck("minimum-inspector-closed")
+                XCTAssertEqual(window.frame, frameAtMin)
+
+                // 4. Narrow/short Window Tiling size below nominal minimum (720 x 440)
+                controller.sizingOptions = []
+                window.minSize = NSSize(width: 400, height: 300)
+                window.contentMinSize = NSSize(width: 400, height: 300)
+                window.setContentSize(NSSize(width: 720, height: 440))
+                try await settleAndCheck("tiled-720x440")
+
+                // 4b. Short height below nominal minimum (960 x 440) with inspector open
+                window.setContentSize(NSSize(width: ConversationWorkspaceLayout.minimumWindowWidth, height: 440))
+                model.conversationPanel = .chatSettings
+                try await settleAndCheck("short-960x440-inspector-chatSettings", expectInspector: true)
+                model.conversationPanel = .instruments
+                try await settleAndCheck("short-960x440-inspector-instruments", expectInspector: true)
+                model.conversationPanel = nil
+                window.setContentSize(NSSize(width: 720, height: 440))
+                try await settleAndCheck("tiled-720x440-inspector-closed")
+
+                // 5. Settings screens at narrow/short size (720 x 440)
+                for section in SettingsSections.shown {
+                    model.openSettings(section)
+                    for _ in 0..<8 {
+                        try await Task.sleep(for: .milliseconds(60))
+                        window.contentView?.layoutSubtreeIfNeeded()
+                    }
+                    let bounds = try XCTUnwrap(window.contentView?.bounds)
+                    let layoutRect = window.contentLayoutRect
+                    for subview in window.contentView?.subviews ?? [] {
+                        XCTAssertGreaterThanOrEqual(
+                            subview.frame.minY, bounds.minY - 1,
+                            "[settings-\(section.rawValue)] overflows bottom: \(subview.frame)")
+                        XCTAssertLessThanOrEqual(
+                            subview.frame.maxY, bounds.maxY + 1,
+                            "[settings-\(section.rawValue)] overflows top: \(subview.frame)")
+                    }
+                    let probes = Self.probeFrames(in: window)
+                    let backFooter = try XCTUnwrap(
+                        probes["settings-done"],
+                        "[settings-\(section.rawValue)] Chats footer missing")
+                    XCTAssertGreaterThanOrEqual(
+                        backFooter.minY, layoutRect.minY - 1,
+                        "[settings-\(section.rawValue)] Chats footer clipped: \(backFooter) vs \(layoutRect)")
+                }
+                model.closeSettings()
+                try await settleAndCheck("after-closing-settings-720x440")
+            }
+
+            func testMainWindowResizeWithMemoryRefusalNoticeStaysInBounds() async throws {
+                let model = AppModel.visualReviewPreview(
+                    arguments: ["Minirun", "-MinirunReviewPreview", "YES", "-MinirunPanel", "none"])
+                if case .conversation(let id) = model.destination {
+                    model.update(id) { $0.settings.memoryBudgetBytes = 100_000_000 }
+                }
+                let size = NSSize(
+                    width: ConversationWorkspaceLayout.minimumWindowWidth,
+                    height: ConversationWorkspaceLayout.minimumWindowHeight + 52)
+                let controller = NSHostingController(
+                    rootView: RootView().environment(model).macMainWindowFrame())
+                controller.sceneBridgingOptions = .all
+                let window = NSWindow(
+                    contentRect: NSRect(origin: NSPoint(x: 120, y: 120), size: size),
+                    styleMask: [
+                        .titled, .closable, .miniaturizable, .resizable, .fullSizeContentView,
+                    ],
+                    backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                controller.view.frame = NSRect(origin: .zero, size: size)
+                window.contentViewController = controller
+                window.orderFront(nil)
+                defer { window.orderOut(nil) }
+
+                for _ in 0..<10 {
+                    try await Task.sleep(for: .milliseconds(60))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                }
+                let bounds = try XCTUnwrap(window.contentView?.bounds)
+                let layoutRect = window.contentLayoutRect
+                for subview in window.contentView?.subviews ?? [] {
+                    XCTAssertGreaterThanOrEqual(subview.frame.minY, bounds.minY - 1)
+                    XCTAssertLessThanOrEqual(subview.frame.maxY, bounds.maxY + 1)
+                }
+                let probes = Self.probeFrames(in: window)
+                let notice = try XCTUnwrap(probes["composer-blocking-notice"])
+                let composer = try XCTUnwrap(probes["composer-bar"])
+                let settings = try XCTUnwrap(probes["settings-button"])
+                XCTAssertGreaterThanOrEqual(notice.minY, layoutRect.minY - 1)
+                XCTAssertGreaterThanOrEqual(composer.minY, layoutRect.minY - 1)
+                XCTAssertGreaterThanOrEqual(settings.minY, layoutRect.minY - 1)
+                let firstRow = try XCTUnwrap(Self.firstSidebarRowFrame(in: window))
+                XCTAssertLessThanOrEqual(firstRow.maxY, layoutRect.maxY + 2)
+            }
+
+            func testMacWindowMinimumSizeLayoutNeverOverflowsSmallerProposals() {
+                let root = MacWindowMinimumSizeLayout(minWidth: 960, minHeight: 560) {
+                    Color.clear
+                }
+                let hosting = NSHostingView(rootView: root)
+                // Zero-size probe reports workspace minimum.
+                XCTAssertEqual(hosting.fittingSize, NSSize(width: 960, height: 560))
+
+                // Smaller concrete frame (Window Tiling) fills without clipping.
+                hosting.frame = NSRect(x: 0, y: 0, width: 720, height: 440)
+                hosting.layoutSubtreeIfNeeded()
+                XCTAssertEqual(hosting.bounds.size, NSSize(width: 720, height: 440))
+            }
+
+            func testBlockingNoticeMinimumSizeProbeDoesNotExplodeVertically() {
+                let notice = MRNotice(
+                    "Qwen4 35B-A3B (oQ4e-mtp) isn't on this device.",
+                    action: .init("Open Models") {})
+                let hosting = NSHostingView(rootView: notice)
+                let minSize = hosting.fittingSize
+                XCTAssertLessThan(
+                    minSize.height, 44,
+                    "zero-width minimum-size probe must stay bounded to a single line, got \(minSize)")
+            }
+
+            private static func probeFrames(in window: NSWindow) -> [String: NSRect] {
+                var result: [String: NSRect] = [:]
+                guard let root = window.contentView?.superview ?? window.contentView else {
+                    return result
+                }
+                func walk(_ view: NSView) {
+                    if let probe = view as? MacWindowLayoutProbe.ProbeView {
+                        result[probe.probeID] = probe.convert(probe.bounds, to: nil)
+                    }
+                    for subview in view.subviews { walk(subview) }
+                }
+                walk(root)
+                return result
+            }
+
+            private static func firstSidebarRowFrame(in window: NSWindow) -> NSRect? {
+                guard let root = window.contentView?.superview ?? window.contentView,
+                    let table = Self.outlineView(in: root),
+                    table.numberOfRows > 0
+                else { return nil }
+                // Row 0 is the first section header or chat row; check the
+                // topmost visible row's frame in window coordinates.
+                let rect = table.rect(ofRow: 0)
+                return table.convert(rect, to: nil)
+            }
+        #endif
 
     }
 #endif

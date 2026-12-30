@@ -225,6 +225,9 @@ struct SettingsFooter: ViewModifier {
             .buttonStyle(.plain)
             .accessibilityIdentifier(identifier)
         }
+        #if os(macOS) && DEBUG
+            .background(MacWindowLayoutProbe(id: identifier))
+        #endif
     }
 }
 
@@ -457,6 +460,62 @@ enum ConversationDeletionWording {
         /// The inspector's bar in its title bar: the inspector's narrowest
         /// width less the title bar's margins.
         static let inspectorPanelBarWidth: CGFloat = inspectorMinimumWidth - 2 * MRSpace.s4
+    }
+
+    /// Reports the workspace minimum size during SwiftUI's zero-size minimum
+    /// probe (used by `.windowResizability(.contentMinSize)`), while filling
+    /// any concrete finite window frame, including narrow or short Window
+    /// Tiling frames below the nominal minimum, so the root never centers an
+    /// oversized child that clips off all four window edges.
+    struct MacWindowMinimumSizeLayout: Layout {
+        let minWidth: CGFloat
+        let minHeight: CGFloat
+
+        func sizeThatFits(
+            proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        ) -> CGSize {
+            guard let child = subviews.first else {
+                return CGSize(width: minWidth, height: minHeight)
+            }
+            let childSize = child.sizeThatFits(proposal)
+            let width: CGFloat
+            if let proposedWidth = proposal.width, proposedWidth > 0, proposedWidth.isFinite {
+                width = proposedWidth
+            } else if let proposedWidth = proposal.width, !proposedWidth.isFinite {
+                width = childSize.width
+            } else {
+                width = max(childSize.width, minWidth)
+            }
+            let height: CGFloat
+            if let proposedHeight = proposal.height, proposedHeight > 0, proposedHeight.isFinite {
+                height = proposedHeight
+            } else if let proposedHeight = proposal.height, !proposedHeight.isFinite {
+                height = childSize.height
+            } else {
+                height = max(childSize.height, minHeight)
+            }
+            return CGSize(width: width, height: height)
+        }
+
+        func placeSubviews(
+            in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        ) {
+            subviews.first?.place(
+                at: bounds.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+        }
+    }
+
+    extension View {
+        func macMainWindowFrame() -> some View {
+            MacWindowMinimumSizeLayout(
+                minWidth: ConversationWorkspaceLayout.minimumWindowWidth,
+                minHeight: ConversationWorkspaceLayout.minimumWindowHeight
+            ) {
+                self
+            }
+        }
     }
 
     /// Sidebar, detail and inspector, in one window. Settings takes the whole
@@ -781,6 +840,7 @@ enum ConversationDeletionWording {
             .scrollContentBackground(.hidden)
             #if DEBUG
                 .background(ConversationInspectorGeometryProbe())
+                .background(MacWindowLayoutProbe(id: "inspector-content"))
             #endif
             .toolbar {
                 // Share and the segments as the title bar's own controls,
@@ -788,6 +848,9 @@ enum ConversationDeletionWording {
                 ToolbarItem(id: Self.barItemID, placement: .automatic) {
                     ConversationPanelBar(conversationID: conversationID)
                         .frame(width: ConversationWorkspaceLayout.inspectorPanelBarWidth)
+                        #if DEBUG
+                            .background(MacWindowLayoutProbe(id: "inspector-panel-bar"))
+                        #endif
                 }
                 .sharedBackgroundVisibility(.hidden)
             }
@@ -814,6 +877,30 @@ enum ConversationDeletionWording {
 
             private func report(_ size: CGSize) {
                 ConversationInspectorLayoutObservation.onLayout?(size)
+            }
+        }
+
+        /// Lightweight AppKit marker view used by hosted layout tests to read
+        /// exact window-coordinate frames across resize transitions. Compiled
+        /// out of Release.
+        struct MacWindowLayoutProbe: NSViewRepresentable {
+            let id: String
+
+            final class ProbeView: NSView {
+                var probeID = ""
+
+                override func hitTest(_ point: NSPoint) -> NSView? { nil }
+                override func isAccessibilityElement() -> Bool { false }
+            }
+
+            func makeNSView(context: Context) -> ProbeView {
+                let view = ProbeView()
+                view.probeID = id
+                return view
+            }
+
+            func updateNSView(_ view: ProbeView, context: Context) {
+                view.probeID = id
             }
         }
     #endif

@@ -2199,6 +2199,44 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertLessThanOrEqual(gaps.max() ?? 0, 1.0, "seconds between figures: \(gaps)")
     }
 
+    /// Bytes already written to a partial `.minirun-part` file (`inFlightBytes`)
+    /// are no longer waiting on the network, so the ETA divides `remainingBytes`
+    /// alone by the smoothed rate instead of double-counting `inFlightBytes`.
+    func testEstimatedTimeRemainingExcludesInFlightBytesAlreadyOnDisk() async throws {
+        origin.paceBodies(piece: 64 << 10, every: 0.05)
+        let manager = makeManager()
+        let plan = try await manager.plan(for: descriptor())
+        let chunk: UInt64 = 1 << 20
+        let job = try await manager.start(
+            plan, into: DownloadDestination(directory: destination),
+            options: testOptions(chunkBytes: chunk, concurrentFiles: 1))
+
+        let log = TimedEvents()
+        let collector = Task {
+            for await event in manager.events(for: job) {
+                log.append(event)
+                if event.isTerminal { break }
+            }
+        }
+        defer { collector.cancel() }
+
+        try await waitUntilTerminal(log, within: 30)
+        let inFlightSamples = log.progress.filter {
+            $0.inFlightBytes >= chunk && $0.remainingBytes > 0 && $0.smoothedBytesPerSecond > 0
+        }
+        XCTAssertFalse(
+            inFlightSamples.isEmpty,
+            "expected live progress samples with non-zero in-flight bytes and rate")
+        for sample in inFlightSamples {
+            let eta = try XCTUnwrap(sample.estimatedTimeRemaining)
+            let expected = Double(sample.remainingBytes) / sample.smoothedBytesPerSecond
+            XCTAssertEqual(
+                eta, expected, accuracy: 1e-6,
+                "ETA must use remainingBytes (\(sample.remainingBytes)) alone, not include "
+                    + "inFlightBytes (\(sample.inFlightBytes))")
+        }
+    }
+
     private static func onDisk(_ progress: DownloadProgress) -> UInt64 {
         progress.verifiedBytes + progress.fetchedUnverifiedBytes + progress.inFlightBytes
     }

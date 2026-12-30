@@ -153,9 +153,11 @@ struct GeneralSettingsView: View {
                             Text(GeneralSettingsCopy.none).tag(ModelID?.none)
                         }
                         ForEach(choices) { choice in
-                            ModelPickerMenuItemLabel(
-                                baseName: choice.baseName, precisionTag: choice.precisionTag
-                            )
+                            Button {
+                            } label: {
+                                ModelPickerMenuItemLabel(
+                                    baseName: choice.baseName, precisionTag: choice.precisionTag)
+                            }
                             .tag(choice.modelID)
                         }
                     }

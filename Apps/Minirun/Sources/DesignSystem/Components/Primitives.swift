@@ -1551,13 +1551,8 @@ struct MRNotice: View {
     }
 
     var body: some View {
-        let layout =
-            typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: MRSpace.s1))
-            : AnyLayout(HStackLayout(alignment: .center, spacing: MRSpace.s3))
-        layout {
+        MRNoticeRowLayout(forceStacked: typeSize.isAccessibilitySize) {
             messageContent
-            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
             if let action {
                 button(action)
             }
@@ -1601,10 +1596,11 @@ struct MRNotice: View {
                     .foregroundStyle(color)
                     .accessibilityHidden(true)
             }
-            Text(text)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
+            NoticeWrappingTextLayout {
+                Text(text)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+            }
         }
         .font(kind == .plain ? MRTextStyle.footnote.font : MRTextStyle.secondary.font)
         .accessibilityElement(children: .combine)
@@ -1626,6 +1622,7 @@ struct MRNotice: View {
             Button(action: action.perform) {
                 Text(action.title)
                     .font(MRTextStyle.secondary.font.weight(.semibold))
+                    .multilineTextAlignment(.leading)
                     .frame(minHeight: MRLayout.minimumTouchTarget)
                     .contentShape(Rectangle())
             }
@@ -1633,6 +1630,157 @@ struct MRNotice: View {
             .disabled(!action.isEnabled)
             .hoverEffect(.highlight)
         #endif
+    }
+}
+
+/// Places a notice's message beside its optional action button whenever at
+/// least `minimumSideBySideMessageWidth` remains for the message, and stacks
+/// the action beneath the message at accessibility text sizes or ultra-narrow
+/// widths so the message never collapses into a single-character-wide ribbon.
+struct MRNoticeRowLayout: Layout {
+    let forceStacked: Bool
+    private static let minimumSideBySideMessageWidth: CGFloat = 120
+
+    func sizeThatFits(
+        proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) -> CGSize {
+        guard let message = subviews.first else { return .zero }
+        let action = subviews.count > 1 ? subviews[1] : nil
+        guard let action else {
+            let size = message.sizeThatFits(proposal)
+            if let width = proposal.width, width.isFinite, width > 0 {
+                return CGSize(width: max(width, size.width), height: size.height)
+            }
+            return size
+        }
+
+        let naturalActionSize = action.sizeThatFits(.unspecified)
+
+        // Zero-width minimum-size probe (AppKit `fittingSize`): keep bounded
+        // to one line instead of stacking or wrapping one character per line.
+        if let width = proposal.width, width <= 1 {
+            let naturalMessage = message.sizeThatFits(.unspecified)
+            return CGSize(
+                width: naturalActionSize.width,
+                height: max(naturalMessage.height, naturalActionSize.height))
+        }
+
+        if forceStacked {
+            let stackedProposal = ProposedViewSize(width: proposal.width, height: nil)
+            let messageSize = message.sizeThatFits(stackedProposal)
+            let stackedActionSize = action.sizeThatFits(stackedProposal)
+            let width =
+                if let proposed = proposal.width, proposed.isFinite {
+                    max(proposed, max(messageSize.width, stackedActionSize.width))
+                } else {
+                    max(messageSize.width, stackedActionSize.width)
+                }
+            return CGSize(
+                width: width,
+                height: messageSize.height + MRSpace.s1 + stackedActionSize.height)
+        }
+
+        guard let proposedWidth = proposal.width, proposedWidth.isFinite else {
+            let naturalMessage = message.sizeThatFits(.unspecified)
+            return CGSize(
+                width: naturalMessage.width + MRSpace.s3 + naturalActionSize.width,
+                height: max(naturalMessage.height, naturalActionSize.height))
+        }
+
+        let sideBySideMessageWidth = proposedWidth - naturalActionSize.width - MRSpace.s3
+        if sideBySideMessageWidth >= Self.minimumSideBySideMessageWidth {
+            let messageSize = message.sizeThatFits(
+                ProposedViewSize(width: sideBySideMessageWidth, height: nil))
+            return CGSize(
+                width: proposedWidth,
+                height: max(messageSize.height, naturalActionSize.height))
+        } else {
+            let stackedProposal = ProposedViewSize(width: proposedWidth, height: nil)
+            let messageSize = message.sizeThatFits(stackedProposal)
+            let stackedActionSize = action.sizeThatFits(stackedProposal)
+            return CGSize(
+                width: max(proposedWidth, max(messageSize.width, stackedActionSize.width)),
+                height: messageSize.height + MRSpace.s1 + stackedActionSize.height)
+        }
+    }
+
+    func placeSubviews(
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) {
+        guard let message = subviews.first else { return }
+        guard subviews.count > 1 else {
+            message.place(
+                at: CGPoint(x: bounds.minX, y: bounds.midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+            return
+        }
+        let action = subviews[1]
+        let naturalActionSize = action.sizeThatFits(.unspecified)
+        let sideBySideMessageWidth = bounds.width - naturalActionSize.width - MRSpace.s3
+
+        if !forceStacked && sideBySideMessageWidth >= Self.minimumSideBySideMessageWidth {
+            let messageSize = message.sizeThatFits(
+                ProposedViewSize(width: sideBySideMessageWidth, height: nil))
+            message.place(
+                at: CGPoint(x: bounds.minX, y: bounds.midY),
+                anchor: .leading,
+                proposal: ProposedViewSize(width: sideBySideMessageWidth, height: messageSize.height))
+            action.place(
+                at: CGPoint(x: bounds.maxX, y: bounds.midY),
+                anchor: .trailing,
+                proposal: ProposedViewSize(
+                    width: naturalActionSize.width, height: naturalActionSize.height))
+        } else {
+            let stackedProposal = ProposedViewSize(width: bounds.width, height: nil)
+            let messageSize = message.sizeThatFits(stackedProposal)
+            let stackedActionSize = action.sizeThatFits(stackedProposal)
+            message.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: messageSize.height))
+            action.place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + messageSize.height + MRSpace.s1),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: stackedActionSize.height))
+        }
+    }
+}
+
+/// Lays out wrapping notice text at its full multi-line height for every real
+/// width while keeping zero-width minimum-size probes (such as AppKit's
+/// `NSSplitViewController` `fittingSize`) to a single line instead of wrapping
+/// one character per line and inflating the window's minimum height.
+private struct NoticeWrappingTextLayout: Layout {
+    func sizeThatFits(
+        proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) -> CGSize {
+        guard let subview = subviews.first else { return .zero }
+        if let width = proposal.width, width <= 1 {
+            let natural = subview.sizeThatFits(.unspecified)
+            return CGSize(width: 0, height: natural.height)
+        }
+        return subview.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+    }
+
+    func placeSubviews(
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+    ) {
+        subviews.first?.place(
+            at: bounds.origin,
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+    }
+
+    func explicitAlignment(
+        of guide: VerticalAlignment, in bounds: CGRect, proposal: ProposedViewSize,
+        subviews: Subviews, cache: inout ()
+    ) -> CGFloat? {
+        guard let subview = subviews.first else { return nil }
+        let dimensions = subview.dimensions(
+            in: ProposedViewSize(width: bounds.width, height: bounds.height))
+        guard let value = dimensions[explicit: guide] else { return nil }
+        return bounds.minY + value
     }
 }
 

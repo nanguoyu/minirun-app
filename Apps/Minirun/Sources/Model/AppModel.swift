@@ -6533,6 +6533,9 @@ extension AppModel {
             /// focus, so on an iPhone the keyboard comes up under it.
             case chatNew = "chat-new"
             case chatFinished = "chat-finished"
+            /// A finished chat with all three Qwen4 precision variants ready on
+            /// the drive, for reviewing model picker and New Chat menus.
+            case chatVariants = "chat-variants"
             /// A chat whose earlier reply has its figures and whose last
             /// reply has none, as a reply restored from an earlier build or
             /// stopped before its first sample is kept.
@@ -6755,6 +6758,12 @@ extension AppModel {
                 ]
             case .chatNoThinking:
                 return [ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .deepseekV41Flash)]
+            case .chatVariants:
+                return [
+                    ReviewCopy(model: .qwen4_35BA3B),
+                    ReviewCopy(model: .qwen4_35BA3B_oQ3e),
+                    ReviewCopy(model: .qwen4_35BA3B_GSQRCO),
+                ]
             case .noticeNoEngine:
                 return [ReviewCopy(model: .qwen4_35BA3B), ReviewCopy(model: .minimaxH3)]
             case .noticeReadAhead:
@@ -6870,7 +6879,7 @@ extension AppModel {
                 reviewGallery(Self.replyGallery)
             case .chatBlocked:
                 reviewGallery(Self.blockedGallery)
-            case .chatFinished:
+            case .chatFinished, .chatVariants:
                 let id = reviewConversation(title: title, opens: opens)
                 send("Why is the sky blue?", in: id)
             case .chatNoThinking:

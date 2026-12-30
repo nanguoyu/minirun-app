@@ -607,7 +607,7 @@ public final class Qwen4NativeLayer {
             } else {
                 options.fastMathEnabled = false
             }
-            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe|qbits=356m2"
+            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe|qbits=356m3"
             let library: MTLLibrary
             do {
                 library = try device.makeLibrary(source: Qwen4NativeLayerKernels.source, options: options)

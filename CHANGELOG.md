@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.6 (2026123004), 2026-12-30
+
+- Faster native 3-bit **Qwen4 35B-A3B (`oQ3e-mtp`)** Metal kernels: upgrades
+  3-bit single-row decode and multi-row verify kernels (`Qwen4NativeLayerKernels`
+  and `Qwen4NativeLayerRowsKernels`) to `PACKS = 2` (`block_size = 512`) wide
+  `uint16_t` loads with exact power-of-two pre-scaling and branchless aligned
+  `uint32_t` MMA tile loads, making 3-bit expert kernels `19.8%-23.8%` faster
+  (now faster than 4-bit on Apple GPU) and speeding up M1 Max `MTP d=3` GPU
+  active time by `-7.34%` (`+6.34%` median `tok/s`, `58.32 -> 62.02 tok/s`)
+  with float64 rounding parity (`1.300e-6` vs `1.351e-6`) and `0` fallback steps.
+- Model picker precision subtitles, Live Activity progress ring, and download
+  ETA fixes: Chat Settings, Default Model, and New Chat menus now render two-line
+  model + precision rows across iOS, iPadOS, and macOS so same-model precision
+  variants stay distinct; iOS Live Activity download progress tracks the active
+  phase (`fetched / total`, `checked / total`) scaled to `10,000` units instead
+  of halving the ring; model detail headers keep the published total size during
+  active downloads; `DownloadManager` ETA excludes already-downloaded `inFlight`
+  bytes.
+- macOS window resize and iOS accessibility notice layout fixes: replaces
+  `MRNotice`'s zero-width vertical text explosion with `NoticeWrappingTextLayout`
+  and `MRNoticeRowLayout` (wrapping long action titles cleanly at iOS
+  Accessibility Dynamic Type sizes too), and configures `Minirun`'s main macOS
+  `Window` with `.windowResizability(.contentMinSize)` and flexible tiling layout
+  so resizing never pushes sidebar rows over the traffic lights or clips the
+  `Settings` footer and `Message` composer.
+
 ## 0.8.5 (2026123003), 2026-12-30
 
 - Native 3-bit **Qwen4 35B-A3B (`oQ3e-mtp`, 30.0 GB)** support: adds native

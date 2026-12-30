@@ -652,6 +652,150 @@ final class CatalogNamingTests: XCTestCase {
             let chatRow = ChatSettingsModelRow(model, current: .qwen4_35BA3B)
             XCTAssertEqual(chatRow.title, "Qwen4 35B-A3B (oQ4e-mtp)")
         }
+
+        /// `ModelPickerMenuItemLabel` must emit direct sibling `Text` views
+        /// (no `VStack` wrapper) so SwiftUI `Menu` renders title + secondary
+        /// precision subtitle on iOS, iPadOS, and macOS, and all three Qwen4
+        /// variants carry distinct precision subtitles in Chat Settings and
+        /// New Chat menus.
+        @MainActor
+        func testModelPickerMenuItemLabelEmitsDirectSiblingTextsForAllVariants() throws {
+            let bodyType = String(describing: ModelPickerMenuItemLabel.Body.self)
+            XCTAssertFalse(
+                bodyType.contains("VStack"),
+                "ModelPickerMenuItemLabel must not wrap Text siblings in VStack: \(bodyType)")
+            XCTAssertTrue(
+                bodyType.contains("TupleView") && bodyType.contains("Text"),
+                "ModelPickerMenuItemLabel must emit direct sibling Text views: \(bodyType)")
+
+            let model = AppModel.visualReviewPreview(
+                arguments: ["-MinirunReviewPreview", "YES", "-MinirunReviewState", "chat-variants"])
+            let row = ChatSettingsModelRow(model, current: .qwen4_35BA3B)
+            XCTAssertEqual(row.choices.map(\.baseName), [
+                "Qwen4 35B-A3B", "Qwen4 35B-A3B", "Qwen4 35B-A3B",
+            ])
+            XCTAssertEqual(row.choices.map(\.precisionTag), [
+                "4-bit (oQ4e-mtp)",
+                "3-bit (oQ3e-mtp)",
+                "3-bit (GSQ-RCO IQ3_XXS)",
+            ])
+            XCTAssertEqual(model.readyModelChoices, row.choices)
+        }
+
+        #if os(macOS)
+            /// On macOS, the Chat Settings Model `Menu` builds an `NSMenu`
+            /// whose selectable Qwen4 items carry both `title` and `subtitle`
+            /// (precision tag) with a single checkmark on the active variant,
+            /// in both light and dark appearances.
+            @MainActor
+            func testMacChatSettingsModelMenuBuildsTwoLineNSMenuItems() throws {
+                let model = AppModel.visualReviewPreview(
+                    arguments: [
+                        "-MinirunReviewPreview", "YES", "-MinirunReviewState", "chat-variants",
+                    ])
+                let conversationID = try XCTUnwrap(model.conversations.first?.id)
+                let previousAppearance = NSApp.appearance
+                defer { NSApp.appearance = previousAppearance }
+
+                for (label, appearanceName) in [
+                    ("light", NSAppearance.Name.aqua),
+                    ("dark", NSAppearance.Name.darkAqua),
+                ] {
+                    let appearance = NSAppearance(named: appearanceName)
+                    NSApp.appearance = appearance
+                    let host = NSHostingView(
+                        rootView: ConversationSettingsView(conversationID: conversationID)
+                            .environment(model)
+                            .environment(\.colorScheme, label == "dark" ? .dark : .light)
+                            .frame(width: 360, height: 600))
+                    host.appearance = appearance
+                    let window = NSWindow(
+                        contentRect: NSRect(x: 200, y: 200, width: 360, height: 600),
+                        styleMask: [.titled], backing: .buffered, defer: false)
+                    window.appearance = appearance
+                    window.contentView = host
+                    window.makeKeyAndOrderFront(nil)
+                    host.layoutSubtreeIfNeeded()
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+                    var capturedItems: [(title: String, subtitle: String?, state: NSControl.StateValue)] = []
+                    var menuCapture: NSImage?
+                    let observer = NotificationCenter.default.addObserver(
+                        forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+                    ) { note in
+                        guard let menu = note.object as? NSMenu else { return }
+                        capturedItems = menu.items.map {
+                            (title: $0.title, subtitle: $0.subtitle, state: $0.state)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            if let menuWindow = NSApp.windows.first(where: {
+                                $0 !== window && $0.isVisible
+                                    && $0.level.rawValue > NSWindow.Level.normal.rawValue
+                                    && $0.frame.height > 80
+                            }), let content = menuWindow.contentView {
+                                content.displayIfNeeded()
+                                if let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+                                    content.cacheDisplay(in: content.bounds, to: rep)
+                                    let img = NSImage(size: content.bounds.size)
+                                    img.addRepresentation(rep)
+                                    menuCapture = img
+                                }
+                            }
+                            menu.cancelTrackingWithoutAnimation()
+                        }
+                    }
+                    defer { NotificationCenter.default.removeObserver(observer) }
+
+                    // Click across the top-right Model menu button area in the grouped Form.
+                    let clickPoints = [
+                        NSPoint(x: 325, y: 560),
+                        NSPoint(x: 260, y: 560),
+                        NSPoint(x: 325, y: 572),
+                        NSPoint(x: 260, y: 572),
+                        NSPoint(x: 325, y: 548),
+                        NSPoint(x: 260, y: 548),
+                    ]
+                    for point in clickPoints where capturedItems.isEmpty {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        if let down = NSEvent.mouseEvent(
+                            with: .leftMouseDown, location: point, modifierFlags: [],
+                            timestamp: now, windowNumber: window.windowNumber, context: nil,
+                            eventNumber: 1, clickCount: 1, pressure: 1),
+                            let up = NSEvent.mouseEvent(
+                                with: .leftMouseUp, location: point, modifierFlags: [],
+                                timestamp: now + 0.02, windowNumber: window.windowNumber,
+                                context: nil, eventNumber: 2, clickCount: 1, pressure: 0)
+                        {
+                            window.sendEvent(down)
+                            window.sendEvent(up)
+                        }
+                        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+                    }
+
+                    if let menuCapture {
+                        let attachment = XCTAttachment(image: menuCapture)
+                        attachment.name = "mac-chat-settings-model-menu-\(label)"
+                        attachment.lifetime = .keepAlways
+                        add(attachment)
+                    }
+
+                    let qwenItems = capturedItems.filter { $0.title == "Qwen4 35B-A3B" }
+                    XCTAssertEqual(
+                        qwenItems.count, 3,
+                        "\(label): expected 3 Qwen4 items in macOS NSMenu; got \(capturedItems.map { "\($0.title) | \($0.subtitle ?? "nil") | state=\($0.state.rawValue)" })")
+                    XCTAssertEqual(
+                        qwenItems.map(\.subtitle),
+                        [
+                            "4-bit (oQ4e-mtp)",
+                            "3-bit (oQ3e-mtp)",
+                            "3-bit (GSQ-RCO IQ3_XXS)",
+                        ])
+                    XCTAssertEqual(qwenItems.map(\.state), [.on, .off, .off])
+                    window.orderOut(nil)
+                    window.contentView = nil
+                }
+            }
+        #endif
     #endif
 
     func testTheModelPageCarriesNoRunHistory() throws {

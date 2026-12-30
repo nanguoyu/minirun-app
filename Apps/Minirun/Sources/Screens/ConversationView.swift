@@ -534,6 +534,9 @@ struct ConversationView: View {
                     noticeView(notice, at: .composer, in: conversation)
                         .padding(.horizontal, MRSpace.s2)
                         .mrNoticeTransition()
+                        #if os(macOS) && DEBUG
+                            .background(MacWindowLayoutProbe(id: "composer-blocking-notice"))
+                        #endif
                 }
                 ConversationComposerBar(
                     text: Binding(
@@ -551,6 +554,9 @@ struct ConversationView: View {
                     onStop: { model.stopTurn() },
                     onOpenChatSettings: { showChatSettings() },
                     onOpenInstruments: { openInstruments() })
+                    #if os(macOS) && DEBUG
+                        .background(MacWindowLayoutProbe(id: "composer-bar"))
+                    #endif
                     #if os(iOS)
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: {
                             composerTop = $0

@@ -3352,7 +3352,6 @@ public actor DownloadManager: DownloadManaging {
 
         let elapsed = Date().timeIntervalSince(job.startedAt)
         let smoothed = job.smoothedBytesPerSecond
-        let outstanding = remaining + inFlight
         return DownloadProgress(
             job: id,
             planTotalBytes: job.state.plan.totalBytes,
@@ -3363,7 +3362,7 @@ public actor DownloadManager: DownloadManaging {
             networkBytes: job.counters.networkBytes, wastedBytes: job.counters.wastedBytes,
             instantaneousBytesPerSecond: job.lastInstantaneous,
             smoothedBytesPerSecond: smoothed,
-            estimatedTimeRemaining: smoothed > 0 ? Double(outstanding) / smoothed : nil,
+            estimatedTimeRemaining: smoothed > 0 ? Double(remaining) / smoothed : nil,
             startedAt: job.startedAt, elapsed: elapsed)
     }
 

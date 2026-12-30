@@ -219,13 +219,12 @@ struct MinirunApp: App {
                 RootView()
                     .environment(model)
                     .environment(updater)
-                    .frame(
-                        minWidth: ConversationWorkspaceLayout.minimumWindowWidth,
-                        minHeight: ConversationWorkspaceLayout.minimumWindowHeight)
+                    .macMainWindowFrame()
             }
             .defaultSize(
                 width: ConversationWorkspaceLayout.defaultWindowWidth,
                 height: ConversationWorkspaceLayout.defaultWindowHeight)
+            .windowResizability(.contentMinSize)
             .commands { MinirunCommands(model: model, updater: updater) }
 
             // Settings takes the main window (`MacRootView`); Command-comma

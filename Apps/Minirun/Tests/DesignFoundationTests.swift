@@ -241,4 +241,142 @@ final class DesignFoundationTests: XCTestCase {
             XCTAssertFalse(withoutDetails.presentsTapMenuForDetails)
         #endif
     }
+
+    @MainActor
+    func testStackedNoticeRowWrapsLongActionWithinConstrainedWidth() {
+        let constrainedWidth: CGFloat = 280
+        let axActionFont = Font.system(size: 40, weight: .semibold)
+        let axMessageFont = Font.system(size: 28)
+
+        let singleLineAction = Button(action: {}) {
+            Text("Show in Instruments")
+                .font(axActionFont)
+                .multilineTextAlignment(.leading)
+                .frame(minHeight: MRLayout.minimumTouchTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+
+        let naturalActionSize = Self.measuredSize(
+            of: singleLineAction, in: CGSize(width: 2_000, height: 2_000))
+        XCTAssertGreaterThan(
+            naturalActionSize.width, constrainedWidth,
+            "Test fixture must exceed the constrained width on a single line")
+
+        for forceStacked in [true, false] {
+            var placedActionFrame: CGRect = .zero
+            let row = MRNoticeRowLayout(forceStacked: forceStacked) {
+                Text("This model ran out of memory before finishing.")
+                    .font(axMessageFont)
+                    .multilineTextAlignment(.leading)
+                Button(action: {}) {
+                    Text("Show in Instruments")
+                        .font(axActionFont)
+                        .multilineTextAlignment(.leading)
+                        .frame(minHeight: MRLayout.minimumTouchTarget)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named("notice-row"))
+                } action: { frame in
+                    placedActionFrame = frame
+                }
+            }
+            .coordinateSpace(name: "notice-row")
+
+            let fitted = Self.measuredSize(
+                of: row, in: CGSize(width: constrainedWidth, height: 2_000))
+            XCTAssertLessThanOrEqual(
+                fitted.width, constrainedWidth + 1,
+                "Stacked MRNoticeRowLayout (forceStacked=\(forceStacked)) overflowed \(constrainedWidth) pt: got \(fitted.width) pt")
+
+            let singleLineMessage = Self.measuredSize(
+                of: Text("This model ran out of memory before finishing.")
+                    .font(axMessageFont)
+                    .multilineTextAlignment(.leading),
+                in: CGSize(width: constrainedWidth, height: 2_000))
+            let unwrappedStackedHeight =
+                singleLineMessage.height + MRSpace.s1 + naturalActionSize.height
+            XCTAssertGreaterThan(
+                fitted.height, unwrappedStackedHeight + 10,
+                "Stacked MRNoticeRowLayout (forceStacked=\(forceStacked)) did not wrap action vertically: fitted \(fitted.height) pt vs unwrapped \(unwrappedStackedHeight) pt")
+
+            Self.layoutHosted(row, width: constrainedWidth, height: fitted.height)
+            XCTAssertGreaterThan(
+                placedActionFrame.width, 0,
+                "Expected placed action frame for forceStacked=\(forceStacked)")
+            XCTAssertLessThanOrEqual(
+                placedActionFrame.maxX, constrainedWidth + 1,
+                "Placed action overflowed container width for forceStacked=\(forceStacked): maxX=\(placedActionFrame.maxX)")
+            XCTAssertGreaterThan(
+                placedActionFrame.height, naturalActionSize.height + 10,
+                "Placed action did not wrap vertically for forceStacked=\(forceStacked): height=\(placedActionFrame.height)")
+        }
+
+        #if os(iOS)
+            let notice = MRNotice(
+                "This model ran out of memory before finishing.",
+                kind: .failure,
+                action: .init("Show in Instruments") {}
+            )
+            .environment(\.dynamicTypeSize, .accessibility5)
+            let noticeSize = Self.measuredSize(
+                of: notice, in: CGSize(width: constrainedWidth, height: 2_000))
+            XCTAssertLessThanOrEqual(
+                noticeSize.width, constrainedWidth + 1,
+                "AX5 MRNotice overflowed \(constrainedWidth) pt on iOS: got \(noticeSize.width) pt")
+        #endif
+    }
+
+    @MainActor
+    private static func measuredSize<V: View>(of view: V, in size: CGSize) -> CGSize {
+        #if os(macOS)
+            let controller = NSHostingController(rootView: view)
+            return controller.sizeThatFits(in: size)
+        #else
+            let controller = UIHostingController(rootView: view)
+            return controller.sizeThatFits(in: size)
+        #endif
+    }
+
+    @MainActor
+    private static func layoutHosted<V: View>(_ view: V, width: CGFloat, height: CGFloat) {
+        #if os(macOS)
+            let hosting = NSHostingView(rootView: view)
+            hosting.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false)
+            window.contentView = hosting
+            window.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            window.orderOut(nil)
+        #else
+            let controller = UIHostingController(rootView: view)
+            let container = UIViewController()
+            container.addChild(controller)
+            controller.view.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            container.view.addSubview(controller.view)
+            controller.didMove(toParent: container)
+
+            let window: UIWindow
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                window = UIWindow(windowScene: scene)
+            } else {
+                window = UIWindow(frame: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            window.rootViewController = container
+            window.isHidden = false
+            window.layoutIfNeeded()
+            controller.view.setNeedsLayout()
+            controller.view.layoutIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            window.isHidden = true
+            window.rootViewController = nil
+        #endif
+    }
 }

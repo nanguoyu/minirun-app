@@ -251,9 +251,11 @@ struct ModelDetailPage: View {
             repositoryID: descriptor.source.repo?.repoID)
     }
 
-    /// What the copy measured, or the published size of the shown publication.
+    /// What the copy measured, or the published size of the shown publication
+    /// (always the published total size while a transfer is active).
     private func size(_ entry: CatalogEntry) -> UInt64 {
-        described?.bytesOnDisk ?? presentedDescriptor(entry).totalBytes
+        ModelPagePresentation.headerSize(
+            for: entry, in: model, showingListedRelease: showingListedRelease)
     }
 
     // MARK: - Details
@@ -1068,6 +1070,25 @@ enum ModelPagePresentation {
             return nil
         }
         return model.downloadPhase(of: id)
+    }
+
+    /// The byte size shown in the model page header subtitle: the published
+    /// total size while a transfer is active for this page, otherwise what the
+    /// described copy measured on disk, falling back to the published size.
+    @MainActor
+    static func headerSize(
+        for entry: CatalogEntry, in model: AppModel, showingListedRelease: Bool = false
+    ) -> UInt64 {
+        let presented = presentedDescriptor(
+            for: entry, in: model, showingListedRelease: showingListedRelease)
+        if effectiveDownloadPhase(
+            of: entry.id, in: model, showingListedRelease: showingListedRelease) != nil
+        {
+            return presented.totalBytes
+        }
+        return describedCopy(
+            of: entry.id, in: model, showingListedRelease: showingListedRelease)?.bytesOnDisk
+            ?? presented.totalBytes
     }
 
     /// Whether Remove Download… applies to the publication shown on this page.

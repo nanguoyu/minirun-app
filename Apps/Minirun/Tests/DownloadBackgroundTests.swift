@@ -46,10 +46,10 @@ final class DownloadBackgroundTests: XCTestCase {
         XCTAssertTrue(Self.isActive(download.state), "leaving paused it: \(download.state)")
         XCTAssertTrue(continuation.isRunning)
 
-        // The system's indicator counts bytes: fetched, then checked.
+        // The system's indicator counts fetching bytes against the fetching total.
         let reported = try XCTUnwrap(continuation.updates.last)
         let planBytes = try XCTUnwrap(download.plan?.totalBytes)
-        XCTAssertEqual(reported.totalBytes, Int64(planBytes) * 2)
+        XCTAssertEqual(reported.totalBytes, Int64(planBytes))
         XCTAssertGreaterThan(reported.completedBytes, 0)
         XCTAssertEqual(reported.phase, .fetching)
 
@@ -184,10 +184,13 @@ final class DownloadBackgroundTests: XCTestCase {
             to: job)
         try await until("the check counted in the system's indicator") {
             continuation.updates.last?.phase == .checking
-                && continuation.updates.last?.completedBytes == Int64(total + total / 2)
+                && continuation.updates.last?.completedBytes == Int64(total / 2)
+                && continuation.updates.last?.totalBytes == Int64(total)
         }
         XCTAssertTrue(Self.isVerifying(download.state), "\(download.state)")
         XCTAssertEqual(continuation.updates.last?.subtitle, "Checking files…")
+        XCTAssertEqual(continuation.updates.last?.wholePercent, 50)
+        XCTAssertEqual(continuation.updates.last?.scaledCompletedUnitCount, 5_000)
 
         manager.finish(job)
         try await until("the download is ready") { download.state.isReady }
@@ -305,14 +308,27 @@ final class DownloadBackgroundTests: XCTestCase {
 
     // MARK: - What the indicator counts
 
-    func testTheIndicatorCountsEachDownloadsBytesFetchedThenChecked() {
+    func testTheIndicatorCountsActivePhaseBytesAndScalesForSystemProgress() {
         let gigabyte: UInt64 = 1_000_000_000
-        var fetching = ProgressSnapshot.empty(totalBytes: 100 * gigabyte, filesTotal: 4)
-        fetching.verifiedBytes = 40 * gigabyte
+        var fetching = ProgressSnapshot.empty(totalBytes: 30 * gigabyte, filesTotal: 4)
+        fetching.verifiedBytes = 24_630_000_000
+        let singleFetching = DownloadContinuationProgress([
+            .init(name: "Qwen4 35B-A3B", state: .active(fetching), planBytes: 30 * gigabyte)
+        ])
+        XCTAssertEqual(singleFetching.phase, .fetching)
+        XCTAssertEqual(singleFetching.totalBytes, Int64(30 * gigabyte))
+        XCTAssertEqual(singleFetching.completedBytes, 24_630_000_000)
+        XCTAssertEqual(singleFetching.wholePercent, 82)
+        XCTAssertEqual(singleFetching.scaledCompletedUnitCount, 8_210)
+        let singleFigure = DownloadWords.runningFigure(24_630_000_000, of: 30 * gigabyte)
+        XCTAssertEqual(singleFetching.subtitle, singleFigure.value + " " + singleFigure.detail)
+
+        var mixedFetching = ProgressSnapshot.empty(totalBytes: 100 * gigabyte, filesTotal: 4)
+        mixedFetching.verifiedBytes = 40 * gigabyte
         let checking = ProgressSnapshot.empty(totalBytes: 100 * gigabyte, filesTotal: 4)
 
         let mixed = DownloadContinuationProgress([
-            .init(name: "A", state: .active(fetching), planBytes: 100 * gigabyte),
+            .init(name: "A", state: .active(mixedFetching), planBytes: 100 * gigabyte),
             .init(
                 name: "B",
                 state: .verifying(
@@ -324,28 +340,61 @@ final class DownloadBackgroundTests: XCTestCase {
                 name: "C", state: .ready(measuredBytes: 100 * gigabyte, fileCount: 4),
                 planBytes: 100 * gigabyte),
         ])
-        XCTAssertEqual(mixed.totalBytes, Int64(600 * gigabyte))
-        XCTAssertEqual(mixed.completedBytes, Int64((40 + 130 + 200) * gigabyte))
+        XCTAssertEqual(mixed.totalBytes, Int64(100 * gigabyte))
+        XCTAssertEqual(mixed.completedBytes, Int64(40 * gigabyte))
+        XCTAssertEqual(mixed.wholePercent, 40)
+        XCTAssertEqual(mixed.scaledCompletedUnitCount, 4_000)
         XCTAssertEqual(mixed.title, "Downloading 3 models")
         XCTAssertEqual(mixed.phase, .fetching)
         let figure = DownloadWords.runningFigure(40 * gigabyte, of: 100 * gigabyte)
         XCTAssertEqual(mixed.subtitle, figure.value + " " + figure.detail)
 
-        let checkingOnly = DownloadContinuationProgress([
+        let checkingStart = DownloadContinuationProgress([
             .init(name: "B", state: .verifying(.fileDigests, checking), planBytes: nil)
         ])
-        XCTAssertEqual(checkingOnly.title, "Downloading B")
-        XCTAssertEqual(checkingOnly.phase, .checking)
-        XCTAssertEqual(checkingOnly.subtitle, "Checking files…")
-        XCTAssertEqual(checkingOnly.completedBytes, Int64(100 * gigabyte))
+        XCTAssertEqual(checkingStart.title, "Downloading B")
+        XCTAssertEqual(checkingStart.phase, .checking)
+        XCTAssertEqual(checkingStart.subtitle, "Checking files…")
+        XCTAssertEqual(checkingStart.totalBytes, Int64(100 * gigabyte))
+        XCTAssertEqual(checkingStart.completedBytes, 0)
+        XCTAssertEqual(checkingStart.scaledCompletedUnitCount, 0)
+
+        let checkingMid = DownloadContinuationProgress([
+            .init(
+                name: "B",
+                state: .verifying(
+                    .checking(
+                        filesChecked: 2, filesTotal: 4, bytesChecked: 65 * gigabyte,
+                        bytesTotal: 100 * gigabyte), checking),
+                planBytes: nil)
+        ])
+        XCTAssertEqual(checkingMid.phase, .checking)
+        XCTAssertEqual(checkingMid.totalBytes, Int64(100 * gigabyte))
+        XCTAssertEqual(checkingMid.completedBytes, Int64(65 * gigabyte))
+        XCTAssertEqual(checkingMid.wholePercent, 65)
+        XCTAssertEqual(checkingMid.scaledCompletedUnitCount, 6_500)
+
+        let done = DownloadContinuationProgress([
+            .init(
+                name: "C", state: .ready(measuredBytes: 1_560 * gigabyte, fileCount: 470),
+                planBytes: 1_560 * gigabyte)
+        ])
+        XCTAssertEqual(done.phase, .done)
+        XCTAssertEqual(done.subtitle, "Ready")
+        XCTAssertEqual(done.totalBytes, Int64(1_560 * gigabyte))
+        XCTAssertEqual(done.completedBytes, Int64(1_560 * gigabyte))
+        XCTAssertEqual(done.wholePercent, 100)
+        XCTAssertEqual(
+            done.scaledCompletedUnitCount, DownloadContinuationProgress.progressUnitScale)
 
         // A download the manager accepted and has not reported yet counts
         // its plan, nothing done.
         let accepted = DownloadContinuationProgress([
             .init(name: "A", state: .awaitingDestination, planBytes: 100 * gigabyte)
         ])
-        XCTAssertEqual(accepted.totalBytes, Int64(200 * gigabyte))
+        XCTAssertEqual(accepted.totalBytes, Int64(100 * gigabyte))
         XCTAssertEqual(accepted.completedBytes, 0)
+        XCTAssertEqual(accepted.scaledCompletedUnitCount, 0)
     }
 
     func testTheContinuationHoldsWhatMovesOrWasJustAccepted() {
