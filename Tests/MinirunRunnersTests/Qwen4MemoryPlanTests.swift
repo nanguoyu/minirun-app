@@ -1,6 +1,6 @@
 import Foundation
 import MLX
-import ModelAdapters
+@testable import ModelAdapters
 import XCTest
 
 @testable import MinirunRunners
@@ -38,7 +38,8 @@ final class Qwen4MemoryPlanTests: XCTestCase {
     func testTheModelHoldsWhatThePlanStatesAtEveryRung() throws {
         for layout in ["a", "b"] {
             let reference = try Qwen4ModelFixture.reference(layout)
-            let container = try Qwen4Container(directory: try XCTUnwrap(Self.containers[layout]))
+            let container = try Qwen4Container(
+                directory: try XCTUnwrap(Self.containers[layout]), enablePLECache: false)
             let config = container.config
             let census = try Qwen4ByteCensus(manifest: container.manifest, config: config)
             let positions = reference.prompt.count + reference.generated.count - 1
@@ -115,6 +116,59 @@ final class Qwen4MemoryPlanTests: XCTestCase {
         XCTAssertEqual(plan.expertPoolSlots, 3 * container.config.expertsPerToken)
         XCTAssertEqual(plan.expertPoolBytes, 6 * 360_448)
         XCTAssertEqual(plan.liveGatherOperandBytes, 2 * census.expertBytes)
+    }
+
+    /// Bounded host LRU caches in ``Qwen4Container`` (4 MiB n-gram pages + 1 MiB
+    /// embedding rows) match uncached reads bit for bit, stay within their
+    /// stated byte budgets, and eliminate warm disk reads on repeated tokens.
+    func testPLEAndEmbeddingLRUCachesMatchUncachedAndEliminateWarmReads() throws {
+        for layout in ["a", "b"] {
+            let dir = try XCTUnwrap(Self.containers[layout])
+            let reference = try Qwen4ModelFixture.reference(layout)
+            let uncached = try Qwen4Container(directory: dir, enablePLECache: false)
+            let cached = try Qwen4Container(directory: dir, enablePLECache: true)
+            XCTAssertFalse(uncached.isPLECacheEnabled)
+            XCTAssertTrue(cached.isPLECacheEnabled)
+            XCTAssertEqual(uncached.pleHostCacheBudgetBytes, 0)
+            XCTAssertLessThanOrEqual(
+                cached.pleHostCacheBudgetBytes,
+                Qwen4Container.maxEmbeddingCacheBytes + Qwen4Container.maxEngramCacheBytes + (512 << 10))
+
+            var options = Qwen4ModelOptions()
+            options.activationDType = .float32
+            options.rowDequantization = .float32
+            options.residency = .layerDenseAndHead
+
+            let mUncached = try Qwen4Model(container: uncached, options: options)
+            let mCached = try Qwen4Model(container: cached, options: options)
+
+            var sUncached = try mUncached.makeState()
+            var sCached = try mCached.makeState()
+            let pU = try mUncached.prefill(reference.prompt, state: &sUncached)
+            let pC = try mCached.prefill(reference.prompt, state: &sCached)
+            XCTAssertEqual(pU.greedyTokenID, pC.greedyTokenID, layout)
+            XCTAssertEqual(pU.logits.map(\.bitPattern), pC.logits.map(\.bitPattern), layout)
+
+            // Decode the same sequence twice (repeating tokens exercises warm cache hits).
+            let tokens = Array(reference.generated.prefix(reference.generated.count - 1))
+            for token in tokens {
+                let dU = try mUncached.decode(token, state: &sUncached)
+                let dC = try mCached.decode(token, state: &sCached)
+                XCTAssertEqual(dU.greedyTokenID, dC.greedyTokenID, layout)
+                XCTAssertEqual(dU.logits.map(\.bitPattern), dC.logits.map(\.bitPattern), layout)
+            }
+
+            // Re-reading already-seen tokens through cached container must incur zero embedding bytes.
+            let before = cached.reads.snapshot
+            _ = try cached.embeddingRows(tokens)
+            let after = cached.reads.snapshot.since(before)
+            XCTAssertEqual(after.bytes(.embedding), 0, "\(layout) warm embedding reads must hit LRU")
+            let stats = cached.pleCacheStats
+            XCTAssertGreaterThan(stats.embeddingRows, 0)
+            XCTAssertLessThanOrEqual(stats.embeddingRows, Qwen4Container.maxEmbeddingCacheRows)
+            XCTAssertGreaterThan(stats.engramPages, 0)
+            XCTAssertLessThanOrEqual(stats.engramPages, Qwen4Container.maxEngramCachePages)
+        }
     }
 
     // MARK: - The real artifacts
@@ -288,23 +342,25 @@ final class Qwen4MemoryPlanTests: XCTestCase {
         XCTAssertNil(mlxPlan.nativeDecodeBytes)
 
         // Native plan reclaims MLX cache + unattributed over-reservation and
-        // increases held experts from the 18 baseline by at least +4.
+        // increases held experts over the MLX baseline by at least +4.
         XCTAssertNotNil(nativePlan.nativeDecodeBytes)
         XCTAssertLessThan(nativePlan.mlxCacheBytes, mlxPlan.mlxCacheBytes)
         XCTAssertLessThan(nativePlan.transientExecutionBytes, mlxPlan.transientExecutionBytes)
         XCTAssertGreaterThanOrEqual(
-            nativePlan.heldExpertsPerLayer, 22,
-            "8 GB iPhone native held width should increase from 18 by +4..6 (got \(nativePlan.heldExpertsPerLayer))")
+            nativePlan.heldExpertsPerLayer, mlxPlan.heldExpertsPerLayer + 4,
+            "8 GB iPhone native held width should increase by >= +4 over MLX (\(mlxPlan.heldExpertsPerLayer) -> \(nativePlan.heldExpertsPerLayer))")
         XCTAssertLessThanOrEqual(nativePlan.requiredBytes, budget)
-        // 1/4 device margin is strictly preserved (including clean-mapped locked bytes).
+        // Both separated 1/4 margins (Jetsam dirty and physical RAM) are strictly preserved.
         XCTAssertEqual(rule.marginBytes, StatedDeviceCeiling.evidencedProcessLimitBytes / 4)
-        XCTAssertEqual(nativePlan.heldWidthChoice?.bound, .margin)
+        XCTAssertEqual(rule.physicalMarginBytes, 8_016_297_984 / 4)
         let shortestNative = Qwen4MemoryPlan.plan(
             rung: .layerDenseAndHead, census: census, config: config,
             policy: phoneNative.withContext(positions), budgetBytes: 0, blockTokens: 30,
             heldExpertsPerLayer: nativePlan.heldExpertsPerLayer)
+        XCTAssertLessThanOrEqual(shortestNative.requiredBytes, rule.ceilingBytes)
         XCTAssertLessThanOrEqual(
-            shortestNative.requiredBytes + shortestNative.mappedResidentBytes, rule.ceilingBytes)
+            shortestNative.requiredBytes + shortestNative.mappedResidentBytes,
+            rule.physicalCeilingBytes)
 
         // Rungs where the native pass cannot run (floor, layerDense, or held == 0)
         // must NOT shrink mlxCacheBytes or transientExecutionBytes.

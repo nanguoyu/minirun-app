@@ -138,6 +138,18 @@ public final class Qwen4NativeLayer {
         var scales: Ref { parts[0].scales }
         var biases: Ref { parts[0].biases }
 
+        /// True when every part's packed buffer offset and row byte stride are
+        /// 2-byte aligned (Metal guarantees `MTLBuffer` base addresses are
+        /// page/16-byte aligned), enabling zero-overhead wide `uint16_t` loads
+        /// (`FC_ALIGNED = 1`) while odd-byte slices fall back to runtime checks
+        /// (`F-A3`).
+        var isPacked2ByteAligned: Bool {
+            parts.allSatisfy { part in
+                let rowBytes = (inFeatures * part.bits) / 8
+                return (part.packed.offset & 1) == 0 && (rowBytes & 1) == 0
+            }
+        }
+
         /// Part `index`'s `(bits, groupSize)`, falling back to part 0 where
         /// there is no such part.
         func partQuant(_ index: Int) -> (Int, Int) {
@@ -392,17 +404,21 @@ public final class Qwen4NativeLayer {
         }
 
         /// `a`, `b`, `c`, `d`: the bits and group of up to four matrix parts
-        /// (unused ones any value).
+        /// (unused ones any value). `aligned` sets `FC_ALIGNED` (function
+        /// constant 9): pass `true` only when every bound packed weight buffer
+        /// offset and row stride is verified 2-byte aligned.
         func specialized(
             _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64),
-            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64)
+            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64),
+            aligned: Bool = true
         ) throws -> MTLComputePipelineState {
-            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)"
+            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)\(aligned ? "" : "/ua")"
             if let pipeline = cache[key] { return pipeline }
             let values = MTLFunctionConstantValues()
             let bindings: [(Int, Int)] = [
                 (0, a.0), (1, a.1), (2, b.0), (3, b.1),
                 (5, c.0), (6, c.1), (7, d.0), (8, d.1),
+                (9, aligned ? 1 : 0),
             ]
             for (index, value) in bindings {
                 var v = Int32(value)
@@ -415,12 +431,13 @@ public final class Qwen4NativeLayer {
         }
 
         /// A rows kernel for `rows` rows (function constant 4), as
-        /// ``specialized(_:_:_:_:_:)``.
+        /// ``specialized(_:_:_:_:_:aligned:)``.
         func specializedRows(
             _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64),
-            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64), rows: Int
+            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64), rows: Int,
+            aligned: Bool = true
         ) throws -> MTLComputePipelineState {
-            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)/rows \(rows)"
+            let key = "\(name)/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)/rows \(rows)\(aligned ? "" : "/ua")"
             if let pipeline = cache[key] { return pipeline }
             let library: MTLLibrary
             let rowsCache: Qwen4NativePipelineCache
@@ -446,6 +463,7 @@ public final class Qwen4NativeLayer {
             let bindings: [(Int, Int)] = [
                 (0, a.0), (1, a.1), (2, b.0), (3, b.1), (4, rows),
                 (5, c.0), (6, c.1), (7, d.0), (8, d.1),
+                (9, aligned ? 1 : 0),
             ]
             for (index, value) in bindings {
                 var v = Int32(value)
@@ -463,12 +481,13 @@ public final class Qwen4NativeLayer {
         /// `driverConfig.rowsMatmulMode == .nax`).
         func specializedRowsNAX(
             _ name: String, _ a: (Int, Int), _ b: (Int, Int) = (8, 64),
-            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64), rows: Int
+            _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64), rows: Int,
+            aligned: Bool = true
         ) throws -> MTLComputePipelineState {
             guard #available(macOS 26.0, iOS 26.0, *) else {
                 throw Qwen4Error.unsupportedArchitecture("native layer NAX: requires macOS 26 / iOS 26")
             }
-            let key = "\(name)/nax/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)/rows \(rows)"
+            let key = "\(name)/nax/\(a.0)/\(a.1)/\(b.0)/\(b.1)/\(c.0)/\(c.1)/\(d.0)/\(d.1)/rows \(rows)\(aligned ? "" : "/ua")"
             if let pipeline = cache[key] { return pipeline }
             let library: MTLLibrary
             let naxCache: Qwen4NativePipelineCache
@@ -505,6 +524,7 @@ public final class Qwen4NativeLayer {
             let bindings: [(Int, Int)] = [
                 (0, a.0), (1, a.1), (2, b.0), (3, b.1), (4, rows),
                 (5, c.0), (6, c.1), (7, d.0), (8, d.1),
+                (9, aligned ? 1 : 0),
             ]
             for (index, value) in bindings {
                 var v = Int32(value)
@@ -607,7 +627,7 @@ public final class Qwen4NativeLayer {
             } else {
                 options.fastMathEnabled = false
             }
-            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe|qbits=356m3"
+            let signature = "f32=\(float32Activations ? 1 : 0)|expfp16=\(expertFP16Macro)|v=3.1|math=safe|qbits=356m6|fcA=1|hc=1"
             let library: MTLLibrary
             do {
                 library = try device.makeLibrary(source: Qwen4NativeLayerKernels.source, options: options)
@@ -995,6 +1015,7 @@ public final class Qwen4NativeLayer {
 
     struct SparseAttentionPart {
         let geometry: Qwen4SparseAttentionGeometry
+        let rotary: Qwen4SparseAttentionRotary
         let inProjection: Matrix
         let outProjection: Matrix
         let queryNorm: Ref
@@ -1125,7 +1146,9 @@ public final class Qwen4NativeLayer {
 
     /// The pipeline of each kernel role of this layer, specialised to its
     /// matrices' widths and groups.
-    let pipelines: [String: MTLComputePipelineState]
+    var pipelines: [String: MTLComputePipelineState]
+    private var expertGateUpAligned = true
+    private var expertDownAligned = true
     /// Lazily compiled pipelines for quantized QSA KV cache modes (`.q8` / `.q4`).
     var quantPipelines = [String: MTLComputePipelineState]()
 
@@ -1378,26 +1401,35 @@ public final class Qwen4NativeLayer {
         var pipelines = [String: MTLComputePipelineState]()
         for name in Qwen4NativeLayerKernels.names { pipelines[name] = try kernels.specialized(name, (8, 64)) }
         pipelines["q4n_mixer_down/attention"] = try kernels.specialized(
-            "q4n_mixer_down", attentionDown.partQuant(0), attentionDown.partQuant(1))
-        pipelines["q4n_mixer_up/attention"] = try kernels.specialized("q4n_mixer_up", bg(attentionUp))
+            "q4n_mixer_down", attentionDown.partQuant(0), attentionDown.partQuant(1),
+            aligned: attentionDown.isPacked2ByteAligned)
+        pipelines["q4n_mixer_up/attention"] = try kernels.specialized(
+            "q4n_mixer_up", bg(attentionUp), aligned: attentionUp.isPacked2ByteAligned)
         pipelines["q4n_mixer_down/feedForward"] = try kernels.specialized(
-            "q4n_mixer_down", feedForwardDown.partQuant(0), feedForwardDown.partQuant(1))
-        pipelines["q4n_mixer_up/feedForward"] = try kernels.specialized("q4n_mixer_up", bg(feedForwardUp))
+            "q4n_mixer_down", feedForwardDown.partQuant(0), feedForwardDown.partQuant(1),
+            aligned: feedForwardDown.isPacked2ByteAligned)
+        pipelines["q4n_mixer_up/feedForward"] = try kernels.specialized(
+            "q4n_mixer_up", bg(feedForwardUp), aligned: feedForwardUp.isPacked2ByteAligned)
         pipelines["q4n_router_shared"] = try kernels.specialized(
-            "q4n_router_shared", bg(sharedGate), bg(sharedExpertGate), bg(sharedUp))
+            "q4n_router_shared", bg(sharedGate), bg(sharedExpertGate), bg(sharedUp),
+            aligned: sharedGate.isPacked2ByteAligned && sharedExpertGate.isPacked2ByteAligned && sharedUp.isPacked2ByteAligned)
+        let guAligned = expertGate.isPacked2ByteAligned && expertUp.isPacked2ByteAligned
+        let dnAligned = expertDown.isPacked2ByteAligned && sharedDown.isPacked2ByteAligned
+        self.expertGateUpAligned = guAligned
+        self.expertDownAligned = dnAligned
         pipelines["q4n_experts_gate_up"] = try kernels.specialized(
-            "q4n_experts_gate_up", bg(expertGate), bg(expertUp))
+            "q4n_experts_gate_up", bg(expertGate), bg(expertUp), aligned: guAligned)
         let useDown512 = [3, 4].contains(expertDown.bits) && shape.expertIntermediate == 512
             && shape.sharedIntermediate == 512 && [3, 4, 5, 6, 8].contains(sharedDown.bits)
         self.useDown512 = useDown512
         pipelines["q4n_experts_down_update"] = try kernels.specialized(
             useDown512 ? "q4n_experts_down_update_512" : "q4n_experts_down_update",
-            bg(expertDown), bg(sharedDown))
+            bg(expertDown), bg(sharedDown), aligned: dnAligned)
         // The down in two dispatches, for the native pass's overlap
         // (``encodeHeldHits(_:routed:partials:)``).
         for name in ["q4n_experts_down_part", "q4n_experts_down_finish"] {
             pipelines[name] = try kernels.specialized(
-                useDown512 ? "\(name)_512" : name, bg(expertDown), bg(sharedDown))
+                useDown512 ? "\(name)_512" : name, bg(expertDown), bg(sharedDown), aligned: dnAligned)
         }
         for name in ["q4n_experts_down_update", "q4n_experts_down_part", "q4n_experts_down_finish"] {
             try check(pipelines[name]!.maxTotalThreadsPerThreadgroup >= (topK + 1) * 32,
@@ -1453,8 +1485,10 @@ public final class Qwen4NativeLayer {
             let outProjection = try matrix([gdn.outProj], "out_proj")
             pipelines["q4n_gdn_in"] = try kernels.specialized(
                 "q4n_gdn_in", inProjection.partQuant(0), inProjection.partQuant(1),
-                inProjection.partQuant(2), inProjection.partQuant(3))
-            pipelines["q4n_out_update"] = try kernels.specialized("q4n_out_update", bg(outProjection))
+                inProjection.partQuant(2), inProjection.partQuant(3),
+                aligned: inProjection.isPacked2ByteAligned)
+            pipelines["q4n_out_update"] = try kernels.specialized(
+                "q4n_out_update", bg(outProjection), aligned: outProjection.isPacked2ByteAligned)
             let inRows = g.convChannels + g.valueDim + 2 * g.valueHeads
             try check(inProjection.rows == inRows, "in_proj has \(inProjection.rows) rows, not \(inRows)")
             try check(g.valueDim % (2 * block(outProjection.bits)) == 0, "out_proj's split over K")
@@ -1520,14 +1554,16 @@ public final class Qwen4NativeLayer {
             let outProjection = try matrix([w.output], "o_proj")
             pipelines["q4n_qsa_in"] = try kernels.specialized(
                 "q4n_qsa_in", inProjection.partQuant(0), inProjection.partQuant(1),
-                inProjection.partQuant(2), inProjection.partQuant(3))
-            pipelines["q4n_out_update"] = try kernels.specialized("q4n_out_update", bg(outProjection))
+                inProjection.partQuant(2), inProjection.partQuant(3),
+                aligned: inProjection.isPacked2ByteAligned)
+            pipelines["q4n_out_update"] = try kernels.specialized(
+                "q4n_out_update", bg(outProjection), aligned: outProjection.isPacked2ByteAligned)
             let width = ag.heads * ag.headDimension
             try check(inProjection.rows == Workspace.inRows(ag),
                 "QSA in has \(inProjection.rows) rows, not \(Workspace.inRows(ag))")
             try check(width % (2 * block(outProjection.bits)) == 0, "o_proj's split over K")
             sparseAttentionPart = SparseAttentionPart(
-                geometry: ag, inProjection: inProjection,
+                geometry: ag, rotary: Qwen4SparseAttentionRotary(geometry: ag), inProjection: inProjection,
                 outProjection: outProjection, queryNorm: try plain(w.queryNorm, "q_norm"),
                 keyNorm: try plain(w.keyNorm, "k_norm"),
                 indexQueryNorm: try plain(w.indexerQueryNorm, "indexer q_layernorm"),
@@ -2009,13 +2045,10 @@ public final class Qwen4NativeLayer {
         }
 
         position = length
-        let rotary = Qwen4SparseAttentionRotary(geometry: g)
         let groupStart = ((length + 1) / c - 1) * c
-        let table = rotary.table([length, Swift.max(0, groupStart)])
         let half = g.rotaryDimension / 2
-        let rope = Array(table.cosines[0..<half]) + Array(table.sines[0..<half])
-            + Array(table.cosines[half..<(2 * half)]) + Array(table.sines[half..<(2 * half)])
-        rope.withUnsafeBytes { part.rope.contents.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+        let ropePtr = part.rope.contents.bindMemory(to: Float.self, capacity: 4 * half)
+        part.rotary.writePair(position0: length, position1: Swift.max(0, groupStart), into: ropePtr)
         attention.position = Int32(length)
         attention.cachedGroups = Int32(cache.completeGroups)
         attention.totalGroups = Int32(totalGroups)
@@ -2045,11 +2078,55 @@ public final class Qwen4NativeLayer {
     /// pool's slab, indexed by ``slots`` (``setSlots(_:)``), or, with
     /// `nil`, the layer's own stack of every expert indexed by the routing
     /// kernel's ids. A slab is wrapped once and kept while it is bound.
+    private func syncExpertAlignment() throws {
+        let newGUAligned = expertGate.isPacked2ByteAligned && expertUp.isPacked2ByteAligned
+        let newDNAligned = expertDown.isPacked2ByteAligned && sharedDown.isPacked2ByteAligned
+        if newGUAligned != expertGateUpAligned {
+            expertGateUpAligned = newGUAligned
+            pipelines["q4n_experts_gate_up"] = try kernels.specialized(
+                "q4n_experts_gate_up", (expertGate.bits, expertGate.groupSize),
+                (expertUp.bits, expertUp.groupSize), aligned: newGUAligned)
+            if let rows {
+                rows.pipelines["q4n_experts_gate_up_rows"] = try kernels.specializedRows(
+                    "q4n_experts_gate_up_rows", (expertGate.bits, expertGate.groupSize),
+                    (expertUp.bits, expertUp.groupSize), rows: 1, aligned: newGUAligned)
+                rows.pipelines["q4n_experts_gate_up_rows_pair"] = try kernels.specializedRows(
+                    "q4n_experts_gate_up_rows_pair", (expertGate.bits, expertGate.groupSize),
+                    (expertUp.bits, expertUp.groupSize), rows: 1, aligned: newGUAligned)
+                rows.expertRowGroups = Swift.max(
+                    1, Swift.min(4, rows.pipelines["q4n_experts_gate_up_rows"]!.maxTotalThreadsPerThreadgroup / 64))
+                rows.expertPairRowGroups = Swift.max(
+                    1, Swift.min(4, rows.pipelines["q4n_experts_gate_up_rows_pair"]!.maxTotalThreadsPerThreadgroup / 64))
+            }
+        }
+        if newDNAligned != expertDownAligned {
+            expertDownAligned = newDNAligned
+            pipelines["q4n_experts_down_update"] = try kernels.specialized(
+                useDown512 ? "q4n_experts_down_update_512" : "q4n_experts_down_update",
+                (expertDown.bits, expertDown.groupSize),
+                (sharedDown.bits, sharedDown.groupSize), aligned: newDNAligned)
+            for name in ["q4n_experts_down_part", "q4n_experts_down_finish"] {
+                pipelines[name] = try kernels.specialized(
+                    useDown512 ? "\(name)_512" : name,
+                    (expertDown.bits, expertDown.groupSize),
+                    (sharedDown.bits, sharedDown.groupSize), aligned: newDNAligned)
+            }
+            if let rows {
+                let downKernel =
+                    ([3, 4].contains(expertDown.bits) && shape.expertIntermediate == 512)
+                    ? "q4n_experts_down_rows_512" : "q4n_experts_down_rows"
+                rows.pipelines["q4n_experts_down_rows"] = try kernels.specializedRows(
+                    downKernel, (expertDown.bits, expertDown.groupSize), (8, 64), rows: 1, aligned: newDNAligned)
+            }
+        }
+    }
+
     func bindExperts(_ stacks: Qwen4MoE.ExpertStacks?) throws {
         guard let stacks else {
             expertGate = ownExperts.gate
             expertUp = ownExperts.up
             expertDown = ownExperts.down
+            try syncExpertAlignment()
             boundExperts = []
             if !boundExpertBuffers.isEmpty {
                 kernels.residency?.remove(boundExpertBuffers, commit: true)
@@ -2068,6 +2145,7 @@ public final class Qwen4NativeLayer {
             expertGate = ownExperts.gate
             expertUp = ownExperts.up
             expertDown = ownExperts.down
+            try syncExpertAlignment()
             boundExperts = []
             if !boundExpertBuffers.isEmpty {
                 kernels.residency?.remove(boundExpertBuffers, commit: true)
@@ -2109,6 +2187,7 @@ public final class Qwen4NativeLayer {
         expertGate = gate
         expertUp = up
         expertDown = down
+        try syncExpertAlignment()
         boundExpertsKey = key
         kernels.residency?.replace(removing: oldBuffers, adding: newBuffers, commit: true)
     }
@@ -2311,7 +2390,12 @@ public final class Qwen4NativeLayer {
 
     /// Encodes the layer's dispatches into a serial `encoder`; `only`: that
     /// dispatch alone (its buffers bound as in the layer), for a profile.
-    func encode(_ encoder: MTLComputeCommandEncoder, only: Int?, part: Part = .whole) {
+    /// When `gate` is non-nil, every dispatch is emitted indirectly through
+    /// `gate` so skipped hit-chain layers execute `{0, 0, 0}` threadgroups.
+    func encode(
+        _ encoder: MTLComputeCommandEncoder, only: Int?, part: Part = .whole,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
+    ) {
         var index = 0
         var emitted = false
         let front = dispatchCount - Self.backDispatches
@@ -2322,10 +2406,18 @@ public final class Qwen4NativeLayer {
             case .back: return index >= front
             }
         }
+        @inline(__always)
+        func emit(_ groups: MTLSize, _ threads: MTLSize) {
+            if let gate {
+                gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+            } else {
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+            }
+        }
         func dispatch(_ groups: MTLSize, _ threads: MTLSize) {
             if (only == nil || only == index) && included(index) {
                 if emitted { kernels.barrier(encoder) }
-                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+                emit(groups, threads)
                 emitted = true
             }
             index += 1
@@ -2438,13 +2530,12 @@ public final class Qwen4NativeLayer {
                     r(queries), part.newKey, part.newValue, part.rawKeys, part.groupKey,
                 ])
                 params(attention, at: 10)
-                encoder.dispatchThreadgroups(
-                    groups(g.heads + g.keyValueHeads + 1), threadsPerThreadgroup: threads(32))
+                emit(groups(g.heads + g.keyValueHeads + 1), threads(32))
                 if selecting {
                     pipeline("q4n_qsa_idx_prep")
                     buffers([r(qkvi), part.indexQueryNorm, part.rope, r(w.idxQ!)])
                     params(attention, at: 4)
-                    encoder.dispatchThreadgroups(groups(g.indexerHeads), threadsPerThreadgroup: threads(32))
+                    emit(groups(g.indexerHeads), threads(32))
                 }
                 emitted = true
             }
@@ -2461,9 +2552,7 @@ public final class Qwen4NativeLayer {
                     buffers([r(queries), cache.keysA, cache.valuesA, r(partM), r(partL), r(partO)])
                     params(attention, at: 6)
                     buffers([cache.keysB, cache.valuesB, part.newKey, part.newValue], from: 7)
-                    encoder.dispatchThreadgroups(
-                        groups(Int(attention.chunks), g.keyValueHeads),
-                        threadsPerThreadgroup: threads(32 * (g.heads / g.keyValueHeads)))
+                    emit(groups(Int(attention.chunks), g.keyValueHeads), threads(32 * (g.heads / g.keyValueHeads)))
                 } else {
                     if !cache.indirectResources.isEmpty {
                         encoder.useResources(cache.indirectResources, usage: .read)
@@ -2472,13 +2561,12 @@ public final class Qwen4NativeLayer {
                         pipeline("q4n_qsa_idx_score")
                         buffers([r(w.idxQ!), cache.groupKeyBlockAddrs, part.groupKey, r(partO)])
                         params(attention, at: 4)
-                        encoder.dispatchThreadgroups(
-                            groups((Int(attention.totalGroups) + 3) / 4), threadsPerThreadgroup: threads(128))
+                        emit(groups((Int(attention.totalGroups) + 3) / 4), threads(128))
                         kernels.barrier(encoder)
                         pipeline("q4n_qsa_idx_select")
                         buffers([r(partO), part.selectedGroups])
                         params(attention, at: 2)
-                        encoder.dispatchThreadgroups(groups(1), threadsPerThreadgroup: threads(256))
+                        emit(groups(1), threads(256))
                         kernels.barrier(encoder)
                     }
                     if cache.quantMode == .bf16 {
@@ -2492,9 +2580,7 @@ public final class Qwen4NativeLayer {
                     ])
                     params(attention, at: 6)
                     buffers([part.selectedGroups, part.newKey, part.newValue], from: 7)
-                    encoder.dispatchThreadgroups(
-                        groups(Int(attention.chunks), g.keyValueHeads),
-                        threadsPerThreadgroup: threads(32 * (g.heads / g.keyValueHeads)))
+                    emit(groups(Int(attention.chunks), g.keyValueHeads), threads(32 * (g.heads / g.keyValueHeads)))
                 }
                 emitted = true
             }

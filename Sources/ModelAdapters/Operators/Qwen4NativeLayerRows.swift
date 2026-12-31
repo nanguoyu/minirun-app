@@ -210,6 +210,9 @@ extension Qwen4NativeLayer {
         /// what the pipeline holds, capped at 4 (256 threads/TG, 32 tiles at
         /// I = 512).
         var expertRowGroups = 1
+        /// The routed-expert row groups a pair-deduplicated gate and up
+        /// threadgroup takes (4 output rows per simdgroup, capped at 4).
+        var expertPairRowGroups = 1
         /// A sparse-attention layer: each row's parameters (its position,
         /// chunks and group), set by ``setCacheRows(_:rows:)``.
         var rowParameters = [Parameters]()
@@ -227,6 +230,7 @@ extension Qwen4NativeLayer {
             self.layout = layout
             self.hiddenIn = hiddenIn
             self.hiddenOut = hiddenOut
+            self.rowParameters.reserveCapacity(workspace.rows)
         }
 
         func ref(_ offset: Int, row: Int = 0, rowBytes: Int = 0) -> Ref {
@@ -252,43 +256,61 @@ extension Qwen4NativeLayer {
         for n in 1...workspace.rows {
             func add(
                 _ key: String, _ name: String, _ a: (Int, Int),
-                _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64)
+                _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64),
+                aligned: Bool = true
             ) throws {
-                made.pipelines["\(key)/\(n)"] = try kernels.specializedRows(name, a, b, c, d, rows: n)
+                made.pipelines["\(key)/\(n)"] = try kernels.specializedRows(
+                    name, a, b, c, d, rows: n, aligned: aligned)
             }
             try add("q4n_stream_norms_rows", "q4n_stream_norms_rows", (8, 64))
             try add("q4n_mixer_down_rows/attention", "q4n_mixer_down_rows",
-                attentionDown.partQuant(0), attentionDown.partQuant(1))
-            try add("q4n_mixer_up_rows/attention", "q4n_mixer_up_rows", bg(attentionUp))
+                attentionDown.partQuant(0), attentionDown.partQuant(1),
+                aligned: attentionDown.isPacked2ByteAligned)
+            try add("q4n_mixer_up_rows/attention", "q4n_mixer_up_rows", bg(attentionUp),
+                aligned: attentionUp.isPacked2ByteAligned)
             try add("q4n_mixer_down_rows/feedForward", "q4n_mixer_down_rows",
-                feedForwardDown.partQuant(0), feedForwardDown.partQuant(1))
-            try add("q4n_mixer_up_rows/feedForward", "q4n_mixer_up_rows", bg(feedForwardUp))
+                feedForwardDown.partQuant(0), feedForwardDown.partQuant(1),
+                aligned: feedForwardDown.isPacked2ByteAligned)
+            try add("q4n_mixer_up_rows/feedForward", "q4n_mixer_up_rows", bg(feedForwardUp),
+                aligned: feedForwardUp.isPacked2ByteAligned)
             if let part = gatedDeltaNetPart {
                 try add("q4n_gdn_in_rows", "q4n_gdn_in_rows",
                     part.inProjection.partQuant(0), part.inProjection.partQuant(1),
-                    part.inProjection.partQuant(2), part.inProjection.partQuant(3))
+                    part.inProjection.partQuant(2), part.inProjection.partQuant(3),
+                    aligned: part.inProjection.isPacked2ByteAligned)
                 try add("q4n_gdn_recurrence_rows", "q4n_gdn_recurrence_rows", (8, 64))
-                try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection))
+                try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection),
+                    aligned: part.outProjection.isPacked2ByteAligned)
             } else if let part = sparseAttentionPart {
                 try add("q4n_qsa_in_rows", "q4n_qsa_in_rows",
                     part.inProjection.partQuant(0), part.inProjection.partQuant(1),
-                    part.inProjection.partQuant(2), part.inProjection.partQuant(3))
+                    part.inProjection.partQuant(2), part.inProjection.partQuant(3),
+                    aligned: part.inProjection.isPacked2ByteAligned)
                 try add("q4n_qsa_attend_rows", "q4n_qsa_attend_rows", (8, 64))
-                try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection))
+                try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection),
+                    aligned: part.outProjection.isPacked2ByteAligned)
             }
             try add("q4n_router_shared_rows", "q4n_router_shared_rows",
-                bg(sharedGate), bg(sharedExpertGate), bg(sharedUp))
+                bg(sharedGate), bg(sharedExpertGate), bg(sharedUp),
+                aligned: sharedGate.isPacked2ByteAligned && sharedExpertGate.isPacked2ByteAligned && sharedUp.isPacked2ByteAligned)
             try add("q4n_route_top_k_rows", "q4n_route_top_k_rows", (8, 64))
-            try add("q4n_experts_combine_rows", "q4n_experts_combine_rows", bg(ownExperts.down), bg(sharedDown))
+            try add("q4n_experts_combine_rows", "q4n_experts_combine_rows", bg(ownExperts.down), bg(sharedDown),
+                aligned: sharedDown.isPacked2ByteAligned)
         }
-        // Routed experts run as flattened one-row pairs: one pipeline each.
+        // Routed experts run as flattened pairs: singleton + pair gate/up
+        // pipelines (overlapping with zero barrier) and one down pipeline.
         made.pipelines["q4n_experts_gate_up_rows"] = try kernels.specializedRows(
-            "q4n_experts_gate_up_rows", bg(ownExperts.gate), bg(ownExperts.up), rows: 1)
+            "q4n_experts_gate_up_rows", bg(ownExperts.gate), bg(ownExperts.up), rows: 1,
+            aligned: expertGate.isPacked2ByteAligned && expertUp.isPacked2ByteAligned)
+        made.pipelines["q4n_experts_gate_up_rows_pair"] = try kernels.specializedRows(
+            "q4n_experts_gate_up_rows_pair", bg(ownExperts.gate), bg(ownExperts.up), rows: 1,
+            aligned: expertGate.isPacked2ByteAligned && expertUp.isPacked2ByteAligned)
         let downKernel =
             ([3, 4].contains(ownExperts.down.bits) && shape.expertIntermediate == 512)
             ? "q4n_experts_down_rows_512" : "q4n_experts_down_rows"
         made.pipelines["q4n_experts_down_rows"] = try kernels.specializedRows(
-            downKernel, bg(ownExperts.down), (8, 64), rows: 1)
+            downKernel, bg(ownExperts.down), (8, 64), rows: 1,
+            aligned: expertDown.isPacked2ByteAligned)
         if sparseAttentionPart != nil {
             made.pipelines["q4n_qsa_idx_score_rows"] = try kernels.specializedRows(
                 "q4n_qsa_idx_score_rows", (8, 64), (8, 64), rows: 1)
@@ -325,6 +347,9 @@ extension Qwen4NativeLayer {
         made.expertRowGroups = Swift.max(
             1, Swift.min(4, made.pipelines["q4n_experts_gate_up_rows"]!.maxTotalThreadsPerThreadgroup / 64))
         try check("q4n_experts_gate_up_rows", 64 * made.expertRowGroups)
+        made.expertPairRowGroups = Swift.max(
+            1, Swift.min(4, made.pipelines["q4n_experts_gate_up_rows_pair"]!.maxTotalThreadsPerThreadgroup / 64))
+        try check("q4n_experts_gate_up_rows_pair", 64 * made.expertPairRowGroups)
         let supportsMMAShape: Bool = {
             guard (shape.streams * shape.hidden) % 256 == 0,
                 shape.lowRank % 32 == 0,
@@ -347,34 +372,45 @@ extension Qwen4NativeLayer {
                 for rCount in minRow...n {
                     func addMMA(
                         _ key: String, _ name: String, _ a: (Int, Int),
-                        _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64)
+                        _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64),
+                        aligned: Bool = true
                     ) throws {
                         let pipe = useNAX
-                            ? try kernels.specializedRowsNAX(name, a, b, c, d, rows: rCount)
-                            : try kernels.specializedRows(name, a, b, c, d, rows: rCount)
+                            ? try kernels.specializedRowsNAX(name, a, b, c, d, rows: rCount, aligned: aligned)
+                            : try kernels.specializedRows(name, a, b, c, d, rows: rCount, aligned: aligned)
                         staged["\(key)/\(rCount)"] = pipe
                     }
                     try addMMA("q4n_mixer_down_rows_mma/attention", "q4n_mixer_down_rows_mma",
-                        attentionDown.partQuant(0), attentionDown.partQuant(1))
-                    try addMMA("q4n_mixer_up_rows_mma/attention", "q4n_mixer_up_rows_mma", bg(attentionUp))
+                        attentionDown.partQuant(0), attentionDown.partQuant(1),
+                        aligned: attentionDown.isPacked2ByteAligned)
+                    try addMMA("q4n_mixer_up_rows_mma/attention", "q4n_mixer_up_rows_mma", bg(attentionUp),
+                        aligned: attentionUp.isPacked2ByteAligned)
                     try addMMA("q4n_mixer_down_rows_mma/feedForward", "q4n_mixer_down_rows_mma",
-                        feedForwardDown.partQuant(0), feedForwardDown.partQuant(1))
-                    try addMMA("q4n_mixer_up_rows_mma/feedForward", "q4n_mixer_up_rows_mma", bg(feedForwardUp))
+                        feedForwardDown.partQuant(0), feedForwardDown.partQuant(1),
+                        aligned: feedForwardDown.isPacked2ByteAligned)
+                    try addMMA("q4n_mixer_up_rows_mma/feedForward", "q4n_mixer_up_rows_mma", bg(feedForwardUp),
+                        aligned: feedForwardUp.isPacked2ByteAligned)
                     if let part = gatedDeltaNetPart {
                         try addMMA("q4n_gdn_in_rows_mma", "q4n_gdn_in_rows_mma",
                             part.inProjection.partQuant(0), part.inProjection.partQuant(1),
-                            part.inProjection.partQuant(2), part.inProjection.partQuant(3))
-                        try addMMA("q4n_out_update_rows_mma", "q4n_out_update_rows_mma", bg(part.outProjection))
+                            part.inProjection.partQuant(2), part.inProjection.partQuant(3),
+                            aligned: part.inProjection.isPacked2ByteAligned)
+                        try addMMA("q4n_out_update_rows_mma", "q4n_out_update_rows_mma", bg(part.outProjection),
+                            aligned: part.outProjection.isPacked2ByteAligned)
                     } else if let part = sparseAttentionPart {
                         try addMMA("q4n_qsa_in_rows_mma", "q4n_qsa_in_rows_mma",
                             part.inProjection.partQuant(0), part.inProjection.partQuant(1),
-                            part.inProjection.partQuant(2), part.inProjection.partQuant(3))
-                        try addMMA("q4n_out_update_rows_mma", "q4n_out_update_rows_mma", bg(part.outProjection))
+                            part.inProjection.partQuant(2), part.inProjection.partQuant(3),
+                            aligned: part.inProjection.isPacked2ByteAligned)
+                        try addMMA("q4n_out_update_rows_mma", "q4n_out_update_rows_mma", bg(part.outProjection),
+                            aligned: part.outProjection.isPacked2ByteAligned)
                     }
                     try addMMA("q4n_router_shared_rows_mma", "q4n_router_shared_rows_mma",
-                        bg(sharedGate), bg(sharedExpertGate), bg(sharedUp))
+                        bg(sharedGate), bg(sharedExpertGate), bg(sharedUp),
+                        aligned: sharedGate.isPacked2ByteAligned && sharedExpertGate.isPacked2ByteAligned && sharedUp.isPacked2ByteAligned)
                     try addMMA("q4n_experts_combine_rows_mma", "q4n_experts_combine_rows_mma",
-                        bg(ownExperts.down), bg(sharedDown))
+                        bg(ownExperts.down), bg(sharedDown),
+                        aligned: sharedDown.isPacked2ByteAligned)
                 }
                 for rCount in minRow...n {
                     let checks: [(String, Int)] = [
@@ -471,17 +507,14 @@ extension Qwen4NativeLayer {
         if let raw = cache.rawIndexKeys(from: first0) {
             Self.copy(activation(raw), into: rows.ref(rows.layout.rawKeys))
         }
-        let rotary = Qwen4SparseAttentionRotary(geometry: g)
         let half = g.rotaryDimension / 2
-        var parameters = [Parameters]()
+        rows.rowParameters.removeAll(keepingCapacity: true)
         for row in 0..<count {
             let position = length + row
             let groupStart = ((position + 1) / c - 1) * c
-            let table = rotary.table([position, Swift.max(0, groupStart)])
-            let rope = Array(table.cosines[0..<half]) + Array(table.sines[0..<half])
-                + Array(table.cosines[half..<(2 * half)]) + Array(table.sines[half..<(2 * half)])
             let target = rows.ref(rows.layout.rope, row: row, rowBytes: rows.layout.ropeBytes)
-            rope.withUnsafeBytes { target.contents.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
+            let ropePtr = target.contents.bindMemory(to: Float.self, capacity: 4 * half)
+            part.rotary.writePair(position0: position, position1: Swift.max(0, groupStart), into: ropePtr)
             var p = attention
             p.position = Int32(position)
             p.totalGroups = Int32(g.completeGroups(through: position))
@@ -492,10 +525,9 @@ extension Qwen4NativeLayer {
             p.chunkLen = Int32(chunkLength)
             p.chunks = Int32((attended + chunkLength - 1) / chunkLength)
             p.groupComplete = (position + 1) % c == 0 ? 1 : 0
-            parameters.append(p)
+            rows.rowParameters.append(p)
         }
         rows.anySelecting = anySelecting
-        rows.rowParameters = parameters
     }
 
     /// Each verify row's selected groups, ascending; `nil` for non-selecting rows.
@@ -527,21 +559,47 @@ extension Qwen4NativeLayer {
     func setEntries(_ entries: [(stackRow: Int32, slots: [Int32])], first: Int) -> Int {
         let rows = rows!
         let n = Qwen4NativeLayerRowsKernels.entryInts
-        var pairs = [(stackRow: Int32, row: Int32, slot: Int32)]()
+        let totalCapacity = rows.workspace.rows * shape.topK
+        precondition(first >= 0 && first <= totalCapacity, "native rows: first entry \(first) exceeds capacity \(totalCapacity)")
+        let maxPairs = totalCapacity - first
+        let byteStart = rows.layout.entries + first * n * 4
+        let dst = rows.ref(byteStart).contents.bindMemory(to: Int32.self, capacity: maxPairs * n)
+        var count = 0
         for entry in entries {
+            let sr = entry.stackRow
             var matched = false
-            for (row, slot) in entry.slots.enumerated() where slot >= 0 {
-                pairs.append((entry.stackRow, Int32(row), slot))
+            for row in 0..<entry.slots.count {
+                let slot = entry.slots[row]
+                guard slot >= 0 else { continue }
+                precondition(count < maxPairs, "native rows: entries overflow rows buffer")
+                let r32 = Int32(row)
+                // In-place insertion sort by (stackRow, row, slot) ascending directly
+                // into the shared Metal buffer (zero Swift heap allocations).
+                var pos = count
+                while pos > 0 {
+                    let prevBase = (pos - 1) * 3
+                    let pSR = dst[prevBase]
+                    let pR = dst[prevBase + 1]
+                    let pS = dst[prevBase + 2]
+                    if pSR < sr || (pSR == sr && (pR < r32 || (pR == r32 && pS <= slot))) {
+                        break
+                    }
+                    let curBase = pos * 3
+                    dst[curBase] = pSR
+                    dst[curBase + 1] = pR
+                    dst[curBase + 2] = pS
+                    pos -= 1
+                }
+                let base = pos * 3
+                dst[base] = sr
+                dst[base + 1] = r32
+                dst[base + 2] = slot
+                count += 1
                 matched = true
             }
             precondition(matched, "native rows: a union entry no row routed to")
         }
-        pairs.sort { ($0.stackRow, $0.row, $0.slot) < ($1.stackRow, $1.row, $1.slot) }
-        let table = pairs.flatMap { [$0.stackRow, $0.row, $0.slot] }
-        let target = rows.ref(rows.layout.entries + first * n * 4)
-        precondition(rows.layout.entries + (first + pairs.count) * n * 4 <= rows.buffer.length)
-        table.withUnsafeBytes { target.contents.copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        return pairs.count
+        return count
     }
 
     // MARK: - Encoding
@@ -561,7 +619,10 @@ extension Qwen4NativeLayer {
     /// router and the shared expert's gate and up, each row's top `k`.
     /// `only`: that dispatch of ``rowsDispatchNames`` alone (its buffers
     /// bound as in the front), for a profile.
-    func encodeRowsFront(_ encoder: MTLComputeCommandEncoder, rows count: Int, only: Int? = nil) {
+    func encodeRowsFront(
+        _ encoder: MTLComputeCommandEncoder, rows count: Int, only: Int? = nil,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
+    ) {
         let rows = rows!
         let w = rows.workspace
         let s = shape
@@ -587,10 +648,18 @@ extension Qwen4NativeLayer {
             var copy = p
             encoder.setBytes(&copy, length: MemoryLayout<Parameters>.stride, index: index)
         }
+        @inline(__always)
+        func emit(_ groups: MTLSize, _ threads: MTLSize) {
+            if let gate {
+                gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+            } else {
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+            }
+        }
         func dispatch(_ groups: MTLSize, _ threads: MTLSize, barrierBefore: Bool = true) {
             if only == nil || only == current {
                 if barrierBefore && emitted { kernels.barrier(encoder) }
-                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+                emit(groups, threads)
                 emitted = true
             }
         }
@@ -686,7 +755,8 @@ extension Qwen4NativeLayer {
             if only == nil || only == current {
                 if emitted { kernels.barrier(encoder) }
                 encodeRecurrence(
-                    encoder, rows: n, stateIn: part.recurrentIn, stateOut: part.recurrentOut, out: w.gatedNormed)
+                    encoder, rows: n, stateIn: part.recurrentIn, stateOut: part.recurrentOut, out: w.gatedNormed,
+                    gate: gate)
                 emitted = true
             }
             outUpdate(w.gatedNormed, part.outProjection)
@@ -763,7 +833,10 @@ extension Qwen4NativeLayer {
                     dispatch(size(g.indexerHeads), size(32), barrierBefore: false)
                 }
             }
-            let chunks = rows.rowParameters[0..<n].map { Int($0.chunks) }.max()!
+            var chunks = 0
+            for r in 0..<n {
+                chunks = Swift.max(chunks, Int(rows.rowParameters[r].chunks))
+            }
             if !rows.anySelecting && !cache.useBlockTable {
                 if cache.quantMode == .bf16 {
                     pipeline("q4n_qsa_attend_rows")
@@ -796,13 +869,12 @@ extension Qwen4NativeLayer {
                             r(partO),
                         ])
                         params(attention, at: 4)
-                        encoder.dispatchThreadgroups(
-                            size((maxTotalGroups + 3) / 4, n), threadsPerThreadgroup: size(128))
+                        emit(size((maxTotalGroups + 3) / 4, n), size(128))
                         kernels.barrier(encoder)
                         encoder.setComputePipelineState(rows.pipelines["q4n_qsa_idx_select_rows"]!)
                         buffers([r(partO), r(w.selectedGroups!)])
                         params(attention, at: 2)
-                        encoder.dispatchThreadgroups(size(1, n), threadsPerThreadgroup: size(256))
+                        emit(size(1, n), size(256))
                         kernels.barrier(encoder)
                     }
                     if cache.quantMode == .bf16 {
@@ -818,9 +890,7 @@ extension Qwen4NativeLayer {
                     buffers(
                         [r(w.selectedGroups!), rows.ref(layout.newKeys), rows.ref(layout.newValues)],
                         from: 7)
-                    encoder.dispatchThreadgroups(
-                        size(chunks, g.keyValueHeads, n),
-                        threadsPerThreadgroup: size(32 * (g.heads / g.keyValueHeads)))
+                    emit(size(chunks, g.keyValueHeads, n), size(32 * (g.heads / g.keyValueHeads)))
                     emitted = true
                 }
             }
@@ -876,7 +946,8 @@ extension Qwen4NativeLayer {
     /// front wrote: the front's, or a rollback's replay of the rows it
     /// keeps (whose outputs nobody reads).
     func encodeRecurrence(
-        _ encoder: MTLComputeCommandEncoder, rows count: Int, stateIn: Ref, stateOut: Ref, out: MTLBuffer
+        _ encoder: MTLComputeCommandEncoder, rows count: Int, stateIn: Ref, stateOut: Ref, out: MTLBuffer,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
     ) {
         let rows = rows!
         let part = gatedDeltaNetPart!
@@ -891,9 +962,13 @@ extension Qwen4NativeLayer {
         encoder.setBytes(&p, length: MemoryLayout<Parameters>.stride, index: 8)
         let tgFloats = count * 256 + (8 + count) * g.valueHeadDim
         encoder.setThreadgroupMemoryLength(tgFloats * MemoryLayout<Float>.stride, index: 0)
-        encoder.dispatchThreadgroups(
-            MTLSize(width: g.valueHeads, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: g.valueHeadDim, height: 4, depth: 1))
+        let groups = MTLSize(width: g.valueHeads, height: 1, depth: 1)
+        let threads = MTLSize(width: g.valueHeadDim, height: 4, depth: 1)
+        if let gate {
+            gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+        } else {
+            encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+        }
     }
 
     /// Quads of 4 output rows each `q4n_experts_down_rows` computes per
@@ -905,7 +980,8 @@ extension Qwen4NativeLayer {
     /// gate and up, one for down. `only`: 0, the gates and ups alone, or 1, the
     /// downs alone, for a profile.
     func encodeRowsExperts(
-        _ encoder: MTLComputeCommandEncoder, rows n: Int, first: Int, count: Int, only: Int? = nil
+        _ encoder: MTLComputeCommandEncoder, rows n: Int, first: Int, count: Int, only: Int? = nil,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
     ) {
         guard count > 0 else { return }
         let rows = rows!
@@ -913,6 +989,14 @@ extension Qwen4NativeLayer {
         let table = rows.ref(rows.layout.entries + first * Qwen4NativeLayerRowsKernels.entryInts * 4)
         func buffers(_ list: [Ref]) {
             for (index, ref) in list.enumerated() { encoder.setBuffer(ref.buffer, offset: ref.offset, index: index) }
+        }
+        @inline(__always)
+        func emit(_ groups: MTLSize, _ threads: MTLSize) {
+            if let gate {
+                gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+            } else {
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+            }
         }
         var emittedGateUp = false
         if only == nil || only == 0 {
@@ -926,9 +1010,21 @@ extension Qwen4NativeLayer {
                 expertUp.packed, expertUp.scales, expertUp.biases, Ref(w.act),
             ])
             encoder.setBytes(&p, length: MemoryLayout<Parameters>.stride, index: 9)
-            encoder.dispatchThreadgroups(
+            emit(
                 MTLSize(width: count, height: (shape.expertIntermediate + groupRows - 1) / groupRows, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64 * regions, height: 1, depth: 1))
+                MTLSize(width: 64 * regions, height: 1, depth: 1))
+            if count >= 2 {
+                // Disjoint (row, slot) destinations in `w.act`; no barrier needed.
+                let pairRegions = rows.expertPairRowGroups
+                let pairRows = pairRegions * 4
+                encoder.setComputePipelineState(rows.pipelines["q4n_experts_gate_up_rows_pair"]!)
+                emit(
+                    MTLSize(
+                        width: count / 2,
+                        height: (shape.expertIntermediate + pairRows - 1) / pairRows,
+                        depth: 1),
+                    MTLSize(width: 64 * pairRegions, height: 1, depth: 1))
+            }
             emittedGateUp = true
         }
         guard only == nil || only == 1 else { return }
@@ -939,13 +1035,16 @@ extension Qwen4NativeLayer {
         buffers([Ref(w.act), table, expertDown.packed, expertDown.scales, expertDown.biases, Ref(w.downOut)])
         encoder.setBytes(&p, length: MemoryLayout<Parameters>.stride, index: 6)
         let columns = 4 * Self.rowsDownQuads
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: (shape.hidden + columns - 1) / columns, height: (count + 7) / 8, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+            MTLSize(width: 256, height: 1, depth: 1))
     }
 
     /// The shared expert's down, each row's weighted sum and the update.
-    func encodeRowsCombine(_ encoder: MTLComputeCommandEncoder, rows n: Int) {
+    func encodeRowsCombine(
+        _ encoder: MTLComputeCommandEncoder, rows n: Int,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
+    ) {
         let rows = rows!
         let w = rows.workspace
         let useMMA = n > Qwen4NativeLayerRowsKernels.defaultRows && rows.usesMMAFor5To8
@@ -960,9 +1059,13 @@ extension Qwen4NativeLayer {
         var p = feedForward
         encoder.setBytes(&p, length: MemoryLayout<Parameters>.stride, index: 10)
         let columns = useMMA ? 8 : (4 * Self.downQuads)
-        encoder.dispatchThreadgroups(
-            MTLSize(width: (shape.hidden + columns - 1) / columns, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+        let groups = MTLSize(width: (shape.hidden + columns - 1) / columns, height: 1, depth: 1)
+        let threads = MTLSize(width: 32, height: 1, depth: 1)
+        if let gate {
+            gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+        } else {
+            encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+        }
     }
 
     // MARK: - Outputs

@@ -323,6 +323,11 @@ public struct Qwen4ByteCensus: Codable, Equatable, Sendable {
         return Swift.max(mainBytes, largestHeldMTPArrayBytes(width: width))
     }
 
+    /// Total resident non-expert model weights (`layerDense + finalMixer + head + mtpDense`).
+    public var nonExpertModelBytes: UInt64 {
+        layerDenseBytes + finalMixerBytes + headBytes + mtpDenseBytes
+    }
+
     /// Bytes a decode token reads with nothing pinned and no expert found in
     /// the pool: every layer's dense weights, the final mixer, the head, one
     /// embedding row, one page per hash head and `k` experts in every layer.
@@ -487,9 +492,11 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     public var streamsBypassFileCache: Bool?
     /// Open routed-expert tile descriptors with the file cache off (`F_NOCACHE`)
     /// so expert misses do not flood UBC and drive VM compression; nil derives
-    /// from device and model capabilities (``resolvedExpertsBypassFileCache(routedExpertBytes:)``):
-    /// enabled whenever a per-process memory limit is enforced or the model's
-    /// routed experts exceed physical memory.
+    /// from device and model capabilities
+    /// (``resolvedExpertsBypassFileCache(routedExpertBytes:nonExpertModelBytes:isResident:)``):
+    /// enabled whenever a per-process memory limit is enforced or (when routed
+    /// experts are not fully resident) `routedExpertBytes + nonExpertModelBytes`
+    /// exceeds three quarters of physical memory.
     public var expertsBypassFileCache: Bool?
     /// Enable the Dual-FD Selective UBC Victim Cache when `F_NOCACHE` is active
     /// on v2 `EXPB` expert bundles; nil defaults to
@@ -547,17 +554,28 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     }
 
     /// Capability rule for `F_NOCACHE` on routed-expert descriptors: enabled
-    /// whenever the OS enforces a per-process memory limit OR the model's
-    /// routed experts exceed physical memory (so streaming misses would flood
-    /// UBC and drive VM compression).
+    /// whenever the OS enforces a per-process memory limit OR (when routed
+    /// experts are not fully resident) the full unheld model footprint
+    /// (`routedExpertBytes + nonExpertModelBytes`) exceeds three quarters of
+    /// physical memory (so streaming misses would flood UBC and drive VM
+    /// compression / swap thrashing on 16–24 GB Macs while preserving warm UBC
+    /// on 32/64 GB Macs).
     public static func defaultExpertsBypassFileCache(
         physicalMemoryBytes: UInt64,
         processLimitBytes: UInt64?,
-        routedExpertBytes: UInt64? = nil
+        routedExpertBytes: UInt64? = nil,
+        nonExpertModelBytes: UInt64 = 0,
+        isResident: Bool = false
     ) -> Bool {
         if processLimitBytes != nil { return true }
-        if let routedExpertBytes, routedExpertBytes > physicalMemoryBytes {
-            return true
+        if isResident { return false }
+        if let routedExpertBytes {
+            let (sum, overflow) = routedExpertBytes.addingReportingOverflow(nonExpertModelBytes)
+            let footprint = overflow ? UInt64.max : sum
+            let threshold = physicalMemoryBytes - (physicalMemoryBytes / 4)
+            if footprint > threshold {
+                return true
+            }
         }
         return false
     }
@@ -571,13 +589,20 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     }
 
     /// Whether routed-expert reads open tile files with `F_NOCACHE`, resolved
-    /// against `routedExpertBytes` when the policy states no explicit override.
-    public func resolvedExpertsBypassFileCache(routedExpertBytes: UInt64?) -> Bool {
+    /// against `routedExpertBytes` and `nonExpertModelBytes` when the policy
+    /// states no explicit override.
+    public func resolvedExpertsBypassFileCache(
+        routedExpertBytes: UInt64?,
+        nonExpertModelBytes: UInt64 = 0,
+        isResident: Bool = false
+    ) -> Bool {
         if let explicit = expertsBypassFileCache { return explicit }
         return Self.defaultExpertsBypassFileCache(
             physicalMemoryBytes: resolvedPhysicalMemoryBytes,
             processLimitBytes: processLimitBytes,
-            routedExpertBytes: routedExpertBytes)
+            routedExpertBytes: routedExpertBytes,
+            nonExpertModelBytes: nonExpertModelBytes,
+            isResident: isResident)
     }
 
     /// Whether routed-expert reads open tile files with `F_NOCACHE` (without a
@@ -587,10 +612,18 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
     }
 
     /// Whether v2 routed-expert bundle misses use the Dual-FD Selective UBC
-    /// Victim Cache, resolved against `routedExpertBytes` when unset.
-    public func resolvedExpertsUseUBCVictimCache(routedExpertBytes: UInt64?) -> Bool {
+    /// Victim Cache, resolved against `routedExpertBytes` and
+    /// `nonExpertModelBytes` when unset.
+    public func resolvedExpertsUseUBCVictimCache(
+        routedExpertBytes: UInt64?,
+        nonExpertModelBytes: UInt64 = 0,
+        isResident: Bool = false
+    ) -> Bool {
         expertsUseUBCVictimCache
-            ?? resolvedExpertsBypassFileCache(routedExpertBytes: routedExpertBytes)
+            ?? resolvedExpertsBypassFileCache(
+                routedExpertBytes: routedExpertBytes,
+                nonExpertModelBytes: nonExpertModelBytes,
+                isResident: isResident)
     }
 
     /// Whether v2 routed-expert bundle misses use the Dual-FD Selective UBC
@@ -669,6 +702,7 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
         physicalMemoryBytes: UInt64? = nil,
         processLimitBytes: UInt64?,
         routedExpertBytes: UInt64? = nil,
+        nonExpertModelBytes: UInt64 = 0,
         name: String? = nil
     ) -> Qwen4MemoryPolicy {
         let resolvedName = name ?? (processLimitBytes != nil ? "iOS" : "Mac")
@@ -686,7 +720,8 @@ public struct Qwen4MemoryPolicy: Codable, Equatable, Sendable {
                 physicalMemoryBytes: physicalMemoryBytes ?? processLimitBytes
                     ?? ProcessInfo.processInfo.physicalMemory,
                 processLimitBytes: processLimitBytes,
-                routedExpertBytes: $0)
+                routedExpertBytes: $0,
+                nonExpertModelBytes: nonExpertModelBytes)
         }
         var policy = Qwen4MemoryPolicy(
             name: resolvedName, transientExecutionBytes: unattributedBytes,

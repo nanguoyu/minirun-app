@@ -60,7 +60,11 @@ public struct Qwen4ModelOptions: Sendable {
     /// memory plan states it (`Qwen4MemoryPlan.heldExpertsPerLayer`). Ignored
     /// when every expert is resident.
     public var heldExpertsPerLayer: Int = 0
-    public var expertQueueDepth: Int = 4
+    /// Optional explicit reader concurrency override for the expert store;
+    /// `nil` uses the capability-scaled default (`8` on iOS/iPadOS,
+    /// `min(16, max(8, activeProcessorCount))` on macOS for v2 `EXPB` bundles;
+    /// `3 * expertsPerToken` for v1 held pools).
+    public var expertQueueDepth: Int? = nil
     /// Read whole tiles and check each tile's SHA-256.
     public var verifiesTileDigests: Bool = true
     /// Positions behind the end a state can be truncated to.
@@ -939,8 +943,12 @@ public final class Qwen4Model {
     }
 
     /// One token at `state.position`; `onLayerCompleted` as for ``prefill(_:state:passTokens:lastTokenAlone:onLayerCompleted:)``.
+    /// When `writeLogits` is `false`, the native output head skips writing the
+    /// full BF16 logits buffer to DRAM (materializing a row lazily only if
+    /// `step.logits` is later requested).
     public func decode(
         _ token: Int, state: inout Qwen4ModelState,
+        writeLogits: Bool = true,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Qwen4Step {
         experts.countingPhase = .decode
@@ -948,7 +956,9 @@ public final class Qwen4Model {
         var native: Qwen4Step?
         if options.nativeDecode {
             if try usesNativeDecode(state: state) {
-                native = try nativeDecode(token, state: &state, onLayerCompleted: onLayerCompleted)
+                native = try nativeDecode(
+                    token, state: &state, writeLogits: writeLogits,
+                    onLayerCompleted: onLayerCompleted)
             } else {
                 nativeDecodeFallbackSteps += 1
             }
@@ -1665,6 +1675,7 @@ public final class Qwen4Model {
     /// ``pass(_:state:onLayerCompleted:keepsStreams:)`` at one token.
     private func nativeDecode(
         _ token: Int, state: inout Qwen4ModelState,
+        writeLogits: Bool = true,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
     ) throws -> Qwen4Step {
         let started = MonotonicClock.now()
@@ -1716,6 +1727,7 @@ public final class Qwen4Model {
             let lastLayer = native.layers[native.layers.count - 1]
             let headResult = try nativeHead.run(
                 streams: Qwen4NativeLayer.Ref(lastLayer.hiddenOut), rows: 1,
+                writeLogits: writeLogits,
                 alongside: { if !output.pending.isEmpty { eval(output.pending) } })
             clock.add(\.headComputeSeconds, nanoseconds: MonotonicClock.now() &- headStarted)
             greedy = headResult.greedy[0]
@@ -1811,14 +1823,15 @@ public final class Qwen4Model {
         var context = state.ngram
         let rows = try hasher.rows(tokens: tokens, context: &context)
         let table = container.ngramTable
-        let pages = Set(try rows.flatMap { $0 }.map { try table.layout.locate(row: $0).pageOffset })
         let started = MonotonicClock.now()
-        let embeddings = try table.embeddings(rows: rows, mode: options.rowDequantization)
-            .asType(hidden.dtype)
+        let fetched = try table.embeddingsWithStats(rows: rows, mode: options.rowDequantization)
+        let embeddings = fetched.embeddings.asType(hidden.dtype)
         eval(embeddings)
-        container.reads.record(
-            .ngram, bytes: pages.count * table.layout.pageBytes, reads: pages.count,
-            seconds: MonotonicClock.seconds(since: started))
+        if fetched.pagesRead > 0 {
+            container.reads.record(
+                .ngram, bytes: fetched.pagesRead * table.layout.pageBytes, reads: fetched.pagesRead,
+                seconds: MonotonicClock.seconds(since: started))
+        }
         var convolution = state.convolution
         var window: MLXArray?
         let output = try Qwen4PLE.output(

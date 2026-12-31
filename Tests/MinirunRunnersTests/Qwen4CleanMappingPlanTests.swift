@@ -175,8 +175,12 @@ final class Qwen4CleanMappingPlanTests: XCTestCase {
                             policy: shape.policy.withContext(positions), budgetBytes: 0,
                             heldExpertsPerLayer: plan.heldExpertsPerLayer)
                         XCTAssertLessThanOrEqual(
-                            priced.requiredBytes + priced.mappedResidentBytes, rule.ceilingBytes,
-                            "\(shape.name) \(budget): margin, the mapped bytes resident")
+                            priced.requiredBytes, rule.ceilingBytes,
+                            "\(shape.name) \(budget): Jetsam dirty margin")
+                        XCTAssertLessThanOrEqual(
+                            priced.requiredBytes + priced.mappedResidentBytes,
+                            rule.physicalCeilingBytes,
+                            "\(shape.name) \(budget): physical RAM margin, mapped bytes resident")
                     }
                 }
             }
@@ -271,16 +275,18 @@ final class Qwen4CleanMappingPlanTests: XCTestCase {
                         bounds[key] = choice.bound
                         XCTAssertLessThanOrEqual(plan.heldExpertsPerLayer, choice.deviceWidth, key)
                         if plan.heldExpertsPerLayer > 0 {
-                            // The margin's physical memory: the plan's bytes and,
-                            // locked, the mapped ones, priced at the chat the
-                            // width was chosen for.
+                            // Both separated margins hold: dirty footprint under Jetsam's
+                            // 3/4 ceiling, and dirty + locked clean-mapped under physical
+                            // RAM's 3/4 ceiling.
                             let priced = Qwen4MemoryPlan.plan(
                                 rung: .layerDenseAndHead, census: Self.census(mapping), config: config,
                                 policy: policy.withContext(positions), budgetBytes: 0,
                                 heldExpertsPerLayer: plan.heldExpertsPerLayer)
                             XCTAssertLessThanOrEqual(
+                                priced.requiredBytes, rule.ceilingBytes, "\(key): Jetsam dirty margin")
+                            XCTAssertLessThanOrEqual(
                                 priced.requiredBytes + (locked ? priced.mappedResidentBytes : 0),
-                                rule.ceilingBytes, "\(key): margin")
+                                rule.physicalCeilingBytes, "\(key): physical RAM margin")
                         }
                         cells.append(
                             "\(name) \(plan.heldExpertsPerLayer) (\(choice.bound.rawValue); budget "
@@ -302,14 +308,16 @@ final class Qwen4CleanMappingPlanTests: XCTestCase {
         XCTAssertEqual(widths["iPad mini 12 GB locked Balanced none"], 51)
         XCTAssertEqual(widths["iPad mini 12 GB locked Maximum none"], 74)
         XCTAssertEqual(bounds["iPad mini 12 GB locked Maximum none"], .device)
-        // Locked, the phone's margin holds it where it was: mapping frees
-        // footprint, not physical memory.
-        XCTAssertEqual(widths["iPhone 8 GB locked Maximum route 2A"], 19)
-        XCTAssertEqual(widths["iPhone 8 GB locked Maximum all"], 19)
-        XCTAssertEqual(bounds["iPhone 8 GB locked Maximum all"], .margin)
-        // Balanced, whose budget funded none, gains up to the margin.
-        XCTAssertEqual(widths["iPhone 8 GB locked Balanced all"], 19)
-        XCTAssertEqual(bounds["iPhone 8 GB locked Balanced all"], .margin)
+        // Locked with clean mapping: clean pages sit outside Jetsam (`dirty <= 4.74 GB`)
+        // and count against physical RAM (`dirty + mapped <= 5.92 GB`), so the GPU ceiling
+        // (33, `5.67 GB`) binds cleanly when all dense+head weights map clean, and Route 2A's
+        // partial mapping lifts Maximum from 19 to 31 (still within Jetsam dirty ceiling).
+        XCTAssertEqual(widths["iPhone 8 GB locked Maximum route 2A"], 31)
+        XCTAssertEqual(widths["iPhone 8 GB locked Maximum all"], 33)
+        XCTAssertEqual(bounds["iPhone 8 GB locked Maximum all"], .device)
+        // Balanced (3.48 GB), whose budget funded none unmapped, now fills up to the GPU ceiling.
+        XCTAssertEqual(widths["iPhone 8 GB locked Balanced all"], 33)
+        XCTAssertEqual(bounds["iPhone 8 GB locked Balanced all"], .device)
         // Unlocked (the margin as it stood before it counted mapped bytes),
         // the phone's GPU ceiling binds, at its record's 33.
         XCTAssertEqual(widths["iPhone 8 GB unlocked Maximum route 2A"], 31)

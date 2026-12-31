@@ -393,6 +393,12 @@ public enum Qwen4ExpertPoolSetting {
     /// opened.
     public static let defaultRoutedExpertBytes: UInt64 = 18_119_393_280
 
+    /// Reference non-expert resident footprint of Qwen4-35B-A3B (artifact A:
+    /// dense layers + final mixer + output head + MTP dense, ~2.41 GB) used
+    /// alongside ``defaultRoutedExpertBytes`` when resolving `F_NOCACHE` /
+    /// overlap defaults before a container is opened.
+    public static let defaultNonExpertModelBytes: UInt64 = 2_408_868_736
+
     /// Reference `.everything` budget threshold of Qwen4-35B-A3B (~21.5 GB:
     /// ~20.47 GB pinned dense + head + routed experts plus state and cache)
     /// used when resolving the default held-pool policy before a container
@@ -1452,9 +1458,13 @@ final class Qwen4RunEngine: @unchecked Sendable {
             options.locksHeldExperts = locksHeldExperts
             options.memoryLockCalls = memoryLockCalls
             options.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache(
-                routedExpertBytes: ladder.census.routedExpertBytes)
+                routedExpertBytes: ladder.census.routedExpertBytes,
+                nonExpertModelBytes: ladder.census.nonExpertModelBytes,
+                isResident: residency.pinsExperts)
             options.expertsUseUBCVictimCache = policy.resolvedExpertsUseUBCVictimCache(
-                routedExpertBytes: ladder.census.routedExpertBytes)
+                routedExpertBytes: ladder.census.routedExpertBytes,
+                nonExpertModelBytes: ladder.census.nonExpertModelBytes,
+                isResident: residency.pinsExperts)
             options.mapsCleanResidentTensors =
                 mapsCleanResidentWeights && container.isOnInternalNonRemovableStorage
                 && !refusesCleanMappingForTesting

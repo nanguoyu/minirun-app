@@ -134,6 +134,14 @@ struct MemoryDialScale: Equatable {
         var preset: UInt64?
     }
 
+    /// The slider's left stop for `plan`: never below the reachable `Minimum`
+    /// preset so the thumb cannot travel to the left of the `Minimum` tick.
+    static func minimumStop(for plan: BudgetPlan) -> UInt64 {
+        let refusal = plan.profile.refusalThresholdBytes
+        let floorPreset = plan.budget(for: .floor)
+        return floorPreset <= plan.deviceCeilingBytes ? max(refusal, floorPreset) : refusal
+    }
+
     let minimum: UInt64
     let maximum: UInt64
     let width: CGFloat
@@ -436,7 +444,7 @@ private struct MemoryDialControl: View {
     /// Haptic triggers.
     @State private var stopHits = 0
     @State private var presetLandings = 0
-    private var minimum: UInt64 { plan.profile.refusalThresholdBytes }
+    private var minimum: UInt64 { MemoryDialScale.minimumStop(for: plan) }
     private var maximum: UInt64 { plan.deviceCeilingBytes }
     private var trackHeight: CGFloat { MRLayout.dialTrackHeight }
     private var thumbSize: CGFloat {

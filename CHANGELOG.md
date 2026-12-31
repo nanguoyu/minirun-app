@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.7 (2026123101), 2026-12-31
+
+- **Cross-platform 3-bit Qwen4 (`oQ3e-mtp` and `IQ3_XXS`) speedups and Apple9/Apple10 FP16 kernels**:
+  - **Automatic Apple9/Apple10 FP16 expert kernels**: Enables dual-issue FP32+FP16 (`Apple9`: A18 Pro, M4) and pure FP16 `half2` (`Apple10`: A20 Pro, M5) 3-bit, 4-bit, and 8-bit expert kernels with exact power-of-two activation scaling and float64 rounding parity while keeping Apple7/Apple8 on FP32.
+  - **GPU hit-chain execution**: Mirrors the SLRU expert slab slot table into a shared Metal buffer and chains consecutive 100%-hit layers in a single command buffer without host `waitUntilCompleted()` drains (M1 Max `oQ3e-mtp` `d=0` command buffers `-53.7%`, sync bubble `-39.6%`, `+7.7%` to `+8.1%` throughput; `ov=1 + F_NOCACHE` `MTP d=3` host waits `-46%`, exact 0-bit-diff parity).
+  - **Compact MTP draft head, fused greedy output head, and PLE caches**: Adds an indirect-indexed adaptive compact draft vocabulary (`<= 36,864` IDs, `144 KiB`, zero weight copies, full `248,320`-row `lm_head` retained for verification with 100% greedy token parity), greedy-only `FC_WRITE_LOGITS = false` + 6-bit wide `uint16_t` `lm_head`, bounded `4 MiB` n-gram and `1 MiB` embedding LRU caches, and multi-row PLE weight hoisting (M1 Max `oQ3e-mtp` `MTP d=3` draft time `-21.8%` to `-36.1%`, throughput `+3.0%` to `+5.4%` gated / `+10.9%` to `+14.3%` ungated).
+  - **Deduplicated multi-row verify experts, 5/6-bit dense wide loads, and zero-alloc hot path**: Splits verify routed gate/up into zero-barrier overlapping singleton and compacted 2-token pair pipelines with compacted multi-row down projection, alignment-guarded (`FC_ALIGNED`) pure 32-bit `uint16_t` 5/6-bit dense loads, `sharedAct` hoisting in `Is == 512` verify combine, and zero-allocation `setEntries` / RoPE updates (M1 Max `oQ3e-mtp` `nativeLayerGPU` median `-10.1%`, `d=0` `+5.7%`, `64/64` exact parity).
+  - **3-bit GGML (`IQ3_XXS`) threadgroup LUT, predictive iOS poll, and multi-turn KV growth**: Moves `ggml_matvec_dedup_iq3_xxs` LUTs to threadgroup memory (`-20.0%` / `1.25x` microbench, `0` bit diffs), replaces per-layer iOS router-wait semaphores with 6-bucket predictive sleep-then-poll, reuses grown QSA/MTP KV buffers across multi-turn chats without re-prefill, and scopes iOS slab `mlock` to foreground sessions (immediate unwiring on background or memory pressure).
+- **Native Qwen4 decode default-on and cross-device memory/I/O tuning**:
+  - Defaults `Decode with native kernels (Qwen4)` to on for fresh installs.
+  - Prices full unheld model footprint (`routedExpertBytes + nonExpertModelBytes > physicalMemory * 3/4`) so 16 GB Macs running `oQ3e-mtp` enable `F_NOCACHE`, `UBCVictimCache`, and `ov=1`.
+  - Separates Jetsam dirty headroom from physical RAM `3/4` headroom, raising 8 GB iPhone `5.80 GB` `oQ3e-mtp` held experts from `36` to `47` per layer without exceeding Jetsam or physical limits.
+  - Scales un-overridden v2 `EXPB` expert I/O readers to `8` on iOS/iPadOS and `min(16, max(8, activeProcessorCount))` on macOS.
+- **macOS 26 inspector fit and Memory Dial `Minimum` alignment fixes**:
+  - Adds `MacFlexibleColumnWidthLayout` to `ConversationView` so opening the macOS 26 inspector at standard window widths (`960 pt`) keeps all columns and controls inside the frame without overflowing.
+  - Stops adding unused `floorStreamBytes` to clean-mapped Qwen4 containers (`oQ3e-mtp`, `oQ4e-mtp`) that already run `.layerDenseAndHead` at `minimum`, and clamps the Memory Dial slider's left stop to the reachable `Minimum` preset so the thumb cannot travel left of the `Minimum` tick.
+
 ## 0.8.6 (2026123004), 2026-12-30
 
 - Faster native 3-bit **Qwen4 35B-A3B (`oQ3e-mtp`)** Metal kernels: upgrades

@@ -197,6 +197,12 @@ public final class Qwen4ChatSession {
                 _ prefill: Bool, _ passes: Int, _ seconds: Double, _ timings: Qwen4PassTimings,
                 _ logits: [Float]
             ) -> Void
+        {
+            didSet { observesEagerLogits = true }
+        }
+        /// Whether the caller installed an eager ``passCompleted`` closure that
+        /// consumes full host logits on every step.
+        private(set) var observesEagerLogits: Bool
         /// Optional deferred variant of ``passCompleted`` that receives a lazy
         /// host-logits closure instead of eagerly copying `[vocabulary]` floats
         /// to CPU on every pass. When set, ``passCompleted`` is not invoked.
@@ -216,9 +222,9 @@ public final class Qwen4ChatSession {
             token: @escaping (Int, Int, Double) -> Void = { _, _, _ in },
             layer: @escaping (Int, Int) -> Void = { _, _ in },
             decodeStep: @escaping (Int) -> Void = { _ in },
-            passCompleted: @escaping (Bool, Int, Double, Qwen4PassTimings, [Float]) -> Void = {
-                _, _, _, _, _ in
-            },
+            passCompleted: (
+                (Bool, Int, Double, Qwen4PassTimings, [Float]) -> Void
+            )? = nil,
             passCompletedLazy: (
                 (Bool, Int, Double, Qwen4PassTimings, @escaping @Sendable () -> [Float]) -> Void
             )? = nil,
@@ -230,7 +236,8 @@ public final class Qwen4ChatSession {
             self.token = token
             self.layer = layer
             self.decodeStep = decodeStep
-            self.passCompleted = passCompleted
+            self.observesEagerLogits = (passCompleted != nil)
+            self.passCompleted = passCompleted ?? { _, _, _, _, _ in }
             self.passCompletedLazy = passCompletedLazy
         }
     }
@@ -461,8 +468,11 @@ public final class Qwen4ChatSession {
                     throw Stopped(underlying: error, generatedTokenIDs: generated, prefillCompleted: true)
                 }
                 observer.decodeStep(generated.count)
+                let writeLogits = !(sampler.parameters.isGreedy && !observer.observesEagerLogits)
                 do {
-                    current = try model.decode(token, state: &state, onLayerCompleted: observer.layer)
+                    current = try model.decode(
+                        token, state: &state, writeLogits: writeLogits,
+                        onLayerCompleted: observer.layer)
                 } catch {
                     // A step that failed part way leaves no state to continue.
                     isUsable = false
@@ -529,10 +539,11 @@ public final class Qwen4ChatSession {
                     // The verify pass is the cycle's one pass of the model's
                     // layers, so it tells the grid each of them; the draft
                     // head's one layer is not counted among them.
+                    let writeLogits = !(sampler.parameters.isGreedy && !observer.observesEagerLogits)
                     proposal = try Qwen4MTPDecoding.propose(
                         model: model, state: &state, head: &mtpState, sam: samDrafter, pending: token,
                         depth: k, sampler: sampler, generationPosition: generated.count,
-                        onLayerCompleted: observer.layer)
+                        writeLogits: writeLogits, onLayerCompleted: observer.layer)
                     for (index, candidate) in proposal.candidates.enumerated() {
                         kept = index + 1
                         if stopTokenIDs.contains(candidate) {

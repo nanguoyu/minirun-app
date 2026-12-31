@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXBridge
+import Metal
 import StorageCore
 
 /// Eviction policy for ``Qwen4ExpertSlabPool``'s per-layer slots.
@@ -32,7 +33,12 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
 
     let inner: ExpertSlabPool
 
+    init(inner: ExpertSlabPool) {
+        self.inner = inner
+    }
+
     public var width: Int { inner.width }
+    public var slabGeneration: UInt64 { inner.slabGeneration }
     public var verifiesTileDigests: Bool { inner.verifiesTileDigests }
     public var bypassesFileCache: Bool { inner.bypassesFileCache }
     public var usesUBCVictimCache: Bool { inner.usesUBCVictimCache }
@@ -312,6 +318,36 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
 
     func slabStacks(layer: Int) throws -> Qwen4MoE.ExpertStacks {
         try inner.slabStacks(layer: layer).asQwen4Stacks()
+    }
+
+    // MARK: - GPU slot table mirror
+
+    public static func gpuSlotTableByteCount(layerCount: Int, expertCount: Int) -> Int {
+        ExpertSlabPool.gpuSlotTableByteCount(layerCount: layerCount, expertCount: expertCount)
+    }
+
+    public func attachGPUSlotTable(_ buffer: MTLBuffer, layerCount: Int, expertCount: Int) throws {
+        try inner.attachGPUSlotTable(buffer, layerCount: layerCount, expertCount: expertCount)
+    }
+
+    public func makeGPUSlotTable(
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        layerCount: Int? = nil,
+        expertCount: Int? = nil,
+        options: MTLResourceOptions = .storageModeShared
+    ) throws -> MTLBuffer {
+        try inner.makeGPUSlotTable(
+            device: device, layerCount: layerCount, expertCount: expertCount, options: options)
+    }
+
+    public func detachGPUSlotTable() {
+        inner.detachGPUSlotTable()
+    }
+
+    public var attachedGPUSlotTable: MTLBuffer? { inner.attachedGPUSlotTable }
+
+    public func beginGPUBatch(layers layerRange: Range<Int>) -> ExpertSlabPool.GPUBatchPin? {
+        inner.beginGPUBatch(layers: layerRange)
     }
 
     // MARK: - Test seams & helpers

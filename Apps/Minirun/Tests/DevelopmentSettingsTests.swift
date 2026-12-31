@@ -30,6 +30,9 @@ final class DevelopmentSettingsTests: XCTestCase {
     /// device's capability rules (`DECISIONS.md` entry 3).
     static var switchesOnByDefault: Set<String> {
         var keys = Set<String>()
+        if Qwen4NativeDecodeSetting.defaultValue {
+            keys.insert(Qwen4NativeDecodeSetting.defaultsKey)
+        }
         if Qwen4NativeHitWhileMissSetting.defaultValue {
             keys.insert(Qwen4NativeHitWhileMissSetting.defaultsKey)
         }
@@ -260,40 +263,43 @@ final class DevelopmentSettingsTests: XCTestCase {
 
     // MARK: The native decode pass
 
-    /// On every platform the native switch is off until set, and set it
-    /// sends the next Qwen4 reply through the native decode pass: the
-    /// product instance stores it where the turn's runner reads it, the
-    /// runner takes it for the model's options and prices it in its memory
-    /// policy, and the memory dial's plan prices it while it is on. A preview
-    /// instance keeps the value to itself.
+    /// On every platform the native switch is on by default (owner-approved)
+    /// and sends the next Qwen4 reply through the native decode pass; turning
+    /// it off switches back to MLX: the product instance stores it where the
+    /// turn's runner reads it, the runner takes it for the model's options and
+    /// prices it in its memory policy, and the memory dial's plan prices it
+    /// while it is on. A preview instance keeps the value to itself.
     func testTheNativeSwitchSendsTheNextQwen4ReplyThroughTheNativePass() throws {
         let item = DevelopmentSwitches.nativeQwen4Decode
         XCTAssertTrue(DevelopmentSwitches.all.contains(item))
         XCTAssertEqual(item.id, "minirun.development.qwen4NativeDecode")
-        XCTAssertFalse(item.defaultValue)
+        XCTAssertTrue(item.defaultValue)
         let suite = "minirun.development.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let chat = Conversation(
             settings: ConversationSettings(model: .qwen4_35BA3B, memoryBudgetBytes: 1))
-        let off = Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
-        XCTAssertFalse(off.nativeDecode)
-        XCTAssertNotEqual(off.policy.nativeDecode, true)
+        let defaultRunner = Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
+        XCTAssertTrue(defaultRunner.nativeDecode)
+        XCTAssertEqual(defaultRunner.policy.nativeDecode, true)
 
         let product = AppModel(
             entries: CatalogFixtures.all, catalogSnapshot: CatalogFixtures.snapshot,
             store: .ephemeral(), userDefaults: defaults, persistsDefaults: true,
             downloadServices: .preview(entries: CatalogFixtures.all), startDiscovery: false)
+        XCTAssertTrue(product.isDevelopmentSwitchOn(item))
+        product.setDevelopmentSwitch(item, isOn: false)
         XCTAssertFalse(product.isDevelopmentSwitchOn(item))
+        XCTAssertFalse(Qwen4NativeDecodeSetting.isEnabled(in: defaults))
+        let off = Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
+        XCTAssertFalse(off.nativeDecode)
+        XCTAssertNotEqual(off.policy.nativeDecode, true)
         product.setDevelopmentSwitch(item, isOn: true)
         XCTAssertTrue(product.isDevelopmentSwitchOn(item))
         XCTAssertTrue(Qwen4NativeDecodeSetting.isEnabled(in: defaults))
         let on = Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults)
         XCTAssertTrue(on.nativeDecode)
         XCTAssertEqual(on.policy.nativeDecode, true)
-        product.setDevelopmentSwitch(item, isOn: false)
-        XCTAssertFalse(
-            Qwen4ProductRuntimeProvider.runner(for: chat, chat: nil, defaults: defaults).nativeDecode)
 
         // The dial prices the pass the next reply takes, at a budget whose
         // plan the pass runs on (Generous: dense weights, head and a held
@@ -309,20 +315,20 @@ final class DevelopmentSettingsTests: XCTestCase {
         let id = try XCTUnwrap(model.conversations.first?.id)
         let start = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
         model.setBudget(start.budget(for: .generous), in: id)
-        let mlx = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
-        let mlxPlan = try XCTUnwrap(mlx.qwen4Plan)
-        XCTAssertNil(mlxPlan.nativeDecodeBytes)
-        XCTAssertTrue(
-            mlxPlan.rung == .everything || mlxPlan.heldExpertsPerLayer > 0,
-            "\(mlxPlan.rung), \(mlxPlan.heldExpertsPerLayer) a layer")
-        model.setDevelopmentSwitch(item, isOn: true)
-        let native = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
-        let priced = try XCTUnwrap(try XCTUnwrap(native.qwen4Plan).nativeDecodeBytes)
+        let nativeDefault = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        let defaultPlan = try XCTUnwrap(nativeDefault.qwen4Plan)
+        let priced = try XCTUnwrap(defaultPlan.nativeDecodeBytes)
         XCTAssertGreaterThan(priced, 0)
-        XCTAssertNil(previewDefaults.object(forKey: item.id))
+        XCTAssertTrue(
+            defaultPlan.rung == .everything || defaultPlan.heldExpertsPerLayer > 0,
+            "\(defaultPlan.rung), \(defaultPlan.heldExpertsPerLayer) a layer")
         model.setDevelopmentSwitch(item, isOn: false)
+        let mlx = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
+        XCTAssertNil(try XCTUnwrap(mlx.qwen4Plan).nativeDecodeBytes)
+        XCTAssertNil(previewDefaults.object(forKey: item.id))
+        model.setDevelopmentSwitch(item, isOn: true)
         let again = try XCTUnwrap(model.budgetPlan(for: try XCTUnwrap(model.conversation(id))))
-        XCTAssertNil(try XCTUnwrap(again.qwen4Plan).nativeDecodeBytes)
+        XCTAssertGreaterThan(try XCTUnwrap(try XCTUnwrap(again.qwen4Plan).nativeDecodeBytes), 0)
     }
 
     /// The overlap switch defaults from capability (`expertsBypassFileCache && supportsApple9`):
@@ -345,6 +351,33 @@ final class DevelopmentSettingsTests: XCTestCase {
         XCTAssertTrue(
             Qwen4NativeHitWhileMissSetting.defaultValue(
                 expertsBypassFileCache: true, supportsApple9: true))
+
+        // F-A1 integration: 16 GB Mac with oQ3e-mtp and 16/24 GB Mac with default Qwen4 footprint
+        // activate F_NOCACHE -> ov=1 on Apple9+, while 32/64 GB Mac stay warm-UBC -> ov=0.
+        let gib: UInt64 = 1 << 30
+        let mac16BypassOQ3E = Qwen4MemoryPolicy.forMac(memoryBytes: 16 * gib)
+            .resolvedExpertsBypassFileCache(
+                routedExpertBytes: 14_092_861_440, nonExpertModelBytes: 2_075_765_632)
+        let mac24BypassDefault = Qwen4MemoryPolicy.forMac(memoryBytes: 24 * gib)
+            .resolvedExpertsBypassFileCache(
+                routedExpertBytes: Qwen4ExpertPoolSetting.defaultRoutedExpertBytes,
+                nonExpertModelBytes: Qwen4ExpertPoolSetting.defaultNonExpertModelBytes)
+        let mac32BypassDefault = Qwen4MemoryPolicy.forMac(memoryBytes: 32 * gib)
+            .resolvedExpertsBypassFileCache(
+                routedExpertBytes: Qwen4ExpertPoolSetting.defaultRoutedExpertBytes,
+                nonExpertModelBytes: Qwen4ExpertPoolSetting.defaultNonExpertModelBytes)
+        XCTAssertTrue(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: mac16BypassOQ3E, supportsApple9: true))
+        XCTAssertFalse(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: mac16BypassOQ3E, supportsApple9: false))
+        XCTAssertTrue(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: mac24BypassDefault, supportsApple9: true))
+        XCTAssertFalse(
+            Qwen4NativeHitWhileMissSetting.defaultValue(
+                expertsBypassFileCache: mac32BypassDefault, supportsApple9: true))
 
         let item = DevelopmentSwitches.nativeQwen4HitWhileMiss
         XCTAssertTrue(DevelopmentSwitches.all.contains(item))
@@ -373,7 +406,11 @@ final class DevelopmentSettingsTests: XCTestCase {
         XCTAssertEqual(product.isDevelopmentSwitchOn(item), overridden)
         XCTAssertEqual(Qwen4NativeHitWhileMissSetting.isEnabled(in: defaults), overridden)
         XCTAssertEqual(runner().nativeHitWhileMiss, overridden)
+        XCTAssertTrue(runner().nativeDecode)
+
+        product.setDevelopmentSwitch(DevelopmentSwitches.nativeQwen4Decode, isOn: false)
         XCTAssertFalse(runner().nativeDecode)
+        XCTAssertEqual(runner().nativeHitWhileMiss, overridden)
 
         product.setDevelopmentSwitch(DevelopmentSwitches.nativeQwen4Decode, isOn: true)
         XCTAssertTrue(runner().nativeDecode)
@@ -475,6 +512,16 @@ final class DevelopmentSettingsTests: XCTestCase {
         let plain = InstrumentMemory(
             usedBytes: 2_700_000_000, peakBytes: 2_770_000_000, limitBytes: 3_480_000_000)
         XCTAssertEqual(plain.figures.map(\.label), ["Used", "Peak", "Limit"])
+    }
+
+    func testNativeDecodeDefaultsTrueOnFreshInstall() throws {
+        XCTAssertTrue(
+            Qwen4NativeDecodeSetting.defaultValue,
+            "F-B14: Qwen4NativeDecodeSetting.defaultValue must be true on fresh installs")
+        let suite = "minirun.development.fb14.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(Qwen4NativeDecodeSetting.isEnabled(in: defaults))
     }
 }
 

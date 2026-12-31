@@ -708,9 +708,13 @@ public final class OpenAIRunnerCoordinator: LocalAPIBackend, @unchecked Sendable
                 options.verifiesTileDigests = false
                 options.streamSchedule = plan.streamSchedule
                 options.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache(
-                    routedExpertBytes: ladder.census.routedExpertBytes)
+                    routedExpertBytes: ladder.census.routedExpertBytes,
+                    nonExpertModelBytes: ladder.census.nonExpertModelBytes,
+                    isResident: residency.pinsExperts)
                 options.expertsUseUBCVictimCache = policy.resolvedExpertsUseUBCVictimCache(
-                    routedExpertBytes: ladder.census.routedExpertBytes)
+                    routedExpertBytes: ladder.census.routedExpertBytes,
+                    nonExpertModelBytes: ladder.census.nonExpertModelBytes,
+                    isResident: residency.pinsExperts)
                 options.mapsCleanResidentTensors = container.isOnInternalNonRemovableStorage
                 options.nativeDecode = turnIsNative
                 options.residencyReservedHeadroomBytes =

@@ -183,10 +183,11 @@ public final class Qwen4NativeMTP {
         compileOptions.languageVersion = .version3_1
         if #available(macOS 15.0, iOS 18.0, *) {
             compileOptions.mathMode = .safe
+            compileOptions.mathFloatingPointFunctions = .precise
         } else {
             compileOptions.fastMathEnabled = false
         }
-        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe|rowsMax=\(Self.maximumRows)|qbits=356m"
+        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe-precise|rowsMax=\(Self.maximumRows)|qbits=356m2"
         let pipelineCache = Qwen4NativePipelineCache(
             device: device, label: "qwen4-mtp", source: Qwen4NativeMTPKernels.source,
             compileSignature: signature, cacheDirectory: kernels.pipelineCacheDirectory)
@@ -530,6 +531,8 @@ public final class Qwen4NativeMTP {
         heldWidth: Int?,
         unit: String,
         drafts: Bool,
+        draftTokenIDs: [UInt32]? = nil,
+        draftTokenVersion: UInt64 = 0,
         rowsWorkspace: (() throws -> Qwen4NativeLayer.RowsWorkspace)? = nil
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
         let n: Int
@@ -588,12 +591,14 @@ public final class Qwen4NativeMTP {
                 if n == 1 {
                     return try runOneRow(
                         embedded: embedRef, embedEncode: embedEncode, streams: streamsRef, cache: &cache,
-                        experts: experts, unit: unit, drafts: drafts)
+                        experts: experts, unit: unit, drafts: drafts,
+                        draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion)
                 } else {
                     return try runMultiRow(
                         embedded: embedRef, embedEncode: embedEncode, streams: streamsRef, rows: n,
                         cache: &cache, experts: experts, heldWidth: heldWidth, unit: unit,
-                        drafts: drafts, rowsWorkspace: rowsWorkspace)
+                        drafts: drafts, draftTokenIDs: draftTokenIDs,
+                        draftTokenVersion: draftTokenVersion, rowsWorkspace: rowsWorkspace)
                 }
             }
             }
@@ -607,7 +612,9 @@ public final class Qwen4NativeMTP {
         cache: inout Qwen4SparseAttentionCache,
         experts: Qwen4NativeHeldExperts?,
         unit: String,
-        drafts: Bool
+        drafts: Bool,
+        draftTokenIDs: [UInt32]?,
+        draftTokenVersion: UInt64
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
         defer {
             mtpLayer.clearBoundCache()
@@ -625,6 +632,8 @@ public final class Qwen4NativeMTP {
             else {
                 throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
             }
+            var ended = false
+            defer { if !ended { encoder.endEncoding() } }
             if let embedEncode {
                 embedEncode(encoder)
                 kernels.barrier(encoder)
@@ -637,8 +646,10 @@ public final class Qwen4NativeMTP {
             if drafts {
                 kernels.barrier(encoder)
                 try mtpHead.encodeMargin(
-                    into: encoder, streams: Qwen4NativeLayer.Ref(mtpLayer.hiddenOut))
+                    into: encoder, streams: Qwen4NativeLayer.Ref(mtpLayer.hiddenOut),
+                    draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion)
             }
+            ended = true
             encoder.endEncoding()
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()
@@ -705,12 +716,16 @@ public final class Qwen4NativeMTP {
         else {
             throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
         }
+        var enc2Ended = false
+        defer { if !enc2Ended { enc2.endEncoding() } }
         mtpLayer.encode(enc2, only: nil, part: .back)
         if drafts {
             kernels.barrier(enc2)
             try mtpHead.encodeMargin(
-                into: enc2, streams: Qwen4NativeLayer.Ref(mtpLayer.hiddenOut))
+                into: enc2, streams: Qwen4NativeLayer.Ref(mtpLayer.hiddenOut),
+                draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion)
         }
+        enc2Ended = true
         enc2.endEncoding()
         cb2.commit()
         eval(nextCache.arrays)
@@ -766,6 +781,8 @@ public final class Qwen4NativeMTP {
         heldWidth: Int?,
         unit: String,
         drafts: Bool,
+        draftTokenIDs: [UInt32]?,
+        draftTokenVersion: UInt64,
         rowsWorkspace: (() throws -> Qwen4NativeLayer.RowsWorkspace)?
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
         let rw: Qwen4NativeLayer.RowsWorkspace
@@ -876,6 +893,8 @@ public final class Qwen4NativeMTP {
                 else {
                     throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
                 }
+                var encEnded = false
+                defer { if !encEnded { enc.endEncoding() } }
                 mtpLayer.encodeRowsExperts(enc, rows: n, first: first, count: pairCount)
                 if isLast {
                     kernels.barrier(enc)
@@ -884,9 +903,12 @@ public final class Qwen4NativeMTP {
                         kernels.barrier(enc)
                         let lastOffset = (n - 1) * streams * hidden * kernels.activationBytes
                         let lastRef = Qwen4NativeLayer.Ref(mtpLayer.rows!.hiddenOut, offset: lastOffset)
-                        try mtpHead.encodeMargin(into: enc, streams: lastRef)
+                        try mtpHead.encodeMargin(
+                            into: enc, streams: lastRef, draftTokenIDs: draftTokenIDs,
+                            draftTokenVersion: draftTokenVersion)
                     }
                 }
+                encEnded = true
                 enc.endEncoding()
                 cb.commit()
                 if isLast && !cacheEvaluated {

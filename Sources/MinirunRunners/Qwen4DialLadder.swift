@@ -476,12 +476,24 @@ public struct Qwen4DialLadder: Sendable, Equatable {
     }
 
     /// The Floor preset for a conversation reaching `positions`: the floor's
-    /// minimum (``floorMinimum(positions:)``) and ``floorStreamBytes``, so a
-    /// turn at Floor reads its dense weights ahead and its head in windows
-    /// (owner's decision, 2026-12-06). Where that is more than the device's
-    /// ceiling, the minimum. The minimum stays a budget the dial reaches.
+    /// minimum (``floorMinimum(positions:)``) plus ``floorStreamBytes`` when
+    /// that budget runs the streamed `.floor` rung, so a streamed turn reads
+    /// its dense weights ahead and its head in windows (owner's decision,
+    /// 2026-12-06). Clean-mapped containers (where `census.cleanMapping` maps
+    /// dense and head weights) already run `.layerDenseAndHead` at `minimum`
+    /// without head-window or dense read-ahead buffers, so their Floor preset
+    /// stays at `minimum`. Where the streamed sum exceeds the device's
+    /// ceiling, returns `minimum`.
     public func floorPreset(positions: Int) -> UInt64 {
         let minimum = floorMinimum(positions: positions)
+        guard
+            withoutNativePass.choice(
+                budgetBytes: minimum,
+                positions: positions + Self.floorTurnAllowanceTokens
+            )?.rung == .floor
+        else {
+            return minimum
+        }
         let streamed = minimum + floorStreamBytes
         return streamed <= policy.resolvedCeilingBytes ? streamed : minimum
     }

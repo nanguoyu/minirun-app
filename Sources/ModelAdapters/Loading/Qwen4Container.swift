@@ -172,6 +172,15 @@ enum Qwen4HostAllocation {
 /// bytes one tensor, one tile, one embedding row or one page occupies, into a
 /// page-aligned allocation that the resulting `MLXArray` adopts.
 public final class Qwen4Container: @unchecked Sendable {
+    /// Maximum host-memory byte budget for the pages in the bounded PLE n-gram LRU cache (`4 MiB`).
+    public static let maxEngramCacheBytes = 4 * 1024 * 1024
+    /// Maximum number of cached n-gram pages (`1,024` 4 KiB pages = `4 MiB`).
+    public static let maxEngramCachePages = 1_024
+    /// Maximum host-memory byte budget for the rows in the bounded embedding LRU cache (`1 MiB`).
+    public static let maxEmbeddingCacheBytes = 1 * 1024 * 1024
+    /// Maximum number of cached embedding rows (`256` rows, `<= 1 MiB`).
+    public static let maxEmbeddingCacheRows = 256
+
     public let config: Qwen4Config
     public let manifest: Qwen4Manifest
     public var behaviour: Qwen4ArtifactBehaviour { manifest.behaviour }
@@ -181,6 +190,12 @@ public final class Qwen4Container: @unchecked Sendable {
     /// containers may use read-only file-backed `mmap` for pinned weights;
     /// removable/external storage always uses bounded `pread` (ADR 0001).
     public let isOnInternalNonRemovableStorage: Bool
+    /// Whether bounded LRU caching is active for PLE n-gram pages (`<= 4 MiB`)
+    /// and token embedding rows (`<= 1 MiB`).
+    public let isPLECacheEnabled: Bool
+    /// Host-heap bytes the PLE n-gram and embedding LRU caches allocate, index
+    /// and allocator rounding included (`0` when ``isPLECacheEnabled`` is `false`).
+    public let pleHostCacheBudgetBytes: Int
     public let reads = Qwen4ReadCounter()
     public let ngramGeometry: Qwen4NGramGeometry
     public let ngramTable: Qwen4NGramTable
@@ -201,6 +216,21 @@ public final class Qwen4Container: @unchecked Sendable {
     }
 
     private let prefix: String
+    private struct EmbeddingGeometry {
+        let vocabulary: Int
+        let bits: Int
+        let groupSize: Int
+        let scalesDType: String
+        let biasesDType: String
+        let files: [String]
+        let offsets: [UInt64]
+        let rowBytes: [Int]
+        var totalRowBytes: Int { rowBytes[0] + rowBytes[1] + rowBytes[2] }
+    }
+    private let embeddingGeometry: EmbeddingGeometry
+    private let embeddingLock = NSLock()
+    private var embeddingDescriptors: [String: Int32]
+    private let embeddingRowCache: ByteBlockLRUCache<Int>
 
     /// Whether `directory` is confirmed to live on a local, internal,
     /// non-removable volume (ADR 0001 / Spec 4.5).
@@ -209,13 +239,16 @@ public final class Qwen4Container: @unchecked Sendable {
     }
 
     /// A container on a filesystem path.
-    public convenience init(directory: URL) throws {
+    public convenience init(
+        directory: URL,
+        enablePLECache: Bool = true
+    ) throws {
         let root = directory.standardizedFileURL.path
         try self.init(
             config: try Data(contentsOf: directory.appendingPathComponent("config.json")),
             manifest: try Data(contentsOf: directory.appendingPathComponent("manifest.json")),
             fileAccess: .filesystem, referencePrefix: root.hasSuffix("/") ? root : root + "/",
-            storageDirectory: directory)
+            storageDirectory: directory, enablePLECache: enablePLECache)
     }
 
     /// - Parameters:
@@ -225,9 +258,12 @@ public final class Qwen4Container: @unchecked Sendable {
     ///   - storageDirectory: the container's on-disk directory when known,
     ///     used to verify local internal non-removable storage before allowing
     ///     clean file-backed `mmap` of pinned tensors.
+    ///   - enablePLECache: enables the bounded `4 MiB` n-gram page LRU cache
+    ///     and `1 MiB` embedding row LRU cache (default `true`).
     public init(
         config configData: Data, manifest manifestData: Data, fileAccess: ModelFileAccess,
-        referencePrefix: String, storageDirectory: URL? = nil
+        referencePrefix: String, storageDirectory: URL? = nil,
+        enablePLECache: Bool = true
     ) throws {
         let config = try Qwen4Config(json: configData)
         let manifest = try Qwen4Manifest(json: manifestData)
@@ -332,7 +368,10 @@ public final class Qwen4Container: @unchecked Sendable {
         // Through `fileAccess`, like every other file: a rooted opener beneath
         // a verified artifact is the only way a sandboxed product reaches it.
         ngramTable = try Qwen4NGramTable(
-            descriptor: try fileAccess.open(referencePrefix + pages.path), path: pages.path)
+            descriptor: try fileAccess.open(referencePrefix + pages.path), path: pages.path,
+            enableCache: enablePLECache,
+            maxCacheBytes: Self.maxEngramCacheBytes,
+            maxCachePages: Self.maxEngramCachePages)
         guard ngramTable.layout.tableRows == manifest.ngram.tableRows,
             ngramTable.layout.rowValues == manifest.ngram.rowValues,
             ngramTable.layout.bits == manifest.ngram.bits,
@@ -340,6 +379,79 @@ public final class Qwen4Container: @unchecked Sendable {
         else {
             throw Qwen4Error.artifact("\(pages.path)'s header is not the manifest's n-gram geometry")
         }
+
+        let embParts = try manifest.module(config.layout.textPrefix + "embed_tokens")
+        guard let embQuant = embParts.weight.quantization else {
+            throw Qwen4Error.artifact("the embedding is not quantised")
+        }
+        let embVocab = embParts.weight.shape[0]
+        guard embVocab > 0 else {
+            throw Qwen4Error.artifact("the embedding has no rows")
+        }
+        var embFiles = [String]()
+        var embOffsets = [UInt64]()
+        for tensor in [embParts.weight, embParts.scales, embParts.biases] {
+            guard case .stream(let file, let offset) = tensor.placement else {
+                throw Qwen4Error.artifact("\(tensor.name) is not in a deterministic stream")
+            }
+            embFiles.append(file)
+            embOffsets.append(offset)
+        }
+        let embRowBytes = [
+            embParts.weight.bytes / embVocab,
+            embParts.scales.bytes / embVocab,
+            embParts.biases.bytes / embVocab,
+        ]
+        let embGeom = EmbeddingGeometry(
+            vocabulary: embVocab, bits: embQuant.bits, groupSize: embQuant.groupSize,
+            scalesDType: embParts.scales.dtype, biasesDType: embParts.biases.dtype,
+            files: embFiles, offsets: embOffsets, rowBytes: embRowBytes)
+        var openedEmbFDs = [String: Int32]()
+        do {
+            for file in Set(embFiles).sorted() {
+                openedEmbFDs[file] = try fileAccess.open(referencePrefix + file)
+            }
+        } catch {
+            for fd in openedEmbFDs.values where fd >= 0 { _ = Darwin.close(fd) }
+            throw error
+        }
+        let embCacheCapacity = enablePLECache
+            ? Swift.min(
+                Self.maxEmbeddingCacheRows,
+                Self.maxEmbeddingCacheBytes / Swift.max(1, embGeom.totalRowBytes))
+            : 0
+        self.isPLECacheEnabled = enablePLECache
+        self.embeddingGeometry = embGeom
+        self.embeddingDescriptors = openedEmbFDs
+        self.embeddingRowCache = ByteBlockLRUCache<Int>(
+            capacity: embCacheCapacity, blockBytes: embGeom.totalRowBytes)
+        self.pleHostCacheBudgetBytes =
+            ngramTable.cacheBudgetBytes
+            + ByteBlockLRUCache<Int>.allocatedBytes(
+                capacity: embCacheCapacity, blockBytes: embGeom.totalRowBytes)
+    }
+
+    deinit {
+        embeddingLock.lock()
+        let fds = embeddingDescriptors
+        embeddingDescriptors = [:]
+        embeddingLock.unlock()
+        for fd in fds.values where fd >= 0 {
+            _ = Darwin.close(fd)
+        }
+    }
+
+    /// Current live entry counts and byte footprints of the bounded PLE n-gram
+    /// and embedding LRU caches (for tests and diagnostics).
+    internal var pleCacheStats: (
+        engramPages: Int, engramBytes: Int, engramCapacity: Int,
+        embeddingRows: Int, embeddingBytes: Int, embeddingCapacity: Int
+    ) {
+        let eg = ngramTable.cacheStats
+        let emb = embeddingLock.withLock {
+            (embeddingRowCache.count, embeddingRowCache.residentBytes, embeddingRowCache.capacity)
+        }
+        return (eg.pages, eg.bytes, eg.capacity, emb.0, emb.1, emb.2)
     }
 
     /// A tile header, held to the manifest and to the one layout every
@@ -875,48 +987,122 @@ public final class Qwen4Container: @unchecked Sendable {
 
     // MARK: - Embedding
 
-    /// The rows of `ids` of the 8-bit embedding table, three small reads a
-    /// distinct token (design section 5.4), as an affine matrix `[ids, D]`.
-    public func embeddingRows(_ ids: [Int]) throws -> AffineWeights {
-        let parts = try manifest.module(config.layout.textPrefix + "embed_tokens")
-        guard let quantization = parts.weight.quantization else {
-            throw Qwen4Error.artifact("the embedding is not quantised")
+    /// Reads the raw packed, scale, and bias bytes of `ids` from `embed_tokens`
+    /// using the persistent file descriptor(s) and bounded `<= 1 MiB` LRU row
+    /// cache, without wrapping intermediate rows in `MLXArray`s.
+    func readRawEmbeddingRows(_ ids: [Int], requireBF16Scales: Bool = false) throws -> Qwen4RawAffineRows {
+        let g = embeddingGeometry
+        if requireBF16Scales {
+            guard g.scalesDType == "BF16", g.biasesDType == "BF16" else {
+                throw Qwen4Error.unsupportedArchitecture(
+                    "native embedding: requires BF16 scales/biases, got \(g.scalesDType)/\(g.biasesDType)")
+            }
         }
-        let vocabulary = parts.weight.shape[0]
-        let rowBytes = [
-            parts.weight.bytes / vocabulary, parts.scales.bytes / vocabulary,
-            parts.biases.bytes / vocabulary,
-        ]
-        var buffers = [[UInt8]](repeating: [], count: 3)
         for id in ids {
-            guard (0..<vocabulary).contains(id) else {
-                throw Qwen4Error.operatorInput("token \(id) is outside the \(vocabulary)-row embedding")
+            guard (0..<g.vocabulary).contains(id) else {
+                throw Qwen4Error.operatorInput("token \(id) is outside the \(g.vocabulary)-row embedding")
             }
         }
-        var cache = [Int: [[UInt8]]]()
-        for (part, tensor) in [parts.weight, parts.scales, parts.biases].enumerated() {
-            guard case .stream(let file, let offset) = tensor.placement else {
-                throw Qwen4Error.artifact("\(tensor.name) is not in a deterministic stream")
+        let packedLen = g.rowBytes[0]
+        let scalesLen = g.rowBytes[1]
+        let biasesLen = g.rowBytes[2]
+        let totalRowBytes = g.totalRowBytes
+        let unique = Array(Set(ids)).sorted()
+        var slotByID = [Int: Int](minimumCapacity: unique.count)
+        for (slot, id) in unique.enumerated() { slotByID[id] = slot }
+
+        var scratch = [UInt8](repeating: 0, count: unique.count * totalRowBytes)
+        try scratch.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var misses = [(id: Int, slot: Int)]()
+            let fds: [String: Int32] = try embeddingLock.withLock {
+                guard !embeddingDescriptors.isEmpty else {
+                    throw Qwen4Error.artifact("embedding descriptor is closed")
+                }
+                for (slot, id) in unique.enumerated() {
+                    let dst = base.advanced(by: slot * totalRowBytes)
+                    if isPLECacheEnabled, embeddingRowCache.copyIfHit(key: id, into: dst) {
+                        continue
+                    }
+                    misses.append((id: id, slot: slot))
+                }
+                return embeddingDescriptors
             }
-            try fileAccess.withDescriptor(reference(file)) { descriptor in
-                for id in Set(ids).sorted() {
-                    let row = try Self.read(
-                        descriptor: descriptor, path: file,
-                        offset: offset + UInt64(id * rowBytes[part]), bytes: rowBytes[part],
-                        reads: reads, category: .embedding)
-                    defer { row.deallocate() }
-                    let bytes = [UInt8](
-                        UnsafeRawBufferPointer(start: row, count: rowBytes[part]))
-                    cache[id, default: [[], [], []]][part] = bytes
+
+            if !misses.isEmpty {
+                let partOffsetsInRow = [0, packedLen, packedLen + scalesLen]
+                let started = MonotonicClock.now()
+                for part in 0..<3 {
+                    let file = g.files[part]
+                    guard let fd = fds[file], fd >= 0 else {
+                        throw Qwen4Error.artifact("embedding descriptor for \(file) is closed")
+                    }
+                    let count = g.rowBytes[part]
+                    let tensorOffset = g.offsets[part]
+                    let inRowOff = partOffsetsInRow[part]
+                    for item in misses {
+                        let dst = base.advanced(by: item.slot * totalRowBytes + inRowOff)
+                        let fileOffset = tensorOffset + UInt64(item.id * count)
+                        var done = 0
+                        while done < count {
+                            let rc = pread(fd, dst + done, count - done, off_t(fileOffset) + off_t(done))
+                            if rc < 0 {
+                                if errno == EINTR { continue }
+                                throw StorageCoreError.posix(operation: "pread", path: file, code: errno)
+                            }
+                            guard rc > 0 else {
+                                throw StorageCoreError.shortTransfer(
+                                    operation: "pread", path: file, offset: fileOffset + UInt64(done),
+                                    expected: count - done, actual: 0)
+                            }
+                            done += rc
+                        }
+                    }
+                }
+                reads.record(
+                    .embedding,
+                    bytes: misses.count * totalRowBytes,
+                    reads: misses.count * 3,
+                    seconds: MonotonicClock.seconds(since: started))
+
+                if isPLECacheEnabled {
+                    embeddingLock.withLock {
+                        for item in misses {
+                            embeddingRowCache.insert(
+                                key: item.id, from: base.advanced(by: item.slot * totalRowBytes))
+                        }
+                    }
                 }
             }
         }
+
+        var packed = [UInt8]()
+        var scales = [UInt8]()
+        var biases = [UInt8]()
+        packed.reserveCapacity(ids.count * packedLen)
+        scales.reserveCapacity(ids.count * scalesLen)
+        biases.reserveCapacity(ids.count * biasesLen)
         for id in ids {
-            for part in 0..<3 { buffers[part].append(contentsOf: cache[id]![part]) }
+            let start = slotByID[id]! * totalRowBytes
+            packed.append(contentsOf: scratch[start..<(start + packedLen)])
+            let sStart = start + packedLen
+            scales.append(contentsOf: scratch[sStart..<(sStart + scalesLen)])
+            let bStart = sStart + scalesLen
+            biases.append(contentsOf: scratch[bStart..<(bStart + biasesLen)])
         }
+        return Qwen4RawAffineRows(
+            packed: packed, scales: scales, biases: biases, rows: ids.count,
+            values: config.hiddenSize, bits: g.bits, groupSize: g.groupSize)
+    }
+
+    /// The rows of `ids` of the 8-bit embedding table, three small reads a
+    /// distinct cold token (served from the bounded `<= 1 MiB` LRU row cache
+    /// when warm, design section 5.4), as an affine matrix `[ids, D]`.
+    public func embeddingRows(_ ids: [Int]) throws -> AffineWeights {
+        let raw = try readRawEmbeddingRows(ids, requireBF16Scales: false)
         return try Qwen4AffineRows.weights(
-            packed: buffers[0], scales: buffers[1], biases: buffers[2], rows: ids.count,
-            values: config.hiddenSize, bits: quantization.bits, groupSize: quantization.groupSize)
+            packed: raw.packed, scales: raw.scales, biases: raw.biases, rows: raw.rows,
+            values: raw.values, bits: raw.bits, groupSize: raw.groupSize)
     }
 
     // MARK: - Head

@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 import Metal
 import StorageCore
+#if canImport(UIKit)
+    import UIKit
+#endif
 
 /// Errors thrown by ``Qwen4GGMLPass``.
 public enum Qwen4GGMLPassError: Error, CustomStringConvertible, LocalizedError, Equatable {
@@ -141,11 +144,12 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         /// (`docs/experiments/2026-12-28-qwen4-streaming-clock.md`). No effect at full residency.
         public var fillsGPUGaps: Bool
         /// Whether the pass wires the slabs of streamed experts with best-effort `mlock` for the
-        /// duration of each reply (``beginReplySlabLock()`` / ``endReplySlabLock()``) and releases
-        /// them immediately when the reply ends, fails, cancels, shuts down, or the OS signals
-        /// `.warning`/`.critical` memory pressure. Zero bytes stay wired while idle. If the system
-        /// refuses any slab, every slab is unwired before returning so no partial lock leaks and
-        /// generation continues unchanged (`DECISIONS.md` entry 4). No effect at full residency.
+        /// active foreground session (``beginReplySlabLock()`` / ``endReplySlabLock()``), keeping
+        /// them wired across back-to-back foreground replies and releasing them immediately on
+        /// `didEnterBackground`, OS `.warning`/`.critical` memory pressure, reply failure or
+        /// cancellation, session eviction, or ``shutdown()``. If the system refuses any slab,
+        /// every slab is unwired before returning so no partial lock leaks and generation continues
+        /// unchanged (`DECISIONS.md` entry 4). No effect at full residency.
         public var locksExpertSlabs: Bool
 
         public init(
@@ -914,32 +918,50 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
     public let device: MTLDevice
     public let quantKernels: GGMLQuantMetalKernels
     public let expertPool: GGMLExpertSlabPool
+    /// Default system notification name that triggers immediate slab unwiring when entering
+    /// background (`UIApplication.didEnterBackgroundNotification` on UIKit platforms; `nil` elsewhere).
+    public static var defaultBackgroundNotificationName: Notification.Name? {
+        #if canImport(UIKit)
+            return UIApplication.didEnterBackgroundNotification
+        #else
+            return nil
+        #endif
+    }
+
     /// Most recent outcome from ``beginReplySlabLock()``; `nil` when slab locking has not been
     /// requested. Unless it is complete, no slab is wired.
     public var expertSlabLock: MemoryLockOutcome? {
         slabLockMutex.withLock { _expertSlabLock }
     }
-    /// Whether streamed expert slabs are currently wired for an active reply.
+    /// Whether streamed expert slabs are currently wired for the active foreground session.
     public var isExpertSlabLockActive: Bool {
         slabLockMutex.withLock { slabLockActive }
     }
-    /// Whether the active reply's slab lock was released early by OS memory pressure.
+    /// Whether the active slab lock was released early by OS memory pressure.
     public var slabLockReleasedForMemoryPressure: Bool {
         slabLockMutex.withLock { _slabLockReleasedForMemoryPressure }
+    }
+    /// Whether the active slab lock was released because the app entered background.
+    public var slabLockReleasedForBackground: Bool {
+        slabLockMutex.withLock { _slabLockReleasedForBackground }
     }
     /// Wall seconds spent in the most recent ``beginReplySlabLock()`` call (for diagnostics).
     internal var lastReplySlabLockSeconds: Double {
         slabLockMutex.withLock { _lastReplySlabLockSeconds }
     }
     private let expertSlabLockCalls: MemoryLockCalls
+    private let slabLockNotificationCenter: NotificationCenter
+    private let slabLockBackgroundNotificationName: Notification.Name?
     private let slabLockMutex = NSLock()
     private let slabLockPressureQueue = DispatchQueue(
         label: "minirun.qwen4ggml.slab_lock_pressure", qos: .utility)
     private var slabLockActive = false
     private var slabLockGeneration: UInt64 = 0
     private var slabLockPressureSource: DispatchSourceMemoryPressure?
+    private var slabLockBackgroundObserver: NSObjectProtocol?
     private var _expertSlabLock: MemoryLockOutcome?
     private var _slabLockReleasedForMemoryPressure = false
+    private var _slabLockReleasedForBackground = false
     private var _lastReplySlabLockSeconds: Double = 0
     public var config: Qwen4Config { container.config }
     public var behaviour: Qwen4ArtifactBehaviour { container.behaviour }
@@ -1009,7 +1031,23 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
     internal private(set) var gapFiller: Qwen4GGMLGapFiller?
 
     /// Waits for a router signal so far, by what the thread did (visible for unit tests).
-    internal private(set) var routerWaits = (polled: 0, asleep: 0)
+    internal private(set) var routerWaits = (polled: 0, boundedPolled: 0, asleep: 0)
+
+    /// Per-bucket EMA (ns) of observed `commit -> routerSignal` GPU duration for predictive
+    /// sleep-then-poll when ``Configuration/pollsRouterSignal`` is `false` and no gap-filler
+    /// segment precedes the command buffer:
+    /// `[0: decode CB0, 1: decode GDN, 2: decode QSA, 3: verify CB0, 4: verify GDN, 5: verify QSA]`.
+    private var routerWaitEstimateNs: [UInt64] = [0, 0, 0, 0, 0, 0]
+
+    /// Initial cold-bucket bounded poll window (`40 µs`) before the first observation seeds
+    /// `routerWaitEstimateNs`.
+    internal static let defaultInitialRouterPollNanoseconds: UInt64 = 40_000
+    /// Upper clamp (`20 ms`) on stored predictor estimates and sleep duration so OS suspension
+    /// or single slow outliers cannot poison subsequent layers.
+    private static let maxRouterWaitEstimateNanoseconds: UInt64 = 20_000_000
+    /// Optional test override for the bounded user-space poll window (`nil` uses the adaptive
+    /// predictive sleep-then-poll schedule; `0` forces immediate `MTLSharedEventListener` sleep).
+    internal var boundedRouterPollNanosecondsForTesting: UInt64? = nil
 
     /// Number of Metal command buffers committed during the most recent `forward`/`decode`/`verify` call.
     internal private(set) var lastForwardCommandBufferCount: Int = 0
@@ -1038,8 +1076,94 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         mtpPendingTokens.count + (pendingGPUVerify?.pairedTokens.count ?? 0)
     }
 
-    /// Current QSA KV cache capacity (for diagnostics and tests).
-    var qsaKVCapacity: Int? { qsaStates.values.first?.capacity }
+    /// Current QSA KV cache capacity (for multi-turn reuse planning, diagnostics, and tests).
+    public var qsaKVCapacity: Int? { qsaStates.values.first?.capacity }
+
+    /// Current MTP QSA KV cache capacity, when MTP is active.
+    public var mtpQSAKVCapacity: Int? { mtpQSAState?.capacity }
+
+    private func projectedCapacity(
+        from currentCap: Int?, forRequiredTokens requiredTokens: Int, exact: Bool
+    ) -> Int {
+        let maxCap = config.maximumPositionCount
+        let clampedRequired = Swift.min(Swift.max(1, requiredTokens), maxCap)
+        guard let currentCap else {
+            return clampedRequired
+        }
+        guard clampedRequired > currentCap else {
+            return currentCap
+        }
+        if exact {
+            return clampedRequired
+        }
+        let doubledCap = currentCap <= maxCap / 2 ? currentCap * 2 : maxCap
+        return Swift.min(maxCap, Swift.max(doubledCap, clampedRequired))
+    }
+
+    /// Exact QSA KV capacity that ``reserveQSACapacity(requiredTokens:exact:)`` will hold
+    /// for `requiredTokens`, accounting for both trunk `qsaStates` and `mtpQSAState` (including
+    /// configurations where `qsaStates.isEmpty` and only `mtpQSAState` is present).
+    /// (`exact == false` mirrors geometric doubling; `exact == true` requests the tight clamped
+    /// token capacity.)
+    public func projectedQSACapacity(forRequiredTokens requiredTokens: Int, exact: Bool = false) -> Int {
+        let trunkCap = qsaStates.values.first?.capacity
+        let mtpCap = mtpQSAState?.capacity
+        switch (trunkCap, mtpCap) {
+        case (let t?, let m?):
+            return Swift.max(
+                projectedCapacity(from: t, forRequiredTokens: requiredTokens, exact: exact),
+                projectedCapacity(from: m, forRequiredTokens: requiredTokens, exact: exact))
+        case (let t?, nil):
+            return projectedCapacity(from: t, forRequiredTokens: requiredTokens, exact: exact)
+        case (nil, let m?):
+            return projectedCapacity(from: m, forRequiredTokens: requiredTokens, exact: exact)
+        case (nil, nil):
+            return projectedCapacity(from: nil, forRequiredTokens: requiredTokens, exact: exact)
+        }
+    }
+
+    /// Exact `memoryAccounting.stateBufferBytes` if QSA layers are resized to `qsaCapacity`.
+    public func projectedStateBufferBytes(forQSACapacity qsaCapacity: Int) -> UInt64 {
+        let fixedStateBytes =
+            UInt64((pleConvA?.length ?? 0) + (pleConvB?.length ?? 0))
+            + UInt64(gdnStates.values.reduce(0) { $0 + $1.byteCount })
+        guard !qsaStates.isEmpty else { return fixedStateBytes }
+        let perLayer = Self.qsaLayerStateByteCount(config: config, capacity: qsaCapacity)
+        return fixedStateBytes + perLayer * UInt64(qsaStates.count)
+    }
+
+    /// Exact `memoryAccounting.mtpStateBytes` if MTP QSA state is resized to `qsaCapacity`.
+    public func projectedMTPStateBufferBytes(forQSACapacity qsaCapacity: Int) -> UInt64 {
+        guard mtpQSAState != nil else { return 0 }
+        return Self.qsaLayerStateByteCount(config: config, capacity: qsaCapacity)
+    }
+
+    /// Grows QSA KV / indexer state buffers (and MTP QSA state when enabled) in place
+    /// to cover at least `requiredTokens` while preserving all cached sequence positions.
+    public func reserveQSACapacity(requiredTokens: Int, exact: Bool = false) throws {
+        guard !isShutDown else { throw Qwen4GGMLPassError.shutDown }
+        try ensureQSACapacity(requiredTokens: requiredTokens, exact: exact)
+        try ensureMTPQSACapacity(requiredTokens: requiredTokens, exact: exact)
+    }
+
+    private static func qsaLayerStateByteCount(config c: Qwen4Config, capacity: Int) -> UInt64 {
+        let f32 = UInt64(MemoryLayout<Float>.stride)
+        let maxCap = c.maximumPositionCount
+        let clampedCap = Swift.min(Swift.max(1, capacity), maxCap)
+        let compress = Swift.max(1, c.indexerCompressRatio)
+        let maxGroups = Swift.max(1, maxCap / compress)
+        let groupCap = Swift.min(maxGroups, Swift.max(1, clampedCap / compress))
+        let kvBytes = Swift.max(
+            UInt64(16),
+            UInt64(clampedCap) * UInt64(c.keyValueHeadCount) * UInt64(c.attentionHeadDimension) * f32)
+        let rawBytes = Swift.max(
+            UInt64(16),
+            UInt64(clampedCap) * UInt64(c.indexerHeadDimension) * f32)
+        let poolBytes = Swift.max(
+            UInt64(16),
+            UInt64(groupCap) * UInt64(c.indexerHeadDimension) * f32)
+        return kvBytes * 2 + rawBytes + poolBytes
+    }
 
     /// Queue-only `MTLResidencySet` diagnostics (for tests).
     internal var isResidencySetActive: Bool { qwen4Runtime.residency?.isActive ?? false }
@@ -1095,7 +1219,9 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         configuration: Configuration = Configuration(),
         device: MTLDevice? = MTLCreateSystemDefaultDevice(),
         ubcVictimCacheConfiguration: UBCVictimCache.Configuration? = nil,
-        expertSlabLockCalls: MemoryLockCalls = .system
+        expertSlabLockCalls: MemoryLockCalls = .system,
+        backgroundNotificationCenter: NotificationCenter = .default,
+        backgroundNotificationName: Notification.Name? = Qwen4GGMLPass.defaultBackgroundNotificationName
     ) throws {
         let c = container.config
         guard c.linearKeyHeadDimension <= 256, c.attentionHeadDimension <= 256 else {
@@ -1406,6 +1532,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         self.quantKernels = quantKernels
         self.expertPool = expertPool
         self.expertSlabLockCalls = expertSlabLockCalls
+        self.slabLockNotificationCenter = backgroundNotificationCenter
+        self.slabLockBackgroundNotificationName = backgroundNotificationName
         self.qwen4Runtime = qwen4Runtime
         self.pipelines = pipelines
         self.hasher = Qwen4NGramHasher(geometry: container.ngramGeometry)
@@ -1536,23 +1664,26 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         }
     }
 
-    /// Wires streamed expert slabs with best-effort `mlock` for the duration of one reply when
+    /// Wires streamed expert slabs with best-effort `mlock` for the active foreground session when
     /// ``Configuration/locksExpertSlabs`` is enabled and the pass is not full residency.
     ///
-    /// Arms an OS memory-pressure listener (`.warning` / `.critical`) that immediately unwires
-    /// all slabs if the system runs low on memory mid-reply. If `mlock` refuses any slab, every
-    /// slab is unwired before returning so no partial lock leaks and generation continues cleanly.
-    /// Pair with ``endReplySlabLock()`` (e.g. via `defer`) so zero bytes stay wired while idle.
+    /// Idempotent while already wired: back-to-back foreground replies reuse the existing lock
+    /// without redundant `mlock`/`munlock` churn. Arms both an OS memory-pressure listener
+    /// (`.warning` / `.critical`) and a `didEnterBackground` observer that immediately unwire all
+    /// slabs when memory runs low or the app leaves the foreground. If `mlock` refuses any slab,
+    /// every slab is unwired before returning so no partial lock leaks and generation continues
+    /// cleanly.
     @discardableResult
     public func beginReplySlabLock() throws -> MemoryLockOutcome? {
         guard configuration.locksExpertSlabs, !expertPool.isFullResidency else { return nil }
         let startNs = DispatchTime.now().uptimeNanoseconds
-        return try slabLockMutex.withLock {
+        var generationToObserve: UInt64?
+        let outcome: MemoryLockOutcome? = try slabLockMutex.withLock {
             guard !isShutDown else { return nil }
             if slabLockActive { return _expertSlabLock }
-            let outcome: MemoryLockOutcome?
+            let lockResult: MemoryLockOutcome?
             do {
-                outcome = try expertPool.setLocksSlabs(true, calls: expertSlabLockCalls)
+                lockResult = try expertPool.setLocksSlabs(true, calls: expertSlabLockCalls)
             } catch {
                 _ = try? expertPool.setLocksSlabs(false)
                 slabLockActive = false
@@ -1561,17 +1692,19 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
             let endNs = DispatchTime.now().uptimeNanoseconds
             _lastReplySlabLockSeconds =
                 endNs >= startNs ? Double(endNs - startNs) / 1_000_000_000.0 : 0
-            if outcome?.isComplete != true {
+            if lockResult?.isComplete != true {
                 _ = try? expertPool.setLocksSlabs(false)
-                _expertSlabLock = outcome
+                _expertSlabLock = lockResult
                 _slabLockReleasedForMemoryPressure = false
+                _slabLockReleasedForBackground = false
                 slabLockActive = false
-                return outcome
+                return lockResult
             }
             slabLockGeneration &+= 1
             let generation = slabLockGeneration
-            _expertSlabLock = outcome
+            _expertSlabLock = lockResult
             _slabLockReleasedForMemoryPressure = false
+            _slabLockReleasedForBackground = false
             slabLockActive = true
             let source = DispatchSource.makeMemoryPressureSource(
                 eventMask: [.warning, .critical], queue: slabLockPressureQueue)
@@ -1580,42 +1713,101 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
             }
             slabLockPressureSource = source
             source.resume()
-            return outcome
+            generationToObserve = generation
+            return lockResult
         }
+        if let generation = generationToObserve, let bgName = slabLockBackgroundNotificationName {
+            let token = slabLockNotificationCenter.addObserver(
+                forName: bgName, object: nil, queue: nil
+            ) { [weak self] _ in
+                self?.releaseSlabLockForBackground(generation: generation)
+            }
+            var observerToRemove: NSObjectProtocol?
+            slabLockMutex.withLock {
+                if !isShutDown && slabLockActive && slabLockGeneration == generation {
+                    observerToRemove = slabLockBackgroundObserver
+                    slabLockBackgroundObserver = token
+                } else {
+                    observerToRemove = token
+                }
+            }
+            if let observerToRemove {
+                slabLockNotificationCenter.removeObserver(observerToRemove)
+            }
+        }
+        return outcome
     }
 
-    /// Unwires streamed expert slabs and disarms the memory-pressure listener at the end of a
-    /// reply. Safe to call repeatedly and from ``shutdown()``.
+    /// Unwires streamed expert slabs and disarms the memory-pressure and background listeners.
+    /// Safe to call repeatedly and from ``shutdown()``.
     public func endReplySlabLock() {
-        slabLockMutex.withLock {
+        let observerToRemove: NSObjectProtocol? = slabLockMutex.withLock {
             slabLockGeneration &+= 1
             if let source = slabLockPressureSource {
                 source.cancel()
                 slabLockPressureSource = nil
             }
+            let obs = slabLockBackgroundObserver
+            slabLockBackgroundObserver = nil
             let wasActive = slabLockActive
             slabLockActive = false
             if wasActive || expertPool.lockOutcome != nil {
                 _ = try? expertPool.setLocksSlabs(false)
             }
+            return obs
+        }
+        if let observerToRemove {
+            slabLockNotificationCenter.removeObserver(observerToRemove)
         }
     }
 
+    /// Immediately unwires streamed expert slabs when the app enters background.
+    public func releaseSlabLockForBackground() {
+        let target = slabLockMutex.withLock { slabLockGeneration }
+        releaseSlabLockForBackground(generation: target)
+    }
+
     private func releaseSlabLockForMemoryPressure(generation: UInt64) {
-        slabLockMutex.withLock {
-            guard slabLockActive, slabLockGeneration == generation else { return }
+        let observerToRemove: NSObjectProtocol? = slabLockMutex.withLock {
+            guard slabLockActive, slabLockGeneration == generation else { return nil }
             slabLockGeneration &+= 1
             if let source = slabLockPressureSource {
                 source.cancel()
                 slabLockPressureSource = nil
             }
+            let obs = slabLockBackgroundObserver
+            slabLockBackgroundObserver = nil
             slabLockActive = false
             _slabLockReleasedForMemoryPressure = true
             _ = try? expertPool.setLocksSlabs(false)
+            return obs
+        }
+        if let observerToRemove {
+            slabLockNotificationCenter.removeObserver(observerToRemove)
         }
     }
 
-    /// Monotonic reply-lock generation token (for unit tests verifying stale pressure events).
+    private func releaseSlabLockForBackground(generation: UInt64) {
+        let observerToRemove: NSObjectProtocol? = slabLockMutex.withLock {
+            guard slabLockActive, slabLockGeneration == generation else { return nil }
+            slabLockGeneration &+= 1
+            if let source = slabLockPressureSource {
+                source.cancel()
+                slabLockPressureSource = nil
+            }
+            let obs = slabLockBackgroundObserver
+            slabLockBackgroundObserver = nil
+            slabLockActive = false
+            _slabLockReleasedForBackground = true
+            _ = try? expertPool.setLocksSlabs(false)
+            return obs
+        }
+        if let observerToRemove {
+            slabLockNotificationCenter.removeObserver(observerToRemove)
+        }
+    }
+
+    /// Monotonic slab-lock generation token (for unit tests verifying stale async events).
     internal var slabLockGenerationForTesting: UInt64 {
         slabLockMutex.withLock { slabLockGeneration }
     }
@@ -1626,23 +1818,34 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         releaseSlabLockForMemoryPressure(generation: target)
     }
 
+    /// Exercises the exact background auto-release handler deterministically in unit tests.
+    internal func simulateDidEnterBackgroundForTesting(generation: UInt64? = nil) {
+        let target = generation ?? slabLockMutex.withLock { slabLockGeneration }
+        releaseSlabLockForBackground(generation: target)
+    }
+
     /// Releases all GPU weight/state/slab resources and shuts down the expert pool.
     /// Idempotent. Subsequent `forward`/`decode`/`verify`/`mtpStep` calls throw ``Qwen4GGMLPassError/shutDown``.
     public func shutdown() {
-        let shouldShutDown: Bool = slabLockMutex.withLock {
-            guard !isShutDown else { return false }
+        let (shouldShutDown, observerToRemove): (Bool, NSObjectProtocol?) = slabLockMutex.withLock {
+            guard !isShutDown else { return (false, nil) }
             isShutDown = true
             slabLockGeneration &+= 1
             if let source = slabLockPressureSource {
                 source.cancel()
                 slabLockPressureSource = nil
             }
+            let obs = slabLockBackgroundObserver
+            slabLockBackgroundObserver = nil
             let wasActive = slabLockActive
             slabLockActive = false
             if wasActive || expertPool.lockOutcome != nil {
                 _ = try? expertPool.setLocksSlabs(false)
             }
-            return true
+            return (true, obs)
+        }
+        if let observerToRemove {
+            slabLockNotificationCenter.removeObserver(observerToRemove)
         }
         guard shouldShutDown else { return }
         endDecodeTurn()
@@ -2571,7 +2774,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
                     inFlightEntries.append((cb: cmd, lease: lease))
                     lastCommittedCB = cmd
                     try commitAndWaitForRouterSignal(
-                        commandBuffer: cmd, event: routerEvent, signalValue: sigVal)
+                        commandBuffer: cmd, event: routerEvent, signalValue: sigVal,
+                        predictorBucket: c.layerKinds[nextLayer] == .sparseAttention ? 2 : 1)
                     return cmd
                 }
                 commitPending(pending)
@@ -2617,7 +2821,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
                 inFlightEntries.append((cb: cmd, lease: nil))
                 lastCommittedCB = cmd
                 try commitAndWaitForRouterSignal(
-                    commandBuffer: cmd, event: routerEvent, signalValue: sigVal)
+                    commandBuffer: cmd, event: routerEvent, signalValue: sigVal,
+                    predictorBucket: 0)
                 commitPending(pending)
                 currentExpertIDs = readUInt32Buffer(activeWorkspace.routedSlots, count: K).map { Int($0) }
             }
@@ -3687,7 +3892,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
                     inFlightEntries.append((cb: cmd, lease: lease))
                     lastCommittedCB = cmd
                     try commitAndWaitForRouterSignal(
-                        commandBuffer: cmd, event: routerEvent, signalValue: sigVal)
+                        commandBuffer: cmd, event: routerEvent, signalValue: sigVal,
+                        predictorBucket: c.layerKinds[nextLayer] == .sparseAttention ? 5 : 4)
                     return cmd
                 }
                 commitPending(pending)
@@ -3738,7 +3944,8 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
                 inFlightEntries.append((cb: cmd, lease: nil))
                 lastCommittedCB = cmd
                 try commitAndWaitForRouterSignal(
-                    commandBuffer: cmd, event: routerEvent, signalValue: sigVal)
+                    commandBuffer: cmd, event: routerEvent, signalValue: sigVal,
+                    predictorBucket: 3)
                 commitPending(pending)
                 currentFlatIDs = readUInt32Buffer(mtpWs.verifyRoutedSlots, count: T * K).map { Int($0) }
             }
@@ -7925,49 +8132,228 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         return (res.id, diff.isFinite ? diff : 0)
     }
 
-    private final class RouterWake: @unchecked Sendable {
-        private let lock = NSLock()
-        private var woken = false
-        let semaphore = DispatchSemaphore(value: 0)
+    private static let machTimebase: (numer: UInt64, denom: UInt64) = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return (UInt64(Swift.max(1, info.numer)), UInt64(Swift.max(1, info.denom)))
+    }()
 
-        func wake() {
-            lock.lock()
-            let shouldSignal = !woken
-            woken = true
-            lock.unlock()
-            if shouldSignal {
-                semaphore.signal()
-            }
+    @inline(__always)
+    private static func machTicks(forNanoseconds ns: UInt64) -> UInt64 {
+        guard ns > 0 else { return 0 }
+        let (numer, denom) = machTimebase
+        let q = ns / numer
+        let r = ns % numer
+        return q &* denom &+ (r &* denom) / numer
+    }
+
+    @inline(__always)
+    private static func nanoseconds(forMachTicks ticks: UInt64) -> UInt64 {
+        guard ticks > 0 else { return 0 }
+        let (numer, denom) = machTimebase
+        let q = ticks / denom
+        let r = ticks % denom
+        return q &* numer &+ (r &* numer) / denom
+    }
+
+    private static func sleepNanoseconds(_ ns: UInt64) {
+        guard ns > 0 else { return }
+        var req = timespec(
+            tv_sec: Int(ns / 1_000_000_000),
+            tv_nsec: Int(ns % 1_000_000_000))
+        var rem = timespec()
+        while nanosleep(&req, &rem) == -1 && errno == EINTR {
+            req = rem
         }
     }
 
-    /// Commits `commandBuffer` and waits for `event` to reach `signalValue`,
-    /// registering both `event.notify` and `commandBuffer.addCompletedHandler`
-    /// BEFORE `commit()` so a GPU error or early completion before `encodeSignalEvent`
-    /// always wakes the CPU instead of deadlocking.
+    private final class RouterWake: @unchecked Sendable {
+        private let lock = NSLock()
+        private var woken = false
+        private var waiting = false
+        private var semaphore: DispatchSemaphore?
+
+        func wake() {
+            lock.lock()
+            woken = true
+            let sem = waiting ? semaphore : nil
+            waiting = false
+            lock.unlock()
+            sem?.signal()
+        }
+
+        func wait() {
+            lock.lock()
+            if woken {
+                lock.unlock()
+                return
+            }
+            let sem = DispatchSemaphore(value: 0)
+            semaphore = sem
+            waiting = true
+            lock.unlock()
+            sem.wait()
+        }
+    }
+
+    /// Commits `commandBuffer` and waits for `event` to reach `signalValue`.
+    ///
+    /// - When `pollsRouterSignal == true` and no gap-filler segment precedes the CB (macOS),
+    ///   spins directly on `event.signaledValue` without arming `MTLSharedEventListener`
+    ///   or `DispatchSemaphore`.
+    /// - When `pollsRouterSignal == false` and no gap-filler segment precedes the CB
+    ///   (iOS / iPadOS default), uses adaptive predictive sleep-then-poll keyed by
+    ///   `predictorBucket`: sleeps via `nanosleep` through ~80% of the predicted `enc1`
+    ///   duration at 0% CPU (leaving a `200–400 µs` lead margin), then catches `routerEvent`
+    ///   in a bounded user-space poll (`500–800 µs`) before lazily arming
+    ///   `MTLSharedEventListener` + `DispatchSemaphore` on slow outliers.
+    /// - Always registers `commandBuffer.addCompletedHandler` before `commit()` whenever
+    ///   the sleep fallback is reachable so a GPU fault or missing `encodeSignalEvent`
+    ///   wakes the CPU cleanly instead of deadlocking.
     private func commitAndWaitForRouterSignal(
         commandBuffer: MTLCommandBuffer,
         event: MTLSharedEvent,
-        signalValue: UInt64
+        signalValue: UInt64,
+        predictorBucket: Int = 0
     ) throws {
-        let wake = RouterWake()
-        event.notify(routerEventListener, atValue: signalValue) { (_: MTLSharedEvent, _: UInt64) -> Void in
-            wake.wake()
+        let canSleep = !configuration.pollsRouterSignal || gapFiller != nil
+        let wake: RouterWake?
+        if canSleep {
+            let w = RouterWake()
+            commandBuffer.addCompletedHandler { (_: MTLCommandBuffer) -> Void in
+                w.wake()
+            }
+            wake = w
+        } else {
+            wake = nil
         }
-        commandBuffer.addCompletedHandler { (_: MTLCommandBuffer) -> Void in
-            wake.wake()
-        }
+
         lastForwardCommandBufferCount += 1
+        let commitTicks: UInt64 = configuration.pollsRouterSignal ? 0 : mach_continuous_time()
         let hasSegment = commit(commandBuffer)
         let polls = configuration.pollsRouterSignal && !hasSegment
-        if polls { routerWaits.polled += 1 } else { routerWaits.asleep += 1 }
         if polls {
+            routerWaits.polled += 1
             // Ends with the command buffer too, so a missing signal cannot hold the thread.
             while event.signaledValue < signalValue,
                 commandBuffer.status != .completed, commandBuffer.status != .error
             {}
+        } else if !hasSegment {
+            let bucket = Swift.max(0, Swift.min(predictorBucket, routerWaitEstimateNs.count - 1))
+            if boundedRouterPollNanosecondsForTesting == 0 {
+                routerWaits.asleep += 1
+                let w = wake!
+                event.notify(routerEventListener, atValue: signalValue) { (_: MTLSharedEvent, _: UInt64) -> Void in
+                    w.wake()
+                }
+                if event.signaledValue < signalValue,
+                    commandBuffer.status != .completed, commandBuffer.status != .error
+                {
+                    w.wait()
+                }
+            } else {
+                let estimateNs = routerWaitEstimateNs[bucket]
+                let sleepNs: UInt64
+                let pollBudgetNs: UInt64
+                if estimateNs == 0 {
+                    sleepNs = 0
+                    pollBudgetNs =
+                        boundedRouterPollNanosecondsForTesting ?? Self.defaultInitialRouterPollNanoseconds
+                } else {
+                    let leadMarginNs = Swift.min(400_000, Swift.max(200_000, estimateNs / 5))
+                    sleepNs = estimateNs > leadMarginNs
+                        ? Swift.min(Self.maxRouterWaitEstimateNanoseconds, estimateNs - leadMarginNs)
+                        : 0
+                    pollBudgetNs =
+                        boundedRouterPollNanosecondsForTesting ?? Swift.max(500_000, leadMarginNs * 2)
+                }
+
+                if sleepNs > 0,
+                    event.signaledValue < signalValue,
+                    commandBuffer.status != .completed,
+                    commandBuffer.status != .error
+                {
+                    Self.sleepNanoseconds(sleepNs)
+                }
+
+                let pollBudgetTicks = Self.machTicks(forNanoseconds: pollBudgetNs)
+                let pollStartTicks = mach_continuous_time()
+                var hitInBoundedPoll = false
+                var pollsAfterSleep = 0
+                while true {
+                    if event.signaledValue >= signalValue
+                        || commandBuffer.status == .completed
+                        || commandBuffer.status == .error
+                    {
+                        hitInBoundedPoll = true
+                        break
+                    }
+                    pollsAfterSleep += 1
+                    if pollBudgetTicks == 0
+                        || (mach_continuous_time() &- pollStartTicks) >= pollBudgetTicks
+                    {
+                        break
+                    }
+                }
+                if hitInBoundedPoll {
+                    routerWaits.boundedPolled += 1
+                    if event.signaledValue >= signalValue {
+                        let observedNs = Swift.min(
+                            Self.maxRouterWaitEstimateNanoseconds,
+                            Self.nanoseconds(forMachTicks: mach_continuous_time() &- commitTicks))
+                        if sleepNs > 0 && pollsAfterSleep == 0 {
+                            // `nanosleep` woke after the signal already landed; back off the
+                            // estimate gently (<= 12.5% / 250 µs) so the next layer wakes before
+                            // `routerEvent` fires without undershooting the poll window.
+                            let backoff = Swift.min(estimateNs / 8, 250_000)
+                            routerWaitEstimateNs[bucket] = Swift.max(1, estimateNs &- backoff)
+                        } else if estimateNs == 0 {
+                            routerWaitEstimateNs[bucket] = Swift.max(1, observedNs)
+                        } else if observedNs < estimateNs {
+                            routerWaitEstimateNs[bucket] = Swift.max(
+                                1, (estimateNs * 3 + observedNs * 5) / 8)
+                        } else {
+                            routerWaitEstimateNs[bucket] = Swift.max(
+                                1, (estimateNs * 3 + observedNs) / 4)
+                        }
+                    }
+                } else {
+                    routerWaits.asleep += 1
+                    let w = wake!
+                    event.notify(routerEventListener, atValue: signalValue) { (_: MTLSharedEvent, _: UInt64) -> Void in
+                        w.wake()
+                    }
+                    if event.signaledValue < signalValue,
+                        commandBuffer.status != .completed, commandBuffer.status != .error
+                    {
+                        w.wait()
+                    }
+                    if event.signaledValue >= signalValue {
+                        let observedNs = Swift.min(
+                            Self.maxRouterWaitEstimateNanoseconds,
+                            Self.nanoseconds(forMachTicks: mach_continuous_time() &- commitTicks))
+                        let adjusted = observedNs > 100_000 ? (observedNs - 100_000) : observedNs
+                        if estimateNs == 0 {
+                            routerWaitEstimateNs[bucket] = Swift.max(1, adjusted)
+                        } else {
+                            routerWaitEstimateNs[bucket] = Swift.max(
+                                1, (estimateNs * 3 + adjusted) / 4)
+                        }
+                    }
+                }
+            }
+        } else {
+            routerWaits.asleep += 1
+            let w = wake!
+            event.notify(routerEventListener, atValue: signalValue) { (_: MTLSharedEvent, _: UInt64) -> Void in
+                w.wake()
+            }
+            if event.signaledValue < signalValue,
+                commandBuffer.status != .completed, commandBuffer.status != .error
+            {
+                w.wait()
+            }
         }
-        wake.semaphore.wait()
 
         if let err = commandBuffer.error {
             commandBuffer.waitUntilCompleted()
@@ -7997,22 +8383,43 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         }
     }
 
-    /// Internal test seam verifying mid-CB router signaling fault safety when a
-    /// command buffer completes without signaling `routerEvent` (simulating a
-    /// GPU fault prior to `encodeSignalEvent`).
-    internal func runRouterSignalWaitForTesting(encodeSignal: Bool) throws {
+    /// Internal test seam verifying mid-CB router signaling fault safety and realistic
+    /// delayed `enc1` latency handling (simulating 1–10 ms GPU `enc1` work via a gated
+    /// `MTLSharedEvent` before `encodeSignalEvent`).
+    internal func runRouterSignalWaitForTesting(
+        encodeSignal: Bool,
+        delayMicroseconds: Int = 0,
+        predictorBucket: Int = 1
+    ) throws {
         guard !isShutDown, let event = routerEvent else {
             throw Qwen4GGMLPassError.shutDown
         }
         guard let cmd = qwen4Runtime.queue.makeCommandBuffer() else {
             throw Qwen4GGMLPassError.commandBufferFailed("could not create test MTLCommandBuffer")
         }
+        var delayGate: MTLSharedEvent?
+        if delayMicroseconds > 0 {
+            guard let gate = device.makeSharedEvent() else {
+                throw Qwen4GGMLPassError.commandBufferFailed("could not create test delay MTLSharedEvent")
+            }
+            cmd.encodeWaitForEvent(gate, value: 1)
+            delayGate = gate
+        }
         routerEventValue &+= 1
         let sigVal = routerEventValue
         if encodeSignal {
             cmd.encodeSignalEvent(event, value: sigVal)
         }
-        try commitAndWaitForRouterSignal(commandBuffer: cmd, event: event, signalValue: sigVal)
+        if let gate = delayGate {
+            let delayNs = UInt64(delayMicroseconds) * 1_000
+            DispatchQueue.global(qos: .userInteractive).async {
+                Self.sleepNanoseconds(delayNs)
+                gate.signaledValue = 1
+            }
+        }
+        try commitAndWaitForRouterSignal(
+            commandBuffer: cmd, event: event, signalValue: sigVal,
+            predictorBucket: predictorBucket)
         cmd.waitUntilCompleted()
     }
 
@@ -8063,7 +8470,7 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         }
     }
 
-    private func ensureQSACapacity(requiredTokens: Int) throws {
+    private func ensureQSACapacity(requiredTokens: Int, exact: Bool = false) throws {
         let c = config
         let f32 = MemoryLayout<Float>.stride
         let kvRowBytes = c.keyValueHeadCount * c.attentionHeadDimension * f32
@@ -8077,11 +8484,15 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
             guard clampedRequired > state.capacity || neededGroups > state.groupCapacity else {
                 continue
             }
-            let doubledCap = state.capacity <= maxCap / 2 ? state.capacity * 2 : maxCap
-            let newCap = Swift.min(maxCap, Swift.max(doubledCap, clampedRequired))
-            let doubledGroups = state.groupCapacity <= maxGroups / 2 ? state.groupCapacity * 2 : maxGroups
+            let newCap: Int
+            if exact {
+                newCap = Swift.max(state.capacity, clampedRequired)
+            } else {
+                let doubledCap = state.capacity <= maxCap / 2 ? state.capacity * 2 : maxCap
+                newCap = Swift.min(maxCap, Swift.max(doubledCap, clampedRequired))
+            }
             let newGroupCap = Swift.min(
-                maxGroups, Swift.max(doubledGroups, Swift.max(1, newCap / c.indexerCompressRatio)))
+                maxGroups, Swift.max(1, newCap / c.indexerCompressRatio))
             let next = try Self.allocateQSAState(
                 device: device, config: c, layer: il,
                 capacity: newCap, groupCapacity: newGroupCap)
@@ -8107,7 +8518,7 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         }
     }
 
-    private func ensureMTPQSACapacity(requiredTokens: Int) throws {
+    private func ensureMTPQSACapacity(requiredTokens: Int, exact: Bool = false) throws {
         guard let state = mtpQSAState else { return }
         let c = config
         let f32 = MemoryLayout<Float>.stride
@@ -8119,11 +8530,15 @@ public final class Qwen4GGMLPass: @unchecked Sendable {
         let neededGroups = Swift.min(maxGroups, Swift.max(1, clampedRequired / c.indexerCompressRatio))
         guard clampedRequired > state.capacity || neededGroups > state.groupCapacity else { return }
 
-        let doubledCap = state.capacity <= maxCap / 2 ? state.capacity * 2 : maxCap
-        let newCap = Swift.min(maxCap, Swift.max(doubledCap, clampedRequired))
-        let doubledGroups = state.groupCapacity <= maxGroups / 2 ? state.groupCapacity * 2 : maxGroups
+        let newCap: Int
+        if exact {
+            newCap = Swift.max(state.capacity, clampedRequired)
+        } else {
+            let doubledCap = state.capacity <= maxCap / 2 ? state.capacity * 2 : maxCap
+            newCap = Swift.min(maxCap, Swift.max(doubledCap, clampedRequired))
+        }
         let newGroupCap = Swift.min(
-            maxGroups, Swift.max(doubledGroups, Swift.max(1, newCap / c.indexerCompressRatio)))
+            maxGroups, Swift.max(1, newCap / c.indexerCompressRatio))
         let next = try Self.allocateQSAState(
             device: device, config: c, layer: c.numberOfLayers,
             capacity: newCap, groupCapacity: newGroupCap)

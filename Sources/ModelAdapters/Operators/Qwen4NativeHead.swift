@@ -12,6 +12,8 @@ final class Qwen4NativeLogitsBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var mtlBuffer: MTLBuffer?
     private var ownedBytes: Data?
+    private var materializeRow: ((Int) -> [Float])?
+    private var cachedRows: [Int: [Float]]?
     let rows: Int
     let vocabularySize: Int
     let activationBytes: Int
@@ -21,6 +23,20 @@ final class Qwen4NativeLogitsBuffer: @unchecked Sendable {
         self.rows = rows
         self.vocabularySize = vocabularySize
         self.activationBytes = activationBytes
+    }
+
+    /// Lazy-materialization backing for `writeLogits: false` greedy runs:
+    /// avoids writing `rows * V * activationBytes` logits to DRAM on every step
+    /// while still producing exact bit-identical logits on demand (e.g. once at
+    /// turn end for `summary.logitsDigest`).
+    init(
+        rows: Int, vocabularySize: Int, activationBytes: Int,
+        materializeRow: @escaping (Int) -> [Float]
+    ) {
+        self.rows = rows
+        self.vocabularySize = vocabularySize
+        self.activationBytes = activationBytes
+        self.materializeRow = materializeRow
     }
 
     /// Copies the live slice out of the shared Metal buffer so the head can
@@ -46,8 +62,21 @@ final class Qwen4NativeLogitsBuffer: @unchecked Sendable {
                 Self.widen(raw.baseAddress! + rowByteOffset, count: count, activationBytes: activationBytes)
             }
         }
-        guard let buffer = mtlBuffer else { return [] }
-        return Self.widen(buffer.contents() + rowByteOffset, count: count, activationBytes: activationBytes)
+        if let buffer = mtlBuffer {
+            return Self.widen(buffer.contents() + rowByteOffset, count: count, activationBytes: activationBytes)
+        }
+        if let cached = cachedRows?[index] {
+            return cached
+        }
+        if let materializeRow {
+            let values = materializeRow(index)
+            var map = cachedRows ?? [:]
+            map[index] = values
+            cachedRows = map
+            if map.count == rows { self.materializeRow = nil }
+            return values
+        }
+        return []
     }
 
     /// Widens all `rows` rows to `[[Float]]` on the host.
@@ -64,13 +93,30 @@ final class Qwen4NativeLogitsBuffer: @unchecked Sendable {
                 }
             }
         }
-        guard let buffer = mtlBuffer else { return [] }
-        let base = buffer.contents()
-        return (0..<rows).map { index in
-            Self.widen(
-                base + index * count * activationBytes, count: count,
-                activationBytes: activationBytes)
+        if let buffer = mtlBuffer {
+            let base = buffer.contents()
+            return (0..<rows).map { index in
+                Self.widen(
+                    base + index * count * activationBytes, count: count,
+                    activationBytes: activationBytes)
+            }
         }
+        if let materializeRow {
+            var map = cachedRows ?? [:]
+            let result = (0..<rows).map { index -> [Float] in
+                if let cached = map[index] { return cached }
+                let values = materializeRow(index)
+                map[index] = values
+                return values
+            }
+            cachedRows = map
+            self.materializeRow = nil
+            return result
+        }
+        if let cachedRows {
+            return (0..<rows).map { cachedRows[$0] ?? [] }
+        }
+        return []
     }
 
     private static func widen(
@@ -110,6 +156,9 @@ public final class Qwen4NativeHead {
     public static let copyAllowanceBytes = 64 << 10
     public static let defaultSimdgroups = 4
     static let defaultMaxG = 2
+    /// Maximum sorted token IDs accepted by the indirect-indexed compact draft
+    /// head (`32,768` base + up to `4,096` prompt/seen tokens = `144 KiB`).
+    public static let maxCompactDraftTokens = 36_864
 
     /// `Q4NHParams` of ``Qwen4NativeHeadKernels``, field for field.
     struct Parameters {
@@ -117,6 +166,7 @@ public final class Qwen4NativeHead {
         var S: Int32
         var L: Int32
         var V: Int32
+        var activeV: Int32
         var normMode: Int32
         var eps: Float
         var numTGs: Int32
@@ -185,8 +235,12 @@ public final class Qwen4NativeHead {
     private let outMargin: MTLBuffer?
     private var outNonFinite: MTLBuffer
     private var logitsSlots: [MTLBuffer]
+    private let draftTokenIDsBuf: MTLBuffer?
+    private var uploadedDraftVersion: UInt64 = 0
+    private var uploadedDraftCount: Int = 0
     private var slotOwners: [WeakLogitsOwner] = [WeakLogitsOwner(), WeakLogitsOwner()]
     private var lastSlot = 1
+    private let materializeLock = NSLock()
 
     private let streamNormsPipeline: MTLComputePipelineState
     private let argmaxFinalPipeline: MTLComputePipelineState?
@@ -272,6 +326,7 @@ public final class Qwen4NativeHead {
         } else {
             total += b(n * tgs * 4)                             // partialTop2Val
                 + b(n * 4)                                      // outMargin
+                + b(Swift.min(vocabularySize, Self.maxCompactDraftTokens) * 4) // draftTokenIDsBuf
         }
         return total
     }
@@ -309,10 +364,11 @@ public final class Qwen4NativeHead {
         options.languageVersion = .version3_1
         if #available(macOS 15.0, iOS 18.0, *) {
             options.mathMode = .safe
+            options.mathFloatingPointFunctions = .precise
         } else {
             options.fastMathEnabled = false
         }
-        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe|rowsMax=\(Self.maximumRows)|qbits=356m"
+        let signature = "f32=\(kernels.activationBytes == 4 ? 1 : 0)|v=3.1|math=safe-precise|rowsMax=\(Self.maximumRows)|qbits=356m2"
         let pipelineCache = Qwen4NativePipelineCache(
             device: device, label: "qwen4-head", source: Qwen4NativeHeadKernels.source,
             compileSignature: signature, cacheDirectory: kernels.pipelineCacheDirectory)
@@ -424,7 +480,7 @@ public final class Qwen4NativeHead {
         self.streamsStaging = try makeBuf(maxRows * S * D * e)
         self.normed = try makeBuf(maxRows * S * D * e, options: privateOptions)
         self.low = try makeBuf(maxRows * L * e, options: privateOptions)
-        self.mixed = try makeBuf(maxRows * D * e, options: privateOptions)
+        self.mixed = try makeBuf(maxRows * D * e, options: sharedOptions)
         self.partialVal = try makeBuf(maxRows * numTGs * 4, options: privateOptions)
         self.partialIdx = try makeBuf(maxRows * numTGs * 4, options: privateOptions)
         self.outTokenID = try makeBuf(maxRows * 4)
@@ -432,6 +488,7 @@ public final class Qwen4NativeHead {
         if allocatesLogits {
             self.partialTop2Val = nil
             self.outMargin = nil
+            self.draftTokenIDsBuf = nil
             self.logitsSlots = [
                 try makeBuf(maxRows * V * e),
                 try makeBuf(maxRows * V * e),
@@ -439,6 +496,7 @@ public final class Qwen4NativeHead {
         } else {
             self.partialTop2Val = try makeBuf(maxRows * numTGs * 4, options: privateOptions)
             self.outMargin = try makeBuf(maxRows * 4)
+            self.draftTokenIDsBuf = try makeBuf(Swift.min(V, Self.maxCompactDraftTokens) * 4)
             self.logitsSlots = []
         }
         self.streamNormsPipeline = streamNormsPipeline
@@ -449,9 +507,11 @@ public final class Qwen4NativeHead {
         // Pre-compile row = 1 pipelines up front so the first decode/draft step
         // has zero pipeline compilation jitter.
         if allocatesLogits {
-            _ = try pipelines(forRows: 1)
+            _ = try pipelines(forRows: 1, writeLogits: true)
+            _ = try pipelines(forRows: 1, writeLogits: false)
         } else {
-            _ = try marginPipelines()
+            _ = try marginPipelines(indexed: false)
+            _ = try marginPipelines(indexed: true)
         }
         pipelineCache.flush()
         if registerInResidency, let residency = kernels.residency {
@@ -477,21 +537,24 @@ public final class Qwen4NativeHead {
         list += logitsSlots
         if let partialTop2Val { list.append(partialTop2Val) }
         if let outMargin { list.append(outMargin) }
+        if let draftTokenIDsBuf { list.append(draftTokenIDsBuf) }
         return list
     }
 
     private func pipelineKey(
-        _ name: String, bits: Int, groupSize: Int, rows: Int, fast: Bool, maxG: Int
+        _ name: String, bits: Int, groupSize: Int, rows: Int, fast: Bool, maxG: Int,
+        writeLogits: Bool = true, indexed: Bool = false
     ) -> String {
-        "\(name)/\(bits)/\(groupSize)/r\(rows)/f\(fast ? 1 : 0)/g\(maxG)"
+        "\(name)/\(bits)/\(groupSize)/r\(rows)/f\(fast ? 1 : 0)/g\(maxG)/w\(writeLogits ? 1 : 0)/i\(indexed ? 1 : 0)"
     }
 
-    /// Whether all three row-specialized pipelines (`mixer_down`, `mixer_up`,
-    /// `lm_head`) for `rows` are already compiled and cached.
+    /// Whether all four row-specialized pipelines (`mixer_down`, `mixer_up`,
+    /// `lm_head` eager + greedy-only) for `rows` are already compiled and cached.
     func hasCachedPipelines(forRows rows: Int) -> Bool {
         rowPipelines[pipelineKey("q4nh_mixer_down", bits: mixerDown.bits, groupSize: mixerDown.groupSize, rows: rows, fast: mixerDown.fast, maxG: 4)] != nil
             && rowPipelines[pipelineKey("q4nh_mixer_up", bits: mixerUp.bits, groupSize: mixerUp.groupSize, rows: rows, fast: mixerUp.fast, maxG: 4)] != nil
-            && rowPipelines[pipelineKey("q4nh_lm_head", bits: lmHead.bits, groupSize: lmHead.groupSize, rows: rows, fast: lmHead.fast, maxG: lmHeadMaxG)] != nil
+            && rowPipelines[pipelineKey("q4nh_lm_head", bits: lmHead.bits, groupSize: lmHead.groupSize, rows: rows, fast: lmHead.fast, maxG: lmHeadMaxG, writeLogits: true)] != nil
+            && rowPipelines[pipelineKey("q4nh_lm_head", bits: lmHead.bits, groupSize: lmHead.groupSize, rows: rows, fast: lmHead.fast, maxG: lmHeadMaxG, writeLogits: false)] != nil
     }
 
     var cachedRowPipelineCount: Int { rowPipelines.count }
@@ -504,7 +567,8 @@ public final class Qwen4NativeHead {
         let target = Swift.min(Self.maximumRows, limit ?? Self.maximumRows)
         guard allocatesLogits, target > precompiledMaxRows else { return }
         for rows in (precompiledMaxRows + 1)...target {
-            _ = try pipelines(forRows: rows)
+            _ = try pipelines(forRows: rows, writeLogits: true)
+            _ = try pipelines(forRows: rows, writeLogits: false)
         }
         pipelineCache.flush()
         precompiledMaxRows = target
@@ -537,7 +601,7 @@ public final class Qwen4NativeHead {
         let newStreamsStaging = try makeBuf(target * streams * hidden * e)
         let newNormed = try makeBuf(target * streams * hidden * e, options: privateOptions)
         let newLow = try makeBuf(target * lowRank * e, options: privateOptions)
-        let newMixed = try makeBuf(target * hidden * e, options: privateOptions)
+        let newMixed = try makeBuf(target * hidden * e, options: sharedOptions)
         let newPartialVal = try makeBuf(target * numTGs * 4, options: privateOptions)
         let newPartialIdx = try makeBuf(target * numTGs * 4, options: privateOptions)
         let newOutTokenID = try makeBuf(target * 4)
@@ -572,9 +636,12 @@ public final class Qwen4NativeHead {
     }
 
     private func specialized(
-        _ name: String, bits: Int, groupSize: Int, rows: Int, fast: Bool, maxG: Int
+        _ name: String, bits: Int, groupSize: Int, rows: Int, fast: Bool, maxG: Int,
+        writeLogits: Bool = true, indexed: Bool = false
     ) throws -> MTLComputePipelineState {
-        let key = pipelineKey(name, bits: bits, groupSize: groupSize, rows: rows, fast: fast, maxG: maxG)
+        let key = pipelineKey(
+            name, bits: bits, groupSize: groupSize, rows: rows, fast: fast, maxG: maxG,
+            writeLogits: writeLogits, indexed: indexed)
         if let cached = rowPipelines[key] { return cached }
         let values = MTLFunctionConstantValues()
         var vBits = Int32(bits)
@@ -582,18 +649,22 @@ public final class Qwen4NativeHead {
         var vRows = Int32(rows)
         var vFast = fast
         var vMaxG = Int32(maxG)
+        var vWriteLogits = writeLogits
+        var vIndexed = indexed
         values.setConstantValue(&vBits, type: .int, index: 0)
         values.setConstantValue(&vGS, type: .int, index: 1)
         values.setConstantValue(&vRows, type: .int, index: 2)
         values.setConstantValue(&vFast, type: .bool, index: 3)
         values.setConstantValue(&vMaxG, type: .int, index: 4)
+        values.setConstantValue(&vWriteLogits, type: .bool, index: 5)
+        values.setConstantValue(&vIndexed, type: .bool, index: 6)
         let fn = try library.makeFunction(name: name, constantValues: values)
         let pipeline = try pipelineCache.makeComputePipelineState(function: fn)
         rowPipelines[key] = pipeline
         return pipeline
     }
 
-    private func pipelines(forRows rows: Int) throws -> (
+    private func pipelines(forRows rows: Int, writeLogits: Bool = true) throws -> (
         down: MTLComputePipelineState, up: MTLComputePipelineState, head: MTLComputePipelineState
     ) {
         let down = try specialized(
@@ -612,11 +683,11 @@ public final class Qwen4NativeHead {
         }
         let head = try specialized(
             "q4nh_lm_head", bits: lmHead.bits, groupSize: lmHead.groupSize,
-            rows: rows, fast: lmHead.fast, maxG: lmHeadMaxG)
+            rows: rows, fast: lmHead.fast, maxG: lmHeadMaxG, writeLogits: writeLogits)
         return (down, up, head)
     }
 
-    private func marginPipelines() throws -> (
+    private func marginPipelines(indexed: Bool = false) throws -> (
         down: MTLComputePipelineState, up: MTLComputePipelineState, head: MTLComputePipelineState
     ) {
         let down = try specialized(
@@ -635,7 +706,7 @@ public final class Qwen4NativeHead {
         }
         let head = try specialized(
             "q4nh_lm_head_margin", bits: lmHead.bits, groupSize: lmHead.groupSize,
-            rows: 1, fast: lmHead.fast, maxG: lmHeadMaxG)
+            rows: 1, fast: lmHead.fast, maxG: lmHeadMaxG, writeLogits: false, indexed: indexed)
         return (down, up, head)
     }
 
@@ -655,8 +726,70 @@ public final class Qwen4NativeHead {
         return (next, logitsSlots[next])
     }
 
+    /// Materializes a single row of full-vocabulary logits from a saved
+    /// `[1, D]` `mixed` vector (used lazily when a `writeLogits: false` step
+    /// later has its logits read, e.g. once at turn end for `summary.logitsDigest`).
+    private func materializeRowLogits(from mixedSnapshot: Data, row index: Int) -> [Float] {
+        materializeLock.lock()
+        defer { materializeLock.unlock() }
+        guard allocatesLogits else { return [] }
+        let e = kernels.activationBytes
+        let rowByteCount = hidden * e
+        let rowOffset = index * rowByteCount
+        guard rowOffset + rowByteCount <= mixedSnapshot.count else { return [] }
+        guard let pipes = try? pipelines(forRows: 1, writeLogits: true) else { return [] }
+        let targetSG = lmHeadSimdgroups
+        let effectiveSG = Swift.max(1, Swift.min(targetSG, pipes.head.maxTotalThreadsPerThreadgroup / 32))
+        let rowsPerTG = effectiveSG * 4
+        let activeTGs = (vocabularySize + rowsPerTG - 1) / rowsPerTG
+        guard activeTGs <= numTGs else { return [] }
+
+        let (_, logitsMTL) = acquireLogitsSlot()
+        mixedSnapshot.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            mixed.contents().copyMemory(from: base + rowOffset, byteCount: rowByteCount)
+        }
+        var params = Parameters(
+            D: Int32(hidden), S: Int32(streams), L: Int32(lowRank), V: Int32(vocabularySize),
+            activeV: Int32(vocabularySize), normMode: normMode, eps: eps, numTGs: Int32(activeTGs))
+        return autoreleasepool {
+            kernels.refreshResidencyIfIdle()
+            guard let commandBuffer = kernels.makeCommandBuffer(),
+                let encoder = kernels.makeComputeEncoder(on: commandBuffer)
+            else { return [] }
+            encoder.setComputePipelineState(pipes.head)
+            encoder.setBuffer(mixed, offset: 0, index: 0)
+            encoder.setBuffer(lmHead.packed.buffer, offset: lmHead.packed.offset, index: 1)
+            encoder.setBuffer(lmHead.scales.buffer, offset: lmHead.scales.offset, index: 2)
+            encoder.setBuffer(lmHead.biases.buffer, offset: lmHead.biases.offset, index: 3)
+            encoder.setBuffer(logitsMTL, offset: 0, index: 4)
+            encoder.setBuffer(partialVal, offset: 0, index: 5)
+            encoder.setBuffer(partialIdx, offset: 0, index: 6)
+            encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 7)
+            encoder.setThreadgroupMemoryLength(16, index: 0)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: activeTGs, height: 1, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: 32 * effectiveSG, height: 1, depth: 1))
+            encoder.endEncoding()
+            withExtendedLifetime((self, pipes)) {
+                commandBuffer.commit()
+                commandBuffer.waitUntilCompleted()
+            }
+            guard commandBuffer.error == nil else { return [] }
+            let buf = Qwen4NativeLogitsBuffer(
+                buffer: logitsMTL, rows: 1, vocabularySize: vocabularySize, activationBytes: e)
+            return buf.row(0)
+        }
+    }
+
     /// Runs `finalMixer` + `lm_head` + greedy `argmax` for `rows` (`1 ..< 5`)
     /// directly from a Metal buffer holding `[rows, S * D]` streams.
+    ///
+    /// When `writeLogits` is `false`, `q4nh_lm_head` computes the exact same
+    /// greedy argmax and non-finite check without writing the `rows × V` BF16
+    /// logits buffer to DRAM; if a caller later reads `result.logitsBuffer`,
+    /// the requested row is materialized lazily from the saved `[rows, D]`
+    /// `mixed` vector with bit-for-bit identical values.
     ///
     /// `alongside`, if given, runs on the calling thread immediately after the
     /// single Metal command buffer is committed and before waiting for it to
@@ -664,8 +797,11 @@ public final class Qwen4NativeHead {
     func run(
         streams inputRef: Qwen4NativeLayer.Ref,
         rows: Int,
+        writeLogits: Bool = true,
         alongside: (() -> Void)? = nil
     ) throws -> Result {
+        materializeLock.lock()
+        defer { materializeLock.unlock() }
         guard allocatesLogits, let argmaxFinalPipeline else {
             throw Qwen4Error.operatorInput("native head: logits buffers were not allocated")
         }
@@ -673,10 +809,9 @@ public final class Qwen4NativeHead {
             throw Qwen4Error.operatorInput("native head: rows \(rows) outside 1...\(Self.maximumRows)")
         }
         try ensureRowCapacity(rows)
-        let pipes = try pipelines(forRows: rows)
+        let pipes = try pipelines(forRows: rows, writeLogits: writeLogits)
         let usesTGScratch = rows >= 2 && lmHead.fast && lmHead.bits == 6 && lmHead.groupSize == 64 && lmHeadMaxG >= 2
-        let targetSG = (rows == 1 && lmHead.fast && lmHead.bits == 6 && lmHead.groupSize == 64)
-            ? Swift.min(2, lmHeadSimdgroups) : lmHeadSimdgroups
+        let targetSG = lmHeadSimdgroups
         let effectiveSG = Swift.max(1, Swift.min(targetSG, pipes.head.maxTotalThreadsPerThreadgroup / 32))
         let rowsPerTG = effectiveSG * 4
         let activeTGs = (vocabularySize + rowsPerTG - 1) / rowsPerTG
@@ -685,11 +820,19 @@ public final class Qwen4NativeHead {
                 "native head: pipeline supports only \(effectiveSG) simdgroups/TG (\(activeTGs) > \(numTGs))")
         }
 
-        let (slotIndex, logitsMTL) = acquireLogitsSlot()
+        let slotIndex: Int
+        let logitsMTL: MTLBuffer
+        if writeLogits {
+            (slotIndex, logitsMTL) = acquireLogitsSlot()
+        } else {
+            // Untouched when FC_WRITE_LOGITS == false; avoid acquiring/detaching ping-pong slots.
+            slotIndex = -1
+            logitsMTL = logitsSlots[0]
+        }
 
         var params = Parameters(
             D: Int32(hidden), S: Int32(streams), L: Int32(lowRank), V: Int32(vocabularySize),
-            normMode: normMode, eps: eps, numTGs: Int32(activeTGs))
+            activeV: Int32(vocabularySize), normMode: normMode, eps: eps, numTGs: Int32(activeTGs))
 
         return try autoreleasepool {
             kernels.refreshResidencyIfIdle()
@@ -787,10 +930,21 @@ public final class Qwen4NativeHead {
             let idPtr = outTokenID.contents().bindMemory(to: Int32.self, capacity: rows)
             let greedy = (0..<rows).map { Int(idPtr[$0]) }
 
-            let backing = Qwen4NativeLogitsBuffer(
-                buffer: logitsMTL, rows: rows, vocabularySize: vocabularySize,
-                activationBytes: kernels.activationBytes)
-            slotOwners[slotIndex].value = backing
+            let backing: Qwen4NativeLogitsBuffer
+            if writeLogits {
+                backing = Qwen4NativeLogitsBuffer(
+                    buffer: logitsMTL, rows: rows, vocabularySize: vocabularySize,
+                    activationBytes: kernels.activationBytes)
+                slotOwners[slotIndex].value = backing
+            } else {
+                let snapshot = Data(bytes: mixed.contents(), count: rows * hidden * kernels.activationBytes)
+                backing = Qwen4NativeLogitsBuffer(
+                    rows: rows, vocabularySize: vocabularySize,
+                    activationBytes: kernels.activationBytes,
+                    materializeRow: { [self] row in
+                        self.materializeRowLogits(from: snapshot, row: row)
+                    })
+            }
 
             let timing = Qwen4NativeLayer.Timing(
                 gpuSeconds: commandBuffer.gpuEndTime - commandBuffer.gpuStartTime, wallSeconds: wall)
@@ -801,22 +955,76 @@ public final class Qwen4NativeHead {
     /// Encodes single-row `finalMixer` + zero-logits pinned `lm_head` + top-1/top-2
     /// margin + non-finite reduction into `encoder` (for fusing directly into the
     /// MTP layer's back command buffer with zero intermediate host wait).
+    ///
+    /// When `draftTokenIDs` is provided (sorted ascending `UInt32` token IDs of
+    /// length `2...min(vocabularySize, maxCompactDraftTokens)`), only those
+    /// vocabulary rows are read directly from the existing `lm_head` weights
+    /// with zero weight copies.
     func encodeMargin(
         into encoder: MTLComputeCommandEncoder,
-        streams inputRef: Qwen4NativeLayer.Ref
+        streams inputRef: Qwen4NativeLayer.Ref,
+        draftTokenIDs: [UInt32]? = nil,
+        draftTokenVersion: UInt64 = 0
     ) throws {
-        guard !allocatesLogits, let partialTop2Val, let outMargin, let argmaxMarginFinalPipeline else {
+        guard !allocatesLogits, let partialTop2Val, let outMargin, let argmaxMarginFinalPipeline,
+            let draftTokenIDsBuf
+        else {
             throw Qwen4Error.operatorInput("native head: margin buffers were not allocated")
         }
         guard vocabularySize >= 2 else {
             throw Qwen4Error.operatorInput("greedy with margin: logits [1, \(vocabularySize)]")
         }
-        let pipes = try marginPipelines()
-        let targetSG = (lmHead.fast && lmHead.bits == 6 && lmHead.groupSize == 64)
-            ? Swift.min(2, lmHeadSimdgroups) : lmHeadSimdgroups
+        let indexed: Bool
+        let activeV: Int
+        if let ids = draftTokenIDs {
+            let maxCount = Swift.min(vocabularySize, Self.maxCompactDraftTokens)
+            guard ids.count >= 2, ids.count <= maxCount else {
+                throw Qwen4Error.operatorInput(
+                    "native head margin: draftTokenIDs count \(ids.count) outside 2...\(maxCount)")
+            }
+            if ids.count < vocabularySize {
+                indexed = true
+                activeV = ids.count
+                let needsUpload =
+                    draftTokenVersion == 0
+                    || draftTokenVersion != uploadedDraftVersion
+                    || ids.count != uploadedDraftCount
+                if needsUpload {
+                    var prev: UInt32 = 0
+                    for (i, id) in ids.enumerated() {
+                        guard Int(id) < vocabularySize else {
+                            throw Qwen4Error.operatorInput(
+                                "native head margin: draft token \(id) outside 0..<\(vocabularySize)")
+                        }
+                        if i > 0 {
+                            guard id > prev else {
+                                throw Qwen4Error.operatorInput(
+                                    "native head margin: draftTokenIDs must be strictly ascending")
+                            }
+                        }
+                        prev = id
+                    }
+                    ids.withUnsafeBytes { raw in
+                        guard let base = raw.baseAddress else { return }
+                        draftTokenIDsBuf.contents().copyMemory(from: base, byteCount: ids.count * 4)
+                    }
+                    uploadedDraftVersion = draftTokenVersion
+                    uploadedDraftCount = ids.count
+                }
+            } else {
+                indexed = false
+                activeV = vocabularySize
+            }
+        } else {
+            indexed = false
+            activeV = vocabularySize
+        }
+
+        let pipes = try marginPipelines(indexed: indexed)
+        let targetSG = lmHeadSimdgroups
         let effectiveSG = Swift.max(1, Swift.min(targetSG, pipes.head.maxTotalThreadsPerThreadgroup / 32))
         let rowsPerTG = effectiveSG * 4
-        let activeTGs = (vocabularySize + rowsPerTG - 1) / rowsPerTG
+        let activeTGs = (activeV + rowsPerTG - 1) / rowsPerTG
         guard activeTGs <= numTGs else {
             throw Qwen4Error.unsupportedArchitecture(
                 "native head: margin pipeline supports only \(effectiveSG) simdgroups/TG (\(activeTGs) > \(numTGs))")
@@ -824,7 +1032,7 @@ public final class Qwen4NativeHead {
 
         var params = Parameters(
             D: Int32(hidden), S: Int32(streams), L: Int32(lowRank), V: Int32(vocabularySize),
-            normMode: normMode, eps: eps, numTGs: Int32(activeTGs))
+            activeV: Int32(activeV), normMode: normMode, eps: eps, numTGs: Int32(activeTGs))
 
         // 0. Stream RMSNorms: grid (S, 1), TG (normTG).
         encoder.setComputePipelineState(streamNormsPipeline)
@@ -874,6 +1082,7 @@ public final class Qwen4NativeHead {
         encoder.setBuffer(partialIdx, offset: 0, index: 5)
         encoder.setBuffer(partialTop2Val, offset: 0, index: 6)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 7)
+        encoder.setBuffer(draftTokenIDsBuf, offset: 0, index: 8)
         encoder.dispatchThreadgroups(
             MTLSize(width: activeTGs, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 32 * effectiveSG, height: 1, depth: 1))
@@ -913,6 +1122,8 @@ public final class Qwen4NativeHead {
     /// directly from a Metal buffer holding `[1, S * D]` streams.
     func runMargin(
         streams inputRef: Qwen4NativeLayer.Ref,
+        draftTokenIDs: [UInt32]? = nil,
+        draftTokenVersion: UInt64 = 0,
         alongside: (() -> Void)? = nil
     ) throws -> MarginResult {
         try autoreleasepool {
@@ -923,7 +1134,12 @@ public final class Qwen4NativeHead {
             else {
                 throw Qwen4Error.operatorInput("native head: no command buffer or compute encoder")
             }
-            try encodeMargin(into: encoder, streams: inputRef)
+            var ended = false
+            defer { if !ended { encoder.endEncoding() } }
+            try encodeMargin(
+                into: encoder, streams: inputRef, draftTokenIDs: draftTokenIDs,
+                draftTokenVersion: draftTokenVersion)
+            ended = true
             encoder.endEncoding()
             withExtendedLifetime((self, inputRef)) {
                 commandBuffer.commit()
@@ -945,6 +1161,8 @@ public final class Qwen4NativeHead {
     /// and micro-benchmarks).
     public func runMargin(
         streams input: MLXArray,
+        draftTokenIDs: [UInt32]? = nil,
+        draftTokenVersion: UInt64 = 0,
         alongside: (() -> Void)? = nil
     ) throws -> MarginResult {
         guard input.ndim == 2, input.shape[0] == 1, input.shape[1] == streams * hidden else {
@@ -956,19 +1174,24 @@ public final class Qwen4NativeHead {
             typed, device: kernels.device, options: kernels.sharedBufferOptions)
         {
             return try withExtendedLifetime(typed) {
-                try runMargin(streams: bound, alongside: alongside)
+                try runMargin(
+                    streams: bound, draftTokenIDs: draftTokenIDs,
+                    draftTokenVersion: draftTokenVersion, alongside: alongside)
             }
         }
         eval(typed)
         let ref = Qwen4NativeLayer.Ref(streamsStaging)
         Qwen4NativeLayer.copy(typed, into: ref)
-        return try runMargin(streams: ref, alongside: alongside)
+        return try runMargin(
+            streams: ref, draftTokenIDs: draftTokenIDs,
+            draftTokenVersion: draftTokenVersion, alongside: alongside)
     }
 
     /// Convenience entry point for an ``MLXArray`` of shape `[rows, S * D]`
     /// (for unit tests and micro-benchmarks).
     public func run(
         streams input: MLXArray,
+        writeLogits: Bool = true,
         alongside: (() -> Void)? = nil
     ) throws -> Result {
         guard input.ndim == 2, input.shape[0] >= 1, input.shape[0] <= Self.maximumRows,
@@ -982,13 +1205,16 @@ public final class Qwen4NativeHead {
             typed, device: kernels.device, options: kernels.sharedBufferOptions)
         {
             return try withExtendedLifetime(typed) {
-                try run(streams: bound, rows: typed.shape[0], alongside: alongside)
+                try run(
+                    streams: bound, rows: typed.shape[0], writeLogits: writeLogits,
+                    alongside: alongside)
             }
         }
         eval(typed)
         try ensureRowCapacity(typed.shape[0])
         let ref = Qwen4NativeLayer.Ref(streamsStaging)
         Qwen4NativeLayer.copy(typed, into: ref)
-        return try run(streams: ref, rows: typed.shape[0], alongside: alongside)
+        return try run(
+            streams: ref, rows: typed.shape[0], writeLogits: writeLogits, alongside: alongside)
     }
 }

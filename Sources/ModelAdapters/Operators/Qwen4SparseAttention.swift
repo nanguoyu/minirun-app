@@ -338,6 +338,24 @@ public struct Qwen4SparseAttentionRotary: Sendable, Equatable {
         return (cosines, sines)
     }
 
+    /// Writes `[cos(p0), sin(p0), cos(p1), sin(p1)]` directly into `destination`
+    /// (`4 * (dimension / 2)` floats) with zero heap allocations, matching
+    /// ``table(_:)`` bit-for-bit.
+    func writePair(position0: Int, position1: Int, into destination: UnsafeMutablePointer<Float>) {
+        let half = inverseFrequencies.count
+        let p0 = Float(position0)
+        let p1 = Float(position1)
+        for i in 0..<half {
+            let frequency = inverseFrequencies[i]
+            let a0 = p0 * frequency
+            destination[i] = Float(Foundation.cos(Double(a0)))
+            destination[half + i] = Float(Foundation.sin(Double(a0)))
+            let a1 = p1 * frequency
+            destination[2 * half + i] = Float(Foundation.cos(Double(a1)))
+            destination[3 * half + i] = Float(Foundation.sin(Double(a1)))
+        }
+    }
+
     /// Precomputed `[positions.count, 1, dimension / 2]` cosines and sines for
     /// sharing across `[n, heads, width]` tensors at the same positions.
     func trigArrays(_ positions: [Int], extraMiddleDims: Int = 1) -> (cosines: MLXArray, sines: MLXArray) {

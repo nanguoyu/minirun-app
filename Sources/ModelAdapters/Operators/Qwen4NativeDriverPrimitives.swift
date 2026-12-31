@@ -42,21 +42,20 @@ enum Qwen4NativeRowsMatmulMode: String, Sendable, Equatable {
     case auto
 }
 
-/// Selection of 4-bit routed expert unpack/accumulation path
+/// Selection of 3-bit and 4-bit expert unpack/accumulation path
 /// (`MINIRUN_QWEN4_NATIVE_EXPERT_FP16`).
 ///
-/// - `off` (`0`, default): pure FP32 unpack (`q4n_qdot_4bit_u32`), bit-identical
-///   across all Apple GPU families (`DECISIONS.md` entry 4). Kept as the
-///   shipping default after `0.7.3 (2026121602)` device measurements on iPhone
-///   16 Pro (A18 Pro) and iPad mini (A20 Pro) showed `0-5%` `nativeLayerGPU`
-///   delta (within clock spread, DRAM/IO bandwidth bound at `K <= 4`).
+/// - `off` (`0`): pure FP32 unpack (`q4n_qdot_4bit_u32` / `q4n_qdot_3bit_u16`),
+///   bit-identical across all Apple GPU families (`DECISIONS.md` entry 4).
 /// - `dual` (`dual`): heterogeneous FP32 + FP16 (`half2`) dual-issue unpack,
-///   splitting each thread's 16 nibbles across FP32 (word 0) and FP16 (word 1)
+///   splitting each thread's 16 weights across FP32 and FP16 with power-of-two
+///   activation normalization and float32 scale/bias widening.
+/// - `fp16` (`1` / `fp16`): pure FP16 (`half2`) unpack across all 16 weights
 ///   with power-of-two activation normalization and float32 scale/bias widening.
-/// - `fp16` (`1` / `fp16`): pure FP16 (`half2`) unpack across all 16 nibbles
-///   with power-of-two activation normalization and float32 scale/bias widening.
-/// - `auto` (`auto`): capability-gated opt-in via Metal GPU family:
-///   `.apple10` -> `fp16`, `.apple9` -> `dual`, earlier GPUs -> `off`.
+/// - `auto` (`auto`, default): capability-gated selection via Metal GPU family:
+///   `.apple10` -> `fp16`, `.apple9` -> `dual`, earlier GPUs -> `off`
+///   (owner-approved 2026-12-31 after 3-bit & 4-bit 4-check float64 gate and
+///   M1 Max real-container parity runs).
 enum Qwen4NativeExpertFP16Mode: String, Sendable, Equatable {
     case off
     case dual
@@ -76,7 +75,7 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
     var idleRefreshSeconds: Double
     /// Dense matmul kernel path for `M = 5...8` verify passes (`MINIRUN_QWEN4_NATIVE_ROWS_MATMUL`).
     var rowsMatmulMode: Qwen4NativeRowsMatmulMode
-    /// 4-bit routed expert unpack path (`MINIRUN_QWEN4_NATIVE_EXPERT_FP16`).
+    /// 3-bit / 4-bit routed & shared expert unpack path (`MINIRUN_QWEN4_NATIVE_EXPERT_FP16`).
     var expertFP16Mode: Qwen4NativeExpertFP16Mode
     /// Physical non-weight GPU working-set headroom kept unpinned inside
     /// `MTLDevice.recommendedMaxWorkingSetSize` by ``Qwen4NativeResidency``.
@@ -107,7 +106,7 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
         requestResidency: false,
         idleRefreshSeconds: 1.5,
         rowsMatmulMode: .qmv,
-        expertFP16Mode: .off)
+        expertFP16Mode: .auto)
 
     /// Pre-change driver behavior (retained CBs, tracked buffers, serial
     /// encoders, no residency set), used in differential parity tests.
@@ -119,7 +118,7 @@ struct Qwen4NativeDriverConfig: Sendable, Equatable {
         requestResidency: false,
         idleRefreshSeconds: 1.5,
         rowsMatmulMode: .qmv,
-        expertFP16Mode: .off)
+        expertFP16Mode: .auto)
 
     /// Resolves ``default`` with optional `MINIRUN_QWEN4_NATIVE_*` overrides
     /// for controlled ablation (`0`/`1`; `MINIRUN_QWEN4_NATIVE_RESIDENCY` also

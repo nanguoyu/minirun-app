@@ -292,7 +292,9 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
         tokenizer: Qwen4Tokenizer? = nil,
         stopTokenIDs: [Int]? = nil,
         pipelineCacheDirectory: URL? = nil,
-        expertSlabLockCalls: MemoryLockCalls = .system
+        expertSlabLockCalls: MemoryLockCalls = .system,
+        backgroundNotificationCenter: NotificationCenter = .default,
+        backgroundNotificationName: Notification.Name? = Qwen4GGMLPass.defaultBackgroundNotificationName
     ) throws {
         let resolvedStops = Self.resolveStopTokenIDs(
             override: stopTokenIDs, config: container.config)
@@ -300,7 +302,9 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
             container: container,
             configuration: plan.passConfiguration(pipelineCacheDirectory: pipelineCacheDirectory),
             device: device,
-            expertSlabLockCalls: expertSlabLockCalls)
+            expertSlabLockCalls: expertSlabLockCalls,
+            backgroundNotificationCenter: backgroundNotificationCenter,
+            backgroundNotificationName: backgroundNotificationName)
         self.container = container
         self.plan = plan
         self.pass = pass
@@ -488,11 +492,18 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
         let effectiveMTPDepth = Swift.max(0, Swift.min(requestedMTPDepth, Swift.max(0, pass.maxVerifyTokens - 1)))
         let usesMTP = pass.hasMTP && !usesRepetitionPenalty && effectiveMTPDepth > 0
 
-        // Wire streamed expert slabs only for the duration of this reply (released
-        // immediately via `defer` on completion/stop/error/cancel, or earlier on OS memory pressure).
-        // LIFO defer order drains gap-filler segments before unwiring slabs.
+        // Wire streamed expert slabs for the active foreground session (kept wired across
+        // back-to-back foreground replies; unwired immediately on failure/cancellation here,
+        // on `didEnterBackground` / OS memory pressure inside `Qwen4GGMLPass`, or on session
+        // eviction / shutdown / non-held completion).
+        // LIFO defer order drains gap-filler segments before any error-path unwire.
         _ = try pass.beginReplySlabLock()
-        defer { pass.endReplySlabLock() }
+        var completedNormally = false
+        defer {
+            if !completedNormally {
+                pass.endReplySlabLock()
+            }
+        }
         defer { pass.endDecodeTurn() }
 
         // 1. Chunked prefill bounded by `prefillChunkTokens ?? plan.prefillPassTokens`.
@@ -870,6 +881,7 @@ public final class Qwen4GGMLSession: @unchecked Sendable {
 
         let decodedText = tokenizer?.decode(generated)
         let digest = Self.logitsDigest(finalLogits)
+        completedNormally = true
 
         return TurnResult(
             turnIndex: thisTurnIndex,
@@ -950,6 +962,8 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
     public let pipelineCacheDirectory: URL?
     public let device: MTLDevice?
     public let expertSlabLockCalls: MemoryLockCalls
+    public let backgroundNotificationCenter: NotificationCenter
+    public let backgroundNotificationName: Notification.Name?
 
     public init(
         model: ModelID = .qwen4_35BA3B,
@@ -964,7 +978,9 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
         allowTokenizerSlice: Bool = false,
         pipelineCacheDirectory: URL? = nil,
         device: MTLDevice? = nil,
-        expertSlabLockCalls: MemoryLockCalls = .system
+        expertSlabLockCalls: MemoryLockCalls = .system,
+        backgroundNotificationCenter: NotificationCenter = .default,
+        backgroundNotificationName: Notification.Name? = Qwen4GGMLPass.defaultBackgroundNotificationName
     ) {
         self.model = model
         self.layout = layout
@@ -979,6 +995,8 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
         self.pipelineCacheDirectory = pipelineCacheDirectory
         self.device = device
         self.expertSlabLockCalls = expertSlabLockCalls
+        self.backgroundNotificationCenter = backgroundNotificationCenter
+        self.backgroundNotificationName = backgroundNotificationName
     }
 
     public var capabilities: RunnerCapabilities {
@@ -1057,6 +1075,8 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
             pipelineCacheDirectory: pipelineCacheDirectory,
             device: device,
             expertSlabLockCalls: expertSlabLockCalls,
+            backgroundNotificationCenter: backgroundNotificationCenter,
+            backgroundNotificationName: backgroundNotificationName,
             latch: latch,
             runReads: runReads,
             payloadFlow: payloadFlow,
@@ -1081,13 +1101,14 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
             cancel: { latch.cancel() })
     }
 
-    /// Whether an already-loaded warm held session's plan and live buffer
-    /// accounting fit strictly within a new turn's `candidate` plan without
+    /// Whether an already-loaded warm held session's plan and live (or projected grown)
+    /// buffer accounting fit strictly within a new turn's `candidate` plan without
     /// rebuilding the session.
     static func canReuseHeldPlan(
         _ held: Qwen4GGMLMemoryPlan,
         for candidate: Qwen4GGMLMemoryPlan,
-        liveStateBufferBytes: UInt64
+        liveStateBufferBytes: UInt64,
+        liveMTPStateBufferBytes: UInt64? = nil
     ) -> Bool {
         held.expertSlabWidth == candidate.expertSlabWidth
             && held.headMode == candidate.headMode
@@ -1096,6 +1117,7 @@ public struct Qwen4GGMLDecodeRunner: RunnerFacade {
             && held.locksExpertSlabs == candidate.locksExpertSlabs
             && held.residentWorkspaceBytes <= candidate.residentWorkspaceBytes
             && liveStateBufferBytes <= candidate.stateBufferBytes
+            && (liveMTPStateBufferBytes ?? 0) <= candidate.mtpStateBytes
     }
 }
 
@@ -1133,6 +1155,8 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
     let pipelineCacheDirectory: URL?
     let device: MTLDevice?
     let expertSlabLockCalls: MemoryLockCalls
+    let backgroundNotificationCenter: NotificationCenter
+    let backgroundNotificationName: Notification.Name?
     let latch: RunCancellationLatch
     let runReads: Qwen4GGMLRunReads
     let payloadFlow: RunPayloadFlowMeter
@@ -1171,6 +1195,8 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         pipelineCacheDirectory: URL?,
         device: MTLDevice?,
         expertSlabLockCalls: MemoryLockCalls,
+        backgroundNotificationCenter: NotificationCenter,
+        backgroundNotificationName: Notification.Name?,
         latch: RunCancellationLatch,
         runReads: Qwen4GGMLRunReads,
         payloadFlow: RunPayloadFlowMeter,
@@ -1189,6 +1215,8 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         self.pipelineCacheDirectory = pipelineCacheDirectory
         self.device = device
         self.expertSlabLockCalls = expertSlabLockCalls
+        self.backgroundNotificationCenter = backgroundNotificationCenter
+        self.backgroundNotificationName = backgroundNotificationName
         self.latch = latch
         self.runReads = runReads
         self.payloadFlow = payloadFlow
@@ -1377,33 +1405,91 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         }
 
         // Plan memory strictly from container.byteBudget(...) + KV/workspace accounting.
-        // When continuing a held session whose live KV capacity already covers
-        // `plannedPositions`, price the candidate reuse plan at the held session's
-        // live `initialKVCapacity` so its actual resident KV buffers are charged
-        // honestly against this turn's budget.
+        // When continuing a held session:
+        // - If `plannedPositions` already fits inside live QSA capacity, price the candidate
+        //   at the live capacity so resident KV buffers are charged honestly.
+        // - If `plannedPositions` exceeds live QSA capacity, check whether growing QSA KV
+        //   buffers in place (preferring geometric doubling, falling back to exact
+        //   `plannedPositions` under tight budgets) keeps `grownStateBytes <= candidate.stateBufferBytes`,
+        //   `grownMTPStateBytes <= candidate.mtpStateBytes`, and total plan within
+        //   `request.memoryBudgetBytes` without changing slab/head/MTP layout.
         let canTryReuse =
-            continuingHeld
-            && held != nil
-            && plannedPositions <= held!.session.plan.initialKVCapacity
+            continuingHeld && held != nil && plannedPositions <= container.config.maximumPositionCount
+        var matchedReusePlan: Qwen4GGMLMemoryPlan?
+        var reuseGrowTarget: (capacity: Int, exact: Bool)?
+        if canTryReuse, let current = held {
+            let liveCapacity = Swift.max(
+                current.session.plan.initialKVCapacity,
+                Swift.max(
+                    current.session.pass.qsaKVCapacity ?? 0,
+                    current.session.pass.mtpQSAKVCapacity ?? 0))
+            let needsAlignUp =
+                (current.session.pass.qsaKVCapacity.map { $0 < liveCapacity } ?? false)
+                || (current.session.pass.mtpQSAKVCapacity.map { $0 < liveCapacity } ?? false)
+            let targets: [(capacity: Int, needsGrow: Bool)]
+            if plannedPositions <= liveCapacity {
+                targets = [(capacity: liveCapacity, needsGrow: needsAlignUp)]
+            } else {
+                let doubledCap = current.session.pass.projectedQSACapacity(
+                    forRequiredTokens: plannedPositions, exact: false)
+                let exactCap = current.session.pass.projectedQSACapacity(
+                    forRequiredTokens: plannedPositions, exact: true)
+                if doubledCap == exactCap {
+                    targets = [(capacity: doubledCap, needsGrow: true)]
+                } else {
+                    targets = [
+                        (capacity: doubledCap, needsGrow: true),
+                        (capacity: exactCap, needsGrow: true),
+                    ]
+                }
+            }
+            for target in targets {
+                guard let candidate = try? Qwen4GGMLMemoryPlan.plan(
+                    container: container,
+                    budgetBytes: request.memoryBudgetBytes,
+                    plannedPositions: target.capacity,
+                    policy: effectivePolicy),
+                    candidate.requiredBytes <= request.memoryBudgetBytes
+                else {
+                    continue
+                }
+                let grownStateBytes: UInt64
+                let grownMTPStateBytes: UInt64
+                if target.needsGrow {
+                    grownStateBytes = current.session.pass.projectedStateBufferBytes(
+                        forQSACapacity: target.capacity)
+                    grownMTPStateBytes = current.session.pass.projectedMTPStateBufferBytes(
+                        forQSACapacity: target.capacity)
+                } else {
+                    let accounting = current.session.pass.memoryAccounting
+                    grownStateBytes = UInt64(accounting.stateBufferBytes)
+                    grownMTPStateBytes = UInt64(accounting.mtpStateBytes)
+                }
+                if Qwen4GGMLDecodeRunner.canReuseHeldPlan(
+                    current.session.plan,
+                    for: candidate,
+                    liveStateBufferBytes: grownStateBytes,
+                    liveMTPStateBufferBytes: grownMTPStateBytes)
+                {
+                    matchedReusePlan = candidate
+                    if target.needsGrow {
+                        reuseGrowTarget = (capacity: target.capacity, exact: true)
+                    }
+                    break
+                }
+            }
+        }
         let plan: Qwen4GGMLMemoryPlan
-        var reuseHeld = false
-        if canTryReuse, let current = held,
-            let candidate = try? Qwen4GGMLMemoryPlan.plan(
-                container: container,
-                budgetBytes: request.memoryBudgetBytes,
-                plannedPositions: current.session.plan.initialKVCapacity,
-                policy: effectivePolicy),
-            Qwen4GGMLDecodeRunner.canReuseHeldPlan(
-                current.session.plan,
-                for: candidate,
-                liveStateBufferBytes: UInt64(current.session.pass.memoryAccounting.stateBufferBytes))
-        {
+        let reuseHeld: Bool
+        if let candidate = matchedReusePlan {
             plan = candidate
             reuseHeld = true
         } else {
-            // Cannot reuse held session (grew past KV capacity, residency/workspace/state
-            // mismatch, or tighter budget): plan fresh for `fullPromptIDs` first, and only
-            // drop `held` if the fresh plan succeeds (otherwise preserve `held` on refusal).
+            reuseHeld = false
+            // Cannot reuse held session (KV growth would exceed budget or change
+            // residency/workspace/state layout, or tighter budget): plan fresh for
+            // `fullPromptIDs` first, and only drop `held` if the fresh plan succeeds
+            // (otherwise preserve `held` on refusal).
             do {
                 plan = try Qwen4GGMLMemoryPlan.plan(
                     container: container,
@@ -1422,6 +1508,9 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         if reuseHeld, let current = held {
             session = current.session
             ownedSession = session
+            if let grow = reuseGrowTarget {
+                try session.pass.reserveQSACapacity(requiredTokens: grow.capacity, exact: grow.exact)
+            }
         } else {
             if let current = held {
                 current.session.shutdown()
@@ -1439,7 +1528,9 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
                 tokenizer: tokenizer,
                 stopTokenIDs: stopTokenIDs,
                 pipelineCacheDirectory: pipelineCacheDirectory,
-                expertSlabLockCalls: expertSlabLockCalls)
+                expertSlabLockCalls: expertSlabLockCalls,
+                backgroundNotificationCenter: backgroundNotificationCenter,
+                backgroundNotificationName: backgroundNotificationName)
             ownedSession = session
         }
 
@@ -1456,7 +1547,7 @@ private final class Qwen4GGMLRunEngine: @unchecked Sendable {
         case .streamed(let rows):
             headLabel = "streamed(\(rows) rows)"
         }
-        let slabLockLabel = plan.locksExpertSlabs ? "wired-per-reply" : "not wired"
+        let slabLockLabel = plan.locksExpertSlabs ? "wired-foreground" : "not wired"
         let planLine =
             "plan: \(plan.rung.rawValue), slab \(plan.expertSlabWidth)/\(plan.routedExpertCount) "
             + "(fullResidency=\(plan.isFullResidency)), head \(headLabel), "

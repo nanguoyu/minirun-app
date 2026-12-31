@@ -70,6 +70,99 @@ final class Qwen4WiredMemoryAndPolicyTests: XCTestCase {
         XCTAssertFalse(mac64.resolvedExpertsUseUBCVictimCache(routedExpertBytes: qwen4Experts))
     }
 
+    func testOQ3EMTPOn16GBMacEnablesNoCacheAndUBCVictimCache() throws {
+        let gib: UInt64 = 1 << 30
+        let oq3eRouted: UInt64 = 14_092_861_440  // 14.09 GB routed experts
+        let oq3eNonExpert: UInt64 = 2_075_765_632  // ~2.08 GB dense + mixer + head + MTP dense
+        let oq4eRouted = Qwen4ExpertPoolSetting.defaultRoutedExpertBytes  // 18.12 GB
+        let oq4eNonExpert = Qwen4ExpertPoolSetting.defaultNonExpertModelBytes  // 2.41 GB
+
+        // 16 GB Mac (17.18 GB phys, threshold 3/4 = 12.88 GB): oQ3e-mtp exceeds 3/4 physical RAM
+        // so F_NOCACHE and Dual-FD UBC Victim Cache activate to prevent UBC thrashing.
+        let mac16 = Qwen4MemoryPolicy.forDevice(
+            physicalMemoryBytes: 16 * gib, processLimitBytes: nil, name: "Mac 16 GB")
+        XCTAssertTrue(
+            mac16.resolvedExpertsBypassFileCache(
+                routedExpertBytes: oq3eRouted, nonExpertModelBytes: oq3eNonExpert),
+            "F-A1: 16 GB Mac with oQ3e-mtp must enable F_NOCACHE")
+        XCTAssertTrue(
+            mac16.resolvedExpertsUseUBCVictimCache(
+                routedExpertBytes: oq3eRouted, nonExpertModelBytes: oq3eNonExpert),
+            "F-A1: 16 GB Mac with oQ3e-mtp must enable Dual-FD UBC Victim Cache")
+        // When every expert is resident (`.everything`), F_NOCACHE stays off on Mac.
+        XCTAssertFalse(
+            mac16.resolvedExpertsBypassFileCache(
+                routedExpertBytes: oq3eRouted, nonExpertModelBytes: oq3eNonExpert,
+                isResident: true))
+        XCTAssertFalse(
+            mac16.resolvedExpertsUseUBCVictimCache(
+                routedExpertBytes: oq3eRouted, nonExpertModelBytes: oq3eNonExpert,
+                isResident: true))
+
+        // 24 GB Mac (25.77 GB phys, threshold 3/4 = 19.33 GB):
+        // full unheld oQ4e / default footprint (20.53 GB) > 19.33 GB -> enabled;
+        // oQ3e-mtp (16.17 GB) <= 19.33 GB -> fits in 3/4 RAM without flooding UBC.
+        let mac24 = Qwen4MemoryPolicy.forDevice(
+            physicalMemoryBytes: 24 * gib, processLimitBytes: nil, name: "Mac 24 GB")
+        XCTAssertTrue(
+            mac24.resolvedExpertsBypassFileCache(
+                routedExpertBytes: oq4eRouted, nonExpertModelBytes: oq4eNonExpert))
+        XCTAssertTrue(
+            mac24.resolvedExpertsUseUBCVictimCache(
+                routedExpertBytes: oq4eRouted, nonExpertModelBytes: oq4eNonExpert))
+        XCTAssertFalse(
+            mac24.resolvedExpertsBypassFileCache(
+                routedExpertBytes: oq3eRouted, nonExpertModelBytes: oq3eNonExpert))
+
+        // 32 GB Mac (threshold 25.77 GB) and 64 GB Mac (threshold 51.54 GB): warm UBC preserved.
+        for memoryGiB: UInt64 in [32, 64] {
+            let mac = Qwen4MemoryPolicy.forMac(memoryBytes: memoryGiB * gib)
+            XCTAssertFalse(
+                mac.resolvedExpertsBypassFileCache(
+                    routedExpertBytes: oq3eRouted, nonExpertModelBytes: oq3eNonExpert),
+                "\(memoryGiB) GB Mac oQ3e")
+            XCTAssertFalse(
+                mac.resolvedExpertsBypassFileCache(
+                    routedExpertBytes: oq4eRouted, nonExpertModelBytes: oq4eNonExpert),
+                "\(memoryGiB) GB Mac oQ4e")
+        }
+
+        // Overflow-safe addition when routed + nonExpert exceeds UInt64.max.
+        XCTAssertTrue(
+            Qwen4MemoryPolicy.defaultExpertsBypassFileCache(
+                physicalMemoryBytes: 64 * gib, processLimitBytes: nil,
+                routedExpertBytes: UInt64.max - 10, nonExpertModelBytes: 100))
+
+        // Stated-run `mac16` with oQ3e-mtp census activates F_NOCACHE + Dual-FD UBC when streaming,
+        // and keeps both off when `rung == .everything`.
+        let oq3eCensus = Qwen4ByteCensus(
+            layers: 40, expertsPerToken: 8, routedExperts: 256,
+            layerDenseBytes: 1_627_389_184, largestLayerDenseBytes: 60_500_000,
+            finalMixerBytes: 2_899_968, headBytes: 413_204_480, headTileBytes: 851_968,
+            embeddingRowBytes: 2_176, ngramPageBytes: 4_096, ngramHeads: 16,
+            routedExpertBytes: oq3eRouted, expertBytes: 1_376_256,
+            largestExpertTileBytes: 458_752, mtpDenseBytes: 32_272_000,
+            mtpExpertBytes: 452_984_832)
+        let baseEnv: [String: String] = [
+            "MINIRUN_QWEN4_ARTIFACT": "/tmp/qwen4",
+            "MINIRUN_QWEN4_PROMPT_IDS": "1,2,3",
+            "MINIRUN_QWEN4_POLICY": "mac16",
+        ]
+        var streamEnv = baseEnv
+        streamEnv["MINIRUN_QWEN4_RUNG"] = "layer-dense-and-head"
+        let streamCfg = try XCTUnwrap(Qwen4StatedRun.Configuration.load(environment: streamEnv))
+        let streamResolved = streamCfg.resolvedModelOptions(for: oq3eCensus)
+        XCTAssertTrue(streamResolved.expertsBypassFileCache)
+        XCTAssertTrue(streamResolved.expertsUseUBCVictimCache)
+
+        var resEnv = baseEnv
+        resEnv["MINIRUN_QWEN4_RUNG"] = "everything"
+        let resCfg = try XCTUnwrap(Qwen4StatedRun.Configuration.load(environment: resEnv))
+        let resResolved = resCfg.resolvedModelOptions(for: oq3eCensus)
+        XCTAssertFalse(resResolved.expertsBypassFileCache)
+        XCTAssertFalse(resResolved.expertsUseUBCVictimCache)
+    }
+
     /// Deterministic device matrix (8 GB, 12 GB, 16 GB, 32 GB, 64 GB) verifying
     /// capability-driven defaults across all runner policy sites with zero OS
     /// conditionals.
@@ -296,12 +389,20 @@ final class Qwen4WiredMemoryAndPolicyTests: XCTestCase {
             "MINIRUN_QWEN4_PROMPT_IDS": "1,2,3",
         ]
 
-        // Mac default: expert nocache off, UBC victim cache off, mmap on, wired disabled.
+        // Mac default: expert nocache off, UBC victim cache off, mmap on, wired disabled,
+        // expertQueueDepth unset (defers to capability-scaled default).
         let macDefault = try XCTUnwrap(Qwen4StatedRun.Configuration.load(environment: base))
         XCTAssertFalse(macDefault.options.expertsBypassFileCache)
         XCTAssertFalse(macDefault.options.expertsUseUBCVictimCache)
         XCTAssertTrue(macDefault.options.mapsCleanResidentTensors)
         XCTAssertEqual(macDefault.wiredLimit, .disabled)
+        XCTAssertNil(macDefault.options.expertQueueDepth)
+
+        // Explicit MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH override is preserved as stated.
+        var depthEnv = base
+        depthEnv["MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH"] = "2"
+        let depthOverride = try XCTUnwrap(Qwen4StatedRun.Configuration.load(environment: depthEnv))
+        XCTAssertEqual(depthOverride.options.expertQueueDepth, 2)
 
         // iPhone policy default: expert nocache on, UBC victim cache on, wired disabled.
         var iosEnv = base
@@ -505,6 +606,8 @@ final class Qwen4WiredMemoryAndPolicyTests: XCTestCase {
 
         XCTAssertEqual(slruRecord.expertCachePolicy, "per-layer-slru")
         XCTAssertEqual(slruRecord.interLayerAsyncEval, true)
+        // `expertQueueDepth` records the actual active reader count (v1 fixture held = 3 * 2 = 6).
+        XCTAssertEqual(slruRecord.expertQueueDepth, 6)
         XCTAssertEqual(lruRecord.expertCachePolicy, "per-layer-lru")
         XCTAssertEqual(lruRecord.interLayerAsyncEval, false)
         XCTAssertEqual(slruRecord.hitWhileMiss, true)

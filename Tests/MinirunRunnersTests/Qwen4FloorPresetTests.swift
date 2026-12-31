@@ -199,4 +199,33 @@ final class Qwen4FloorPresetTests: XCTestCase {
                 minimum + probe.floorStreamBytes, layout)
         }
     }
+
+    /// Clean-mapped containers (such as oQ3e-mtp and oQ4e-mtp on internal
+    /// iPhone/iPad/Mac storage) already enter `.layerDenseAndHead` at
+    /// `floorMinimum` with zero head-window and dense read-ahead buffers, so
+    /// `floorPreset` does not add unused `floorStreamBytes` above `floorMinimum`.
+    func testCleanMappedContainersDoNotInflateFloorPresetWithStreamBytes() throws {
+        let reply = Qwen4DecodeRunner.defaultNewTokens
+        let config = try Qwen4MemoryPlanTests.realConfig("a")
+        var census = Qwen4MemoryPlanTests.realCensus("a")
+        census.cleanMapping = Qwen4CleanMappingCensus(
+            layerDenseBytes: census.layerDenseBytes,
+            finalMixerBytes: census.finalMixerBytes,
+            headBytes: census.headBytes,
+            mtpDenseBytes: census.mtpDenseBytes)
+        for (device, policy) in Self.devices {
+            let ladder = Qwen4DialLadder(
+                census: census, config: config, policy: policy, residencyCeilingBytes: nil)
+            let minimum = ladder.floorMinimum(positions: reply)
+            let floor = ladder.floorPreset(positions: reply)
+            XCTAssertEqual(floor, minimum, device)
+            let chosen = try XCTUnwrap(
+                ladder.choice(
+                    budgetBytes: floor, positions: Self.firstPrompt + reply - 1,
+                    blockTokens: Self.firstPrompt), device)
+            XCTAssertEqual(chosen.rung, .layerDenseAndHead, device)
+            XCTAssertEqual(chosen.headWindowTiles, 0, device)
+            XCTAssertEqual(chosen.readAheadDepth, 0, device)
+        }
+    }
 }

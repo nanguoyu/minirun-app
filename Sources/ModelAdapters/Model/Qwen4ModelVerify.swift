@@ -194,16 +194,20 @@ extension Qwen4Model {
     /// after its seconds were taken, as a decode step is.
     public func verify(
         _ tokens: [Int], state: inout Qwen4ModelState, mode: Qwen4VerifyMode = .batched,
+        writeLogits: Bool = true,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Qwen4VerifyStep {
-        var step = try verifyPass(tokens, state: &state, mode: mode, onLayerCompleted: onLayerCompleted)
+        var step = try verifyPass(
+            tokens, state: &state, mode: mode, writeLogits: writeLogits,
+            onLayerCompleted: onLayerCompleted)
         samplePassFMA(into: &step.timings)
         return step
     }
 
-    /// ``verify(_:state:mode:onLayerCompleted:)`` without its FMA sample.
+    /// ``verify(_:state:mode:writeLogits:onLayerCompleted:)`` without its FMA sample.
     private func verifyPass(
         _ tokens: [Int], state: inout Qwen4ModelState, mode: Qwen4VerifyMode,
+        writeLogits: Bool,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
     ) throws -> Qwen4VerifyStep {
         let started = MonotonicClock.now()
@@ -236,7 +240,7 @@ extension Qwen4Model {
             {
                 return try nativeVerify(
                     tokens, state: &state, started: started, clock: clock, readerAtStart: readerAtStart,
-                    onLayerCompleted: onLayerCompleted)
+                    writeLogits: writeLogits, onLayerCompleted: onLayerCompleted)
             }
             nativeVerifyFallbackPasses += 1
         }
@@ -561,7 +565,9 @@ extension Qwen4Model {
     /// several, one native pass of them.
     private func nativeVerify(
         _ tokens: [Int], state: inout Qwen4ModelState, started: UInt64, clock: Qwen4PassClock,
-        readerAtStart: Qwen4StreamReadAhead?, onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
+        readerAtStart: Qwen4StreamReadAhead?,
+        writeLogits: Bool = true,
+        onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)?
     ) throws -> Qwen4VerifyStep {
         guard let native = nativePass, let finalMixer = pinnedFinalMixer else {
             throw Qwen4Error.operatorInput("native verify: the pass was not made")
@@ -646,7 +652,7 @@ extension Qwen4Model {
                 streamsRef = Qwen4NativeLayer.Ref(rowsOut)
             }
             let headResult = try nativeHead.run(
-                streams: streamsRef, rows: rows,
+                streams: streamsRef, rows: rows, writeLogits: writeLogits,
                 alongside: { if !pending.isEmpty { eval(pending) } })
             clock.add(\.headComputeSeconds, nanoseconds: MonotonicClock.now() &- headStarted)
             greedy = headResult.greedy
@@ -823,14 +829,15 @@ extension Qwen4Model {
             contexts.append(context)
         }
         let table = container.ngramTable
-        let pages = Set(try allRows.flatMap { $0 }.map { try table.layout.locate(row: $0).pageOffset })
         let started = MonotonicClock.now()
-        let embeddings = try table.embeddings(rows: allRows, mode: options.rowDequantization)
-            .asType(hidden.dtype)
+        let fetched = try table.embeddingsWithStats(rows: allRows, mode: options.rowDequantization)
+        let embeddings = fetched.embeddings.asType(hidden.dtype)
         eval(embeddings)
-        container.reads.record(
-            .ngram, bytes: pages.count * table.layout.pageBytes, reads: pages.count,
-            seconds: MonotonicClock.seconds(since: started))
+        if fetched.pagesRead > 0 {
+            container.reads.record(
+                .ngram, bytes: fetched.pagesRead * table.layout.pageBytes, reads: fetched.pagesRead,
+                seconds: MonotonicClock.seconds(since: started))
+        }
 
         var convolution = state.convolution
         var outRows = [MLXArray]()

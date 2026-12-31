@@ -176,6 +176,27 @@ final class MemoryDialTests: XCTestCase {
 
     // MARK: The minimum and the steps
 
+    func testMinimumStopNeverAllowsDraggingLeftOfMinimumPreset() throws {
+        for model in MemoryDialFixture.Model.allCases {
+            for device in MemoryDialFixture.devices {
+                let plan = try MemoryDialFixture.plan(model, on: device)
+                let stop = MemoryDialScale.minimumStop(for: plan)
+                let floorPreset = plan.budget(for: .floor)
+                XCTAssertGreaterThanOrEqual(stop, plan.profile.refusalThresholdBytes)
+                if floorPreset <= plan.deviceCeilingBytes {
+                    XCTAssertEqual(
+                        stop, floorPreset,
+                        "\(model) on \(device.name): left stop must equal Minimum preset")
+                    let scale = MemoryDialScale(
+                        minimum: stop, maximum: plan.deviceCeilingBytes, width: 340, endInset: 18)
+                    let leftLanding = scale.landing(at: 0, presets: [floorPreset])
+                    XCTAssertEqual(leftLanding.bytes, floorPreset)
+                    XCTAssertEqual(leftLanding.preset, floorPreset)
+                }
+            }
+        }
+    }
+
     func testTheMinimumIsAStopWithARubberBand() throws {
         let plan = try MemoryDialFixture.plan(.v41, on: MemoryDialFixture.device("mac-32gb"))
         let minimum = plan.profile.refusalThresholdBytes

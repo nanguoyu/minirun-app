@@ -2050,7 +2050,7 @@ enum GGMLQuantMetalSource {
                     break;                                                              \
             }
 
-        #define GGML_MATVEC_DEDUP_ONE(fmt, SETUP, SUFFIX, BF16, IN_SHIFT)               \
+        #define GGML_MATVEC_DEDUP_ONE(fmt, KIND, SETUP, ROUNDS, SUFFIX, BF16, IN_SHIFT) \
             kernel void ggml_matvec_dedup_##fmt##_##SUFFIX(                             \
                 device const uchar* weights [[buffer(0)]],                              \
                 device const uchar* input [[buffer(1)]],                                \
@@ -2062,6 +2062,7 @@ enum GGMLQuantMetalSource {
                 device const uchar* unique_member_counts_buf [[buffer(7)]],             \
                 device const uchar* unique_input_indices_buf [[buffer(8)]],             \
                 device const uchar* unique_output_indices_buf [[buffer(9)]],            \
+                GGML_ARGUMENT_##KIND                                                    \
                 uint3 tgpig [[threadgroup_position_in_grid]],                           \
                 ushort tiisg [[thread_index_in_simdgroup]],                             \
                 ushort sgitg [[simdgroup_index_in_threadgroup]],                        \
@@ -2092,25 +2093,27 @@ enum GGMLQuantMetalSource {
                 const uint64_t in_stride_elems = params.input_row_stride_bytes >> IN_SHIFT; \
                 const uint64_t out_stride_elems = params.output_row_stride_bytes >> (out_bf16 ? 1u : 2u); \
                 SETUP                                                                   \
-                const uint tile = tgpig.x * uint(nsg) + uint(sgitg);                    \
-                GGML_MATVEC_DEDUP_SWITCH(BF16)                                          \
+                for (uint q = 0; q < ROUNDS; ++q) {                                     \
+                    const uint tile = (tgpig.x * ROUNDS + q) * uint(nsg) + uint(sgitg); \
+                    GGML_MATVEC_DEDUP_SWITCH(BF16)                                      \
+                }                                                                       \
             }
 
-        #define GGML_MATVEC_DEDUP_KERNEL(fmt, SETUP)                                    \
-            GGML_MATVEC_DEDUP_ONE(fmt, SETUP, f32, false, 2u)                           \
-            GGML_MATVEC_DEDUP_ONE(fmt, SETUP, bf16, true, 1u)
+        #define GGML_MATVEC_DEDUP_KERNEL(fmt, KIND, SETUP, ROUNDS)                      \
+            GGML_MATVEC_DEDUP_ONE(fmt, KIND, SETUP, ROUNDS, f32, false, 2u)             \
+            GGML_MATVEC_DEDUP_ONE(fmt, KIND, SETUP, ROUNDS, bf16, true, 1u)
 
-        GGML_MATVEC_DEDUP_KERNEL(q8_0,    GGML_LANE(GGMLLaneQ8_0))
-        GGML_MATVEC_DEDUP_KERNEL(q4_k,    GGML_LANE(GGMLLaneQ4K))
-        GGML_MATVEC_DEDUP_KERNEL(q5_k,    GGML_LANE(GGMLLaneQ5K))
-        GGML_MATVEC_DEDUP_KERNEL(q6_k,    GGML_LANE(GGMLLaneQ6K))
-        GGML_MATVEC_DEDUP_KERNEL(iq4_xs,  GGML_LANE_DEVICE(GGMLLaneIQ4XS))
-        GGML_MATVEC_DEDUP_KERNEL(iq1_m,   GGML_LANE_DEVICE(GGMLLaneIQ1M))
-        GGML_MATVEC_DEDUP_KERNEL(iq2_xxs, GGML_LANE_DEVICE(GGMLLaneIQ2XXS))
-        GGML_MATVEC_DEDUP_KERNEL(iq2_xs,  GGML_LANE_DEVICE(GGMLLaneIQ2XS))
-        GGML_MATVEC_DEDUP_KERNEL(iq2_s,   GGML_LANE_DEVICE(GGMLLaneIQ2S))
-        GGML_MATVEC_DEDUP_KERNEL(iq3_xxs, GGML_LANE_DEVICE(GGMLLaneIQ3XXS))
-        GGML_MATVEC_DEDUP_KERNEL(iq3_s,   GGML_LANE_DEVICE(GGMLLaneIQ3S))
+        GGML_MATVEC_DEDUP_KERNEL(q8_0,    PLAIN, GGML_LANE(GGMLLaneQ8_0), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(q4_k,    PLAIN, GGML_LANE(GGMLLaneQ4K), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(q5_k,    PLAIN, GGML_LANE(GGMLLaneQ5K), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(q6_k,    PLAIN, GGML_LANE(GGMLLaneQ6K), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(iq4_xs,  PLAIN, GGML_LANE_DEVICE(GGMLLaneIQ4XS), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(iq1_m,   PLAIN, GGML_LANE_DEVICE(GGMLLaneIQ1M), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(iq2_xxs, PLAIN, GGML_LANE_DEVICE(GGMLLaneIQ2XXS), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(iq2_xs,  PLAIN, GGML_LANE_DEVICE(GGMLLaneIQ2XS), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(iq2_s,   PLAIN, GGML_LANE_DEVICE(GGMLLaneIQ2S), 1u)
+        GGML_MATVEC_DEDUP_KERNEL(iq3_xxs, TABLE, GGML_LANE_GROUP(GGMLLaneIQ3XXS), 4u)
+        GGML_MATVEC_DEDUP_KERNEL(iq3_s,   PLAIN, GGML_LANE_DEVICE(GGMLLaneIQ3S), 1u)
 
         #undef GGML_MATVEC_DEDUP_KERNEL
         #undef GGML_MATVEC_DEDUP_ONE

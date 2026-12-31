@@ -33,7 +33,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     public private(set) var held: Qwen4ExpertSlabPool?
     private var layerOfUnit: [String: Int] = [:]
     private let streamingSlots: Int
-    private let queueDepth: Int
+    private let explicitQueueDepth: Int?
+    private let streamingQueueDepth: Int
     private let verifiesTileDigests: Bool
     /// Whether expert tile descriptors bypass the OS file cache (`F_NOCACHE`).
     public let expertsBypassFileCache: Bool
@@ -53,34 +54,75 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     private var lockCalls: Qwen4MemoryLockCalls = .system
     private var alongsideLockedBytes = 0
 
+    /// Whether this target builds for a mobile OS (iOS / iPadOS) rather than macOS.
+    public static var isMobilePlatform: Bool {
+        #if os(macOS)
+            return false
+        #else
+            return true
+        #endif
+    }
+
+    /// Default concurrent reader count for v2 (`EXPB`) expert bundles:
+    /// `8` on iOS/iPadOS (covering top-8 decode misses without oversubscribing
+    /// mobile CPUs), and `min(16, max(8, activeProcessorCount))` on macOS
+    /// (scaling across 8–16+ core Macs to saturate NVMe queue depth during
+    /// single-row decode and multi-row MTP verify misses).
+    public static func defaultBundledHeldReaderCount(
+        activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount,
+        isMobile: Bool = Qwen4ExpertStore.isMobilePlatform
+    ) -> Int {
+        if isMobile { return 8 }
+        return Swift.min(16, Swift.max(8, activeProcessorCount))
+    }
+
     /// Reader threads of a held pool.
     ///
     /// Legacy v1 containers split each expert across three projection files,
     /// so a decode miss issues up to `3 * expertsPerToken` concurrent reads.
     /// Co-located v2 (`EXPB`) bundles read all three projections of one expert
-    /// from one layer file in a single `preadv`, so bounding concurrency by
-    /// `activeProcessorCount` avoids spawning 24 threads on a 6-core mobile CPU.
+    /// from one layer file in a single `preadv`: when `queueDepth` is `nil`,
+    /// scale to ``defaultBundledHeldReaderCount(activeProcessorCount:isMobile:)``
+    /// (`8` on iOS/iPadOS, `min(16, max(8, activeProcessorCount))` on macOS);
+    /// when a caller supplies an explicit positive `queueDepth` override, honor
+    /// it verbatim (`max(1, explicit)`).
     static func heldReaderCount(
-        queueDepth: Int,
+        queueDepth: Int? = nil,
         config: Qwen4Config,
         isBundled: Bool = false,
-        activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount
+        activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount,
+        isMobile: Bool = Qwen4ExpertStore.isMobilePlatform
     ) -> Int {
         if isBundled {
-            return Swift.min(Swift.max(queueDepth, 4), Swift.max(4, activeProcessorCount))
+            if let explicit = queueDepth {
+                return Swift.max(1, explicit)
+            }
+            return defaultBundledHeldReaderCount(
+                activeProcessorCount: activeProcessorCount, isMobile: isMobile)
         }
-        return Swift.max(queueDepth, Qwen4ExpertProjection.allCases.count * config.expertsPerToken)
+        return Swift.max(
+            queueDepth ?? 1, Qwen4ExpertProjection.allCases.count * config.expertsPerToken)
     }
 
     /// Concurrency configured for the currently active held pool; 0 without one.
     public private(set) var activeHeldReaderCount = 0
 
+    /// Active reader concurrency of the store: the held pool's reader count
+    /// when held, the streaming reader's queue depth when streaming, or `nil`
+    /// when every routed expert is resident.
+    public var activeReaderCount: Int? {
+        if isResident { return nil }
+        return held != nil ? activeHeldReaderCount : streamingQueueDepth
+    }
+
     /// - Parameters:
     ///   - slots: pool slots, in tiles; at least three, one projection each.
+    ///   - queueDepth: optional explicit reader concurrency override; `nil`
+    ///     uses ``defaultBundledHeldReaderCount(activeProcessorCount:isMobile:)``.
     ///   - verifiesTileDigests: read whole tiles and check each tile's SHA-256.
     ///   - readTimings: time the pool's reads (profiling only).
     public init(
-        container: Qwen4Container, slots: Int, queueDepth: Int, verifiesTileDigests: Bool,
+        container: Qwen4Container, slots: Int, queueDepth: Int? = nil, verifiesTileDigests: Bool,
         readTimings: DeepSeekV41ExpertReadTimings? = nil,
         expertsBypassFileCache: Bool = false,
         expertsUseUBCVictimCache: Bool = false,
@@ -90,9 +132,12 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             throw Qwen4Error.configuration("an expert pool needs at least three slots, got \(slots)")
         }
         let accounting = DeepSeekV4ReadAccounting()
+        let resolvedStreamingDepth =
+            queueDepth.map { Swift.max(1, $0) } ?? Self.defaultBundledHeldReaderCount()
         self.container = container
         self.streamingSlots = slots
-        self.queueDepth = queueDepth
+        self.explicitQueueDepth = queueDepth
+        self.streamingQueueDepth = resolvedStreamingDepth
         self.verifiesTileDigests = verifiesTileDigests
         self.expertsBypassFileCache = expertsBypassFileCache
         self.expertsUseUBCVictimCache = expertsUseUBCVictimCache
@@ -101,7 +146,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         self.readTimings = readTimings
         if !container.expertBundles.isEmpty {
             bundleStreamer = Qwen4BundledExpertStreamer(
-                container: container, slots: slots, queueDepth: queueDepth,
+                container: container, slots: slots, queueDepth: resolvedStreamingDepth,
                 verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
                 readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
                 usesUBCVictimCache: expertsUseUBCVictimCache)
@@ -110,7 +155,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         }
         if !container.expertLayouts.isEmpty {
             pool = try DeepSeekV41ExpertTilePool(
-                slots: slots, queueDepth: queueDepth, fileAccess: container.fileAccess,
+                slots: slots, queueDepth: resolvedStreamingDepth, fileAccess: container.fileAccess,
                 verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
                 readTimings: readTimings, bypassesFileCache: expertsBypassFileCache)
         } else {
@@ -126,15 +171,19 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     /// across tokens, in slabs a gather reads in place.
     public init(
         container: Qwen4Container, heldExpertsPerLayer: Int, streamingSlots: Int? = nil,
-        queueDepth: Int, verifiesTileDigests: Bool, readTimings: DeepSeekV41ExpertReadTimings? = nil,
+        queueDepth: Int? = nil, verifiesTileDigests: Bool,
+        readTimings: DeepSeekV41ExpertReadTimings? = nil,
         expertsBypassFileCache: Bool = false,
         expertsUseUBCVictimCache: Bool = false,
         cachePolicy: Qwen4ExpertCachePolicy = .slru
     ) throws {
         let accounting = DeepSeekV4ReadAccounting()
+        let resolvedStreamingDepth =
+            queueDepth.map { Swift.max(1, $0) } ?? Self.defaultBundledHeldReaderCount()
         self.container = container
         self.streamingSlots = streamingSlots ?? 3 * container.config.expertsPerToken
-        self.queueDepth = queueDepth
+        self.explicitQueueDepth = queueDepth
+        self.streamingQueueDepth = resolvedStreamingDepth
         self.verifiesTileDigests = verifiesTileDigests
         self.expertsBypassFileCache = expertsBypassFileCache
         self.expertsUseUBCVictimCache = expertsUseUBCVictimCache
@@ -164,7 +213,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     public init(residentFrom container: Qwen4Container, includingMTP: Bool = false) throws {
         self.container = container
         self.streamingSlots = 0
-        self.queueDepth = 0
+        self.explicitQueueDepth = nil
+        self.streamingQueueDepth = 0
         self.verifiesTileDigests = true
         self.expertsBypassFileCache = false
         self.expertsUseUBCVictimCache = false
@@ -307,7 +357,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             MLX.Memory.clearCache()
             if !container.expertBundles.isEmpty {
                 let made = Qwen4BundledExpertStreamer(
-                    container: container, slots: slots, queueDepth: queueDepth,
+                    container: container, slots: slots, queueDepth: streamingQueueDepth,
                     verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
                     readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
                     usesUBCVictimCache: expertsUseUBCVictimCache)
@@ -316,7 +366,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             }
             if !container.expertLayouts.isEmpty {
                 let made = try DeepSeekV41ExpertTilePool(
-                    slots: slots, queueDepth: queueDepth, fileAccess: container.fileAccess,
+                    slots: slots, queueDepth: streamingQueueDepth, fileAccess: container.fileAccess,
                     verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
                     readTimings: readTimings, bypassesFileCache: expertsBypassFileCache)
                 made.countingPhase = phase
@@ -334,7 +384,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
         bundleStreamer = nil
         MLX.Memory.clearCache()
         let readerCount = Self.heldReaderCount(
-            queueDepth: queueDepth, config: config,
+            queueDepth: explicitQueueDepth, config: config,
             isBundled: !container.expertBundles.isEmpty)
         let made = try Qwen4ExpertSlabPool(
             container: container, width: newWidth,

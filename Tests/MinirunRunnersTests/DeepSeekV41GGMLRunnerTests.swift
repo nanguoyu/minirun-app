@@ -2127,7 +2127,8 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             census: internalCensus, budgetBytes: 5_800_000_000,
             plannedPositions: positions, policy: ios8GiBPolicy)
         XCTAssertLessThanOrEqual(iosPlan.requiredBytes, 5_800_000_000)
-        XCTAssertLessThanOrEqual(iosPlan.totalWorkingSetBytes, 6_442_450_944 - (6_442_450_944 / 4))
+        XCTAssertLessThanOrEqual(iosPlan.requiredBytes, 6_442_450_944 - (6_442_450_944 / 4))
+        XCTAssertLessThanOrEqual(iosPlan.totalWorkingSetBytes, 8 * giB - (8 * giB / 4))
 
         let hostPhys = ProcessInfo.processInfo.physicalMemory
         let expectedHostMacCeiling = hostPhys - (hostPhys / 16)
@@ -2145,9 +2146,8 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: currentPolicy, cleanMappedBytes: expectedClean))
         let expectedCurrentPhysCeiling: UInt64
-        if let limit = currentPolicy.processLimitBytes {
-            let deviceBytes = Swift.min(limit, hostPhys)
-            expectedCurrentPhysCeiling = deviceBytes - (deviceBytes / 4)
+        if currentPolicy.processLimitBytes != nil {
+            expectedCurrentPhysCeiling = hostPhys - (hostPhys / 4)
         } else {
             expectedCurrentPhysCeiling = hostPhys - (hostPhys / 16)
         }
@@ -2194,7 +2194,8 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
 
         let phys: UInt64 = 8_016_183_296
         let processLimit: UInt64 = 6_442_450_944
-        let expectedCeiling = processLimit - (processLimit / 4)  // 4_831_838_208 B
+        let expectedDirtyCeiling = processLimit - (processLimit / 4)  // 4_831_838_208 B
+        let expectedPhysCeiling = phys - (phys / 4)                   // 6_012_137_472 B
 
         let iphonePolicy = DeepSeekV41GGMLMemoryPolicy.forIOS(
             processLimitBytes: processLimit,
@@ -2203,13 +2204,16 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             maximumBufferBytes: 4 << 30)
 
         XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.dirtyProcessLimitCeilingBytes(policy: iphonePolicy),
+            expectedDirtyCeiling)
+        XCTAssertEqual(
             DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: iphonePolicy, cleanMappedBytes: 5_000_000_000),
-            expectedCeiling)
+            expectedPhysCeiling)
         XCTAssertEqual(
             DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: iphonePolicy, cleanMappedBytes: 0),
-            expectedCeiling)
+            expectedPhysCeiling)
 
         for census in [internalCensus, externalCensus] {
             let plan = try DeepSeekV41GGMLMemoryPlan.plan(
@@ -2218,8 +2222,8 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
                 plannedPositions: 4_096,
                 policy: iphonePolicy)
             XCTAssertEqual(plan.rung, .streamedDenseStreamedHeadSLRU)
-            XCTAssertLessThanOrEqual(plan.totalWorkingSetBytes, expectedCeiling)
-            XCTAssertLessThanOrEqual(plan.requiredBytes, 5_800_000_000)
+            XCTAssertLessThanOrEqual(plan.totalWorkingSetBytes, expectedPhysCeiling)
+            XCTAssertLessThanOrEqual(plan.requiredBytes, expectedDirtyCeiling)
         }
 
         // Entry footprint deduction and overflow saturation.
@@ -2231,15 +2235,19 @@ builder.build_v41_gsq_container([shard0, shard1, engram_gguf], out_dir, engram_c
             maximumBufferBytes: 4 << 30,
             entryFootprintBytes: entryBytes)
         XCTAssertEqual(
+            DeepSeekV41GGMLMemoryPlan.dirtyProcessLimitCeilingBytes(policy: iphoneWithEntry),
+            expectedDirtyCeiling - entryBytes)
+        XCTAssertEqual(
             DeepSeekV41GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: iphoneWithEntry, cleanMappedBytes: 0),
-            expectedCeiling - entryBytes)
+            expectedPhysCeiling - entryBytes)
         let planWithEntry = try DeepSeekV41GGMLMemoryPlan.plan(
             census: internalCensus,
             budgetBytes: 5_800_000_000,
             plannedPositions: 4_096,
             policy: iphoneWithEntry)
-        XCTAssertLessThanOrEqual(planWithEntry.totalWorkingSetBytes, expectedCeiling - entryBytes)
+        XCTAssertLessThanOrEqual(planWithEntry.totalWorkingSetBytes, expectedPhysCeiling - entryBytes)
+        XCTAssertLessThanOrEqual(planWithEntry.requiredBytes, expectedDirtyCeiling - entryBytes)
 
         var saturated = iphonePolicy
         saturated.entryFootprintBytes = UInt64.max

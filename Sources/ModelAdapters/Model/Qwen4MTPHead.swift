@@ -101,6 +101,208 @@ public struct Qwen4MTPGate: Codable, Equatable, Sendable, CustomStringConvertibl
     }
 }
 
+/// Adaptive indirect-indexed compact draft vocabulary subset (`~32,768` base
+/// + up to `4,096` prompt/seen tokens = `<= 36,864` sorted `UInt32` IDs,
+/// `<= 144 KiB`) for native MTP drafting over Qwen4's `248,320`-row `lm_head`.
+///
+/// Zero weight copies and zero repacking (`DECISIONS.md` #2): `Qwen4NativeHead`
+/// reads only the listed rows directly from the existing clean-mapped `lm_head`
+/// (`~54.5 MB` DRAM read instead of `413.2 MB`, `-87%` bandwidth during MTP
+/// draft), while verification ALWAYS runs the full `248,320`-row `lm_head` so
+/// greedy outputs remain 100% identical (`DECISIONS.md` #4).
+///
+/// Qwen4's `tiktoken.model` BPE ranks partition cleanly by frequency-ordered
+/// script block:
+/// - `0 ..< 95_724`: ASCII / English / code / European BPE
+/// - `95_724 ..< 148_320`: CJK BPE (starts at `95_724`, `'的'` = `95_726`)
+/// - `148_320 ..< 248_044`: other multilingual BPE (kana, Hangul, Arabic, Indic, Cyrillic, ...)
+/// - `248_044 ..< 248_077`: the 33 named special tokens (`<|endoftext|>`, `<|im_end|>`, `<think>`, ...)
+///
+/// The active `32,768`-row base adapts automatically between English/code, CJK,
+/// and other multilingual prompts/outputs, always retains prompt and verified
+/// tokens (up to `4,096` extra), and falls back to the full `lm_head` if a
+/// rolling 16-token verified miss rate exceeds 37.5%.
+public struct Qwen4CompactDraftVocab: Sendable, Equatable {
+    public enum Band: String, Sendable, Equatable {
+        case english
+        case cjk
+        case otherMultilingual
+    }
+
+    public static let cjkRangeStart = 95_724
+    public static let cjkRangeEnd = 148_320
+    public static let otherRangeStart = 148_320
+    public static let otherRangeEnd = 248_044
+    public static let specialRangeStart = Qwen4Tokenizer.baseTokenCount // 248_044
+    public static let namedSpecialEnd = Qwen4Tokenizer.baseTokenCount + Qwen4Tokenizer.namedSpecialTokens.count // 248_077
+    public static let targetBaseCount = 32_768
+    public static let maxExtraTokens = Qwen4NativeHead.maxCompactDraftTokens - targetBaseCount // 4_096
+
+    private static let versionLock = NSLock()
+    private static var globalVersionCounter: UInt64 = 0
+    private static func nextGlobalVersion() -> UInt64 {
+        versionLock.lock()
+        defer { versionLock.unlock() }
+        globalVersionCounter &+= 1
+        if globalVersionCounter == 0 { globalVersionCounter = 1 }
+        return globalVersionCounter
+    }
+
+    public let vocabularySize: Int
+    public private(set) var band: Band = .english
+    public private(set) var version: UInt64
+    /// Disabled automatically when verified tokens repeatedly miss even after band adaptation.
+    public private(set) var isDisabledForHighMissRate = false
+
+    private var recentScriptRing = [UInt8]() // 0 = english/ascii, 1 = cjk, 2 = other
+    private var recentScriptCursor = 0
+    private var extraTokens = Set<UInt32>()
+    private var recentMissRing = [Bool]()
+    private var recentMissCursor = 0
+    private var verifiedObserved = 0
+    private var dirty = true
+    private var cachedIDs: [UInt32] = []
+
+    public init(vocabularySize: Int) {
+        self.vocabularySize = vocabularySize
+        self.version = Self.nextGlobalVersion()
+    }
+
+    /// Static sorted, disjoint ranges for `band` totalling `targetBaseCount` (`32,768`) rows.
+    static func staticRanges(for band: Band) -> [Range<Int>] {
+        let special = specialRangeStart..<namedSpecialEnd // 33 tokens
+        switch band {
+        case .english:
+            return [0..<28_672, cjkRangeStart..<(cjkRangeStart + 4_063), special]
+        case .cjk:
+            return [0..<8_192, cjkRangeStart..<(cjkRangeStart + 24_543), special]
+        case .otherMultilingual:
+            return [0..<16_384, otherRangeStart..<(otherRangeStart + 16_351), special]
+        }
+    }
+
+    private static func inStaticRanges(_ id: Int, ranges: [Range<Int>]) -> Bool {
+        for r in ranges where r.contains(id) { return true }
+        return false
+    }
+
+    /// Whether `id` is currently covered by this compact draft vocabulary.
+    public func contains(_ id: Int) -> Bool {
+        guard !isDisabledForHighMissRate else { return true }
+        guard id >= 0, id < vocabularySize else { return false }
+        if Self.inStaticRanges(id, ranges: Self.staticRanges(for: band)) { return true }
+        return extraTokens.contains(UInt32(id))
+    }
+
+    /// Observes prompt or verified tokens to select the language band, retain
+    /// out-of-band context tokens, and monitor empirical miss rate.
+    public mutating func observe(_ tokens: [Int], verifiedStep: Bool) {
+        guard vocabularySize == Qwen4Tokenizer.vocabularySize else { return }
+        var ranges = Self.staticRanges(for: band)
+        for token in tokens {
+            guard token >= 0, token < vocabularySize else { continue }
+            if verifiedStep && !isDisabledForHighMissRate {
+                verifiedObserved += 1
+                let hit = Self.inStaticRanges(token, ranges: ranges) || extraTokens.contains(UInt32(token))
+                if verifiedObserved > 8 {
+                    if recentMissRing.count < 16 {
+                        recentMissRing.append(!hit)
+                    } else {
+                        recentMissRing[recentMissCursor] = !hit
+                        recentMissCursor = (recentMissCursor + 1) % 16
+                    }
+                    if recentMissRing.count == 16 && recentMissRing.filter({ $0 }).count >= 6 {
+                        isDisabledForHighMissRate = true
+                    }
+                }
+            }
+            if token < Self.specialRangeStart {
+                let script: UInt8
+                if token >= Self.cjkRangeStart && token < Self.cjkRangeEnd {
+                    script = 1
+                } else if token >= Self.otherRangeStart && token < Self.otherRangeEnd {
+                    script = 2
+                } else {
+                    script = 0
+                }
+                if recentScriptRing.count < 64 {
+                    recentScriptRing.append(script)
+                } else {
+                    recentScriptRing[recentScriptCursor] = script
+                    recentScriptCursor = (recentScriptCursor + 1) % 64
+                }
+            }
+            var cjkCount = 0
+            var otherCount = 0
+            for s in recentScriptRing {
+                if s == 1 { cjkCount += 1 }
+                else if s == 2 { otherCount += 1 }
+            }
+            let totalScript = recentScriptRing.count
+            let desiredBand: Band
+            if cjkCount >= 2 && cjkCount >= otherCount && cjkCount * 5 >= totalScript {
+                desiredBand = .cjk
+            } else if otherCount >= 2 && otherCount > cjkCount && otherCount * 5 >= totalScript {
+                desiredBand = .otherMultilingual
+            } else {
+                desiredBand = .english
+            }
+            if desiredBand != band {
+                band = desiredBand
+                ranges = Self.staticRanges(for: band)
+                extraTokens = extraTokens.filter { !Self.inStaticRanges(Int($0), ranges: ranges) }
+                recentMissRing.removeAll(keepingCapacity: true)
+                recentMissCursor = 0
+                dirty = true
+            }
+            if !Self.inStaticRanges(token, ranges: ranges),
+                extraTokens.count < Self.maxExtraTokens
+            {
+                if extraTokens.insert(UInt32(token)).inserted {
+                    dirty = true
+                }
+            }
+        }
+    }
+
+    /// Returns the sorted ascending `UInt32` token IDs and version for
+    /// `Qwen4NativeHead.encodeMargin`, or `nil` when full `lm_head` should run.
+    public mutating func activeTokenIDs() -> (ids: [UInt32], version: UInt64)? {
+        guard vocabularySize == Qwen4Tokenizer.vocabularySize, !isDisabledForHighMissRate else {
+            return nil
+        }
+        if dirty {
+            let ranges = Self.staticRanges(for: band)
+            let extras = extraTokens.sorted()
+            var merged = [UInt32]()
+            merged.reserveCapacity(Self.targetBaseCount + extras.count)
+            var eIdx = 0
+            for range in ranges {
+                let lo = UInt32(range.lowerBound)
+                let hi = UInt32(range.upperBound)
+                while eIdx < extras.count && extras[eIdx] < lo {
+                    merged.append(extras[eIdx])
+                    eIdx += 1
+                }
+                for id in lo..<hi {
+                    merged.append(id)
+                }
+                while eIdx < extras.count && extras[eIdx] < hi {
+                    eIdx += 1
+                }
+            }
+            while eIdx < extras.count {
+                merged.append(extras[eIdx])
+                eIdx += 1
+            }
+            cachedIDs = merged
+            version = Self.nextGlobalVersion()
+            dirty = false
+        }
+        return (cachedIDs, version)
+    }
+}
+
 /// An MTP draft chain: the ids and each draft's top-1 to top-2 margin.
 public struct Qwen4MTPDraftChain: Equatable, Sendable {
     public var drafts: [Int] = []
@@ -138,6 +340,9 @@ public struct Qwen4MTPState {
     /// nil is the whole head. A draft is then an id among those rows; the
     /// main model still verifies it against the whole vocabulary.
     public var draftHeadRows: Int?
+    /// Adaptive indirect-indexed compact draft vocabulary subset for native
+    /// MTP drafting (nil on small fixture vocabularies or when disabled).
+    public var compactDraftVocab: Qwen4CompactDraftVocab?
 
     /// Positions in the head's cache that it computed from verified streams.
     public var verifiedPositions: Int { cache.length - provisional }
@@ -230,10 +435,16 @@ extension Qwen4Model {
     /// did not draft: an empty cache that keeps the raw indexer keys a trim
     /// of `depth - 1` provisional entries reopens.
     public func makeMTPState(depth: Int) throws -> Qwen4MTPState {
-        Qwen4MTPState(
+        var state = Qwen4MTPState(
             cache: try Qwen4SparseAttentionCache(
                 geometry: attentionGeometry, rollbackWindow: Swift.max(0, depth),
                 quantMode: options.kvQuantMode))
+        if config.vocabularySize == Qwen4Tokenizer.vocabularySize,
+            ProcessInfo.processInfo.environment["MINIRUN_QWEN4_COMPACT_DRAFT_VOCAB"] != "0"
+        {
+            state.compactDraftVocab = Qwen4CompactDraftVocab(vocabularySize: config.vocabularySize)
+        }
+        return state
     }
 
     /// The main model consumed `consumed`, whose pre-mixer streams are the
@@ -242,6 +453,7 @@ extension Qwen4Model {
     /// (``mtpResolve(_:next:)``).
     public func mtpRecord(_ state: inout Qwen4MTPState, streams: MLXArray, consumed: [Int]) {
         precondition(streams.shape[0] == consumed.count && !consumed.isEmpty)
+        state.compactDraftVocab?.observe(consumed, verifiedStep: false)
         if let awaiting = state.awaiting {
             state.pendingStreams.append(awaiting)
             state.pendingTokens.append(consumed[0])
@@ -257,6 +469,7 @@ extension Qwen4Model {
     /// The token after the last consumed position is `next`.
     public func mtpResolve(_ state: inout Qwen4MTPState, next: Int) {
         guard let awaiting = state.awaiting else { return }
+        state.compactDraftVocab?.observe([next], verifiedStep: true)
         state.pendingStreams.append(awaiting)
         state.pendingTokens.append(next)
         state.awaiting = nil
@@ -273,9 +486,12 @@ extension Qwen4Model {
         let streams =
             state.pendingStreams.count == 1
             ? state.pendingStreams[0] : concatenated(state.pendingStreams, axis: 0)
+        let activeDraftVocab = state.draftHeadRows == nil ? state.compactDraftVocab?.activeTokenIDs() : nil
         let result = try mtpPass(
             streams: streams, nextTokens: state.pendingTokens, head: head, cache: &state.cache,
-            drafts: seeding, headRows: state.draftHeadRows)
+            drafts: seeding, headRows: state.draftHeadRows,
+            draftTokenIDs: activeDraftVocab?.ids,
+            draftTokenVersion: activeDraftVocab?.version ?? 0)
         state.pendingStreams = []
         state.pendingTokens = []
         if seeding, let draft = result.draft {
@@ -309,6 +525,7 @@ extension Qwen4Model {
         guard let seed = state.seed else { return Qwen4MTPDraftChain() }
         var chain = Qwen4MTPDraftChain(drafts: [seed.draft], margins: [seed.margin])
         var streams = seed.streams
+        let activeDraftVocab = state.draftHeadRows == nil ? state.compactDraftVocab?.activeTokenIDs() : nil
         while chain.drafts.count < depth {
             if let gate = state.gate,
                 !gate.continues(after: chain.drafts.count, margin: chain.margins.last!)
@@ -317,7 +534,9 @@ extension Qwen4Model {
             }
             let result = try mtpPass(
                 streams: streams, nextTokens: [chain.drafts.last!], head: head,
-                cache: &state.cache, drafts: true, headRows: state.draftHeadRows)
+                cache: &state.cache, drafts: true, headRows: state.draftHeadRows,
+                draftTokenIDs: activeDraftVocab?.ids,
+                draftTokenVersion: activeDraftVocab?.version ?? 0)
             state.provisional += 1
             chain.drafts.append(result.draft!.id)
             chain.margins.append(result.draft!.margin)
@@ -351,18 +570,21 @@ extension Qwen4Model {
     /// layer's output streams `[n, S*D]`.
     func mtpPass(
         streams: MLXArray, nextTokens: [Int], head w: Qwen4MTPHeadWeights,
-        cache: inout Qwen4SparseAttentionCache, drafts: Bool, headRows: Int? = nil
+        cache: inout Qwen4SparseAttentionCache, drafts: Bool, headRows: Int? = nil,
+        draftTokenIDs: [UInt32]? = nil, draftTokenVersion: UInt64 = 0
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
         try autoreleasepool {
             try mtpPassImpl(
                 streams: streams, nextTokens: nextTokens, head: w, cache: &cache,
-                drafts: drafts, headRows: headRows)
+                drafts: drafts, headRows: headRows,
+                draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion)
         }
     }
 
     private func mtpPassImpl(
         streams: MLXArray, nextTokens: [Int], head w: Qwen4MTPHeadWeights,
-        cache: inout Qwen4SparseAttentionCache, drafts: Bool, headRows: Int? = nil
+        cache: inout Qwen4SparseAttentionCache, drafts: Bool, headRows: Int? = nil,
+        draftTokenIDs: [UInt32]? = nil, draftTokenVersion: UInt64 = 0
     ) throws -> (streams: MLXArray, draft: (id: Int, margin: Float)?) {
         let n = nextTokens.count
         let S = config.hyperConnectionCount
@@ -394,6 +616,7 @@ extension Qwen4Model {
                             stagedEmbedding: (nativeEmbedding, staged), streams: streams, cache: &cache,
                             experts: nativeMTP.resident ? nil : experts,
                             heldWidth: experts.held?.width, unit: w.unit, drafts: drafts,
+                            draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion,
                             rowsWorkspace: {
                                 try self.ensureNativeVerifyRows(on: nativePass, rows: n)
                                 return nativePass.rowsWorkspace!
@@ -406,6 +629,7 @@ extension Qwen4Model {
                             embedded: embedded, streams: streams, cache: &cache,
                             experts: nativeMTP.resident ? nil : experts,
                             heldWidth: experts.held?.width, unit: w.unit, drafts: drafts,
+                            draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion,
                             rowsWorkspace: {
                                 try self.ensureNativeVerifyRows(on: nativePass, rows: n)
                                 return nativePass.rowsWorkspace!

@@ -87,14 +87,15 @@ enum DevelopmentSwitches {
 /// chat drafts ahead, each cycle's verify pass. The pass is priced in the
 /// reply's plan and the memory dial's; a verify pass's rows buffers are
 /// priced with the drafting terms in the reply's plan alone, as the dial
-/// prices no drafting. Off by default: the native kernels sum in another
-/// order than MLX's. Set by the switch **Decode with native kernels
-/// (Qwen4)** on the Development page on every platform
-/// (``DevelopmentSwitches/nativeQwen4Decode``) and read when the next reply
-/// starts.
+/// prices no drafting. On by default (owner-approved): fused native Metal
+/// kernels run decode and verify steps outside MLX, falling back cleanly to
+/// MLX on rungs or plans that do not admit the native pass. Set by the switch
+/// **Decode with native kernels (Qwen4)** on the Development page on every
+/// platform (``DevelopmentSwitches/nativeQwen4Decode``) and read when the
+/// next reply starts.
 enum Qwen4NativeDecodeSetting {
     static let defaultsKey = "minirun.development.qwen4NativeDecode"
-    static let defaultValue = false
+    static let defaultValue = true
 
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: defaultsKey) == nil ? defaultValue : defaults.bool(forKey: defaultsKey)
@@ -125,7 +126,8 @@ enum Qwen4NativeHitWhileMissSetting {
 
     static var defaultValue: Bool {
         let bypass = Qwen4MemoryPolicy.current.resolvedExpertsBypassFileCache(
-            routedExpertBytes: Qwen4ExpertPoolSetting.defaultRoutedExpertBytes)
+            routedExpertBytes: Qwen4ExpertPoolSetting.defaultRoutedExpertBytes,
+            nonExpertModelBytes: Qwen4ExpertPoolSetting.defaultNonExpertModelBytes)
         let supportsApple9 = MetalCapabilities.current()?.supportsApple9 ?? false
         return defaultValue(expertsBypassFileCache: bypass, supportsApple9: supportsApple9)
     }

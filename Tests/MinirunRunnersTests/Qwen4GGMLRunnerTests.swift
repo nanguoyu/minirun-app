@@ -114,17 +114,20 @@ final class Qwen4GGMLRunnerTests: XCTestCase {
         in workDir: URL,
         ngramType: String = "Q8_0",
         contextLength: Int = 4096,
-        includeMTP: Bool = false
+        includeMTP: Bool = false,
+        trunkLayers: Int = 4
     ) throws -> URL {
         try Self.buildSyntheticV3Container(
-            in: workDir, ngramType: ngramType, contextLength: contextLength, includeMTP: includeMTP)
+            in: workDir, ngramType: ngramType, contextLength: contextLength,
+            includeMTP: includeMTP, trunkLayers: trunkLayers)
     }
 
     static func buildSyntheticV3Container(
         in workDir: URL,
         ngramType: String = "Q8_0",
         contextLength: Int = 4096,
-        includeMTP: Bool = false
+        includeMTP: Bool = false,
+        trunkLayers: Int = 4
     ) throws -> URL {
         let root = repoRoot()
         let builderURL = root.appendingPathComponent("Tools/gsq_rco/build_qwen4_gsq_artifact.py")
@@ -142,6 +145,7 @@ work_dir = Path(sys.argv[2])
 ngram_type_name = sys.argv[3]
 context_length = int(sys.argv[4])
 include_mtp = sys.argv[5] == "1"
+trunk_layers = int(sys.argv[6])
 sys.path.insert(0, str(repo_root))
 
 from Tools.gsq_rco import build_qwen4_gsq_artifact as bqa
@@ -283,11 +287,10 @@ for sz in PLE_VOCAB_SIZES:
     ple_offsets.append(acc)
     acc += sz
 
-trunk_layers = 4
 nextn_layers = 1 if include_mtp else 0
 block_count = trunk_layers + nextn_layers
-recurrent = [True, True, True, False] + ([False] if include_mtp else [])
-compress_ratios = [0, 0, 0, IDX_COMPRESS] + ([IDX_COMPRESS] if include_mtp else [])
+recurrent = [(i + 1) % 4 != 0 for i in range(trunk_layers)] + ([False] if include_mtp else [])
+compress_ratios = [0 if r else IDX_COMPRESS for r in recurrent]
 
 metadata = [
     ("general.architecture", GGUFValueType.STRING, "qwen4exp"),
@@ -470,7 +473,7 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = [
             "python3", scriptFile.path, root.path, workDir.path, ngramType, String(contextLength),
-            includeMTP ? "1" : "0",
+            includeMTP ? "1" : "0", String(trunkLayers),
         ]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1639,9 +1642,11 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         }
         XCTAssertEqual(gen2, refGen2)
 
-        // Turn 3 (A1 regression): grow `maxNewTokens = 16` past Turn 1's `initialKVCapacity = 14`.
-        // Must shut down and recreate at the new plan (not silently double KV past budget)
-        // and report Turn 3's larger `plannedNativeBytes`.
+        // Turn 3 (F-B9 part 1): grow `maxNewTokens = 16` past Turn 1's `initialKVCapacity = 14`.
+        // Because the grown QSA state fits cleanly within the `1 GiB` budget without changing
+        // slab/head/MTP layout, the runner grows QSA KV in place and continues the held session
+        // (zero re-prefill from token 0), reports Turn 3's larger `plannedNativeBytes`, and
+        // matches the Float64 reference bit-for-bit!
         let key2Assistant = Qwen4ChatHistory.adding(
             role: "assistant", text: decodeAnswer(gen2), to: key2User)
         let key3User = Qwen4ChatHistory.adding(role: "user", text: "u3", to: key2Assistant)
@@ -1659,18 +1664,191 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             prompt: .tokenIDs(fullTranscriptTurn3), memoryBudgetBytes: 1 << 30,
             maximumNewTokens: 16, workingDirectory: workDir)))
         XCTAssertNil(out3.error)
+        let gen3 = try XCTUnwrap(out3.summary?.tokenIDs)
+        XCTAssertEqual(gen3.count, 16)
         XCTAssertTrue(
-            out3.logs.contains { $0.contains("prefilled from scratch") },
-            "Turn 3 exceeding held initialKVCapacity must recreate cleanly: \(out3.logs)")
+            out3.logs.contains { $0.contains("continued from held GGML state") },
+            "Turn 3 growing QSA KV within budget must reuse held session without re-prefill: \(out3.logs)")
         let plannedTurn2 = try XCTUnwrap(out2.summary?.decodePass?.plannedNativeBytes)
         let plannedTurn3 = try XCTUnwrap(out3.summary?.decodePass?.plannedNativeBytes)
         XCTAssertGreaterThan(plannedTurn3, plannedTurn2)
+
+        let turn3Fed = [refGen2.last!, closingID] + turn3Continuation
+        var ref3 = try ref.forward(tokens: turn3Fed, state: &refState, allTokenLogits: false)
+        var refGen3 = [ref3.lastTokenArgmax]
+        for _ in 1..<16 {
+            ref3 = try ref.decode(token: refGen3.last!, state: &refState)
+            refGen3.append(ref3.lastTokenArgmax)
+        }
+        XCTAssertEqual(gen3, refGen3, "grown held QSA KV continuation must match Float64 reference")
+
+        // Turn 4 (budget ceiling guard): tighten the budget above `nonWeightGPUReserveBytes`
+        // (so `validate` passes) but strictly below `plannedTurn3` -> runner must NOT silently
+        // exceed budget and must refuse cleanly while preserving the held session.
+        let key3Assistant = Qwen4ChatHistory.adding(
+            role: "assistant", text: decodeAnswer(gen3), to: key3User)
+        let key4User = Qwen4ChatHistory.adding(role: "user", text: "u4", to: key3Assistant)
+        let chat4 = Qwen4ChatContext(
+            conversationID: "conv-ggml-1",
+            historyKeyBeforeUser: key3Assistant,
+            historyKeyThroughUser: key4User,
+            continuationTokenIDs: turn3Continuation,
+            decodeAnswer: decodeAnswer)
+        let runner4 = Qwen4GGMLDecodeRunner(
+            chat: chat4, policy: policy, stopTokenIDs: [266], device: device)
+        let fullTranscriptTurn4 = fullTranscriptTurn3 + gen3 + [closingID] + turn3Continuation
+        let tightRefusalBudget = policy.nonWeightGPUReserveBytes + 1
+        XCTAssertLessThan(tightRefusalBudget, policy.nonWeightGPUReserveBytes + plannedTurn3)
+        let out4 = await collect(try runner4.start(RunRequest(
+            model: .qwen4_35BA3B, artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(fullTranscriptTurn4), memoryBudgetBytes: tightRefusalBudget,
+            maximumNewTokens: 4, workingDirectory: workDir)))
+        guard case RunError.budgetBelowMinimum? = out4.error else {
+            return XCTFail("expected budget refusal when grown KV exceeds declared budget, got \(String(describing: out4.error))")
+        }
+        // Held session is preserved on budget refusal.
+        XCTAssertEqual(Qwen4GGMLHeldSessions.heldConversationID, "conv-ggml-1")
 
         // Verify A6: `ActiveHeldModelStore.releaseAll()` drops `Qwen4GGMLHeldSessions` cleanly.
         XCTAssertEqual(ActiveHeldModelStore.activeKind, .qwen4GGML)
         ActiveHeldModelStore.releaseAll()
         XCTAssertNil(Qwen4GGMLHeldSessions.heldConversationID)
         XCTAssertEqual(ActiveHeldModelStore.activeKind, .none)
+    }
+
+    /// Regression test for A2: when `qsaStates.isEmpty == true` (`numberOfLayers = 2`,
+    /// `fullAttentionInterval = 4`) and `mtpQSAState != nil` (`includeMTP = true`), multi-turn
+    /// dynamic QSA reuse MUST price and reserve `mtpQSAState` accurately so live `mtpStateBytes`
+    /// never exceeds `candidate.mtpStateBytes` or `declaredBudgetBytes` (`DECISIONS.md` entry 1).
+    func testMultiTurnMTPOnlyQSAGrowthRespectsTightBudgetWithoutOverDoubling() async throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let workDir = try makeTempDir("mtp-only-qsa-growth")
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        let containerURL = try buildSyntheticV3Container(
+            in: workDir, includeMTP: true, trunkLayers: 2)
+        let container = try Qwen4GGMLContainer(directory: containerURL)
+        XCTAssertEqual(container.config.numberOfLayers, 2)
+        XCTAssertEqual(container.config.layerKinds.filter { $0 == .sparseAttention }.count, 0)
+        XCTAssertFalse(container.mtpExpertUnits.isEmpty)
+
+        let policy = Qwen4GGMLMemoryPolicy(
+            name: "MTPOnlyQSA",
+            residencyCeilingBytes: nil,
+            maximumBufferBytes: UInt64(device.maxBufferLength),
+            nonWeightGPUReserveBytes: 64 << 20,
+            enableMTP: true)
+
+        // Direct pass projection check: with `qsaStates.isEmpty` and `mtpQSAState.capacity == 10`,
+        // `projectedQSACapacity(forRequiredTokens: 12, exact: false)` must double `10 -> 20`
+        // (matching `ensureMTPQSACapacity`), and `exact: true` must return `12`.
+        let directPass = try Qwen4GGMLPass(
+            container: container,
+            configuration: .init(initialKVCapacity: 10, enableMTP: true),
+            device: device)
+        defer { directPass.shutdown() }
+        XCTAssertNil(directPass.qsaKVCapacity)
+        XCTAssertEqual(directPass.mtpQSAKVCapacity, 10)
+        XCTAssertEqual(directPass.projectedQSACapacity(forRequiredTokens: 12, exact: false), 20)
+        XCTAssertEqual(directPass.projectedQSACapacity(forRequiredTokens: 12, exact: true), 12)
+        try directPass.reserveQSACapacity(requiredTokens: 12, exact: true)
+        XCTAssertEqual(directPass.mtpQSAKVCapacity, 12)
+        XCTAssertEqual(
+            UInt64(directPass.memoryAccounting.mtpStateBytes),
+            directPass.projectedMTPStateBufferBytes(forQSACapacity: 12))
+
+        // End-to-end runner check under a tight budget that fits `exactCap` tokens
+        // for `mtpQSAState`, but is strictly smaller than `doubledCap = 16` tokens!
+        let decodeAnswer: @Sendable ([Int]) -> String = { ids in ids.map(String.init).joined(separator: ",") }
+        let key0 = Qwen4ChatHistory.start(template: "mtp-only-qsa")
+        let key1User = Qwen4ChatHistory.adding(role: "user", text: "u1", to: key0)
+        // Turn 1: prompt [65, 66, 67] (3) + maxNewTokens 6 - 1 => initialKVCapacity = 8.
+        let runner1 = Qwen4GGMLDecodeRunner(
+            chat: Qwen4ChatContext(
+                conversationID: "conv-mtp-only-qsa",
+                historyKeyBeforeUser: key0,
+                historyKeyThroughUser: key1User,
+                continuationTokenIDs: [],
+                decodeAnswer: decodeAnswer),
+            policy: policy, stopTokenIDs: [266], device: device)
+        let out1 = await collect(try runner1.start(RunRequest(
+            model: .qwen4_35BA3B, artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs([65, 66, 67]), memoryBudgetBytes: 1 << 30,
+            maximumNewTokens: 6, workingDirectory: workDir)))
+        XCTAssertNil(out1.error)
+        let gen1 = try XCTUnwrap(out1.summary?.tokenIDs)
+        let hitStop = gen1.last == 266
+        let consumedAfterTurn1 = 3 + gen1.count - 1
+        let prefixOverhead = hitStop ? 1 : 2
+        // Choose continuation length so Turn 2's `plannedPositions` is strictly in `9...14`
+        // (`> initialKVCapacity = 8`, `< doubledCap = 16`).
+        let targetTurn2Positions = Swift.max(11, consumedAfterTurn1 + prefixOverhead + 1)
+        let contLen = targetTurn2Positions - consumedAfterTurn1 - prefixOverhead
+        XCTAssertGreaterThan(contLen, 0)
+        XCTAssertGreaterThan(targetTurn2Positions, 8)
+        XCTAssertLessThan(targetTurn2Positions, 16)
+        let continuation = Array(repeating: 70, count: contLen)
+
+        let planAtExact = try Qwen4GGMLMemoryPlan.plan(
+            container: container, budgetBytes: 1 << 30,
+            plannedPositions: targetTurn2Positions, policy: policy)
+        let planAtDoubled = try Qwen4GGMLMemoryPlan.plan(
+            container: container, budgetBytes: 1 << 30,
+            plannedPositions: 16, policy: policy)
+        XCTAssertGreaterThan(planAtDoubled.mtpStateBytes, planAtExact.mtpStateBytes)
+        let tightBudget = planAtExact.requiredBytes
+        XCTAssertLessThan(tightBudget, planAtDoubled.requiredBytes)
+
+        let key1Asst = Qwen4ChatHistory.adding(role: "assistant", text: decodeAnswer(gen1), to: key1User)
+        let key2User = Qwen4ChatHistory.adding(role: "user", text: "u2", to: key1Asst)
+        let runner2 = Qwen4GGMLDecodeRunner(
+            chat: Qwen4ChatContext(
+                conversationID: "conv-mtp-only-qsa",
+                historyKeyBeforeUser: key1Asst,
+                historyKeyThroughUser: key2User,
+                continuationTokenIDs: continuation,
+                decodeAnswer: decodeAnswer),
+            policy: policy, stopTokenIDs: [266], device: device)
+        let fullTurn2Prompt =
+            [65, 66, 67] + gen1 + (hitStop ? [] : [266]) + continuation
+        let out2 = await collect(try runner2.start(RunRequest(
+            model: .qwen4_35BA3B, artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(fullTurn2Prompt), memoryBudgetBytes: tightBudget,
+            maximumNewTokens: 1, workingDirectory: workDir)))
+        XCTAssertNil(out2.error)
+        XCTAssertTrue(
+            out2.logs.contains { $0.contains("continued from held GGML state") },
+            "Turn 2 must reuse held MTP-only-QSA session within tight budget: \(out2.logs)")
+        // Live `mtpState`, dirty footprint, and total resident Metal bytes (from RunAcceptance)
+        // must match the exact plan at `targetTurn2Positions` (not over-doubled 16) and stay
+        // strictly within `tightBudget` (`DECISIONS.md` entry 1)!
+        let accepted = try XCTUnwrap(out2.accepted.first)
+        let residency = try XCTUnwrap(accepted.residency)
+        let liveResidentTotal = residency.residentBytes.values.reduce(0, +)
+        let liveResidentMetal = liveResidentTotal + planAtExact.quantKernelResidentBytes
+        let liveDirtyMetal = liveResidentMetal >= planAtExact.cleanMappedResidentBytes
+            ? liveResidentMetal - planAtExact.cleanMappedResidentBytes : 0
+        XCTAssertEqual(
+            residency.residentBytes["mtpState"],
+            planAtExact.mtpStateBytes,
+            "grown MTP QSA state must match exact plan at \(targetTurn2Positions) (not over-doubled 16)")
+        XCTAssertLessThan(
+            residency.residentBytes["mtpState"] ?? UInt64.max,
+            planAtDoubled.mtpStateBytes,
+            "grown MTP QSA state must not over-double to 16 tokens")
+        XCTAssertLessThanOrEqual(
+            liveResidentMetal,
+            planAtExact.totalResidentMetalBytes,
+            "grown MTP QSA total resident Metal bytes must not exceed exact plan at \(targetTurn2Positions)")
+        XCTAssertLessThanOrEqual(
+            liveDirtyMetal + planAtExact.pleHostCacheBytes + planAtExact.transientStepBytes
+                + policy.nonWeightGPUReserveBytes,
+            tightBudget,
+            "grown MTP QSA dirty footprint must stay within tight declared budget")
+        let requiredBytes = try XCTUnwrap(residency.requiredBytes)
+        XCTAssertLessThanOrEqual(requiredBytes, tightBudget)
+        Qwen4GGMLHeldSessions.releaseAll()
     }
 
     func testResidencyCeilingSingleReserveDeductionAndStreamingUTF8Decoding() async throws {
@@ -2186,8 +2364,8 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         let ios58GB = try Qwen4GGMLMemoryPlan.plan(
             census: internalCensus, budgetBytes: 5_800_000_000,
             plannedPositions: positions, policy: ios8GiBPolicy)
-        XCTAssertLessThanOrEqual(ios58GB.requiredBytes, 5_800_000_000)
-        XCTAssertLessThanOrEqual(ios58GB.totalWorkingSetBytes, 6_442_450_944 - (6_442_450_944 / 4))
+        XCTAssertLessThanOrEqual(ios58GB.requiredBytes, 6_442_450_944 - (6_442_450_944 / 4))
+        XCTAssertLessThanOrEqual(ios58GB.totalWorkingSetBytes, 8 * giB - (8 * giB / 4))
         XCTAssertGreaterThan(ios58GB.cleanMappedResidentBytes, 0)
 
         let hostPhys = ProcessInfo.processInfo.physicalMemory
@@ -2206,9 +2384,8 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: currentPolicy, cleanMappedBytes: expectedClean))
         let expectedCurrentPhysCeiling: UInt64
-        if let limit = currentPolicy.processLimitBytes {
-            let deviceBytes = Swift.min(limit, hostPhys)
-            expectedCurrentPhysCeiling = deviceBytes - (deviceBytes / 4)
+        if currentPolicy.processLimitBytes != nil {
+            expectedCurrentPhysCeiling = hostPhys - (hostPhys / 4)
         } else {
             expectedCurrentPhysCeiling = hostPhys - (hostPhys / 16)
         }
@@ -2269,7 +2446,9 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         let processLimit: UInt64 = 6_442_450_944
         let residencyCeiling: UInt64 = 5_726_633_984
         let budget: UInt64 = 3_480_000_000
-        let expectedCeiling = processLimit - (processLimit / 4)  // 4_831_838_208 B
+        let expectedDirtyCeiling = processLimit - (processLimit / 4)  // 4_831_838_208 B
+        let expectedPhysCeiling = phys - (phys / 4)                   // 6_012_137_472 B
+        let expectedWSCeiling = Swift.min(residencyCeiling, expectedPhysCeiling)  // 5_726_633_984 B
 
         let iphonePolicy = Qwen4GGMLMemoryPolicy.forIOS(
             processLimitBytes: processLimit,
@@ -2278,15 +2457,21 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             maximumBufferBytes: 4 << 30)
         XCTAssertTrue(iphonePolicy.locksExpertSlabs)
 
-        // Applies both when clean-mapped and when unmapped (external drive).
+        // Separated ceilings: physical RAM working-set ceiling vs Jetsam dirty ceiling.
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.dirtyProcessLimitCeilingBytes(policy: iphonePolicy),
+            expectedDirtyCeiling)
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.physicalMemoryCeilingBytes(policy: iphonePolicy),
+            expectedPhysCeiling)
         XCTAssertEqual(
             Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: iphonePolicy, cleanMappedBytes: 1_960_687_744),
-            expectedCeiling)
+            expectedWSCeiling)
         XCTAssertEqual(
             Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: iphonePolicy, cleanMappedBytes: 0),
-            expectedCeiling)
+            expectedWSCeiling)
 
         let plan = try Qwen4GGMLMemoryPlan.plan(
             census: internalCensus,
@@ -2294,27 +2479,29 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             plannedPositions: 4_096,
             policy: iphonePolicy)
         XCTAssertLessThanOrEqual(
-            plan.totalWorkingSetBytes, expectedCeiling,
-            "8 GB iPhone totalWorkingSetBytes=\(plan.totalWorkingSetBytes) width=\(plan.expertSlabWidth) must stay <= \(expectedCeiling)")
-        XCTAssertLessThanOrEqual(plan.requiredBytes, budget)
+            plan.totalWorkingSetBytes, expectedWSCeiling,
+            "8 GB iPhone totalWorkingSetBytes=\(plan.totalWorkingSetBytes) width=\(plan.expertSlabWidth) must stay <= \(expectedWSCeiling)")
+        XCTAssertLessThanOrEqual(plan.requiredBytes, Swift.min(budget, expectedDirtyCeiling))
         XCTAssertGreaterThan(plan.expertSlabWidth, 8)
-        XCTAssertLessThan(plan.expertSlabWidth, 56)
         XCTAssertTrue(plan.locksExpertSlabs)
         XCTAssertTrue(plan.passConfiguration().locksExpertSlabs)
 
-        // External drive (`cleanMapped == 0`) at high declared budget is also bounded to 3/4 limit.
+        // External drive (`cleanMapped == 0`) at high declared budget is still bounded to 3/4 Jetsam limit.
         let externalPlan = try Qwen4GGMLMemoryPlan.plan(
             census: externalCensus,
             budgetBytes: 5_800_000_000,
             plannedPositions: 4_096,
             policy: iphonePolicy)
         XCTAssertEqual(externalPlan.cleanMappedResidentBytes, 0)
-        XCTAssertLessThanOrEqual(externalPlan.totalWorkingSetBytes, expectedCeiling)
+        XCTAssertLessThanOrEqual(externalPlan.requiredBytes, expectedDirtyCeiling)
+        XCTAssertLessThanOrEqual(externalPlan.totalWorkingSetBytes, expectedDirtyCeiling)
         XCTAssertTrue(externalPlan.locksExpertSlabs)
 
-        // Live `entryFootprintBytes` (e.g. 90 MB) deducts directly from the 3/4 ceiling.
+        // Live `entryFootprintBytes` (e.g. 90 MB) deducts from both dirty and physical ceilings.
         let entryBytes: UInt64 = 90_000_000
-        let expectedWithEntry = expectedCeiling - entryBytes
+        let expectedDirtyWithEntry = expectedDirtyCeiling - entryBytes
+        let expectedPhysWithEntry = expectedPhysCeiling - entryBytes
+        let expectedWSWithEntry = Swift.min(residencyCeiling - entryBytes, expectedPhysWithEntry)
         let iphoneWithEntry = Qwen4GGMLMemoryPolicy.forIOS(
             processLimitBytes: processLimit,
             physicalMemoryBytes: phys,
@@ -2322,16 +2509,22 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             maximumBufferBytes: 4 << 30,
             entryFootprintBytes: entryBytes)
         XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.dirtyProcessLimitCeilingBytes(policy: iphoneWithEntry),
+            expectedDirtyWithEntry)
+        XCTAssertEqual(
+            Qwen4GGMLMemoryPlan.physicalMemoryCeilingBytes(policy: iphoneWithEntry),
+            expectedPhysWithEntry)
+        XCTAssertEqual(
             Qwen4GGMLMemoryPlan.workingSetCeilingBytes(
                 policy: iphoneWithEntry, cleanMappedBytes: 1_960_687_744),
-            expectedWithEntry)
+            expectedWSWithEntry)
         let planWithEntry = try Qwen4GGMLMemoryPlan.plan(
             census: internalCensus,
-            budgetBytes: budget,
+            budgetBytes: 5_800_000_000,
             plannedPositions: 4_096,
             policy: iphoneWithEntry)
-        XCTAssertLessThanOrEqual(planWithEntry.totalWorkingSetBytes, expectedWithEntry)
-        XCTAssertLessThan(planWithEntry.expertSlabWidth, plan.expertSlabWidth)
+        XCTAssertLessThanOrEqual(planWithEntry.totalWorkingSetBytes, expectedWSWithEntry)
+        XCTAssertLessThanOrEqual(planWithEntry.requiredBytes, expectedDirtyWithEntry)
         XCTAssertGreaterThan(planWithEntry.expertSlabWidth, 8)
         XCTAssertTrue(planWithEntry.locksExpertSlabs)
 
@@ -2395,13 +2588,23 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             plannedPositions: 4_096, policy: macForcedLock)
         XCTAssertFalse(macPlan.locksExpertSlabs)
 
-        // Exact `mayLockExpertSlabs` boundary on iOS: `<= processCeiling` true, `+1` false, opt-out false.
+        // Exact `mayLockExpertSlabs` boundary on iOS: checks both dirty <= dirtyCeiling and
+        // totalWorkingSet <= physCeiling; +1 on either fails; opt-out fails.
         XCTAssertTrue(
             Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
-                totalWorkingSetBytes: expectedWithEntry, policy: iphoneWithEntry))
+                requiredBytes: expectedDirtyWithEntry,
+                totalWorkingSetBytes: expectedPhysWithEntry,
+                policy: iphoneWithEntry))
         XCTAssertFalse(
             Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
-                totalWorkingSetBytes: expectedWithEntry + 1, policy: iphoneWithEntry))
+                requiredBytes: expectedDirtyWithEntry + 1,
+                totalWorkingSetBytes: expectedPhysWithEntry,
+                policy: iphoneWithEntry))
+        XCTAssertFalse(
+            Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
+                requiredBytes: expectedDirtyWithEntry,
+                totalWorkingSetBytes: expectedPhysWithEntry + 1,
+                policy: iphoneWithEntry))
         let optedOut = Qwen4GGMLMemoryPolicy.forIOS(
             processLimitBytes: processLimit,
             physicalMemoryBytes: phys,
@@ -2410,13 +2613,91 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
             locksExpertSlabs: false)
         XCTAssertFalse(
             Qwen4GGMLMemoryPlan.mayLockExpertSlabs(
-                totalWorkingSetBytes: expectedCeiling, policy: optedOut))
+                requiredBytes: expectedDirtyCeiling,
+                totalWorkingSetBytes: expectedPhysCeiling,
+                policy: optedOut))
         let optOutPlan = try Qwen4GGMLMemoryPlan.plan(
             census: internalCensus, budgetBytes: budget,
             plannedPositions: 4_096, policy: optedOut)
         XCTAssertFalse(optOutPlan.locksExpertSlabs)
         XCTAssertEqual(optOutPlan.expertSlabWidth, plan.expertSlabWidth)
         XCTAssertEqual(optOutPlan.requiredBytes, plan.requiredBytes)
+    }
+
+    func testDecoupledCleanMmapUnlocksIQ3XXSOn8GBIPhoneWithinJetsamAndPhysicalLimits() throws {
+        var strides = Array(repeating: UInt64(1_179_648), count: 40)
+        strides.append(1_769_472)
+        let internalCensus = Qwen4GGMLMemoryCensus(
+            numberOfLayers: 40,
+            gdnLayerCount: 30,
+            qsaLayerCount: 10,
+            hiddenSize: 2_048,
+            vocabularySize: 248_320,
+            maximumPositionCount: 1_048_576,
+            hyperConnectionCount: 4,
+            hyperConnectionLowRank: 256,
+            linearKeyHeadCount: 16,
+            linearValueHeadCount: 32,
+            linearKeyHeadDimension: 128,
+            linearValueHeadDimension: 128,
+            linearConvolutionKernel: 4,
+            attentionHeadCount: 16,
+            keyValueHeadCount: 2,
+            attentionHeadDimension: 256,
+            rotaryDimension: 64,
+            indexerHeadCount: 4,
+            indexerHeadDimension: 128,
+            indexerCompressRatio: 16,
+            routedExpertCount: 256,
+            expertsPerToken: 8,
+            expertIntermediateSize: 512,
+            sharedExpertIntermediateSize: 512,
+            pleEmbedDimension: 2_048,
+            pleConvolutionKernel: 4,
+            ngramSize: 3,
+            ngramHeadCount: 16,
+            layerDenseStreamBytes: 1_490_000_000,
+            maxDenseStreamBufferBytes: 76_218_368,
+            finalMixerBytes: 8_421_376,
+            headBufferBytes: 417_177_600,
+            headRowBytes: 1_680,
+            embeddingRowBytes: 4_096,
+            engramPageBytes: 4_096,
+            engramFileBytes: 21_845_839_872,
+            expertBundleStridesByLayer: strides,
+            hasPLE: true,
+            hasMTP: true,
+            mtpDenseStreamBytes: 45_088_768,
+            mapsCleanResidentWeights: true)
+
+        let phys: UInt64 = 8_016_183_296
+        let processLimit: UInt64 = 6_442_450_944
+        let entryBytes: UInt64 = 90_000_000
+        let effectiveResidency: UInt64 = 5_726_633_984 - entryBytes
+
+        let iphonePolicy = Qwen4GGMLMemoryPolicy.forIOS(
+            processLimitBytes: processLimit,
+            physicalMemoryBytes: phys,
+            residencyCeilingBytes: effectiveResidency,
+            maximumBufferBytes: 4 << 30,
+            entryFootprintBytes: entryBytes)
+
+        let maxPlan = try Qwen4GGMLMemoryPlan.plan(
+            census: internalCensus,
+            budgetBytes: 5_800_000_000,
+            plannedPositions: 4_096,
+            policy: iphonePolicy)
+        // F-B2: total working set (including clean-mapped dense/head) checks against phys * 3/4
+        // (6.01 GB - entry) rather than double-penalizing against processLimit * 3/4 (4.83 GB).
+        XCTAssertGreaterThan(
+            maxPlan.totalWorkingSetBytes, processLimit - processLimit / 4,
+            "F-B2: IQ3_XXS at 5.80 GB with clean mapping should exceed old 4.83 GB double-penalty")
+        XCTAssertLessThanOrEqual(
+            entryBytes + maxPlan.totalWorkingSetBytes, phys - phys / 4)
+        XCTAssertLessThanOrEqual(
+            entryBytes + maxPlan.requiredBytes, processLimit - processLimit / 4)
+        XCTAssertLessThanOrEqual(maxPlan.totalWorkingSetBytes, effectiveResidency)
+        XCTAssertTrue(maxPlan.locksExpertSlabs)
     }
 
     func testQwen4GGMLRunnerFilesHaveZeroMLXImports() throws {
@@ -3129,10 +3410,14 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
                 shipped, for: shipped, liveStateBufferBytes: shipped.stateBufferBytes))
 
         let prompt = [65, 66, 67, 68]
+        let bgCenter = NotificationCenter()
+        let bgNotification = Notification.Name("minirun.test.didEnterBackground")
         func answer(_ plan: Qwen4GGMLMemoryPlan, _ wiring: SlabWiring, wired: Bool) throws -> [Int] {
             let session = try Qwen4GGMLSession(
                 container: container, plan: plan, device: device, stopTokenIDs: [],
-                expertSlabLockCalls: wiring.memoryLockCalls)
+                expertSlabLockCalls: wiring.memoryLockCalls,
+                backgroundNotificationCenter: bgCenter,
+                backgroundNotificationName: bgNotification)
             defer { session.shutdown() }
             let expected = wired ? Int(plan.expertSlabBytes) : 0
             // Idle right after load: zero bytes wired.
@@ -3154,19 +3439,56 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
                 ).generatedTokenIDs
                 XCTAssertEqual(lockedDuringReply, expected, "during reply \(turnIdx)")
                 XCTAssertEqual(activeDuringReply, wired, "active during reply \(turnIdx)")
-                XCTAssertEqual(wiring.locked, 0, "idle after reply \(turnIdx)")
-                XCTAssertFalse(session.pass.isExpertSlabLockActive, "idle after reply \(turnIdx)")
+                // Foreground-session-scoped: stays wired across back-to-back foreground replies!
+                XCTAssertEqual(wiring.locked, expected, "kept wired across foreground reply \(turnIdx)")
+                XCTAssertEqual(session.pass.isExpertSlabLockActive, wired, "stays active across foreground reply \(turnIdx)")
             }
             session.shutdown()
             XCTAssertEqual(wiring.locked, 0, "after shutdown")
+            XCTAssertFalse(session.pass.isExpertSlabLockActive, "after shutdown")
             return tokens
         }
 
-        // 1. Wired reply locks all layer slabs during reply and unlocks immediately on completion.
+        // 1. Foreground-session-scoped wiring locks all layer slabs ONCE across two back-to-back
+        //    foreground replies (zero redundant mlock/munlock churn) and unwires on shutdown.
         let granted = SlabWiring()
         let tokens = try answer(shipped, granted, wired: true)
         XCTAssertEqual(tokens.count, 16)
-        XCTAssertEqual(granted.asked, container.routedExpertUnits.count * 2)
+        XCTAssertEqual(granted.asked, container.routedExpertUnits.count,
+            "back-to-back foreground replies must not repeat mlock/munlock")
+
+        // 1b. `didEnterBackground` notification immediately unwires slabs (both idle between
+        //     replies and mid-reply); a subsequent foreground reply cleanly re-wires once.
+        let bgWiring = SlabWiring()
+        let bgSession = try Qwen4GGMLSession(
+            container: container, plan: shipped, device: device, stopTokenIDs: [],
+            expertSlabLockCalls: bgWiring.memoryLockCalls,
+            backgroundNotificationCenter: bgCenter,
+            backgroundNotificationName: bgNotification)
+        defer { bgSession.shutdown() }
+        _ = try bgSession.generate(inputTokenIDs: prompt, maxNewTokens: 4, stopTokenIDs: [])
+        XCTAssertEqual(bgWiring.locked, Int(shipped.expertSlabBytes))
+        XCTAssertTrue(bgSession.pass.isExpertSlabLockActive)
+        XCTAssertEqual(bgWiring.asked, container.routedExpertUnits.count)
+        let genBeforeBg = bgSession.pass.slabLockGenerationForTesting
+        // Entering background immediately unwires all slabs synchronously.
+        bgCenter.post(name: bgNotification, object: nil)
+        XCTAssertEqual(bgWiring.locked, 0, "didEnterBackground must unwire slabs immediately")
+        XCTAssertFalse(bgSession.pass.isExpertSlabLockActive)
+        XCTAssertTrue(bgSession.pass.slabLockReleasedForBackground)
+        // Returning to foreground and sending another reply re-wires cleanly.
+        bgSession.reset()
+        _ = try bgSession.generate(inputTokenIDs: prompt, maxNewTokens: 4, stopTokenIDs: [])
+        XCTAssertEqual(bgWiring.locked, Int(shipped.expertSlabBytes))
+        XCTAssertTrue(bgSession.pass.isExpertSlabLockActive)
+        XCTAssertFalse(bgSession.pass.slabLockReleasedForBackground)
+        XCTAssertEqual(bgWiring.asked, container.routedExpertUnits.count * 2)
+        // Stale background callback from an earlier generation does not unwire the new lock.
+        bgSession.pass.simulateDidEnterBackgroundForTesting(generation: genBeforeBg)
+        XCTAssertEqual(bgWiring.locked, Int(shipped.expertSlabBytes))
+        XCTAssertTrue(bgSession.pass.isExpertSlabLockActive)
+        bgSession.shutdown()
+        XCTAssertEqual(bgWiring.locked, 0)
 
         // 2. Cancellation mid-reply immediately unwires slabs via `defer`.
         let cancelledWiring = SlabWiring()
@@ -3237,7 +3559,7 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         XCTAssertEqual(pressureWiring.locked, 0)
         XCTAssertEqual(pressureTokens, Array(tokens.prefix(8)))
 
-        // 5. Stale memory-pressure callback from Reply 1 does not unwire Reply 2.
+        // 5. Stale memory-pressure callback from an earlier lock generation does not unwire a new lock.
         let staleWiring = SlabWiring()
         let staleSession = try Qwen4GGMLSession(
             container: container, plan: shipped, device: device, stopTokenIDs: [],
@@ -3251,6 +3573,8 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
                     reply1Generation = staleSession.pass.slabLockGenerationForTesting
                 }
             })
+        // Explicitly release (e.g., background) before Reply 2 so Reply 2 gets a new generation.
+        staleSession.pass.endReplySlabLock()
         XCTAssertEqual(staleWiring.locked, 0)
         staleSession.reset()
         var lockedAfterStalePressure = 0
@@ -3267,7 +3591,10 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         XCTAssertEqual(lockedAfterStalePressure, Int(shipped.expertSlabBytes))
         XCTAssertTrue(activeAfterStalePressure)
         XCTAssertFalse(staleSession.pass.slabLockReleasedForMemoryPressure)
+        // Idle memory pressure between replies also unwires immediately.
+        staleSession.pass.simulateMemoryPressureForTesting()
         XCTAssertEqual(staleWiring.locked, 0)
+        XCTAssertTrue(staleSession.pass.slabLockReleasedForMemoryPressure)
 
         // 6. Partial refusal (on slab 2) unwinds slab 1 cleanly; full refusal falls back gracefully
         //    with bit-identical tokens.
@@ -3290,14 +3617,19 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         XCTAssertEqual(try answer(macPlan, never, wired: false), tokens)
         XCTAssertEqual(never.asked, 0)
 
-        // 8. End-to-end `Qwen4GGMLDecodeRunner` wires reply-scoped slab locks on iOS policy,
-        //    unwires on completion, and forwards live `entryFootprintBytes` into the policy.
+        // 8. End-to-end `Qwen4GGMLDecodeRunner`:
+        //    - Single-shot (`chat == nil`) wires during run and unwires on completion.
+        //    - Multi-turn foreground chat keeps slabs wired across back-to-back turns (zero
+        //      redundant `mlock`/`munlock`), unwires immediately on `didEnterBackground`, and
+        //      unwires immediately on `Qwen4GGMLHeldSessions.releaseAll()`.
         let runnerWiring = SlabWiring()
         let runner = Qwen4GGMLDecodeRunner(
             policy: iosPolicy(),
             stopTokenIDs: [],
             device: device,
-            expertSlabLockCalls: runnerWiring.memoryLockCalls)
+            expertSlabLockCalls: runnerWiring.memoryLockCalls,
+            backgroundNotificationCenter: bgCenter,
+            backgroundNotificationName: bgNotification)
         let request = RunRequest(
             model: .qwen4_35BA3B,
             artifact: ArtifactReference(root: containerURL),
@@ -3310,8 +3642,74 @@ bqa.build([shard1], out_dir, source_name=f"qwen4-runner-{ngram_type_name.lower()
         XCTAssertEqual(outcome.tokens.map(\.tokenID), Array(tokens.prefix(4)))
         XCTAssertEqual(runnerWiring.asked, container.routedExpertUnits.count)
         XCTAssertEqual(runnerWiring.peak, Int(shipped.expertSlabBytes))
-        XCTAssertEqual(runnerWiring.locked, 0, "runner must unwire slabs when reply completes")
-        XCTAssertTrue(outcome.logs.contains { $0.contains("slabs wired-per-reply") })
+        XCTAssertEqual(runnerWiring.locked, 0, "single-shot runner must unwire slabs when reply completes")
+        XCTAssertTrue(outcome.logs.contains { $0.contains("slabs wired-foreground") })
+
+        // Multi-turn foreground chat reuse through `Qwen4GGMLDecodeRunner`: zero mlock churn.
+        let chatWiring = SlabWiring()
+        let decodeAnswer: @Sendable ([Int]) -> String = { ids in ids.map(String.init).joined(separator: ",") }
+        let k0 = Qwen4ChatHistory.start(template: "ggml-slab-fg")
+        let k1User = Qwen4ChatHistory.adding(role: "user", text: "hi", to: k0)
+        let chatRunner1 = Qwen4GGMLDecodeRunner(
+            chat: Qwen4ChatContext(
+                conversationID: "conv-slab-fg",
+                historyKeyBeforeUser: k0,
+                historyKeyThroughUser: k1User,
+                continuationTokenIDs: [],
+                decodeAnswer: decodeAnswer),
+            policy: iosPolicy(),
+            stopTokenIDs: [266],
+            device: device,
+            expertSlabLockCalls: chatWiring.memoryLockCalls,
+            backgroundNotificationCenter: bgCenter,
+            backgroundNotificationName: bgNotification)
+        let chatOut1 = await collect(try chatRunner1.start(RunRequest(
+            model: .qwen4_35BA3B,
+            artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(prompt),
+            memoryBudgetBytes: 1 << 30,
+            maximumNewTokens: 4,
+            workingDirectory: workDir)))
+        XCTAssertNil(chatOut1.error)
+        XCTAssertEqual(chatWiring.asked, container.routedExpertUnits.count)
+        XCTAssertEqual(chatWiring.locked, Int(shipped.expertSlabBytes), "held foreground session stays wired")
+
+        let genChat1 = try XCTUnwrap(chatOut1.summary?.tokenIDs)
+        let k1Asst = Qwen4ChatHistory.adding(role: "assistant", text: decodeAnswer(genChat1), to: k1User)
+        let k2User = Qwen4ChatHistory.adding(role: "user", text: "again", to: k1Asst)
+        let chatRunner2 = Qwen4GGMLDecodeRunner(
+            chat: Qwen4ChatContext(
+                conversationID: "conv-slab-fg",
+                historyKeyBeforeUser: k1Asst,
+                historyKeyThroughUser: k2User,
+                continuationTokenIDs: [69, 70],
+                decodeAnswer: decodeAnswer),
+            policy: iosPolicy(),
+            stopTokenIDs: [266],
+            device: device,
+            expertSlabLockCalls: chatWiring.memoryLockCalls,
+            backgroundNotificationCenter: bgCenter,
+            backgroundNotificationName: bgNotification)
+        let chatOut2 = await collect(try chatRunner2.start(RunRequest(
+            model: .qwen4_35BA3B,
+            artifact: ArtifactReference(root: containerURL),
+            prompt: .tokenIDs(prompt + genChat1 + [266, 69, 70]),
+            memoryBudgetBytes: 1 << 30,
+            maximumNewTokens: 4,
+            workingDirectory: workDir)))
+        XCTAssertNil(chatOut2.error)
+        XCTAssertTrue(chatOut2.logs.contains { $0.contains("continued from held GGML state") })
+        XCTAssertEqual(chatWiring.asked, container.routedExpertUnits.count,
+            "Turn 2 on held foreground session must incur zero redundant mlock calls")
+        XCTAssertEqual(chatWiring.locked, Int(shipped.expertSlabBytes))
+
+        // Background notification unwires held foreground session immediately.
+        bgCenter.post(name: bgNotification, object: nil)
+        XCTAssertEqual(chatWiring.locked, 0, "didEnterBackground must unwire held foreground session")
+
+        // Eviction / release drops the held session cleanly.
+        Qwen4GGMLHeldSessions.releaseAll()
+        XCTAssertEqual(chatWiring.locked, 0)
 
         // Verify runner passes live `entryFootprintBytes`: choose a processLimit whose 3/4 ceiling
         // fits the synthetic container without entry footprint, but falls below the floor once the

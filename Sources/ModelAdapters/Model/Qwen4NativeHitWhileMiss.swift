@@ -6,6 +6,9 @@ protocol Qwen4NativeHeldExperts: AnyObject {
     /// Whether expert reads bypass the OS file cache (`F_NOCACHE`), so
     /// blocking storage reads separate GPU command buffers on `ov = 0` walks.
     var expertsBypassFileCache: Bool { get }
+    /// Backing held slab pool when GPU-side slot lookup and hit-chaining are
+    /// available; `nil` for mock or streaming expert stores.
+    var heldSlabPool: Qwen4ExpertSlabPool? { get }
     /// Read the guesses `experts` of `unit` that are not held, before the
     /// layer's routing is known (``Qwen4NativePass/prefetchesGuesses``);
     /// returns at once.
@@ -26,6 +29,9 @@ protocol Qwen4NativeHeldExperts: AnyObject {
 
 extension Qwen4NativeHeldExperts {
     var expertsBypassFileCache: Bool { false }
+    var heldSlabPool: Qwen4ExpertSlabPool? { nil }
 }
 
-extension Qwen4ExpertStore: Qwen4NativeHeldExperts {}
+extension Qwen4ExpertStore: Qwen4NativeHeldExperts {
+    var heldSlabPool: Qwen4ExpertSlabPool? { held }
+}

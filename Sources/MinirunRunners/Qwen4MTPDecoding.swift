@@ -147,6 +147,7 @@ public enum Qwen4MTPDecoding {
         pending: Int, depth: Int, mode: Qwen4VerifyMode = .batched,
         sampler: HostTokenSampler? = nil,
         generationPosition: Int = 0,
+        writeLogits: Bool = true,
         override: ((_ drafts: [Int], _ position: Int) -> [Int])? = nil,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Proposal {
@@ -174,8 +175,10 @@ public enum Qwen4MTPDecoding {
         if let override { drafts = override(drafts, state.position) }
         let draftSeconds = MonotonicClock.seconds(since: drafted)
         MetalCommandTimeline.mark("draft end")
+        let needsLogits = writeLogits || (sampler != nil && !sampler!.parameters.isGreedy)
         let step = try model.verify(
-            [pending] + drafts, state: &state, mode: mode, onLayerCompleted: onLayerCompleted)
+            [pending] + drafts, state: &state, mode: mode, writeLogits: needsLogits,
+            onLayerCompleted: onLayerCompleted)
         let accepted: Int
         let candidates: [Int]
         if let sampler, !sampler.parameters.isGreedy {
@@ -205,6 +208,7 @@ public enum Qwen4MTPDecoding {
         pending: Int, depth: Int, mode: Qwen4VerifyMode = .batched,
         sampler: HostTokenSampler? = nil,
         generationPosition: Int = 0,
+        writeLogits: Bool = true,
         override: ((_ drafts: [Int], _ position: Int) -> [Int])? = nil,
         onLayerCompleted: ((_ completed: Int, _ total: Int) -> Void)? = nil
     ) throws -> Proposal {
@@ -213,7 +217,7 @@ public enum Qwen4MTPDecoding {
         return try propose(
             model: model, state: &state, head: &optionalHead, sam: sam, pending: pending,
             depth: depth, mode: mode, sampler: sampler, generationPosition: generationPosition,
-            override: override, onLayerCompleted: onLayerCompleted)
+            writeLogits: writeLogits, override: override, onLayerCompleted: onLayerCompleted)
     }
 
     /// Evaluates ``Qwen4SAMDrafter`` under the hybrid or standalone match-length

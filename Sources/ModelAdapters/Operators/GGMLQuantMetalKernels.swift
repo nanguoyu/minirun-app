@@ -319,9 +319,12 @@ public final class GGMLQuantMetalKernels: @unchecked Sendable {
                     f32: indexed, bf16: spec.hotPath ? try matvec("ggml_matvec_indexed_\(spec.name)_bf16") : indexed))
             }
             func dedup(_ input: String) throws -> MatvecDispatchConfig {
-                try config(
-                    "ggml_matvec_dedup_\(spec.name)_\(input)", rowsPerSimdgroup: Self.dedupRowsPerSimdgroup,
-                    simdgroups: Self.dedupSimdgroups, threadgroupMemoryBytes: 0)
+                let usesThreadgroupTable = (spec.type == .iq3_xxs)
+                return try config(
+                    "ggml_matvec_dedup_\(spec.name)_\(input)",
+                    rowsPerSimdgroup: usesThreadgroupTable ? spec.rowsPerSimdgroup : Self.dedupRowsPerSimdgroup,
+                    simdgroups: Self.dedupSimdgroups,
+                    threadgroupMemoryBytes: usesThreadgroupTable ? spec.threadgroupMemoryBytes : 0)
             }
             dedupConfigs.append(spec.hotPath ? InputTypeDispatchConfig(f32: try dedup("f32"), bf16: try dedup("bf16")) : nil)
             mrConfigs.append(spec.multiRow ? try (2...5).map { try matvec("ggml_matvec_mr_\(spec.name)_m\($0)") } : nil)
@@ -1097,6 +1100,9 @@ public final class GGMLQuantMetalKernels: @unchecked Sendable {
         encoder.setBuffer(uniqueMemberCounts, offset: 0, index: 7)
         encoder.setBuffer(uniqueInputIndices, offset: 0, index: 8)
         encoder.setBuffer(uniqueOutputIndices, offset: 0, index: 9)
+        if kernel.threadgroupMemoryBytes > 0 {
+            encoder.setThreadgroupMemoryLength(kernel.threadgroupMemoryBytes, index: 0)
+        }
 
         let rowsPerGroup = kernel.rowsPerSimdgroup * kernel.simdgroups
         encoder.dispatchThreadgroups(

@@ -19,77 +19,9 @@ struct Qwen4RawAffineRows {
 
 extension Qwen4Container {
     /// Reads the raw packed, scale, and bias bytes of `ids` from `embed_tokens`
-    /// without wrapping them in `MLXArray`s. Charges ``reads`` identically to
-    /// ``embeddingRows(_:)``.
+    /// for native Metal dequantization (requiring BF16 scales/biases).
     func readRawEmbeddingRows(_ ids: [Int]) throws -> Qwen4RawAffineRows {
-        let parts = try manifest.module(config.layout.textPrefix + "embed_tokens")
-        guard let quantization = parts.weight.quantization else {
-            throw Qwen4Error.artifact("the embedding is not quantised")
-        }
-        guard parts.scales.dtype == "BF16", parts.biases.dtype == "BF16" else {
-            throw Qwen4Error.unsupportedArchitecture(
-                "native embedding: requires BF16 scales/biases, got \(parts.scales.dtype)/\(parts.biases.dtype)")
-        }
-        let vocabulary = parts.weight.shape[0]
-        let rowBytes = [
-            parts.weight.bytes / vocabulary,
-            parts.scales.bytes / vocabulary,
-            parts.biases.bytes / vocabulary,
-        ]
-        for id in ids {
-            guard (0..<vocabulary).contains(id) else {
-                throw Qwen4Error.operatorInput("token \(id) is outside the \(vocabulary)-row embedding")
-            }
-        }
-        var cache = [Int: [[UInt8]]]()
-        let unique = Set(ids).sorted()
-        for (part, tensor) in [parts.weight, parts.scales, parts.biases].enumerated() {
-            guard case .stream(let file, let offset) = tensor.placement else {
-                throw Qwen4Error.artifact("\(tensor.name) is not in a deterministic stream")
-            }
-            let count = rowBytes[part]
-            try fileAccess.withDescriptor(reference(file)) { descriptor in
-                for id in unique {
-                    var bytes = [UInt8](repeating: 0, count: count)
-                    let started = MonotonicClock.now()
-                    try bytes.withUnsafeMutableBytes { raw in
-                        guard let base = raw.baseAddress else { return }
-                        var done = 0
-                        let fileOffset = offset + UInt64(id * count)
-                        while done < count {
-                            let rc = pread(descriptor, base + done, count - done, off_t(fileOffset) + off_t(done))
-                            if rc < 0 {
-                                if errno == EINTR { continue }
-                                throw StorageCoreError.posix(operation: "pread", path: file, code: errno)
-                            }
-                            guard rc > 0 else {
-                                throw StorageCoreError.shortTransfer(
-                                    operation: "pread", path: file, offset: fileOffset + UInt64(done),
-                                    expected: count - done, actual: 0)
-                            }
-                            done += rc
-                        }
-                    }
-                    reads.record(.embedding, bytes: count, seconds: MonotonicClock.seconds(since: started))
-                    cache[id, default: [[], [], []]][part] = bytes
-                }
-            }
-        }
-        var packed = [UInt8]()
-        var scales = [UInt8]()
-        var biases = [UInt8]()
-        packed.reserveCapacity(ids.count * rowBytes[0])
-        scales.reserveCapacity(ids.count * rowBytes[1])
-        biases.reserveCapacity(ids.count * rowBytes[2])
-        for id in ids {
-            let entry = cache[id]!
-            packed.append(contentsOf: entry[0])
-            scales.append(contentsOf: entry[1])
-            biases.append(contentsOf: entry[2])
-        }
-        return Qwen4RawAffineRows(
-            packed: packed, scales: scales, biases: biases, rows: ids.count,
-            values: config.hiddenSize, bits: quantization.bits, groupSize: quantization.groupSize)
+        try readRawEmbeddingRows(ids, requireBF16Scales: true)
     }
 }
 
@@ -276,36 +208,42 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
             return sum;
         }
 
-        template <typename U, int values_per_thread, int bits>
-        inline U q4np_qdot(
-            const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum)
+        template <typename U, int values_per_thread, int bits, int G>
+        inline void q4np_qdot_rows(
+            const device uint8_t* w, const thread U* x_thread, U scale, U bias,
+            const thread U* sum, int r, int gCount, thread float* result)
         {
-            U accum = 0;
+            U accum[G];
+            for (int t = 0; t < G; ++t) accum[t] = 0;
             if (bits == 3) {
                 for (int i = 0; i < (values_per_thread / 8); ++i) {
                     const device uint8_t* wi = w + 3 * i;
                     const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
-                    accum += x_thread[8 * i]     * U(u & 7u);
-                    accum += x_thread[8 * i + 1] * U((u >> 3) & 7u);
-                    accum += x_thread[8 * i + 2] * U((u >> 6) & 7u);
-                    accum += x_thread[8 * i + 3] * U((u >> 9) & 7u);
-                    accum += x_thread[8 * i + 4] * U((u >> 12) & 7u);
-                    accum += x_thread[8 * i + 5] * U((u >> 15) & 7u);
-                    accum += x_thread[8 * i + 6] * U((u >> 18) & 7u);
-                    accum += x_thread[8 * i + 7] * U((u >> 21) & 7u);
+                    const U w0 = U(u & 7u), w1 = U((u >> 3) & 7u), w2 = U((u >> 6) & 7u), w3 = U((u >> 9) & 7u);
+                    const U w4 = U((u >> 12) & 7u), w5 = U((u >> 15) & 7u), w6 = U((u >> 18) & 7u), w7 = U((u >> 21) & 7u);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                        accum[t] += xt[0] * w0;
+                        accum[t] += xt[1] * w1;
+                        accum[t] += xt[2] * w2;
+                        accum[t] += xt[3] * w3;
+                        accum[t] += xt[4] * w4;
+                        accum[t] += xt[5] * w5;
+                        accum[t] += xt[6] * w6;
+                        accum[t] += xt[7] * w7;
+                    }
                 }
             } else if (bits == 4) {
                 const device ushort2* ws = (const device ushort2*)w;
                 for (int i = 0; i < (values_per_thread / 8); ++i) {
                     const ushort2 d = ws[i];
-                    accum += (x_thread[8 * i]     * U(d.x & 0x000f) +
-                              x_thread[8 * i + 1] * U(d.x & 0x00f0) +
-                              x_thread[8 * i + 2] * U(d.x & 0x0f00) +
-                              x_thread[8 * i + 3] * U(d.x & 0xf000));
-                    accum += (x_thread[8 * i + 4] * U(d.y & 0x000f) +
-                              x_thread[8 * i + 5] * U(d.y & 0x00f0) +
-                              x_thread[8 * i + 6] * U(d.y & 0x0f00) +
-                              x_thread[8 * i + 7] * U(d.y & 0xf000));
+                    const U w0 = U(d.x & 0x000f), w1 = U(d.x & 0x00f0), w2 = U(d.x & 0x0f00), w3 = U(d.x & 0xf000);
+                    const U w4 = U(d.y & 0x000f), w5 = U(d.y & 0x00f0), w6 = U(d.y & 0x0f00), w7 = U(d.y & 0xf000);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                        accum[t] += (xt[0] * w0 + xt[1] * w1 + xt[2] * w2 + xt[3] * w3);
+                        accum[t] += (xt[4] * w4 + xt[5] * w5 + xt[6] * w6 + xt[7] * w7);
+                    }
                 }
             } else if (bits == 5) {
                 for (int i = 0; i < (values_per_thread / 8); ++i) {
@@ -313,65 +251,91 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                     const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
                         | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
                     const uint32_t hi = uint32_t(wi[4]);
-                    accum += x_thread[8 * i]     * U(lo & 0x1fu);
-                    accum += x_thread[8 * i + 1] * U((lo >> 5) & 0x1fu);
-                    accum += x_thread[8 * i + 2] * U((lo >> 10) & 0x1fu);
-                    accum += x_thread[8 * i + 3] * U((lo >> 15) & 0x1fu);
-                    accum += x_thread[8 * i + 4] * U((lo >> 20) & 0x1fu);
-                    accum += x_thread[8 * i + 5] * U((lo >> 25) & 0x1fu);
-                    accum += x_thread[8 * i + 6] * U(((lo >> 30) | (hi << 2)) & 0x1fu);
-                    accum += x_thread[8 * i + 7] * U((hi >> 3) & 0x1fu);
+                    const U w0 = U(lo & 0x1fu), w1 = U((lo >> 5) & 0x1fu);
+                    const U w2 = U((lo >> 10) & 0x1fu), w3 = U((lo >> 15) & 0x1fu);
+                    const U w4 = U((lo >> 20) & 0x1fu), w5 = U((lo >> 25) & 0x1fu);
+                    const U w6 = U(((lo >> 30) | (hi << 2)) & 0x1fu), w7 = U((hi >> 3) & 0x1fu);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                        accum[t] += xt[0] * w0;
+                        accum[t] += xt[1] * w1;
+                        accum[t] += xt[2] * w2;
+                        accum[t] += xt[3] * w3;
+                        accum[t] += xt[4] * w4;
+                        accum[t] += xt[5] * w5;
+                        accum[t] += xt[6] * w6;
+                        accum[t] += xt[7] * w7;
+                    }
                 }
             } else if (bits == 6) {
                 for (int i = 0; i < (values_per_thread / 4); ++i) {
                     const device uint8_t* wi = w + 3 * i;
                     const uint8_t b0 = wi[0], b1 = wi[1], b2 = wi[2];
-                    accum += U(b0 & 0x3f) * x_thread[4 * i];
-                    accum += U(b0 & 0xc0) * x_thread[4 * i + 1];
-                    accum += U(b1 & 0x0f) * x_thread[4 * i + 1] * 256.0f;
-                    accum += U(b1 & 0xf0) * x_thread[4 * i + 2];
-                    accum += U(b2 & 0x03) * x_thread[4 * i + 2] * 256.0f;
-                    accum += U(b2 & 0xfc) * x_thread[4 * i + 3];
+                    const U m0 = U(b0 & 0x3f), m1a = U(b0 & 0xc0), m1b = U(b1 & 0x0f);
+                    const U m2a = U(b1 & 0xf0), m2b = U(b2 & 0x03), m3 = U(b2 & 0xfc);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 4 * i;
+                        accum[t] += m0 * xt[0];
+                        accum[t] += m1a * xt[1];
+                        accum[t] += m1b * xt[1] * 256.0f;
+                        accum[t] += m2a * xt[2];
+                        accum[t] += m2b * xt[2] * 256.0f;
+                        accum[t] += m3 * xt[3];
+                    }
                 }
             } else if (bits == 8) {
                 const device uchar4* ws = (const device uchar4*)w;
                 for (int i = 0; i < (values_per_thread / 4); ++i) {
                     const uchar4 d = ws[i];
-                    accum += x_thread[4 * i]     * U(d.x);
-                    accum += x_thread[4 * i + 1] * U(d.y);
-                    accum += x_thread[4 * i + 2] * U(d.z);
-                    accum += x_thread[4 * i + 3] * U(d.w);
+                    const U w0 = U(d.x), w1 = U(d.y), w2 = U(d.z), w3 = U(d.w);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 4 * i;
+                        accum[t] += xt[0] * w0;
+                        accum[t] += xt[1] * w1;
+                        accum[t] += xt[2] * w2;
+                        accum[t] += xt[3] * w3;
+                    }
                 }
             }
-            return scale * accum + sum * bias;
+            for (int t = 0; t < gCount; ++t) {
+                result[t * 4 + r] += scale * accum[t] + sum[t] * bias;
+            }
         }
 
-        template <typename U, int values_per_thread, int bits>
-        inline U q4np_qdot_safe(
-            const device uint8_t* w, const thread U* x_thread, U scale, U bias, U sum, int N)
+        template <typename U, int values_per_thread, int bits, int G>
+        inline void q4np_qdot_safe_rows(
+            const device uint8_t* w, const thread U* x_thread, U scale, U bias,
+            const thread U* sum, int r, int N, int gCount, thread float* result)
         {
-            U accum = 0;
+            U accum[G];
+            for (int t = 0; t < G; ++t) accum[t] = 0;
             if (bits == 3) {
                 for (int i = 0; i < (N / 8); ++i) {
                     const device uint8_t* wi = w + 3 * i;
                     const uint32_t u = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8) | (uint32_t(wi[2]) << 16);
-                    accum += x_thread[8 * i]     * U(u & 7u);
-                    accum += x_thread[8 * i + 1] * U((u >> 3) & 7u);
-                    accum += x_thread[8 * i + 2] * U((u >> 6) & 7u);
-                    accum += x_thread[8 * i + 3] * U((u >> 9) & 7u);
-                    accum += x_thread[8 * i + 4] * U((u >> 12) & 7u);
-                    accum += x_thread[8 * i + 5] * U((u >> 15) & 7u);
-                    accum += x_thread[8 * i + 6] * U((u >> 18) & 7u);
-                    accum += x_thread[8 * i + 7] * U((u >> 21) & 7u);
+                    const U w0 = U(u & 7u), w1 = U((u >> 3) & 7u), w2 = U((u >> 6) & 7u), w3 = U((u >> 9) & 7u);
+                    const U w4 = U((u >> 12) & 7u), w5 = U((u >> 15) & 7u), w6 = U((u >> 18) & 7u), w7 = U((u >> 21) & 7u);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                        accum[t] += xt[0] * w0;
+                        accum[t] += xt[1] * w1;
+                        accum[t] += xt[2] * w2;
+                        accum[t] += xt[3] * w3;
+                        accum[t] += xt[4] * w4;
+                        accum[t] += xt[5] * w5;
+                        accum[t] += xt[6] * w6;
+                        accum[t] += xt[7] * w7;
+                    }
                 }
             } else if (bits == 4) {
                 const device uint16_t* ws = (const device uint16_t*)w;
                 for (int i = 0; i < (N / 4); ++i) {
                     const uint16_t d = ws[i];
-                    accum += (x_thread[4 * i]     * U(d & 0x000f) +
-                              x_thread[4 * i + 1] * U(d & 0x00f0) +
-                              x_thread[4 * i + 2] * U(d & 0x0f00) +
-                              x_thread[4 * i + 3] * U(d & 0xf000));
+                    const U w0 = U(d & 0x000f), w1 = U(d & 0x00f0), w2 = U(d & 0x0f00), w3 = U(d & 0xf000);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 4 * i;
+                        accum[t] += (xt[0] * w0 + xt[1] * w1 + xt[2] * w2 + xt[3] * w3);
+                    }
                 }
             } else if (bits == 5) {
                 for (int i = 0; i < (N / 8); ++i) {
@@ -379,32 +343,49 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
                     const uint32_t lo = uint32_t(wi[0]) | (uint32_t(wi[1]) << 8)
                         | (uint32_t(wi[2]) << 16) | (uint32_t(wi[3]) << 24);
                     const uint32_t hi = uint32_t(wi[4]);
-                    accum += x_thread[8 * i]     * U(lo & 0x1fu);
-                    accum += x_thread[8 * i + 1] * U((lo >> 5) & 0x1fu);
-                    accum += x_thread[8 * i + 2] * U((lo >> 10) & 0x1fu);
-                    accum += x_thread[8 * i + 3] * U((lo >> 15) & 0x1fu);
-                    accum += x_thread[8 * i + 4] * U((lo >> 20) & 0x1fu);
-                    accum += x_thread[8 * i + 5] * U((lo >> 25) & 0x1fu);
-                    accum += x_thread[8 * i + 6] * U(((lo >> 30) | (hi << 2)) & 0x1fu);
-                    accum += x_thread[8 * i + 7] * U((hi >> 3) & 0x1fu);
+                    const U w0 = U(lo & 0x1fu), w1 = U((lo >> 5) & 0x1fu);
+                    const U w2 = U((lo >> 10) & 0x1fu), w3 = U((lo >> 15) & 0x1fu);
+                    const U w4 = U((lo >> 20) & 0x1fu), w5 = U((lo >> 25) & 0x1fu);
+                    const U w6 = U(((lo >> 30) | (hi << 2)) & 0x1fu), w7 = U((hi >> 3) & 0x1fu);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 8 * i;
+                        accum[t] += xt[0] * w0;
+                        accum[t] += xt[1] * w1;
+                        accum[t] += xt[2] * w2;
+                        accum[t] += xt[3] * w3;
+                        accum[t] += xt[4] * w4;
+                        accum[t] += xt[5] * w5;
+                        accum[t] += xt[6] * w6;
+                        accum[t] += xt[7] * w7;
+                    }
                 }
             } else if (bits == 6) {
                 for (int i = 0; i < (N / 4); ++i) {
                     const device uint8_t* wi = w + 3 * i;
                     const uint8_t b0 = wi[0], b1 = wi[1], b2 = wi[2];
-                    accum += U(b0 & 0x3f) * x_thread[4 * i];
-                    accum += U(b0 & 0xc0) * x_thread[4 * i + 1];
-                    accum += U(b1 & 0x0f) * x_thread[4 * i + 1] * 256.0f;
-                    accum += U(b1 & 0xf0) * x_thread[4 * i + 2];
-                    accum += U(b2 & 0x03) * x_thread[4 * i + 2] * 256.0f;
-                    accum += U(b2 & 0xfc) * x_thread[4 * i + 3];
+                    const U m0 = U(b0 & 0x3f), m1a = U(b0 & 0xc0), m1b = U(b1 & 0x0f);
+                    const U m2a = U(b1 & 0xf0), m2b = U(b2 & 0x03), m3 = U(b2 & 0xfc);
+                    for (int t = 0; t < gCount; ++t) {
+                        const thread U* xt = x_thread + t * values_per_thread + 4 * i;
+                        accum[t] += m0 * xt[0];
+                        accum[t] += m1a * xt[1];
+                        accum[t] += m1b * xt[1] * 256.0f;
+                        accum[t] += m2a * xt[2];
+                        accum[t] += m2b * xt[2] * 256.0f;
+                        accum[t] += m3 * xt[3];
+                    }
                 }
             } else if (bits == 8) {
                 for (int i = 0; i < N; ++i) {
-                    accum += x_thread[i] * U(w[i]);
+                    const U wi = U(w[i]);
+                    for (int t = 0; t < gCount; ++t) {
+                        accum[t] += x_thread[t * values_per_thread + i] * wi;
+                    }
                 }
             }
-            return scale * accum + sum * bias;
+            for (int t = 0; t < gCount; ++t) {
+                result[t * 4 + r] += scale * accum[t] + sum[t] * bias;
+            }
         }
 
         template <int BITS, bool FAST>
@@ -422,6 +403,7 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
             constexpr int packs_per_thread = FAST ? 2 : 1;
             constexpr int values_per_thread = pack_factor * packs_per_thread;
             constexpr int block_size = values_per_thread * 32;
+            constexpr int G = 4;
             const int gs = Q4NP_GS;
             const int rows = Q4NP_ROWS;
             const int scale_step = gs / values_per_thread;
@@ -440,38 +422,52 @@ enum Qwen4NativeEmbeddingAndPLEKernels {
             float result[32];
             for (int i = 0; i < rows * 4; ++i) result[i] = 0.0f;
 
-            thread float x_thread[values_per_thread];
+            // Hoist weight loads outside the row loop (`t = 0..<gCount`) so multi-row
+            // verify reads each PLE projection weight block once instead of `rows` times
+            // while keeping the exact per-row floating-point accumulation order (0 bit diffs).
+            thread float x_thread[G * values_per_thread];
+            float sum[G];
             if (FAST) {
-                const device uint8_t* ws = w + lane * packs_per_thread * bytes_per_pack;
-                const device bfloat* sc = scales + int(lane) / scale_step;
-                const device bfloat* bi = biases + int(lane) / scale_step;
-                for (int k = 0; k < K; k += block_size) {
-                    for (int t = 0; t < rows; ++t) {
-                        const device bfloat* xs = x + t * K + k + lane * values_per_thread;
-                        float sum = q4np_load_vector<float, values_per_thread, BITS>(xs, x_thread);
-                        for (int r = 0; r < 4; ++r) {
-                            result[t * 4 + r] += q4np_qdot<float, values_per_thread, BITS>(
-                                ws + off_w[r], x_thread, float(sc[off_g[r]]), float(bi[off_g[r]]), sum);
+                for (int t0 = 0; t0 < rows; t0 += G) {
+                    const int gCount = min(G, rows - t0);
+                    const device uint8_t* ws = w + lane * packs_per_thread * bytes_per_pack;
+                    const device bfloat* sc = scales + int(lane) / scale_step;
+                    const device bfloat* bi = biases + int(lane) / scale_step;
+                    for (int k = 0; k < K; k += block_size) {
+                        for (int g = 0; g < gCount; ++g) {
+                            const device bfloat* xs = x + (t0 + g) * K + k + lane * values_per_thread;
+                            sum[g] = q4np_load_vector<float, values_per_thread, BITS>(
+                                xs, x_thread + g * values_per_thread);
                         }
+                        for (int r = 0; r < 4; ++r) {
+                            q4np_qdot_rows<float, values_per_thread, BITS, G>(
+                                ws + off_w[r], x_thread, float(sc[off_g[r]]), float(bi[off_g[r]]),
+                                sum, r, gCount, result + t0 * 4);
+                        }
+                        ws += block_size * bytes_per_pack / pack_factor;
+                        sc += block_size / gs;
+                        bi += block_size / gs;
                     }
-                    ws += block_size * bytes_per_pack / pack_factor;
-                    sc += block_size / gs;
-                    bi += block_size / gs;
                 }
             } else {
-                for (int k = 0; k < K; k += block_size) {
-                    const int elem = k + int(lane) * values_per_thread;
-                    const int rem = max(0, min(values_per_thread, K - elem));
-                    if (rem > 0) {
-                        const device uint8_t* ws = w + (elem / pack_factor) * bytes_per_pack;
-                        const device bfloat* sc = scales + (elem / gs);
-                        const device bfloat* bi = biases + (elem / gs);
-                        for (int t = 0; t < rows; ++t) {
-                            const device bfloat* xs = x + t * K + elem;
-                            float sum = q4np_load_vector_safe<float, values_per_thread, BITS>(xs, x_thread, rem);
+                for (int t0 = 0; t0 < rows; t0 += G) {
+                    const int gCount = min(G, rows - t0);
+                    for (int k = 0; k < K; k += block_size) {
+                        const int elem = k + int(lane) * values_per_thread;
+                        const int rem = max(0, min(values_per_thread, K - elem));
+                        if (rem > 0) {
+                            const device uint8_t* ws = w + (elem / pack_factor) * bytes_per_pack;
+                            const device bfloat* sc = scales + (elem / gs);
+                            const device bfloat* bi = biases + (elem / gs);
+                            for (int g = 0; g < gCount; ++g) {
+                                const device bfloat* xs = x + (t0 + g) * K + elem;
+                                sum[g] = q4np_load_vector_safe<float, values_per_thread, BITS>(
+                                    xs, x_thread + g * values_per_thread, rem);
+                            }
                             for (int r = 0; r < 4; ++r) {
-                                result[t * 4 + r] += q4np_qdot_safe<float, values_per_thread, BITS>(
-                                    ws + off_w[r], x_thread, float(sc[off_g[r]]), float(bi[off_g[r]]), sum, rem);
+                                q4np_qdot_safe_rows<float, values_per_thread, BITS, G>(
+                                    ws + off_w[r], x_thread, float(sc[off_g[r]]), float(bi[off_g[r]]),
+                                    sum, r, rem, gCount, result + t0 * 4);
                             }
                         }
                     }
@@ -1263,15 +1259,16 @@ final class Qwen4NativePLE {
             throw Qwen4Error.operatorInput(
                 "native PLE: n-gram width \(heads * table.layout.rowValues) != \(inFeatures)")
         }
-        let pages = Set(try allRows.flatMap { $0 }.map { try table.layout.locate(row: $0).pageOffset })
         let started = MonotonicClock.now()
-        let rawRows = try table.readRawRows(rows: allRows)
-        reads.record(
-            .ngram, bytes: pages.count * table.layout.pageBytes, reads: pages.count,
-            seconds: MonotonicClock.seconds(since: started))
+        let fetched = try table.readRawRowsWithStats(rows: allRows)
+        if fetched.pagesRead > 0 {
+            reads.record(
+                .ngram, bytes: fetched.pagesRead * table.layout.pageBytes, reads: fetched.pagesRead,
+                seconds: MonotonicClock.seconds(since: started))
+        }
 
         return try stageRaw(
-            rawRows: rawRows,
+            rawRows: fetched.rows,
             rows: n,
             rowValues: table.layout.rowValues,
             bits: table.layout.bits,
@@ -1382,8 +1379,17 @@ final class Qwen4NativePLE {
         into encoder: MTLComputeCommandEncoder,
         staged: Staged,
         before: Qwen4NativeLayer.Ref,
-        after: Qwen4NativeLayer.Ref
+        after: Qwen4NativeLayer.Ref,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
     ) {
+        @inline(__always)
+        func emit(_ groups: MTLSize, _ threads: MTLSize) {
+            if let gate {
+                gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+            } else {
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+            }
+        }
         let n = staged.rows
         let width = streams * hidden
         var params = Parameters(
@@ -1405,9 +1411,9 @@ final class Qwen4NativePLE {
         let subValues = Int(deqParams.values)
         let subRows = Int(deqParams.rows)
         let deqTG = Swift.min(256, Swift.max(32, subValues))
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: (subValues + deqTG - 1) / deqTG, height: subRows, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: deqTG, height: 1, depth: 1))
+            MTLSize(width: deqTG, height: 1, depth: 1))
 
         // 1. Key + Value projections: ngramEmbed ([n, P]) -> kvBuf ([n, S*D + D]).
         //    In parallel, normQuery on `before` -> queriesBuf ([n, S*D]).
@@ -1427,9 +1433,9 @@ final class Qwen4NativePLE {
             encoder.setBytes(&outRows, length: 4, index: 6)
             encoder.setBytes(&rowStride, length: 4, index: 7)
             encoder.setBytes(&colOffset, length: 4, index: 8)
-            encoder.dispatchThreadgroups(
+            emit(
                 MTLSize(width: (mergedKV.outFeatures + 7) / 8, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                MTLSize(width: 64, height: 1, depth: 1))
         } else {
             let kp = keyProj!
             let vp = valueProj!
@@ -1447,9 +1453,9 @@ final class Qwen4NativePLE {
             encoder.setBytes(&kOut, length: 4, index: 6)
             encoder.setBytes(&rowStride, length: 4, index: 7)
             encoder.setBytes(&kCol, length: 4, index: 8)
-            encoder.dispatchThreadgroups(
+            emit(
                 MTLSize(width: (kp.outFeatures + 7) / 8, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                MTLSize(width: 64, height: 1, depth: 1))
 
             let vPipe = projPipelines["\(vp.bits)/\(vp.groupSize)/r\(n)/f\(vp.fast ? 1 : 0)"]!
             var vOut = Int32(vp.outFeatures)
@@ -1464,9 +1470,9 @@ final class Qwen4NativePLE {
             encoder.setBytes(&vOut, length: 4, index: 6)
             encoder.setBytes(&rowStride, length: 4, index: 7)
             encoder.setBytes(&vCol, length: 4, index: 8)
-            encoder.dispatchThreadgroups(
+            emit(
                 MTLSize(width: (vp.outFeatures + 7) / 8, height: 1, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+                MTLSize(width: 64, height: 1, depth: 1))
         }
 
         // normQuery(before) -> queriesBuf (independent of kvBuf!).
@@ -1477,9 +1483,9 @@ final class Qwen4NativePLE {
         encoder.setBuffer(queriesBuf, offset: 0, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 3)
         encoder.setBytes(&queryStride, length: 4, index: 4)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: n * streams, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: normTG, height: 1, depth: 1))
+            MTLSize(width: normTG, height: 1, depth: 1))
 
         // 2. normKey(kvBuf[:, 0..<width]) -> keysBuf.
         kernels.barrier(encoder)
@@ -1490,9 +1496,9 @@ final class Qwen4NativePLE {
         encoder.setBuffer(keysBuf, offset: 0, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 3)
         encoder.setBytes(&kvStride, length: 4, index: 4)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: n * streams, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: normTG, height: 1, depth: 1))
+            MTLSize(width: normTG, height: 1, depth: 1))
 
         // 3. Gate + value multiplication -> gatedBuf ([n, S*D]).
         kernels.barrier(encoder)
@@ -1502,9 +1508,9 @@ final class Qwen4NativePLE {
         encoder.setBuffer(kvBuf, offset: 0, index: 2)
         encoder.setBuffer(gatedBuf, offset: 0, index: 3)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 4)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: streams, height: n, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: gateTG, height: 1, depth: 1))
+            MTLSize(width: gateTG, height: 1, depth: 1))
 
         // 4. normConv(gatedBuf) -> convWindowBuf[stateLength ..< stateLength + n].
         kernels.barrier(encoder)
@@ -1516,9 +1522,9 @@ final class Qwen4NativePLE {
         encoder.setBuffer(convWindowBuf, offset: newRowsOffset, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 3)
         encoder.setBytes(&gatedStride, length: 4, index: 4)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: n * streams, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: normTG, height: 1, depth: 1))
+            MTLSize(width: normTG, height: 1, depth: 1))
 
         // 5. Dilated causal depthwise conv1d + SiLU + gated + before -> after.
         kernels.barrier(encoder)
@@ -1530,9 +1536,9 @@ final class Qwen4NativePLE {
         encoder.setBuffer(after.buffer, offset: after.offset, index: 4)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 5)
         let convTG = Swift.min(256, width)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: (width + convTG - 1) / convTG, height: n, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: convTG, height: 1, depth: 1))
+            MTLSize(width: convTG, height: 1, depth: 1))
     }
 
     /// Reads the updated PLE state(s) from `convWindowBuf` after the command

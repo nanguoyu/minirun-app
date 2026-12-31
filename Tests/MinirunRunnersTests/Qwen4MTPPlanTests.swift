@@ -59,10 +59,11 @@ final class Qwen4MTPPlanTests: XCTestCase {
         let mtp = UInt64(Qwen4NativeDecodeMemory.mtpBytes(config: config))
         // 30 Gated DeltaNet and 10 sparse-attention layers' rows buffers and
         // the shared workspace, for four rows, plus the native MTP runner's
-        // single QSA layer, fusion buffers, and zero-logits margin head.
+        // single QSA layer, fusion buffers, zero-logits margin head, and the
+        // 144 KiB compact draft vocabulary ID table (~1.02 MB total).
         XCTAssertEqual(rows, 9_700_432)
         XCTAssertGreaterThan(mtp, 0)
-        XCTAssertLessThan(mtp, 1_000_000)
+        XCTAssertLessThan(mtp, 1_200_000)
         for depth in 1...3 {
             let plain = Qwen4MTPPlan.terms(depth: depth, plan: plan, census: census, config: config)
             let terms = Qwen4MTPPlan.terms(depth: depth, plan: native, census: census, config: config)
@@ -362,7 +363,9 @@ final class Qwen4MTPPlanTests: XCTestCase {
                 "held=\(chosen.plan.heldExpertsPerLayer + 1) should not fit residency ceiling")
         }
 
-        // 8 GB iPhone (margin-bound): stays unchanged at held = 23, mtpDepth = 3.
+        // 8 GB iPhone (clean-mapped, 5.80 GB residency): with clean mmap decoupled from Jetsam
+        // dirty limits (`F-B2`), unlocks held = 36 with mtpDepth = 3 while keeping dirty under
+        // Jetsam 3/4 and total physical under both GPU residency and physical RAM 3/4.
         var phoneCensus = Qwen4HeldExpertPlanTests.realCensus("a")
         phoneCensus.cleanMapping = Qwen4CleanMappingPlanTests.aMapping
         var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
@@ -381,8 +384,14 @@ final class Qwen4MTPPlanTests: XCTestCase {
                 budgetBytes: phoneBudget, positions: 30 + 4_096 - 1, blockTokens: 30,
                 enabled: true, evidence: evidence))
         XCTAssertEqual(phoneChosen.mtp.depth, 3)
-        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 23)
+        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 36)
         XCTAssertNotNil(phoneChosen.plan.nativeDecodeBytes)
+        XCTAssertLessThanOrEqual(
+            phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes, phoneRule.ceilingBytes)
+        XCTAssertLessThanOrEqual(
+            phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes
+                + phoneChosen.plan.mappedResidentBytes + phoneCensus.cleanMapping.mtpDenseBytes,
+            phoneRule.physicalCeilingBytes)
 
         // Mac (residency = 24 GiB, not residency-bound): keeps mtpDepth = 3 within budget.
         var macPolicy = Qwen4MemoryPolicy.forMac(memoryBytes: 32 * gib)

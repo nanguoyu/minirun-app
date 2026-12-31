@@ -1216,7 +1216,13 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             } else {
                 fitsWorkingSet = true
             }
-            if fitsWorkingSet {
+            let fitsDirtyLimit: Bool
+            if let dirtyLimit = dirtyProcessLimitCeilingBytes(policy: policy) {
+                fitsDirtyLimit = residentBreakdown.requiredBytes <= dirtyLimit
+            } else {
+                fitsDirtyLimit = true
+            }
+            if fitsWorkingSet && fitsDirtyLimit {
                 best = Swift.min(best, residentBreakdown.requiredBytes)
             }
         }
@@ -1401,12 +1407,15 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             }
         }
 
-        // 3. Even the physical floor exceeds effectiveBudget or working-set ceiling -> refuse cleanly.
+        // 3. Even the physical floor exceeds effectiveBudget, dirty Jetsam ceiling, or working-set ceiling -> refuse cleanly.
         let floorRequired = try minimumFloorBytes(
             census: census, plannedPositions: plannedPositions, policy: policy)
+        let dirtyBudgetCap = Swift.min(
+            effectiveBudget,
+            dirtyProcessLimitCeilingBytes(policy: policy) ?? UInt64.max)
         let reportedDeclared: UInt64
-        if effectiveBudget < floorRequired {
-            reportedDeclared = effectiveBudget
+        if dirtyBudgetCap < floorRequired {
+            reportedDeclared = dirtyBudgetCap
         } else {
             let cleanFloor = cleanMappedBytes(
                 census: census,
@@ -1416,10 +1425,10 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             if let wsCeiling = workingSetCeilingBytes(policy: policy, cleanMappedBytes: cleanFloor) {
                 let wsDirty = wsCeiling > cleanFloor ? wsCeiling - cleanFloor : 0
                 reportedDeclared = Swift.min(
-                    effectiveBudget,
+                    dirtyBudgetCap,
                     wsDirty < floorRequired ? wsDirty : (floorRequired > 0 ? floorRequired - 1 : 0))
             } else {
-                reportedDeclared = effectiveBudget
+                reportedDeclared = dirtyBudgetCap
             }
         }
         throw RunError.budgetBelowMinimum(
@@ -1430,25 +1439,37 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
 
     // MARK: - Private Pricing & Selection Helpers
 
-    /// `3/4` device-memory ceiling under an OS per-process memory limit
-    /// (`Qwen4HeldExpertRule` convention): `deviceBytes = min(processLimitBytes, phys)`,
-    /// minus `deviceBytes / 4` and `policy.entryFootprintBytes` (saturating at `0`).
+    /// `3/4` Jetsam dirty-footprint ceiling under an OS per-process memory limit:
+    /// `processLimitBytes - processLimitBytes / 4 - policy.entryFootprintBytes`
+    /// (saturating at `0`). Clean read-only `mmap` pages sit outside `phys_footprint`
+    /// and are bounded separately by ``physicalMemoryCeilingBytes(policy:)``.
     /// Returns `nil` when `policy.processLimitBytes == nil`.
-    static func processLimitCeilingBytes(policy: Qwen4GGMLMemoryPolicy) -> UInt64? {
+    static func dirtyProcessLimitCeilingBytes(policy: Qwen4GGMLMemoryPolicy) -> UInt64? {
         guard let processLimit = policy.processLimitBytes else { return nil }
-        let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
-        let deviceBytes = Swift.min(processLimit, phys)
-        let margin = deviceBytes / 4
+        let margin = processLimit / 4
         let (taken, overflow) = policy.entryFootprintBytes.addingReportingOverflow(margin)
-        return (!overflow && deviceBytes > taken) ? (deviceBytes - taken) : 0
+        return (!overflow && processLimit > taken) ? (processLimit - taken) : 0
+    }
+
+    /// `3/4` physical-RAM working-set ceiling under an OS per-process memory limit:
+    /// `phys - phys / 4 - policy.entryFootprintBytes` (saturating at `0`), leaving
+    /// a quarter of physical RAM free for iOS / iPadOS alongside clean-mapped weights.
+    /// Returns `nil` when `policy.processLimitBytes == nil`.
+    static func physicalMemoryCeilingBytes(policy: Qwen4GGMLMemoryPolicy) -> UInt64? {
+        guard policy.processLimitBytes != nil else { return nil }
+        let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
+        let margin = phys / 4
+        let (taken, overflow) = policy.entryFootprintBytes.addingReportingOverflow(margin)
+        return (!overflow && phys > taken) ? (phys - taken) : 0
     }
 
     /// Combined ceiling on `totalWorkingSetBytes` (`requiredBytes + cleanMappedResidentBytes`):
     /// - Always enforces `policy.residencyCeilingBytes`.
     /// - Whenever `policy.processLimitBytes != nil` (iOS / iPadOS), caps total working set to
-    ///   `deviceBytes - deviceBytes / 4 - policy.entryFootprintBytes`
-    ///   (`deviceBytes = min(processLimitBytes, phys)`, `Qwen4HeldExpertRule` convention) so the
-    ///   working set leaves `1/4` uncompressed headroom against VM-compressor thrashing and Jetsam.
+    ///   `phys - phys / 4 - policy.entryFootprintBytes` (leaving `1/4` of physical RAM free),
+    ///   while ``dirtyProcessLimitCeilingBytes(policy:)`` separately caps dirty `requiredBytes`
+    ///   to `processLimitBytes - processLimitBytes / 4 - policy.entryFootprintBytes` (leaving
+    ///   `1/4` of Jetsam headroom free without double-penalizing clean read-only `mmap` pages).
     /// - On macOS (`policy.processLimitBytes == nil`), when clean-mapped bytes are credited
     ///   outside dirty `phys_footprint`, caps total working set below `phys - phys / 16`.
     static func workingSetCeilingBytes(
@@ -1456,10 +1477,10 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
         cleanMappedBytes: UInt64
     ) -> UInt64? {
         var ceiling = policy.residencyCeilingBytes
-        if let processCeiling = processLimitCeilingBytes(policy: policy) {
+        if let physCeiling = physicalMemoryCeilingBytes(policy: policy) {
             ceiling = ceiling.map { (existing: UInt64) -> UInt64 in
-                Swift.min(existing, processCeiling)
-            } ?? processCeiling
+                Swift.min(existing, physCeiling)
+            } ?? physCeiling
         } else if cleanMappedBytes > 0 {
             let phys = policy.physicalMemoryBytes ?? ProcessInfo.processInfo.physicalMemory
             let osHeadroom = phys / 16
@@ -1474,17 +1495,21 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
     /// Whether streamed expert slabs may be wired with best-effort `mlock` for the duration of
     /// each reply (unwired immediately on reply end, failure, cancellation, shutdown, or OS
     /// memory pressure). Enabled on `processLimitBytes != nil` devices when
-    /// `policy.locksExpertSlabs` is `true` and `totalWorkingSetBytes` fits within the `3/4`
-    /// device-memory ceiling (`processLimitCeilingBytes(policy:)`). Never wires on macOS
-    /// (`policy.processLimitBytes == nil`).
+    /// `policy.locksExpertSlabs` is `true`, dirty `requiredBytes` fits within the `3/4`
+    /// Jetsam ceiling (`dirtyProcessLimitCeilingBytes(policy:)`), and `totalWorkingSetBytes`
+    /// fits within the `3/4` physical-RAM ceiling (`physicalMemoryCeilingBytes(policy:)`).
+    /// Never wires on macOS (`policy.processLimitBytes == nil`).
     static func mayLockExpertSlabs(
+        requiredBytes: UInt64? = nil,
         totalWorkingSetBytes: UInt64,
         policy: Qwen4GGMLMemoryPolicy
     ) -> Bool {
         guard policy.locksExpertSlabs,
-            let processCeiling = processLimitCeilingBytes(policy: policy)
+            let dirtyCeiling = dirtyProcessLimitCeilingBytes(policy: policy),
+            let physCeiling = physicalMemoryCeilingBytes(policy: policy)
         else { return false }
-        return totalWorkingSetBytes <= processCeiling
+        let dirty = requiredBytes ?? totalWorkingSetBytes
+        return dirty <= dirtyCeiling && totalWorkingSetBytes <= physCeiling
     }
 
     static func cleanMappedBytes(
@@ -1552,14 +1577,18 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             policy: policy)
 
         let cleanMapped = fixedCost.cleanMappedResidentBytes
+        var dirtyBudgetCap = budgetBytes
+        if let jetsamDirtyCeiling = dirtyProcessLimitCeilingBytes(policy: policy) {
+            dirtyBudgetCap = Swift.min(dirtyBudgetCap, jetsamDirtyCeiling)
+        }
         let wsCeiling = workingSetCeilingBytes(policy: policy, cleanMappedBytes: cleanMapped)
         let candidateEffectiveDirtyBudget: UInt64
         if let wsCeiling {
             guard wsCeiling >= fixedCost.totalFixedWorkingSet else { return nil }
             let wsDirtyCeiling = wsCeiling - cleanMapped
-            candidateEffectiveDirtyBudget = Swift.min(budgetBytes, wsDirtyCeiling)
+            candidateEffectiveDirtyBudget = Swift.min(dirtyBudgetCap, wsDirtyCeiling)
         } else {
-            candidateEffectiveDirtyBudget = budgetBytes
+            candidateEffectiveDirtyBudget = dirtyBudgetCap
         }
         guard candidateEffectiveDirtyBudget >= fixedCost.totalFixedDirty else { return nil }
         let remainingForExperts = candidateEffectiveDirtyBudget - fixedCost.totalFixedDirty
@@ -1627,7 +1656,9 @@ public struct Qwen4GGMLMemoryPlan: Equatable, Sendable {
             mtpGate: enableMTP ? policy.mtpGate : nil,
             locksExpertSlabs: !isFull
                 && mayLockExpertSlabs(
-                    totalWorkingSetBytes: breakdown.totalWorkingSetBytes, policy: policy),
+                    requiredBytes: breakdown.requiredBytes,
+                    totalWorkingSetBytes: breakdown.totalWorkingSetBytes,
+                    policy: policy),
             denseStreamBytes: breakdown.denseStreamBytes,
             expertSlabBytes: breakdown.expertSlabBytes,
             headBufferBytes: breakdown.headBufferBytes,

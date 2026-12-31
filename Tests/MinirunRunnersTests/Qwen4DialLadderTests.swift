@@ -379,7 +379,10 @@ final class Qwen4DialLadderTests: XCTestCase {
                 "must preserve >= entry + non-weight GPU reserve headroom below 8.59 GB")
         }
 
-        // 3. 8 GB iPhone (`5.73 GB` working set, Balanced): unchanged at held = 23, mtpDepth = 3.
+        // 3. 8 GB iPhone (`5.73 GB` working set -> `5.36 GB` effective residency, clean-mapped):
+        //    with clean mmap decoupled from Jetsam dirty limits (`F-B2`), effective GPU residency
+        //    binds cleanly at `held = 30` with `mtpDepth = 3` while keeping dirty under Jetsam 3/4
+        //    and total physical under RAM 3/4.
         var phoneCensus = Qwen4HeldExpertPlanTests.realCensus("a")
         phoneCensus.cleanMapping = Qwen4CleanMappingPlanTests.aMapping
         var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
@@ -402,8 +405,14 @@ final class Qwen4DialLadderTests: XCTestCase {
                 budgetBytes: phonePolicy.resolvedCeilingBytes, positions: 30 + 4_096 - 1,
                 blockTokens: 30, enabled: true, evidence: evidence))
         XCTAssertEqual(phoneChosen.mtp.depth, 3)
-        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 23)
+        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 30)
         XCTAssertNotNil(phoneChosen.plan.nativeDecodeBytes)
+        XCTAssertLessThanOrEqual(
+            phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes, phoneRule.ceilingBytes)
+        XCTAssertLessThanOrEqual(
+            phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes
+                + phoneChosen.plan.mappedResidentBytes + phoneCensus.cleanMapping.mtpDenseBytes,
+            phoneEffectiveResidency)
 
         // 4. 16 GB Mac (`10.7 GB` working set) and 64 GB Mac (`48 GB` working set):
         //    both deduct the exact same bounded physical items (`entry + 256 MiB`),

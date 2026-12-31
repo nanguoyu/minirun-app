@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import MLX
 import MLXBridge
+import Metal
 import StorageCore
 
 /// Parameterized Layer 2 per-layer routed-expert slab pool.
@@ -101,6 +102,14 @@ public final class ExpertSlabPool: @unchecked Sendable {
     private var stagedSlotOf: [StagedExpert: Int] = [:]
     private var guessedLayers = Set<Int>()
     private var stagingTally = StagingCounts()
+
+    /// Monotonic generation bumped whenever a layer slab is replaced (`resizeLayer`)
+    /// or the pool shuts down, so native passes can detect slab pointer changes.
+    public private(set) var slabGeneration: UInt64 = 1
+    private var gpuSlotTableBuffer: MTLBuffer?
+    private var gpuSlotTablePtr: UnsafeMutablePointer<Int16>?
+    private var gpuSlotTableLayerCount = 0
+    private var gpuSlotTableExpertStride = 0
 
     public func takeReadWindow() -> Qwen4ExpertReadWindow {
         condition.lock()
@@ -766,6 +775,9 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 evict(copy.slot, in: copy.slab)
             } else {
                 readLedger.recordMissedExpert()
+                if copy.slab.slots[copy.slot].fences.isEmpty {
+                    writeGPUSlotLocked(layer: copy.slab.layer, expert: copy.expert, slot: Int16(copy.slot))
+                }
             }
         }
         condition.broadcast()
@@ -1076,6 +1088,9 @@ public final class ExpertSlabPool: @unchecked Sendable {
             }
             readLedger.recordMissedExpert()
             slab.slots[victim].fresh = false
+            if slab.slots[victim].fences.isEmpty {
+                writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: Int16(victim))
+            }
             condition.broadcast()
             return victim
         }
@@ -1113,6 +1128,9 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 evict(slot, in: slab)
             } else {
                 readLedger.recordMissedExpert()
+                if slab.slots[slot].fences.isEmpty {
+                    writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: Int16(slot))
+                }
             }
         }
     }
@@ -1125,6 +1143,9 @@ public final class ExpertSlabPool: @unchecked Sendable {
         if let length {
             countBundleRead(length, span: span)
             readLedger.recordMissedExpert()
+            if slab.slots[slot].filling == 0, !slab.slots[slot].failed, slab.slots[slot].fences.isEmpty {
+                writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: Int16(slot))
+            }
         } else {
             slab.slots[slot].failed = true
         }
@@ -1514,6 +1535,9 @@ public final class ExpertSlabPool: @unchecked Sendable {
         for slot in slots where slab.slots.indices.contains(slot) {
             slab.slots[slot].leases = max(0, slab.slots[slot].leases - 1)
             slab.slots[slot].fences += fences
+            if !fences.isEmpty, let expert = slab.slots[slot].expert, slab.slotOfExpert[expert] == slot {
+                writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: -1)
+            }
         }
         condition.broadcast()
         condition.unlock()
@@ -1529,7 +1553,14 @@ public final class ExpertSlabPool: @unchecked Sendable {
         fenceCompletions += 1
         let done = Set(arrays.map { ObjectIdentifier($0) })
         for slot in slab.slots.indices {
+            let hadFences = !slab.slots[slot].fences.isEmpty
             slab.slots[slot].fences.removeAll { done.contains(ObjectIdentifier($0)) }
+            if hadFences, slab.slots[slot].fences.isEmpty,
+                slab.slots[slot].filling == 0, !slab.slots[slot].failed,
+                let expert = slab.slots[slot].expert, slab.slotOfExpert[expert] == slot
+            {
+                writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: Int16(slot))
+            }
         }
     }
 
@@ -1605,6 +1636,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 victimCache?.recordEviction(layer: slab.layer, expert: previous)
             }
             slab.slotOfExpert[previous] = nil
+            writeGPUSlotLocked(layer: slab.layer, expert: previous, slot: -1)
             tileEvictions += ExpertProjectionRole.allCases.count
         }
         slab.slots[slot].expert = expert
@@ -1612,6 +1644,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         slab.slots[slot].fresh = true
         slab.slots[slot].protected = false
         slab.slotOfExpert[expert] = slot
+        writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: -1)
         clock &+= 1
         slab.slots[slot].stamp = clock
     }
@@ -1620,6 +1653,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         slab.fullBankPopulated = false
         if let expert = slab.slots[slot].expert, slab.slotOfExpert[expert] == slot {
             slab.slotOfExpert[expert] = nil
+            writeGPUSlotLocked(layer: slab.layer, expert: expert, slot: -1)
         }
         slab.slots[slot].expert = nil
         slab.slots[slot].failed = false
@@ -1734,7 +1768,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
             throw ExpertCacheError.configuration("the held expert pool has been shut down")
         }
         for slab in slabs.values {
-            if slab.fullBankLeases > 0 || slab.slots.contains(where: { $0.leases > 0 }) {
+            if slab.fullBankLeases > 0 || slab.gpuBatchPins > 0 || slab.slots.contains(where: { $0.leases > 0 }) {
                 condition.unlock()
                 throw ExpertCacheError.configuration(
                     "cannot resize the held expert pool while a gather lease is outstanding")
@@ -1748,7 +1782,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
                 throw ExpertCacheError.configuration("the held expert pool has been shut down")
             }
             if slabs.values.contains(where: {
-                $0.fullBankLeases > 0 || $0.slots.contains(where: { $0.leases > 0 })
+                $0.fullBankLeases > 0 || $0.gpuBatchPins > 0 || $0.slots.contains(where: { $0.leases > 0 })
             }) {
                 condition.unlock()
                 throw ExpertCacheError.configuration(
@@ -1791,7 +1825,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
             condition.unlock()
             return
         }
-        if oldSlab.fullBankLeases > 0 || oldSlab.slots.contains(where: { $0.leases > 0 }) {
+        if oldSlab.fullBankLeases > 0 || oldSlab.gpuBatchPins > 0 || oldSlab.slots.contains(where: { $0.leases > 0 }) {
             condition.unlock()
             throw ExpertCacheError.configuration(
                 "cannot resize layer \(layer)'s held pool while a gather lease is outstanding")
@@ -1807,7 +1841,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         if !pending.isEmpty {
             complete(pending, in: oldSlab)
         }
-        if oldSlab.fullBankLeases > 0 || oldSlab.slots.contains(where: { $0.leases > 0 }) {
+        if oldSlab.fullBankLeases > 0 || oldSlab.gpuBatchPins > 0 || oldSlab.slots.contains(where: { $0.leases > 0 }) {
             condition.unlock()
             throw ExpertCacheError.configuration(
                 "cannot resize layer \(layer)'s held pool while a gather lease is outstanding")
@@ -1878,6 +1912,8 @@ public final class ExpertSlabPool: @unchecked Sendable {
         }
         condition.lock()
         slabs[layer] = newSlab
+        slabGeneration &+= 1
+        syncLayerGPUSlotTableLocked(layer: layer, slab: newSlab)
         condition.unlock()
         oldSlab.unlockAll()
     }
@@ -1917,6 +1953,12 @@ public final class ExpertSlabPool: @unchecked Sendable {
     public func shutdown() {
         condition.lock()
         shuttingDown = true
+        slabGeneration &+= 1
+        clearGPUSlotTableLocked()
+        gpuSlotTableBuffer = nil
+        gpuSlotTablePtr = nil
+        gpuSlotTableLayerCount = 0
+        gpuSlotTableExpertStride = 0
         let dropped = Array(slabs.values) + [staging].compactMap { $0 }
         slabs.removeAll(keepingCapacity: false)
         staging = nil
@@ -1980,6 +2022,204 @@ public final class ExpertSlabPool: @unchecked Sendable {
             clock &+= 1
             slab.slots[slot].stamp = clock
         }
+    }
+
+    // MARK: - GPU slot table mirror & hit-chain batch pins
+
+    /// Minimum byte length required for a shared `MTLBuffer` mirroring
+    /// `[layerCount][expertCount]` `Int16` slab slot indices.
+    public static func gpuSlotTableByteCount(layerCount: Int, expertCount: Int) -> Int {
+        Swift.max(16, Swift.max(0, layerCount) * Swift.max(0, expertCount) * MemoryLayout<Int16>.stride)
+    }
+
+    /// Attaches a shared `MTLBuffer` to mirror `[layerCount][expertCount]`
+    /// `Int16` expert-to-slot indices coherently on every slab install,
+    /// eviction, fence transition, resize, and shutdown.
+    ///
+    /// An entry holds `Int16(slot) >= 0` if and only if the expert is fully
+    /// resident (`filling == 0`, `!failed`, and `fences.isEmpty`); otherwise `-1`.
+    public func attachGPUSlotTable(_ buffer: MTLBuffer, layerCount: Int, expertCount: Int) throws {
+        let required = Self.gpuSlotTableByteCount(layerCount: layerCount, expertCount: expertCount)
+        guard layerCount > 0, expertCount > 0, maximumWidth <= Int(Int16.max), buffer.length >= required else {
+            throw ExpertCacheError.configuration(
+                "GPU slot table requires at least \(required) B for \(layerCount)x\(expertCount) Int16s "
+                    + "(width <= \(Int16.max)); got \(buffer.length) B, maxWidth \(maximumWidth)")
+        }
+        condition.lock()
+        defer { condition.unlock() }
+        guard !shuttingDown else {
+            throw ExpertCacheError.configuration("the held expert pool has been shut down")
+        }
+        gpuSlotTableBuffer = buffer
+        gpuSlotTablePtr = buffer.contents().bindMemory(to: Int16.self, capacity: layerCount * expertCount)
+        gpuSlotTableLayerCount = layerCount
+        gpuSlotTableExpertStride = expertCount
+        clearGPUSlotTableLocked()
+        for (layer, slab) in slabs where layer >= 0 && layer < layerCount {
+            syncLayerGPUSlotTableLocked(layer: layer, slab: slab)
+        }
+    }
+
+    /// Allocates and attaches a shared `MTLBuffer` mirroring this pool's
+    /// `[layerCount][expertCount]` `Int16` expert-to-slot table.
+    public func makeGPUSlotTable(
+        device: MTLDevice? = MTLCreateSystemDefaultDevice(),
+        layerCount: Int? = nil,
+        expertCount: Int? = nil,
+        options: MTLResourceOptions = .storageModeShared
+    ) throws -> MTLBuffer {
+        guard let device else {
+            throw ExpertCacheError.configuration("GPU slot table requires a Metal device")
+        }
+        let resolvedLayers = layerCount ?? (layers.keys.max().map { $0 + 1 } ?? 0)
+        let resolvedExperts = expertCount ?? (layers.values.map(\.expertCount).max() ?? 0)
+        let bytes = Self.gpuSlotTableByteCount(layerCount: resolvedLayers, expertCount: resolvedExperts)
+        guard let buffer = device.makeBuffer(length: bytes, options: options) else {
+            throw ExpertCacheError.configuration("failed to allocate \(bytes) B GPU slot table")
+        }
+        try attachGPUSlotTable(buffer, layerCount: resolvedLayers, expertCount: resolvedExperts)
+        return buffer
+    }
+
+    /// Detaches any attached GPU slot table without altering pool residency.
+    public func detachGPUSlotTable() {
+        condition.lock()
+        gpuSlotTableBuffer = nil
+        gpuSlotTablePtr = nil
+        gpuSlotTableLayerCount = 0
+        gpuSlotTableExpertStride = 0
+        condition.unlock()
+    }
+
+    /// Returns the currently attached GPU slot table buffer, if any.
+    public var attachedGPUSlotTable: MTLBuffer? {
+        condition.lock()
+        defer { condition.unlock() }
+        return gpuSlotTableBuffer
+    }
+
+    @inline(__always)
+    private func writeGPUSlotLocked(layer: Int, expert: Int, slot: Int16) {
+        guard let ptr = gpuSlotTablePtr,
+            layer >= 0, layer < gpuSlotTableLayerCount,
+            expert >= 0, expert < gpuSlotTableExpertStride
+        else { return }
+        ptr[layer * gpuSlotTableExpertStride + expert] = slot
+    }
+
+    private func clearGPUSlotTableLocked() {
+        guard let ptr = gpuSlotTablePtr else { return }
+        let count = gpuSlotTableLayerCount * gpuSlotTableExpertStride
+        for i in 0..<count { ptr[i] = -1 }
+    }
+
+    private func syncLayerGPUSlotTableLocked(layer: Int, slab: LayerSlab) {
+        guard let ptr = gpuSlotTablePtr, layer >= 0, layer < gpuSlotTableLayerCount else { return }
+        let base = layer * gpuSlotTableExpertStride
+        for e in 0..<gpuSlotTableExpertStride { ptr[base + e] = -1 }
+        for (expert, slot) in slab.slotOfExpert where expert >= 0 && expert < gpuSlotTableExpertStride {
+            let state = slab.slots[slot]
+            if state.filling == 0, !state.failed, state.fences.isEmpty {
+                ptr[base + expert] = Int16(slot)
+            }
+        }
+    }
+
+    /// Pins a range of layer slabs while a GPU hit-chain command buffer reads
+    /// their resident slots, preventing `resize` until ``complete(recordingHits:)``
+    /// or ``releaseWithoutHits()`` / `deinit`.
+    public final class GPUBatchPin: @unchecked Sendable {
+        private let pool: ExpertSlabPool
+        private let slabs: [LayerSlab]
+        private let lock = NSLock()
+        private var released = false
+
+        fileprivate init(pool: ExpertSlabPool, slabs: [LayerSlab]) {
+            self.pool = pool
+            self.slabs = slabs
+        }
+
+        /// Releases the slab pins and replays exact per-layer SLRU/LRU recency,
+        /// promotion, and hit accounting for each 100%-hit layer completed in
+        /// the batch, in exact layer order.
+        public func complete(recordingHits completedLayers: [(layer: Int, experts: [Int])]) {
+            let shouldRun: Bool = lock.withLock {
+                guard !released else { return false }
+                released = true
+                return true
+            }
+            guard shouldRun else { return }
+            pool.finishGPUBatch(slabs: slabs, completedHits: completedLayers)
+        }
+
+        /// Releases the slab pins without recording any hit telemetry (e.g. on
+        /// command-buffer failure before completion).
+        public func releaseWithoutHits() {
+            complete(recordingHits: [])
+        }
+
+        deinit { releaseWithoutHits() }
+    }
+
+    /// Pins all allocated slabs in `layerRange` for one GPU hit-chain command
+    /// buffer. Returns `nil` if the pool is shut down, has no attached GPU slot
+    /// table, or any layer in `layerRange` has not yet allocated its slab.
+    public func beginGPUBatch(layers layerRange: Range<Int>) -> GPUBatchPin? {
+        condition.lock()
+        defer { condition.unlock() }
+        guard !shuttingDown, gpuSlotTablePtr != nil, !layerRange.isEmpty else { return nil }
+        var pinned = [LayerSlab]()
+        pinned.reserveCapacity(layerRange.count)
+        for layer in layerRange {
+            guard layer >= 0, layer < gpuSlotTableLayerCount, let slab = slabs[layer] else {
+                return nil
+            }
+            pinned.append(slab)
+        }
+        for slab in pinned { slab.gpuBatchPins += 1 }
+        return GPUBatchPin(pool: self, slabs: pinned)
+    }
+
+    private func finishGPUBatch(
+        slabs pinned: [LayerSlab], completedHits: [(layer: Int, experts: [Int])]
+    ) {
+        let tiles = ExpertProjectionRole.allCases.count
+        condition.lock()
+        for slab in pinned {
+            slab.gpuBatchPins = max(0, slab.gpuBatchPins - 1)
+        }
+        if !shuttingDown {
+            for (layer, experts) in completedHits {
+                guard let slab = slabs[layer], !experts.isEmpty else { continue }
+                let distinct = Array(Set(experts)).sorted()
+                // Pass 1: exact match to `prefetch(layer:experts:)` hit stamp bumps
+                // so already-protected experts in `distinct` refresh before any
+                // probationary expert in `distinct` promotes in pass 2.
+                for expert in distinct {
+                    guard let slot = slab.slotOfExpert[expert] else { continue }
+                    clock &+= 1
+                    slab.slots[slot].stamp = clock
+                }
+                if guessedLayers.remove(layer) != nil {
+                    releaseStaged(layer: layer)
+                }
+                // Pass 2: exact match to `leaseFilled(_:in:)` + `release`.
+                for expert in distinct {
+                    guard let slot = slab.slotOfExpert[expert] else { continue }
+                    if slab.slots[slot].fresh {
+                        slab.slots[slot].fresh = false
+                    } else {
+                        tileHits += tiles
+                        phaseCounts[phase.rawValue].hits += tiles
+                        promote(slot, in: slab)
+                    }
+                    clock &+= 1
+                    slab.slots[slot].stamp = clock
+                }
+            }
+        }
+        condition.broadcast()
+        condition.unlock()
     }
 
     // MARK: - Test seams
@@ -2463,6 +2703,7 @@ public final class ExpertSlabPool: @unchecked Sendable {
         let allowsDirectMapped: Bool
         var isDirectMapped: Bool { allowsDirectMapped && expertCount > 0 && width == expertCount }
         var fullBankLeases = 0
+        var gpuBatchPins = 0
         var fullBankPopulated = false
         let projections: [ExpertProjectionRole: Projection]
         let reservedBytes: UInt64

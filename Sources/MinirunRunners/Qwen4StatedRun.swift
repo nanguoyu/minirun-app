@@ -196,7 +196,7 @@ public enum Qwen4StatedRun {
         /// | `MINIRUN_QWEN4_OUT` | directory for the record |
         /// | `MINIRUN_QWEN4_TILE_DIGESTS` | `0` (default, as the App runs) reads the two runs only; `1` checks every expert tile's SHA-256 |
         /// | `MINIRUN_QWEN4_EXPERT_SLOTS` | pool slots in tiles, default `3 x num_experts_per_tok` |
-        /// | `MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH` | the pool's reader threads, default 4 |
+        /// | `MINIRUN_QWEN4_EXPERT_QUEUE_DEPTH` | the pool's reader threads, default capability-scaled (`8` iOS, `min(16, max(8, cores))` Mac) |
         /// | `MINIRUN_QWEN4_HELD_EXPERTS` | routed experts each layer holds across tokens (``Qwen4ExpertSlabPool``), at `layer-dense-and-head` only: `0` (default) streams them; `num_experts_per_tok` to every routed expert holds that many |
         /// | `MINIRUN_QWEN4_EXPERT_CACHE_POLICY` | held slab eviction policy: `slru` / `per-layer-slru` (default) or `lru` / `per-layer-lru` |
         /// | `MINIRUN_QWEN4_INTERLAYER_ASYNC` | `1` (default) pipelines pinned-layer passes with inter-layer `asyncEval` when experts are held or resident (`profile == nil`), `0` keeps synchronous per-layer `eval` |
@@ -565,15 +565,18 @@ public enum Qwen4StatedRun {
             return configuration
         }
 
-        /// Resolves `options` against `census.routedExpertBytes` so capability-
-        /// driven `F_NOCACHE` and Dual-FD UBC activate when `routedExpertBytes`
-        /// exceeds the policy's physical memory without overriding explicit
-        /// caller or environment settings.
+        /// Resolves `options` against `census` so capability-driven `F_NOCACHE`
+        /// and Dual-FD UBC activate when the unheld model footprint exceeds
+        /// three quarters of the policy's physical memory without overriding
+        /// explicit caller or environment settings.
         func resolvedModelOptions(for census: Qwen4ByteCensus) -> Qwen4ModelOptions {
             var resolved = options
+            let isResident = rung == .everything
             if policy.expertsBypassFileCache == nil, !resolved.expertsBypassFileCache {
                 resolved.expertsBypassFileCache = policy.resolvedExpertsBypassFileCache(
-                    routedExpertBytes: census.routedExpertBytes)
+                    routedExpertBytes: census.routedExpertBytes,
+                    nonExpertModelBytes: census.nonExpertModelBytes,
+                    isResident: isResident)
             }
             if policy.expertsUseUBCVictimCache == nil, !resolved.expertsUseUBCVictimCache {
                 resolved.expertsUseUBCVictimCache = resolved.expertsBypassFileCache
@@ -1049,7 +1052,7 @@ public enum Qwen4StatedRun {
             peakFootprintBytes: footprint?.peakFootprintBytes, mlxPeakBytes: MLX.GPU.peakMemory,
             planRequiredBytes: maxPlanRequiredBytes,
             peakWithinPlan: footprint.map { $0.peakFootprintBytes <= maxPlanRequiredBytes },
-            expertQueueDepth: model.experts.isResident ? nil : options.expertQueueDepth,
+            expertQueueDepth: model.experts.activeReaderCount,
             turnWallSeconds: turnWallSeconds,
             decodeProfile: model.profileSummary, streamReadAhead: model.streamReadAhead,
             routing: options.recordsRouting ? model.routingLog : nil,
