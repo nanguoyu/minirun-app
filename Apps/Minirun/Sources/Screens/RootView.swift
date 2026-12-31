@@ -531,6 +531,7 @@ enum ConversationDeletionWording {
             private weak var observedContentView: NSView?
             private weak var observedRootSubview: NSView?
             private weak var observedSplitView: NSSplitView?
+            private weak var observedInspectorPane: NSView?
             private var isClamping = false
 
             deinit {
@@ -559,6 +560,10 @@ enum ConversationDeletionWording {
                     self?.rebindObservers()
                     self?.clampIfNeeded()
                 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                    self?.rebindObservers()
+                    self?.clampIfNeeded()
+                }
             }
 
             private func rebindObservers() {
@@ -567,17 +572,20 @@ enum ConversationDeletionWording {
                 let rootSubview = splitView.flatMap {
                     MacSplitViewBoundsGuard.directChild(of: contentView, containing: $0)
                 }
+                let inspectorPane = splitView?.arrangedSubviews.filter { !$0.isHidden }.last
 
                 guard
                     observedContentView !== contentView
                         || observedRootSubview !== rootSubview
                         || observedSplitView !== splitView
+                        || observedInspectorPane !== inspectorPane
                 else { return }
 
                 NotificationCenter.default.removeObserver(self)
                 observedContentView = contentView
                 observedRootSubview = rootSubview
                 observedSplitView = splitView
+                observedInspectorPane = inspectorPane
 
                 contentView.postsFrameChangedNotifications = true
                 NotificationCenter.default.addObserver(
@@ -597,6 +605,12 @@ enum ConversationDeletionWording {
                     NotificationCenter.default.addObserver(
                         self, selector: #selector(handleGeometryChange),
                         name: NSSplitView.didResizeSubviewsNotification, object: splitView)
+                }
+                if let inspectorPane {
+                    inspectorPane.postsFrameChangedNotifications = true
+                    NotificationCenter.default.addObserver(
+                        self, selector: #selector(handleGeometryChange),
+                        name: NSView.frameDidChangeNotification, object: inspectorPane)
                 }
             }
 
@@ -642,6 +656,12 @@ enum ConversationDeletionWording {
             let contentBounds = contentView.bounds
             guard contentBounds.width > 1, contentBounds.height > 1 else { return false }
 
+            let sidebarMin = ConversationWorkspaceLayout.sidebarMinimumWidth
+            let inspectorMin = ConversationWorkspaceLayout.inspectorMinimumWidth
+            let detailMin = min(
+                ConversationWorkspaceLayout.minimumConversationWidth,
+                max(160, contentBounds.width - sidebarMin - inspectorMin))
+
             let outerVisiblePanes = outerSplitView.arrangedSubviews.filter { !$0.isHidden }
             let rootOverflows =
                 rootSubview.frame.minX < contentBounds.minX - 0.5
@@ -651,19 +671,17 @@ enum ConversationDeletionWording {
                 $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
                     || $0.frame.width > contentBounds.width + 0.5
             }
-            let trailingPaneOverflows =
-                isInspectorPresented
-                && (outerVisiblePanes.last.map {
-                    $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
-                } ?? false)
+            let trailingPaneOverflows: Bool
+            if isInspectorPresented, outerVisiblePanes.count >= 2, let trailingPane = outerVisiblePanes.last {
+                let trailingMaxX = maxTrailingX(in: trailingPane, relativeTo: contentView)
+                trailingPaneOverflows =
+                    trailingMaxX > contentBounds.maxX + 0.5
+                    || trailingPane.frame.width < inspectorMin - 0.5
+            } else {
+                trailingPaneOverflows = false
+            }
 
             guard rootOverflows || anySplitOverflows || trailingPaneOverflows else { return false }
-
-            let sidebarMin = ConversationWorkspaceLayout.sidebarMinimumWidth
-            let inspectorMin = ConversationWorkspaceLayout.inspectorMinimumWidth
-            let detailMin = min(
-                ConversationWorkspaceLayout.minimumConversationWidth,
-                max(160, contentBounds.width - sidebarMin - inspectorMin))
 
             // Ensure detail / content split items can compress to the workspace's
             // declared minimum widths across both nested (outer 2-pane inspector +
@@ -717,22 +735,24 @@ enum ConversationDeletionWording {
                 let totalWidth = outerSplitView.bounds.width
                 let dividerThickness = outerSplitView.dividerThickness
                 let maxInspector = max(inspectorMin, totalWidth - dividerThickness - sidebarMin - detailMin)
-                let currentInspector = updatedVisiblePanes[1].frame.width
+                let inspectorPane = updatedVisiblePanes[1]
+                let childWidth = maxSubviewWidth(in: inspectorPane)
+                let preferredInspector = max(inspectorPane.frame.width, childWidth)
                 let targetInspector = min(
-                    max(currentInspector > 1 ? currentInspector : ConversationWorkspaceLayout.inspectorIdealWidth,
+                    max(preferredInspector > 1 ? preferredInspector : ConversationWorkspaceLayout.inspectorIdealWidth,
                         inspectorMin),
                     min(ConversationWorkspaceLayout.inspectorIdealWidth, maxInspector))
                 let dividerX = max(0, totalWidth - targetInspector - dividerThickness)
 
                 let stillOverflows =
-                    updatedVisiblePanes[1].convert(updatedVisiblePanes[1].bounds, to: contentView).maxX
-                    > contentBounds.maxX + 0.5
+                    maxTrailingX(in: inspectorPane, relativeTo: contentView) > contentBounds.maxX + 0.5
+                    || inspectorPane.frame.width < inspectorMin - 0.5
                 if stillOverflows {
                     outerSplitView.setPosition(dividerX, ofDividerAt: 0)
                 }
                 let postDividerOverflows =
-                    updatedVisiblePanes[1].convert(updatedVisiblePanes[1].bounds, to: contentView).maxX
-                    > contentBounds.maxX + 0.5
+                    maxTrailingX(in: inspectorPane, relativeTo: contentView) > contentBounds.maxX + 0.5
+                    || inspectorPane.frame.width < inspectorMin - 0.5
                 if postDividerOverflows {
                     let contentPane = updatedVisiblePanes[0]
                     if contentPane.frame.width > totalWidth + 0.5 {
@@ -740,7 +760,6 @@ enum ConversationDeletionWording {
                             x: 0, y: contentPane.frame.minY,
                             width: totalWidth, height: contentPane.frame.height)
                     }
-                    let inspectorPane = updatedVisiblePanes[1]
                     inspectorPane.frame = NSRect(
                         x: max(0, totalWidth - targetInspector),
                         y: inspectorPane.frame.minY,
@@ -760,7 +779,8 @@ enum ConversationDeletionWording {
 
                 let stillOverflows =
                     updatedVisiblePanes.last.map {
-                        $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
+                        maxTrailingX(in: $0, relativeTo: contentView) > contentBounds.maxX + 0.5
+                            || $0.frame.width < inspectorMin - 0.5
                     } ?? false
                 if stillOverflows {
                     outerSplitView.setPosition(targetSidebar, ofDividerAt: 0)
@@ -768,6 +788,24 @@ enum ConversationDeletionWording {
                 }
             }
             return true
+        }
+
+        @MainActor
+        private static func maxTrailingX(in view: NSView, relativeTo coordinateView: NSView) -> CGFloat {
+            var best = view.convert(view.bounds, to: coordinateView).maxX
+            for child in view.subviews where !child.isHidden && child.bounds.width > 0 {
+                best = max(best, maxTrailingX(in: child, relativeTo: coordinateView))
+            }
+            return best
+        }
+
+        @MainActor
+        private static func maxSubviewWidth(in view: NSView) -> CGFloat {
+            var best = view.bounds.width
+            for child in view.subviews where !child.isHidden {
+                best = max(best, child.bounds.width)
+            }
+            return best
         }
 
         @MainActor

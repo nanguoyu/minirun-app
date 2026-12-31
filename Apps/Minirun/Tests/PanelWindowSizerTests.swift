@@ -834,6 +834,25 @@
                 XCTAssertFalse(
                     MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
                         in: nestedContainer, isInspectorPresented: true))
+
+                // Simulate macOS 26 state where outerSplit is already 960 pt wide,
+                // the inspector wrapper sits at (762, 0, 198, 612) (maxX == 960),
+                // and its 360 pt child view overflows to 1122 pt.
+                let glassChild = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 560))
+                if let trailing = outerSplit.arrangedSubviews.last {
+                    trailing.addSubview(glassChild)
+                    trailing.frame = NSRect(x: 762, y: 0, width: 198, height: 612)
+                    XCTAssertGreaterThan(
+                        glassChild.convert(glassChild.bounds, to: nestedContainer).maxX, 961)
+                    XCTAssertTrue(
+                        MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
+                            in: nestedContainer, isInspectorPresented: true))
+                    XCTAssertLessThanOrEqual(
+                        glassChild.convert(glassChild.bounds, to: nestedContainer).maxX,
+                        nestedContainer.bounds.maxX + 1)
+                    XCTAssertGreaterThanOrEqual(
+                        trailing.frame.width, ConversationWorkspaceLayout.inspectorMinimumWidth - 1)
+                }
             }
 
             func testBlockingNoticeMinimumSizeProbeDoesNotExplodeVertically() {

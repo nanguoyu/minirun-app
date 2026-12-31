@@ -634,7 +634,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Sources/Screens/RootView.swift",
-      "sha256": "147dace5a23d29f9c623885ceb253ff2fe6a855de2c65c7423f40f9020a29dea"
+      "sha256": "6cf82da392011c1da5b37f82bada5ba89f76302d93a83d5e856fb12585e058cf"
     },
     {
       "kind": "file",
@@ -850,7 +850,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Tests/PanelWindowSizerTests.swift",
-      "sha256": "7e23ae4dbdfcd96a2cead88bd0558afa36bf37aae1cd3d092aca0c5da477199d"
+      "sha256": "85a8dffade07b632623ec8fa3c6d811e60414c4b0ab92e7f219a56bae58c3e46"
     },
     {
       "kind": "file",
