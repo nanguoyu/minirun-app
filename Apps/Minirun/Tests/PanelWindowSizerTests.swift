@@ -741,6 +741,51 @@
                 XCTAssertEqual(hosting.bounds.size, NSSize(width: 720, height: 440))
             }
 
+            func testMacSplitViewBoundsGuardClampsOverflowingSplitViewIntoContentBounds() {
+                let container = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 612))
+                let splitController = NSSplitViewController()
+                let sidebarVC = NSViewController()
+                sidebarVC.view = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 612))
+                let detailVC = NSViewController()
+                detailVC.view = NSView(frame: NSRect(x: 0, y: 0, width: 522, height: 612))
+                let inspectorVC = NSViewController()
+                inspectorVC.view = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 612))
+
+                let sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
+                sidebarItem.minimumThickness = ConversationWorkspaceLayout.sidebarMinimumWidth
+                let detailItem = NSSplitViewItem(viewController: detailVC)
+                detailItem.minimumThickness = 522
+                let inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorVC)
+                inspectorItem.minimumThickness = ConversationWorkspaceLayout.inspectorMinimumWidth
+
+                splitController.addSplitViewItem(sidebarItem)
+                splitController.addSplitViewItem(detailItem)
+                splitController.addSplitViewItem(inspectorItem)
+
+                let splitView = splitController.splitView
+                splitView.frame = NSRect(x: 0, y: 0, width: 1122, height: 612)
+                container.addSubview(splitView)
+                splitView.layoutSubtreeIfNeeded()
+
+                XCTAssertTrue(
+                    MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
+                        in: container, isInspectorPresented: true))
+                XCTAssertLessThanOrEqual(splitView.frame.maxX, container.bounds.maxX + 1)
+                XCTAssertLessThanOrEqual(
+                    detailItem.minimumThickness,
+                    ConversationWorkspaceLayout.minimumConversationWidth)
+                if let trailing = splitView.arrangedSubviews.last {
+                    let trailingInContainer = trailing.convert(trailing.bounds, to: container)
+                    XCTAssertLessThanOrEqual(
+                        trailingInContainer.maxX, container.bounds.maxX + 1)
+                }
+
+                // Already-fitting split view is a no-op.
+                XCTAssertFalse(
+                    MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
+                        in: container, isInspectorPresented: true))
+            }
+
             func testBlockingNoticeMinimumSizeProbeDoesNotExplodeVertically() {
                 let notice = MRNotice(
                     "Qwen4 35B-A3B (oQ4e-mtp) isn't on this device.",

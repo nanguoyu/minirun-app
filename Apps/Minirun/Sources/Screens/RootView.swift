@@ -518,6 +518,235 @@ enum ConversationDeletionWording {
         }
     }
 
+    /// macOS 26's `NSSplitViewController` can expand the hosted split view's
+    /// frame wider than `window.contentView.bounds` when `.inspector` opens at
+    /// the minimum window width (960 pt), pushing the inspector past the
+    /// window's trailing edge. Keep the split view and its visible panes
+    /// clamped inside `window.contentView.bounds` whenever AppKit overflows it.
+    struct MacSplitViewBoundsGuard: NSViewRepresentable {
+        let isInspectorPresented: Bool
+
+        final class GuardView: NSView {
+            var isInspectorPresented = false
+            private weak var observedContentView: NSView?
+            private weak var observedRootSubview: NSView?
+            private weak var observedSplitView: NSSplitView?
+            private var isClamping = false
+
+            deinit {
+                NotificationCenter.default.removeObserver(self)
+            }
+
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+            override func isAccessibilityElement() -> Bool { false }
+
+            override func viewDidMoveToWindow() {
+                super.viewDidMoveToWindow()
+                rebindObservers()
+                scheduleClamp()
+            }
+
+            override func layout() {
+                super.layout()
+                rebindObservers()
+                clampIfNeeded()
+            }
+
+            func scheduleClamp() {
+                rebindObservers()
+                clampIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    self?.rebindObservers()
+                    self?.clampIfNeeded()
+                }
+            }
+
+            private func rebindObservers() {
+                guard let contentView = window?.contentView else { return }
+                let splitView = MacSplitViewBoundsGuard.findSplitView(in: contentView)
+                let rootSubview = splitView.flatMap {
+                    MacSplitViewBoundsGuard.directChild(of: contentView, containing: $0)
+                }
+
+                guard
+                    observedContentView !== contentView
+                        || observedRootSubview !== rootSubview
+                        || observedSplitView !== splitView
+                else { return }
+
+                NotificationCenter.default.removeObserver(self)
+                observedContentView = contentView
+                observedRootSubview = rootSubview
+                observedSplitView = splitView
+
+                contentView.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(
+                    self, selector: #selector(handleGeometryChange),
+                    name: NSView.frameDidChangeNotification, object: contentView)
+                if let rootSubview {
+                    rootSubview.postsFrameChangedNotifications = true
+                    NotificationCenter.default.addObserver(
+                        self, selector: #selector(handleGeometryChange),
+                        name: NSView.frameDidChangeNotification, object: rootSubview)
+                }
+                if let splitView {
+                    splitView.postsFrameChangedNotifications = true
+                    NotificationCenter.default.addObserver(
+                        self, selector: #selector(handleGeometryChange),
+                        name: NSView.frameDidChangeNotification, object: splitView)
+                    NotificationCenter.default.addObserver(
+                        self, selector: #selector(handleGeometryChange),
+                        name: NSSplitView.didResizeSubviewsNotification, object: splitView)
+                }
+            }
+
+            @objc private func handleGeometryChange(_ notification: Notification) {
+                clampIfNeeded()
+            }
+
+            func clampIfNeeded() {
+                guard !isClamping, let contentView = window?.contentView else { return }
+                isClamping = true
+                defer { isClamping = false }
+                MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
+                    in: contentView, isInspectorPresented: isInspectorPresented)
+            }
+        }
+
+        func makeNSView(context: Context) -> GuardView {
+            let view = GuardView(frame: .zero)
+            view.isInspectorPresented = isInspectorPresented
+            return view
+        }
+
+        func updateNSView(_ nsView: GuardView, context: Context) {
+            let changed = nsView.isInspectorPresented != isInspectorPresented
+            nsView.isInspectorPresented = isInspectorPresented
+            if changed {
+                nsView.scheduleClamp()
+            } else {
+                nsView.clampIfNeeded()
+            }
+        }
+
+        @MainActor
+        @discardableResult
+        static func clampSplitViewIfOverflowing(
+            in contentView: NSView, isInspectorPresented: Bool
+        ) -> Bool {
+            guard let splitView = findSplitView(in: contentView),
+                let rootSubview = directChild(of: contentView, containing: splitView)
+            else { return false }
+
+            let contentBounds = contentView.bounds
+            guard contentBounds.width > 1, contentBounds.height > 1 else { return false }
+
+            let visiblePanes = splitView.arrangedSubviews.filter { !$0.isHidden }
+            let rootOverflows =
+                rootSubview.frame.minX < contentBounds.minX - 0.5
+                || rootSubview.frame.maxX > contentBounds.maxX + 0.5
+                || rootSubview.frame.width > contentBounds.width + 0.5
+            let splitOverflows = splitView.frame.width > contentBounds.width + 0.5
+            let trailingPaneOverflows =
+                isInspectorPresented
+                && (visiblePanes.last.map {
+                    $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
+                } ?? false)
+
+            guard rootOverflows || splitOverflows || trailingPaneOverflows else { return false }
+
+            if let controller = splitView.delegate as? NSSplitViewController,
+                controller.splitViewItems.count >= 3
+            {
+                let detailItem = controller.splitViewItems[1]
+                let maxDetailMin = min(
+                    ConversationWorkspaceLayout.minimumConversationWidth,
+                    max(
+                        160,
+                        contentBounds.width
+                            - ConversationWorkspaceLayout.sidebarMinimumWidth
+                            - ConversationWorkspaceLayout.inspectorMinimumWidth))
+                if detailItem.minimumThickness == NSSplitViewItem.unspecifiedDimension
+                    || detailItem.minimumThickness > maxDetailMin
+                {
+                    detailItem.minimumThickness = maxDetailMin
+                }
+            }
+
+            // Clamp the split view and every ancestor wrapper up to contentView.
+            var ancestorChain: [NSView] = []
+            var cursor: NSView? = splitView
+            while let view = cursor, view !== contentView {
+                ancestorChain.append(view)
+                cursor = view.superview
+            }
+            for view in ancestorChain.reversed() {
+                guard let superview = view.superview else { continue }
+                let targetBounds = superview === contentView ? contentBounds : superview.bounds
+                if view.frame.minX < targetBounds.minX - 0.5
+                    || view.frame.maxX > targetBounds.maxX + 0.5
+                    || view.frame.width > targetBounds.width + 0.5
+                {
+                    view.frame = NSRect(
+                        x: targetBounds.minX,
+                        y: targetBounds.minY,
+                        width: targetBounds.width,
+                        height: targetBounds.height)
+                }
+            }
+
+            splitView.adjustSubviews()
+
+            let updatedVisiblePanes = splitView.arrangedSubviews.filter { !$0.isHidden }
+            if isInspectorPresented, updatedVisiblePanes.count >= 3 {
+                let totalWidth = splitView.bounds.width
+                let dividerThickness = splitView.dividerThickness
+                let available = max(0, totalWidth - dividerThickness * 2)
+                let sidebarMin = ConversationWorkspaceLayout.sidebarMinimumWidth
+                let inspectorMin = ConversationWorkspaceLayout.inspectorMinimumWidth
+                let detailMin = min(
+                    ConversationWorkspaceLayout.minimumConversationWidth,
+                    max(160, available - sidebarMin - inspectorMin))
+                let maxInspector = max(inspectorMin, available - sidebarMin - detailMin)
+                let targetInspector = min(
+                    ConversationWorkspaceLayout.inspectorIdealWidth, maxInspector)
+                let maxSidebar = max(sidebarMin, available - detailMin - targetInspector)
+                let targetSidebar = min(ConversationWorkspaceLayout.sidebarWidth, maxSidebar)
+                let trailingDividerX = totalWidth - targetInspector - dividerThickness
+
+                let stillOverflows =
+                    updatedVisiblePanes.last.map {
+                        $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
+                    } ?? false
+                if stillOverflows {
+                    splitView.setPosition(targetSidebar, ofDividerAt: 0)
+                    splitView.setPosition(trailingDividerX, ofDividerAt: 1)
+                }
+            }
+            return true
+        }
+
+        @MainActor
+        private static func findSplitView(in view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView { return split }
+            for child in view.subviews {
+                if let found = findSplitView(in: child) { return found }
+            }
+            return nil
+        }
+
+        @MainActor
+        private static func directChild(of parent: NSView, containing descendant: NSView) -> NSView?
+        {
+            var current: NSView? = descendant
+            while let view = current {
+                if view.superview === parent { return view }
+                current = view.superview
+            }
+            return nil
+        }
+    }
+
     /// Sidebar, detail and inspector, in one window. Settings takes the whole
     /// window: its sections replace the chats in the sidebar, and Chats in
     /// the sidebar's toolbar comes back.
@@ -544,9 +773,6 @@ enum ConversationDeletionWording {
                         max: ConversationWorkspaceLayout.sidebarMaximumWidth)
             } detail: {
                 detail
-                    .navigationSplitViewColumnWidth(
-                        min: ConversationWorkspaceLayout.minimumConversationWidth,
-                        ideal: ConversationWorkspaceLayout.minimumConversationWidth)
             }
             .inspector(isPresented: inspectorPresented) {
                 Group {
@@ -562,6 +788,8 @@ enum ConversationDeletionWording {
                     ideal: ConversationWorkspaceLayout.inspectorIdealWidth,
                     max: ConversationWorkspaceLayout.inspectorMaximumWidth)
             }
+            .background(
+                MacSplitViewBoundsGuard(isInspectorPresented: inspectorPresented.wrappedValue))
         }
 
         private var openConversationID: UUID? {
