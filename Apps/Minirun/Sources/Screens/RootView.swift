@@ -544,6 +544,9 @@ enum ConversationDeletionWording {
                         max: ConversationWorkspaceLayout.sidebarMaximumWidth)
             } detail: {
                 detail
+                    .navigationSplitViewColumnWidth(
+                        min: ConversationWorkspaceLayout.minimumConversationWidth,
+                        ideal: ConversationWorkspaceLayout.minimumConversationWidth)
             }
             .inspector(isPresented: inspectorPresented) {
                 Group {
