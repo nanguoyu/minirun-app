@@ -534,7 +534,7 @@
                             "[\(label)] root subview overflows left: \(subview.frame) vs \(contentBounds)")
                         XCTAssertLessThanOrEqual(
                             subview.frame.maxX, contentBounds.maxX + 1,
-                            "[\(label)] root subview overflows right: \(subview.frame) vs \(contentBounds)")
+                            "[\(label)] root subview overflows right: \(subview.frame) vs \(contentBounds) | \(Self.splitDiagnostics(in: window))")
                     }
 
                     // Sidebar first row must sit below the titlebar/traffic-light safe area.
@@ -593,7 +593,7 @@
                             "[\(label)] inspector clipped below bottom: \(inspector) vs \(layoutRect)")
                         XCTAssertLessThanOrEqual(
                             inspector.maxX, contentBounds.maxX + 1,
-                            "[\(label)] inspector clipped off trailing edge: \(inspector) vs \(contentBounds)")
+                            "[\(label)] inspector clipped off trailing edge: \(inspector) vs \(contentBounds) | \(Self.splitDiagnostics(in: window))")
                         if let panelBar = probes["inspector-panel-bar"] {
                             XCTAssertGreaterThanOrEqual(
                                 panelBar.minX, contentBounds.minX - 1,
@@ -757,6 +757,7 @@
                 detailItem.minimumThickness = 522
                 let inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorVC)
                 inspectorItem.minimumThickness = ConversationWorkspaceLayout.inspectorMinimumWidth
+                inspectorItem.maximumThickness = ConversationWorkspaceLayout.inspectorMaximumWidth
 
                 splitController.addSplitViewItem(sidebarItem)
                 splitController.addSplitViewItem(detailItem)
@@ -807,6 +808,7 @@
                 let outerContentItem = NSSplitViewItem(viewController: innerController)
                 let outerInspectorItem = NSSplitViewItem(inspectorWithViewController: outerInspectorVC)
                 outerInspectorItem.minimumThickness = ConversationWorkspaceLayout.inspectorMinimumWidth
+                outerInspectorItem.maximumThickness = ConversationWorkspaceLayout.inspectorMaximumWidth
                 outerController.addSplitViewItem(outerContentItem)
                 outerController.addSplitViewItem(outerInspectorItem)
 
@@ -841,7 +843,10 @@
                 let glassChild = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 560))
                 if let trailing = outerSplit.arrangedSubviews.last {
                     trailing.addSubview(glassChild)
-                    trailing.frame = NSRect(x: 762, y: 0, width: 198, height: 612)
+                    outerSplit.setPosition(762, ofDividerAt: 0)
+                    if trailing.frame.width >= ConversationWorkspaceLayout.inspectorMinimumWidth {
+                        trailing.frame = NSRect(x: 762, y: 0, width: 198, height: 612)
+                    }
                     XCTAssertGreaterThan(
                         glassChild.convert(glassChild.bounds, to: nestedContainer).maxX, 961)
                     XCTAssertTrue(
@@ -853,6 +858,29 @@
                     XCTAssertGreaterThanOrEqual(
                         trailing.frame.width, ConversationWorkspaceLayout.inspectorMinimumWidth - 1)
                 }
+            }
+
+            private static func splitDiagnostics(in window: NSWindow) -> String {
+                guard let contentView = window.contentView else { return "no-contentView" }
+                func findSplits(_ view: NSView) -> [NSSplitView] {
+                    ((view as? NSSplitView).map { [$0] } ?? [])
+                        + view.subviews.flatMap(findSplits)
+                }
+                let splits = findSplits(contentView)
+                return splits.enumerated().map { idx, split in
+                    let panes = split.arrangedSubviews.map { pane in
+                        "\(type(of: pane))(f=\(pane.frame),h=\(pane.isHidden),wmin=\(pane.fittingSize.width))"
+                    }.joined(separator: ",")
+                    let items: String
+                    if let controller = split.delegate as? NSSplitViewController {
+                        items = controller.splitViewItems.map { item in
+                            "min=\(item.minimumThickness)/max=\(item.maximumThickness)/hold=\(item.holdingPriority.rawValue)/col=\(item.isCollapsed)"
+                        }.joined(separator: ";")
+                    } else {
+                        items = "no-vc"
+                    }
+                    return "S\(idx)[f=\(split.frame) items=(\(items)) panes=(\(panes))]"
+                }.joined(separator: " ")
             }
 
             func testBlockingNoticeMinimumSizeProbeDoesNotExplodeVertically() {
