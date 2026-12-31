@@ -585,9 +585,21 @@
                         "[\(label)] composerArea clipped off trailing edge: \(composer) vs \(layoutRect)")
 
                     if expectInspector {
+                        let splits = Self.splitDiagnostics(in: window)
                         let inspector = try XCTUnwrap(
                             probes["inspector-content"],
-                            "[\(label)] inspector-content probe missing")
+                            "[\(label)] inspector-content probe missing | \(splits)")
+                        if let contentView = window.contentView {
+                            func findSplits(_ view: NSView) -> [NSSplitView] {
+                                ((view as? NSSplitView).map { [$0] } ?? [])
+                                    + view.subviews.flatMap(findSplits)
+                            }
+                            if let innerDetail = findSplits(contentView).dropFirst().first?.arrangedSubviews.last {
+                                XCTAssertLessThanOrEqual(
+                                    innerDetail.fittingSize.width, 596,
+                                    "[\(label)] detail column fittingSize.width inflated above sidebar+inspector safe-area insets: \(innerDetail.fittingSize) | \(splits)")
+                            }
+                        }
                         XCTAssertGreaterThanOrEqual(
                             inspector.minY, layoutRect.minY - 1,
                             "[\(label)] inspector clipped below bottom: \(inspector) vs \(layoutRect)")
@@ -739,6 +751,21 @@
                 hosting.frame = NSRect(x: 0, y: 0, width: 720, height: 440)
                 hosting.layoutSubtreeIfNeeded()
                 XCTAssertEqual(hosting.bounds.size, NSSize(width: 720, height: 440))
+            }
+
+            func testMacFlexibleColumnWidthLayoutReportsZeroMinimumAndPreservesFiniteWidths() {
+                let layout = MacFlexibleColumnWidthLayout {
+                    MRNotice(
+                        "Qwen4 35B-A3B (oQ4e-mtp) isn't on this device.",
+                        action: .init("Open Models") {})
+                }
+                let hosting = NSHostingView(rootView: layout)
+                XCTAssertEqual(hosting.fittingSize.width, 0, accuracy: 0.5)
+                XCTAssertLessThan(hosting.fittingSize.height, 44)
+
+                hosting.frame = NSRect(x: 0, y: 0, width: 420, height: 60)
+                hosting.layoutSubtreeIfNeeded()
+                XCTAssertEqual(hosting.bounds.size, NSSize(width: 420, height: 60))
             }
 
             func testMacSplitViewBoundsGuardClampsOverflowingSplitViewIntoContentBounds() {

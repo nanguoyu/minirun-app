@@ -205,7 +205,7 @@ struct ConversationView: View {
     }
 
     private func chat(_ conversation: Conversation) -> some View {
-        Group {
+        let body = Group {
             if showsDownloadWait(conversation) {
                 downloadWait(conversation)
             } else if showsIntroduction(conversation) {
@@ -215,17 +215,34 @@ struct ConversationView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        #if os(iOS)
-            .overlay { composerFloor }
+        #if os(macOS)
+            return MacFlexibleColumnWidthLayout(minimumWidth: 24) {
+                body
+            }
+            .safeAreaBar(edge: .bottom) {
+                MacFlexibleColumnWidthLayout(minimumWidth: 0) {
+                    composerArea(conversation)
+                }
+            }
+            // Keyed by the chat, so a sidebar that swaps the chat in place counts
+            // as opening it; after one turn of the run loop, so the field is in
+            // its window when it is asked to take focus.
+            .task(id: conversationID) {
+                await Task.yield()
+                focusComposerOnOpen(conversation)
+            }
+        #else
+            return body
+                .overlay { composerFloor }
+                .safeAreaBar(edge: .bottom) { composerArea(conversation) }
+                // Keyed by the chat, so a sidebar that swaps the chat in place counts
+                // as opening it; after one turn of the run loop, so the field is in
+                // its window when it is asked to take focus.
+                .task(id: conversationID) {
+                    await Task.yield()
+                    focusComposerOnOpen(conversation)
+                }
         #endif
-        .safeAreaBar(edge: .bottom) { composerArea(conversation) }
-        // Keyed by the chat, so a sidebar that swaps the chat in place counts
-        // as opening it; after one turn of the run loop, so the field is in
-        // its window when it is asked to take focus.
-        .task(id: conversationID) {
-            await Task.yield()
-            focusComposerOnOpen(conversation)
-        }
     }
 
     private func showsIntroduction(_ conversation: Conversation) -> Bool {

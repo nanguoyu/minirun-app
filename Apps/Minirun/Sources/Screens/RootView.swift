@@ -507,6 +507,39 @@ enum ConversationDeletionWording {
         }
     }
 
+    /// Caps reported minimum and ideal width during AppKit
+    /// `NSSplitViewController` `fittingSize` probes to `minimumWidth` while
+    /// remaining completely transparent at every real finite column width. On
+    /// macOS 26's Liquid Glass split view, `NSHostingView<ColumnView>` adds
+    /// both sidebar and inspector safe-area insets to its child's minimum
+    /// width, so even ~150 pt of child minimum width (e.g. a blocking notice or
+    /// composer padding) inflates `S1` to `208 + 360 + 154 = 722 pt` and pushes
+    /// `S0` (`722 + 360 = 1,082 pt`) past the 960 pt minimum window width when
+    /// `.inspector` opens.
+    struct MacFlexibleColumnWidthLayout: Layout {
+        var minimumWidth: CGFloat = 0
+
+        func sizeThatFits(
+            proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        ) -> CGSize {
+            guard let child = subviews.first else { return .zero }
+            let childSize = child.sizeThatFits(proposal)
+            if let proposedWidth = proposal.width, proposedWidth > 1, proposedWidth.isFinite {
+                return childSize
+            }
+            return CGSize(width: min(childSize.width, minimumWidth), height: childSize.height)
+        }
+
+        func placeSubviews(
+            in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        ) {
+            subviews.first?.place(
+                at: bounds.origin,
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+        }
+    }
+
     extension View {
         func macMainWindowFrame() -> some View {
             MacWindowMinimumSizeLayout(
