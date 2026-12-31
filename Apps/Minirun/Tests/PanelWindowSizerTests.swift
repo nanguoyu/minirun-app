@@ -784,6 +784,56 @@
                 XCTAssertFalse(
                     MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
                         in: container, isInspectorPresented: true))
+
+                // Nested outer 2-pane (.inspector) + inner 2-pane (NavigationSplitView),
+                // matching macOS 26/27 AppKit view hierarchy when the inspector overflows to x=762..1122.
+                let nestedContainer = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 612))
+                let outerController = NSSplitViewController()
+                let innerController = NSSplitViewController()
+
+                let innerSidebarVC = NSViewController()
+                innerSidebarVC.view = NSView(frame: NSRect(x: 0, y: 0, width: 240, height: 612))
+                let innerDetailVC = NSViewController()
+                innerDetailVC.view = NSView(frame: NSRect(x: 0, y: 0, width: 522, height: 612))
+                let innerSidebarItem = NSSplitViewItem(sidebarWithViewController: innerSidebarVC)
+                innerSidebarItem.minimumThickness = ConversationWorkspaceLayout.sidebarMinimumWidth
+                let innerDetailItem = NSSplitViewItem(viewController: innerDetailVC)
+                innerDetailItem.minimumThickness = 522
+                innerController.addSplitViewItem(innerSidebarItem)
+                innerController.addSplitViewItem(innerDetailItem)
+
+                let outerInspectorVC = NSViewController()
+                outerInspectorVC.view = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: 612))
+                let outerContentItem = NSSplitViewItem(viewController: innerController)
+                let outerInspectorItem = NSSplitViewItem(inspectorWithViewController: outerInspectorVC)
+                outerInspectorItem.minimumThickness = ConversationWorkspaceLayout.inspectorMinimumWidth
+                outerController.addSplitViewItem(outerContentItem)
+                outerController.addSplitViewItem(outerInspectorItem)
+
+                let outerView = outerController.view
+                _ = innerController.view
+                let outerSplit = outerController.splitView
+                outerView.frame = NSRect(x: 0, y: 0, width: 1122, height: 612)
+                outerSplit.frame = NSRect(x: 0, y: 0, width: 1122, height: 612)
+                innerController.splitView.frame = NSRect(x: 0, y: 0, width: 762, height: 612)
+                nestedContainer.addSubview(outerView)
+                outerView.layoutSubtreeIfNeeded()
+
+                XCTAssertTrue(
+                    MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
+                        in: nestedContainer, isInspectorPresented: true))
+                XCTAssertLessThanOrEqual(outerSplit.frame.maxX, nestedContainer.bounds.maxX + 1)
+                XCTAssertLessThanOrEqual(
+                    innerDetailItem.minimumThickness,
+                    ConversationWorkspaceLayout.minimumConversationWidth)
+                if let trailing = outerSplit.arrangedSubviews.last {
+                    let trailingInContainer = trailing.convert(trailing.bounds, to: nestedContainer)
+                    XCTAssertLessThanOrEqual(
+                        trailingInContainer.maxX, nestedContainer.bounds.maxX + 1)
+                }
+                XCTAssertFalse(
+                    MacSplitViewBoundsGuard.clampSplitViewIfOverflowing(
+                        in: nestedContainer, isInspectorPresented: true))
             }
 
             func testBlockingNoticeMinimumSizeProbeDoesNotExplodeVertically() {

@@ -634,79 +634,123 @@ enum ConversationDeletionWording {
         static func clampSplitViewIfOverflowing(
             in contentView: NSView, isInspectorPresented: Bool
         ) -> Bool {
-            guard let splitView = findSplitView(in: contentView),
-                let rootSubview = directChild(of: contentView, containing: splitView)
+            let splitViews = findAllSplitViews(in: contentView)
+            guard let outerSplitView = splitViews.first,
+                let rootSubview = directChild(of: contentView, containing: outerSplitView)
             else { return false }
 
             let contentBounds = contentView.bounds
             guard contentBounds.width > 1, contentBounds.height > 1 else { return false }
 
-            let visiblePanes = splitView.arrangedSubviews.filter { !$0.isHidden }
+            let outerVisiblePanes = outerSplitView.arrangedSubviews.filter { !$0.isHidden }
             let rootOverflows =
                 rootSubview.frame.minX < contentBounds.minX - 0.5
                 || rootSubview.frame.maxX > contentBounds.maxX + 0.5
                 || rootSubview.frame.width > contentBounds.width + 0.5
-            let splitOverflows = splitView.frame.width > contentBounds.width + 0.5
+            let anySplitOverflows = splitViews.contains {
+                $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
+                    || $0.frame.width > contentBounds.width + 0.5
+            }
             let trailingPaneOverflows =
                 isInspectorPresented
-                && (visiblePanes.last.map {
+                && (outerVisiblePanes.last.map {
                     $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
                 } ?? false)
 
-            guard rootOverflows || splitOverflows || trailingPaneOverflows else { return false }
+            guard rootOverflows || anySplitOverflows || trailingPaneOverflows else { return false }
 
-            if let controller = splitView.delegate as? NSSplitViewController,
-                controller.splitViewItems.count >= 3
-            {
-                let detailItem = controller.splitViewItems[1]
-                let maxDetailMin = min(
-                    ConversationWorkspaceLayout.minimumConversationWidth,
-                    max(
-                        160,
-                        contentBounds.width
-                            - ConversationWorkspaceLayout.sidebarMinimumWidth
-                            - ConversationWorkspaceLayout.inspectorMinimumWidth))
-                if detailItem.minimumThickness == NSSplitViewItem.unspecifiedDimension
-                    || detailItem.minimumThickness > maxDetailMin
-                {
-                    detailItem.minimumThickness = maxDetailMin
+            let sidebarMin = ConversationWorkspaceLayout.sidebarMinimumWidth
+            let inspectorMin = ConversationWorkspaceLayout.inspectorMinimumWidth
+            let detailMin = min(
+                ConversationWorkspaceLayout.minimumConversationWidth,
+                max(160, contentBounds.width - sidebarMin - inspectorMin))
+
+            // Ensure detail / content split items can compress to the workspace's
+            // declared minimum widths across both nested (outer 2-pane inspector +
+            // inner 2-pane sidebar/detail) and flat 3-pane split views.
+            for splitView in splitViews {
+                guard let controller = splitView.delegate as? NSSplitViewController else { continue }
+                if controller.splitViewItems.count >= 3 {
+                    let detailItem = controller.splitViewItems[1]
+                    if detailItem.minimumThickness == NSSplitViewItem.unspecifiedDimension
+                        || detailItem.minimumThickness > detailMin
+                    {
+                        detailItem.minimumThickness = detailMin
+                    }
+                } else if splitView !== outerSplitView, controller.splitViewItems.count == 2 {
+                    let detailItem = controller.splitViewItems[1]
+                    if detailItem.minimumThickness != NSSplitViewItem.unspecifiedDimension,
+                        detailItem.minimumThickness > detailMin
+                    {
+                        detailItem.minimumThickness = detailMin
+                    }
                 }
             }
 
-            // Clamp the split view and every ancestor wrapper up to contentView.
-            var ancestorChain: [NSView] = []
-            var cursor: NSView? = splitView
-            while let view = cursor, view !== contentView {
-                ancestorChain.append(view)
-                cursor = view.superview
-            }
-            for view in ancestorChain.reversed() {
-                guard let superview = view.superview else { continue }
-                let targetBounds = superview === contentView ? contentBounds : superview.bounds
-                if view.frame.minX < targetBounds.minX - 0.5
-                    || view.frame.maxX > targetBounds.maxX + 0.5
-                    || view.frame.width > targetBounds.width + 0.5
-                {
-                    view.frame = NSRect(
-                        x: targetBounds.minX,
-                        y: targetBounds.minY,
-                        width: targetBounds.width,
-                        height: targetBounds.height)
+            // Clamp every split view and its ancestor wrappers up to contentView.
+            for splitView in splitViews {
+                var ancestorChain: [NSView] = []
+                var cursor: NSView? = splitView
+                while let view = cursor, view !== contentView {
+                    ancestorChain.append(view)
+                    cursor = view.superview
                 }
+                for view in ancestorChain.reversed() {
+                    guard let superview = view.superview else { continue }
+                    let targetBounds = superview === contentView ? contentBounds : superview.bounds
+                    if view.frame.minX < targetBounds.minX - 0.5
+                        || view.frame.maxX > targetBounds.maxX + 0.5
+                        || view.frame.width > targetBounds.width + 0.5
+                    {
+                        view.frame = NSRect(
+                            x: targetBounds.minX,
+                            y: targetBounds.minY,
+                            width: targetBounds.width,
+                            height: targetBounds.height)
+                    }
+                }
+                splitView.adjustSubviews()
             }
 
-            splitView.adjustSubviews()
+            let updatedVisiblePanes = outerSplitView.arrangedSubviews.filter { !$0.isHidden }
+            if isInspectorPresented, updatedVisiblePanes.count == 2 {
+                let totalWidth = outerSplitView.bounds.width
+                let dividerThickness = outerSplitView.dividerThickness
+                let maxInspector = max(inspectorMin, totalWidth - dividerThickness - sidebarMin - detailMin)
+                let currentInspector = updatedVisiblePanes[1].frame.width
+                let targetInspector = min(
+                    max(currentInspector > 1 ? currentInspector : ConversationWorkspaceLayout.inspectorIdealWidth,
+                        inspectorMin),
+                    min(ConversationWorkspaceLayout.inspectorIdealWidth, maxInspector))
+                let dividerX = max(0, totalWidth - targetInspector - dividerThickness)
 
-            let updatedVisiblePanes = splitView.arrangedSubviews.filter { !$0.isHidden }
-            if isInspectorPresented, updatedVisiblePanes.count >= 3 {
-                let totalWidth = splitView.bounds.width
-                let dividerThickness = splitView.dividerThickness
+                let stillOverflows =
+                    updatedVisiblePanes[1].convert(updatedVisiblePanes[1].bounds, to: contentView).maxX
+                    > contentBounds.maxX + 0.5
+                if stillOverflows {
+                    outerSplitView.setPosition(dividerX, ofDividerAt: 0)
+                }
+                let postDividerOverflows =
+                    updatedVisiblePanes[1].convert(updatedVisiblePanes[1].bounds, to: contentView).maxX
+                    > contentBounds.maxX + 0.5
+                if postDividerOverflows {
+                    let contentPane = updatedVisiblePanes[0]
+                    if contentPane.frame.width > totalWidth + 0.5 {
+                        contentPane.frame = NSRect(
+                            x: 0, y: contentPane.frame.minY,
+                            width: totalWidth, height: contentPane.frame.height)
+                    }
+                    let inspectorPane = updatedVisiblePanes[1]
+                    inspectorPane.frame = NSRect(
+                        x: max(0, totalWidth - targetInspector),
+                        y: inspectorPane.frame.minY,
+                        width: targetInspector,
+                        height: inspectorPane.frame.height)
+                }
+            } else if isInspectorPresented, updatedVisiblePanes.count >= 3 {
+                let totalWidth = outerSplitView.bounds.width
+                let dividerThickness = outerSplitView.dividerThickness
                 let available = max(0, totalWidth - dividerThickness * 2)
-                let sidebarMin = ConversationWorkspaceLayout.sidebarMinimumWidth
-                let inspectorMin = ConversationWorkspaceLayout.inspectorMinimumWidth
-                let detailMin = min(
-                    ConversationWorkspaceLayout.minimumConversationWidth,
-                    max(160, available - sidebarMin - inspectorMin))
                 let maxInspector = max(inspectorMin, available - sidebarMin - detailMin)
                 let targetInspector = min(
                     ConversationWorkspaceLayout.inspectorIdealWidth, maxInspector)
@@ -719,8 +763,8 @@ enum ConversationDeletionWording {
                         $0.convert($0.bounds, to: contentView).maxX > contentBounds.maxX + 0.5
                     } ?? false
                 if stillOverflows {
-                    splitView.setPosition(targetSidebar, ofDividerAt: 0)
-                    splitView.setPosition(trailingDividerX, ofDividerAt: 1)
+                    outerSplitView.setPosition(targetSidebar, ofDividerAt: 0)
+                    outerSplitView.setPosition(trailingDividerX, ofDividerAt: 1)
                 }
             }
             return true
@@ -728,11 +772,17 @@ enum ConversationDeletionWording {
 
         @MainActor
         private static func findSplitView(in view: NSView) -> NSSplitView? {
-            if let split = view as? NSSplitView { return split }
+            findAllSplitViews(in: view).first
+        }
+
+        @MainActor
+        private static func findAllSplitViews(in view: NSView) -> [NSSplitView] {
+            var found: [NSSplitView] = []
+            if let split = view as? NSSplitView { found.append(split) }
             for child in view.subviews {
-                if let found = findSplitView(in: child) { return found }
+                found.append(contentsOf: findAllSplitViews(in: child))
             }
-            return nil
+            return found
         }
 
         @MainActor
@@ -788,8 +838,10 @@ enum ConversationDeletionWording {
                     ideal: ConversationWorkspaceLayout.inspectorIdealWidth,
                     max: ConversationWorkspaceLayout.inspectorMaximumWidth)
             }
-            .background(
-                MacSplitViewBoundsGuard(isInspectorPresented: inspectorPresented.wrappedValue))
+            .background(alignment: .topLeading) {
+                MacSplitViewBoundsGuard(isInspectorPresented: inspectorPresented.wrappedValue)
+                    .frame(width: 0, height: 0)
+            }
         }
 
         private var openConversationID: UUID? {
