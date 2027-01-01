@@ -347,20 +347,22 @@ final class Qwen4MemoryPlanTests: XCTestCase {
         XCTAssertLessThan(nativePlan.mlxCacheBytes, mlxPlan.mlxCacheBytes)
         XCTAssertLessThan(nativePlan.transientExecutionBytes, mlxPlan.transientExecutionBytes)
         XCTAssertGreaterThanOrEqual(
+            nativePlan.heldExpertsPerLayer, 22,
+            "8 GB iPhone native held width should increase from 18 by +4..6 (got \(nativePlan.heldExpertsPerLayer))")
+        XCTAssertGreaterThanOrEqual(
             nativePlan.heldExpertsPerLayer, mlxPlan.heldExpertsPerLayer + 4,
             "8 GB iPhone native held width should increase by >= +4 over MLX (\(mlxPlan.heldExpertsPerLayer) -> \(nativePlan.heldExpertsPerLayer))")
         XCTAssertLessThanOrEqual(nativePlan.requiredBytes, budget)
-        // Both separated 1/4 margins (Jetsam dirty and physical RAM) are strictly preserved.
+        // 1/4 device margin is strictly preserved (including clean-mapped locked bytes).
         XCTAssertEqual(rule.marginBytes, StatedDeviceCeiling.evidencedProcessLimitBytes / 4)
-        XCTAssertEqual(rule.physicalMarginBytes, 8_016_297_984 / 4)
+        XCTAssertEqual(nativePlan.heldWidthChoice?.bound, .margin)
         let shortestNative = Qwen4MemoryPlan.plan(
             rung: .layerDenseAndHead, census: census, config: config,
             policy: phoneNative.withContext(positions), budgetBytes: 0, blockTokens: 30,
             heldExpertsPerLayer: nativePlan.heldExpertsPerLayer)
-        XCTAssertLessThanOrEqual(shortestNative.requiredBytes, rule.ceilingBytes)
         XCTAssertLessThanOrEqual(
             shortestNative.requiredBytes + shortestNative.mappedResidentBytes,
-            rule.physicalCeilingBytes)
+            rule.ceilingBytes)
 
         // Rungs where the native pass cannot run (floor, layerDense, or held == 0)
         // must NOT shrink mlxCacheBytes or transientExecutionBytes.

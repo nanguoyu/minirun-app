@@ -380,9 +380,8 @@ final class Qwen4DialLadderTests: XCTestCase {
         }
 
         // 3. 8 GB iPhone (`5.73 GB` working set -> `5.36 GB` effective residency, clean-mapped):
-        //    with clean mmap decoupled from Jetsam dirty limits (`F-B2`), effective GPU residency
-        //    binds cleanly at `held = 30` with `mtpDepth = 3` while keeping dirty under Jetsam 3/4
-        //    and total physical under RAM 3/4.
+        //    locked clean-mapped residency stays bounded by `phoneRule.ceilingBytes`
+        //    (`deviceBytes * 3/4`), holding `held = 23` with `mtpDepth = 3`.
         var phoneCensus = Qwen4HeldExpertPlanTests.realCensus("a")
         phoneCensus.cleanMapping = Qwen4CleanMappingPlanTests.aMapping
         var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
@@ -405,10 +404,15 @@ final class Qwen4DialLadderTests: XCTestCase {
                 budgetBytes: phonePolicy.resolvedCeilingBytes, positions: 30 + 4_096 - 1,
                 blockTokens: 30, enabled: true, evidence: evidence))
         XCTAssertEqual(phoneChosen.mtp.depth, 3)
-        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 30)
+        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 23)
         XCTAssertNotNil(phoneChosen.plan.nativeDecodeBytes)
+        let phoneShortest = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: phoneCensus, config: config,
+            policy: phonePolicy.withContext(30 + 4_096 - 1), budgetBytes: 0,
+            heldExpertsPerLayer: phoneChosen.plan.heldExpertsPerLayer)
         XCTAssertLessThanOrEqual(
-            phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes, phoneRule.ceilingBytes)
+            phoneShortest.requiredBytes + phoneShortest.mappedResidentBytes,
+            phoneRule.ceilingBytes)
         XCTAssertLessThanOrEqual(
             phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes
                 + phoneChosen.plan.mappedResidentBytes + phoneCensus.cleanMapping.mtpDenseBytes,

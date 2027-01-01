@@ -629,12 +629,14 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
         XCTAssertEqual(decoded.bound, "adaptive")
     }
 
-    /// F-B2: Decoupling clean read-only `mmap` pages from Jetsam dirty limits
-    /// unlocks `held >= 47` for `oQ3e-mtp` on an 8 GB iPhone at 5.80 GB budget
-    /// while preserving both `entry + dirty <= processLimit * 3/4` and
-    /// `entry + dirty + mapped <= phys * 3/4`, without regressing unmapped
-    /// `oQ4e-mtp` (`held = 19`).
-    func testDecoupledCleanMmapUnlocksOQ3EOn8GBIPhoneWithoutViolatingJetsamOrPhysicalRAM() throws {
+    /// Bounding `mlock`-wired clean-mapped physical residency by `deviceBytes`
+    /// (`min(processLimitBytes, physicalMemoryBytes)`) keeps 8 GB iPhone
+    /// `oQ3e-mtp` safely under iOS's wired-memory ceiling (`entry + dirty + mapped
+    /// <= deviceBytes * 3/4`, `held = 36`), while keeping 12 GB iPad mini
+    /// (`deviceBytes == physicalMemoryBytes`), Macs (`processLimitBytes == nil`),
+    /// unmapped `oQ4e-mtp` (`held = 19`), and unlocked runs (`mappedBytesStayResident == false`)
+    /// intact.
+    func testMlockCeilingBounds8GBIPhoneOQ3EWhileKeepingIPadMiniAndMacsIntact() throws {
         let config = try Qwen4MemoryPlanTests.realConfig("a")
         let positions = 30 + 4_096 - 1
         let phys: UInt64 = 8_016_297_984
@@ -671,34 +673,113 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
         let rule = Qwen4HeldExpertRule(
             physicalMemoryBytes: phys, processLimitBytes: processLimit,
             entryFootprintBytes: entry, mappedBytesStayResident: true)
+        let mappedBytes = oq3eCensus.mappedBytes(pinsDense: true, pinsHead: true)
+        XCTAssertEqual(
+            rule.marginCeilingBytes(mappedBytes: mappedBytes),
+            rule.ceilingBytes - mappedBytes,
+            "Locked clean-mapped ceiling on process-limited 8 GB iPhone must subtract mappedBytes from ceilingBytes")
+        XCTAssertEqual(
+            rule.marginCeilingBytes(mappedBytes: 0),
+            rule.ceilingBytes,
+            "Unmapped checkpoints must use full ceilingBytes")
+        let unlockedRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: phys, processLimitBytes: processLimit,
+            entryFootprintBytes: entry, mappedBytesStayResident: false)
+        XCTAssertEqual(
+            unlockedRule.marginCeilingBytes(mappedBytes: mappedBytes),
+            unlockedRule.ceilingBytes,
+            "Unlocked runs must not subtract mappedBytes")
+
         let ladder = Qwen4DialLadder(
             census: oq3eCensus, config: config, policy: policy,
             residencyCeilingBytes: effectiveGPUCeiling, heldExpertRule: rule)
 
         let maxPlan = try XCTUnwrap(
             ladder.choice(budgetBytes: 5_800_000_000, positions: positions, blockTokens: 30))
-        XCTAssertGreaterThanOrEqual(
-            maxPlan.heldExpertsPerLayer, 47,
-            "F-B2: 8 GB iPhone oQ3e-mtp at 5.80 GB should unlock >= 47 held experts (got \(maxPlan.heldExpertsPerLayer))")
+        XCTAssertEqual(
+            maxPlan.heldExpertsPerLayer, 36,
+            "8 GB iPhone oQ3e-mtp at 5.80 GB must hold 36 experts (mlock ~4.13 GB, zero EAGAIN); got \(maxPlan.heldExpertsPerLayer)")
+        XCTAssertEqual(maxPlan.heldWidthChoice?.bound, .margin)
+        let shortestAtMax = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: config,
+            policy: policy.withContext(positions), budgetBytes: 0,
+            heldExpertsPerLayer: maxPlan.heldExpertsPerLayer)
+        let shortestOneWider = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: config,
+            policy: policy.withContext(positions), budgetBytes: 0,
+            heldExpertsPerLayer: maxPlan.heldExpertsPerLayer + 1)
         XCTAssertLessThanOrEqual(
-            entry + maxPlan.requiredBytes, processLimit - processLimit / 4,
-            "Jetsam 3/4 dirty limit must hold")
-        XCTAssertLessThanOrEqual(
-            entry + maxPlan.requiredBytes + maxPlan.mappedResidentBytes, phys - phys / 4,
-            "Physical RAM 3/4 limit must hold")
+            entry + shortestAtMax.requiredBytes + shortestAtMax.mappedResidentBytes,
+            processLimit - processLimit / 4,
+            "Total locked residency (entry + dirty + mapped) must stay under deviceBytes * 3/4")
+        XCTAssertGreaterThan(
+            entry + shortestOneWider.requiredBytes + shortestOneWider.mappedResidentBytes,
+            processLimit - processLimit / 4,
+            "Width 37 must exceed locked deviceBytes * 3/4 ceiling")
         XCTAssertLessThanOrEqual(
             maxPlan.requiredBytes + maxPlan.mappedResidentBytes, effectiveGPUCeiling,
             "GPU residency ceiling must hold")
 
-        // Balanced 3.48 GB budget on 8 GB iPhone stays strictly within budget, Jetsam 3/4,
-        // and physical RAM 3/4.
+        // availableHeadroomBytes stays consistent with marginCeilingBytes on process-limited devices.
+        let basePlan = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: config,
+            policy: policy.withContext(positions), budgetBytes: 0, blockTokens: 30)
+        XCTAssertEqual(
+            rule.availableHeadroomBytes(after: basePlan),
+            rule.deviceBytes - entry - basePlan.requiredBytes - basePlan.mappedResidentBytes)
+        XCTAssertEqual(
+            unlockedRule.availableHeadroomBytes(after: basePlan),
+            unlockedRule.deviceBytes - entry - basePlan.requiredBytes)
+
+        // Balanced 3.48 GB budget on 8 GB iPhone stays strictly within budget and locked deviceBytes 3/4.
         let balancedPlan = try XCTUnwrap(
             ladder.choice(budgetBytes: 3_480_000_000, positions: positions, blockTokens: 30))
         XCTAssertLessThanOrEqual(balancedPlan.requiredBytes, 3_480_000_000)
-        XCTAssertLessThanOrEqual(entry + balancedPlan.requiredBytes, processLimit - processLimit / 4)
+        let shortestAtBalanced = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: config,
+            policy: policy.withContext(positions), budgetBytes: 0,
+            heldExpertsPerLayer: balancedPlan.heldExpertsPerLayer)
         XCTAssertLessThanOrEqual(
-            entry + balancedPlan.requiredBytes + balancedPlan.mappedResidentBytes, phys - phys / 4)
+            entry + shortestAtBalanced.requiredBytes + shortestAtBalanced.mappedResidentBytes,
+            processLimit - processLimit / 4)
         XCTAssertLessThanOrEqual(balancedPlan.heldExpertsPerLayer, maxPlan.heldExpertsPerLayer)
+
+        // 12 GB iPad mini (`processLimitBytes = 12.88 GB >= physical = 12.38 GB`):
+        // `deviceBytes == physicalMemoryBytes`, so `ceilingBytes == physicalCeilingBytes` and
+        // `oQ3e-mtp` held width is completely untouched (`held = 94`).
+        let iPadPhys: UInt64 = 12_380_192_768
+        let iPadLimit: UInt64 = 12_884_901_888
+        let iPadEntry: UInt64 = 166_873_504
+        let iPadWorkingSet: UInt64 = 8_589_934_592
+        let iPadEffectiveGPU: UInt64 = iPadWorkingSet - 268_435_456 - iPadEntry
+        var iPadPolicy = Qwen4MemoryPolicy.forIOS(processLimitBytes: iPadLimit, name: "iPad mini 12 GB")
+        iPadPolicy.maximumBufferBytes = .max
+        iPadPolicy.residencyCeilingBytes = iPadEffectiveGPU
+        iPadPolicy.nativeDecode = true
+        let iPadRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: iPadPhys, processLimitBytes: iPadLimit,
+            entryFootprintBytes: iPadEntry, mappedBytesStayResident: true)
+        XCTAssertEqual(iPadRule.deviceBytes, iPadPhys)
+        XCTAssertEqual(iPadRule.ceilingBytes, iPadRule.physicalCeilingBytes)
+        XCTAssertEqual(
+            iPadRule.marginCeilingBytes(mappedBytes: mappedBytes),
+            iPadRule.physicalCeilingBytes - mappedBytes)
+        let iPadLadder = Qwen4DialLadder(
+            census: oq3eCensus, config: config, policy: iPadPolicy,
+            residencyCeilingBytes: iPadEffectiveGPU, heldExpertRule: iPadRule)
+        let iPadMaxPlan = try XCTUnwrap(
+            iPadLadder.choice(budgetBytes: iPadPolicy.resolvedCeilingBytes, positions: positions, blockTokens: 30))
+        XCTAssertGreaterThanOrEqual(iPadMaxPlan.heldExpertsPerLayer, 94)
+
+        // Macs (`processLimitBytes == nil`): `ceilingBytes == physicalCeilingBytes`, untouched.
+        let macRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: 16 * Self.gib, processLimitBytes: nil,
+            entryFootprintBytes: entry, mappedBytesStayResident: true)
+        XCTAssertEqual(macRule.deviceBytes, 16 * Self.gib)
+        XCTAssertEqual(macRule.ceilingBytes, macRule.physicalCeilingBytes)
+        XCTAssertEqual(
+            macRule.marginCeilingBytes(mappedBytes: mappedBytes),
+            macRule.physicalCeilingBytes - mappedBytes)
 
         // Unmapped oQ4e-mtp (2026-12-08 safety envelope) stays strictly at held = 19 (20 refused).
         var mlxPolicy = Qwen4MemoryPolicy.forIOS(processLimitBytes: processLimit, name: "iPhone 8 GB")
@@ -713,7 +794,7 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
         XCTAssertEqual(oq4ePlan.heldExpertsPerLayer, 19)
         XCTAssertEqual(oq4ePlan.heldWidthChoice?.bound, .margin)
 
-        // Clean-mapped oQ4e-mtp obeys both separated ceilings on 8 GB iPhone.
+        // Clean-mapped oQ4e-mtp obeys locked deviceBytes 3/4 ceiling on 8 GB iPhone.
         var oq4eMapped = oq4eUnmapped
         oq4eMapped.cleanMapping = Qwen4CleanMappingPlanTests.aMapping
         let oq4eMappedLadder = Qwen4DialLadder(
@@ -721,10 +802,13 @@ final class Qwen4HeldExpertRuleTests: XCTestCase {
             residencyCeilingBytes: effectiveGPUCeiling, heldExpertRule: rule)
         let oq4eMappedPlan = try XCTUnwrap(
             oq4eMappedLadder.choice(budgetBytes: 5_800_000_000, positions: positions, blockTokens: 30))
-        XCTAssertLessThanOrEqual(entry + oq4eMappedPlan.requiredBytes, processLimit - processLimit / 4)
+        let shortestOQ4EMapped = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq4eMapped, config: config,
+            policy: policy.withContext(positions), budgetBytes: 0,
+            heldExpertsPerLayer: oq4eMappedPlan.heldExpertsPerLayer)
         XCTAssertLessThanOrEqual(
-            entry + oq4eMappedPlan.requiredBytes + oq4eMappedPlan.mappedResidentBytes,
-            phys - phys / 4)
+            entry + shortestOQ4EMapped.requiredBytes + shortestOQ4EMapped.mappedResidentBytes,
+            processLimit - processLimit / 4)
         XCTAssertLessThanOrEqual(
             oq4eMappedPlan.requiredBytes + oq4eMappedPlan.mappedResidentBytes,
             effectiveGPUCeiling)

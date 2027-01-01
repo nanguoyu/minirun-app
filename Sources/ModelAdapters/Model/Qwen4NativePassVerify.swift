@@ -563,193 +563,251 @@ extension Qwen4NativePass {
                         pleStates = added.states
                         timeline?.mark(\.pleSeconds)
                     }
-                    let batchStart = index
-                    var desiredEnd = Swift.min(layers.count, batchStart + verifyHitChainWindow.size)
-                    if !fuseNativePLE && batchStart < split {
-                        desiredEnd = Swift.min(desiredEnd, split)
-                    }
-                    guard let batchPin = heldPool.beginGPUBatch(layers: batchStart..<desiredEnd) else {
-                        throw Qwen4Error.operatorInput(
-                            "native verify hit-chain: failed to pin held slabs for layers \(batchStart)..<\(desiredEnd)")
-                    }
-                    var activePin: ExpertSlabPool.GPUBatchPin? = batchPin
-                    defer { activePin?.releaseWithoutHits() }
-
-                    guard let commandBuffer = kernels.makeCommandBuffer() else {
-                        throw Qwen4Error.operatorInput("native verify: no command buffer")
-                    }
-                    if let waitValue = pendingHitsSignal, let event = kernels.orderEvent {
-                        commandBuffer.encodeWaitForEvent(event, value: waitValue)
-                    }
-                    guard let encoder = kernels.makeComputeEncoder(on: commandBuffer) else {
-                        throw Qwen4Error.operatorInput("native verify: no compute encoder")
-                    }
-                    hitChain.resetControl()
-                    var gate = hitChain.makeGate()
-                    var encodedEnd = batchStart
-                    var pendingEnable: (layer: Int, start: Int)?
-
-                    for L in batchStart..<desiredEnd {
-                        let layer = layers[L]
-                        let isSplit = (L == split && fuseNativePLE)
-                        if L > batchStart {
-                            let need = Qwen4NativeHitChain.maxDispatchesPerLayer(
-                                isSparseAttention: layer.kind == .sparseAttention, rows: n, includesPLE: isSplit)
-                            if gate.remaining < need { break }
+                    let missIndex: Int
+                    if verifyHitChainWindow.isBypassed {
+                        verifyHitChainWindow.consumeBypassLayer()
+                        guard let commandBuffer = kernels.makeCommandBuffer() else {
+                            throw Qwen4Error.operatorInput("native verify: no command buffer")
                         }
-                        if L == batchStart {
-                            if let parts = back {
-                                let prevLayer = layers[parts.index]
-                                if parts.count > 0 {
-                                    prevLayer.encodeRowsExperts(
-                                        encoder, rows: n, first: parts.first, count: parts.count)
+                        if let waitValue = pendingHitsSignal, let event = kernels.orderEvent {
+                            commandBuffer.encodeWaitForEvent(event, value: waitValue)
+                        }
+                        guard let encoder = kernels.makeComputeEncoder(on: commandBuffer) else {
+                            throw Qwen4Error.operatorInput("native verify: no compute encoder")
+                        }
+                        let between: ((MTLComputeCommandEncoder) -> Void)?
+                        if index == 0, let embedEncode {
+                            between = embedEncode
+                        } else if index == split && fuseNativePLE, let nativePLE, let stagedPLE {
+                            let rowsIn = layers[index].rows!.hiddenIn
+                            between = { encoder in
+                                nativePLE.encode(into: encoder, staged: stagedPLE, before: rowsIn, after: rowsIn)
+                            }
+                        } else {
+                            between = nil
+                        }
+                        encodeBackAndFront(
+                            encoder, back: back.map { ($0.index, $0.first, $0.count) },
+                            front: index, between: between)
+                        encoder.endEncoding()
+                        if usesWalkEvent {
+                            walkValue += 1
+                            let signalValue = walkValue
+                            commandBuffer.encodeSignalEvent(walkEvent, value: signalValue)
+                            timeline?.mark(\.encodeSeconds)
+                            try clock.time(\.layerEvalSeconds) {
+                                if let timeline { timeline.commit(commandBuffer) } else { commandBuffer.commit() }
+                                committed.append(commandBuffer)
+                                try wait(for: commandBuffer, value: signalValue)
+                            }
+                            timeline?.woke(commandBuffer)
+                        } else {
+                            timeline?.mark(\.encodeSeconds)
+                            clock.time(\.layerEvalSeconds) {
+                                if let timeline { timeline.commit(commandBuffer) } else { commandBuffer.commit() }
+                                commandBuffer.waitUntilCompleted()
+                            }
+                            timeline?.woke(commandBuffer)
+                            if let error = commandBuffer.error {
+                                throw Qwen4Error.operatorInput(
+                                    "native verify: a command buffer failed: \(error)")
+                            }
+                            clock.timings.layerGPUSeconds += commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+                        }
+                        clock.timings.layerWaits += 1
+                        try settle()
+                        timeline?.mark(\.settleSeconds)
+                        missIndex = index
+                    } else {
+                        let batchStart = index
+                        var desiredEnd = Swift.min(layers.count, batchStart + verifyHitChainWindow.size)
+                        if !fuseNativePLE && batchStart < split {
+                            desiredEnd = Swift.min(desiredEnd, split)
+                        }
+                        guard let batchPin = heldPool.beginGPUBatch(layers: batchStart..<desiredEnd) else {
+                            throw Qwen4Error.operatorInput(
+                                "native verify hit-chain: failed to pin held slabs for layers \(batchStart)..<\(desiredEnd)")
+                        }
+                        var activePin: ExpertSlabPool.GPUBatchPin? = batchPin
+                        defer { activePin?.releaseWithoutHits() }
+
+                        guard let commandBuffer = kernels.makeCommandBuffer() else {
+                            throw Qwen4Error.operatorInput("native verify: no command buffer")
+                        }
+                        if let waitValue = pendingHitsSignal, let event = kernels.orderEvent {
+                            commandBuffer.encodeWaitForEvent(event, value: waitValue)
+                        }
+                        guard let encoder = kernels.makeComputeEncoder(on: commandBuffer) else {
+                            throw Qwen4Error.operatorInput("native verify: no compute encoder")
+                        }
+                        hitChain.resetControl()
+                        var gate = hitChain.makeGate()
+                        var encodedEnd = batchStart
+                        var pendingEnable: (layer: Int, start: Int)?
+
+                        for L in batchStart..<desiredEnd {
+                            let layer = layers[L]
+                            let isSplit = (L == split && fuseNativePLE)
+                            if L > batchStart {
+                                let need = Qwen4NativeHitChain.maxDispatchesPerLayer(
+                                    isSparseAttention: layer.kind == .sparseAttention, rows: n, includesPLE: isSplit)
+                                if gate.remaining < need { break }
+                            }
+                            if L == batchStart {
+                                if let parts = back {
+                                    let prevLayer = layers[parts.index]
+                                    if parts.count > 0 {
+                                        prevLayer.encodeRowsExperts(
+                                            encoder, rows: n, first: parts.first, count: parts.count)
+                                        kernels.barrier(encoder)
+                                    }
+                                    prevLayer.encodeRowsCombine(encoder, rows: n)
                                     kernels.barrier(encoder)
                                 }
-                                prevLayer.encodeRowsCombine(encoder, rows: n)
+                                if L == 0, let embedEncode {
+                                    embedEncode(encoder)
+                                    kernels.barrier(encoder)
+                                }
+                                if isSplit, let nativePLE, let stagedPLE {
+                                    let rowsIn = layer.rows!.hiddenIn
+                                    nativePLE.encode(into: encoder, staged: stagedPLE, before: rowsIn, after: rowsIn)
+                                    kernels.barrier(encoder)
+                                }
+                                layer.encodeRowsFront(encoder, rows: n)
                                 kernels.barrier(encoder)
-                            }
-                            if L == 0, let embedEncode {
-                                embedEncode(encoder)
+                                encodeResolveSlots(encoder, layerIndex: L, multiRow: true, gate: nil)
+                                encoder.memoryBarrier(scope: .buffers)
+                                let enableStart = gate.count
+                                layer.encodeRowsExperts(
+                                    encoder, rows: n, first: 0, count: n * layer.shape.topK, gate: &gate)
                                 kernels.barrier(encoder)
-                            }
-                            if isSplit, let nativePLE, let stagedPLE {
-                                let rowsIn = layer.rows!.hiddenIn
-                                nativePLE.encode(into: encoder, staged: stagedPLE, before: rowsIn, after: rowsIn)
+                                layer.encodeRowsCombine(encoder, rows: n, gate: &gate)
+                                pendingEnable = (L, enableStart)
+                            } else {
                                 kernels.barrier(encoder)
+                                if isSplit, let nativePLE, let stagedPLE {
+                                    let rowsIn = layer.rows!.hiddenIn
+                                    nativePLE.encode(
+                                        into: encoder, staged: stagedPLE, before: rowsIn, after: rowsIn, gate: &gate)
+                                    kernels.barrier(encoder)
+                                }
+                                layer.encodeRowsFront(encoder, rows: n, gate: &gate)
+                                kernels.barrier(encoder)
+                                encodeResolveSlots(encoder, layerIndex: L, multiRow: true, gate: &gate)
+                                if let prev = pendingEnable {
+                                    hitChain.writeResolveParams(
+                                        Qwen4NativeHitChain.ResolveParams(
+                                            layerIndex: Int32(prev.layer),
+                                            expertStride: Int32(expertStride),
+                                            rows: Int32(n),
+                                            topK: Int32(layers[prev.layer].shape.topK),
+                                            enableStart: Int32(prev.start),
+                                            enableCount: Int32(gate.count - prev.start)),
+                                        layer: prev.layer)
+                                }
+                                encoder.memoryBarrier(scope: .buffers)
+                                let enableStart = gate.count
+                                layer.encodeRowsExperts(
+                                    encoder, rows: n, first: 0, count: n * layer.shape.topK, gate: &gate)
+                                kernels.barrier(encoder)
+                                layer.encodeRowsCombine(encoder, rows: n, gate: &gate)
+                                pendingEnable = (L, enableStart)
                             }
-                            layer.encodeRowsFront(encoder, rows: n)
-                            kernels.barrier(encoder)
-                            encodeResolveSlots(encoder, layerIndex: L, multiRow: true, gate: nil)
-                            encoder.memoryBarrier(scope: .buffers)
-                            let enableStart = gate.count
-                            layer.encodeRowsExperts(
-                                encoder, rows: n, first: 0, count: n * layer.shape.topK, gate: &gate)
-                            kernels.barrier(encoder)
-                            layer.encodeRowsCombine(encoder, rows: n, gate: &gate)
-                            pendingEnable = (L, enableStart)
+                            encodedEnd = L + 1
+                        }
+                        if let last = pendingEnable {
+                            hitChain.writeResolveParams(
+                                Qwen4NativeHitChain.ResolveParams(
+                                    layerIndex: Int32(last.layer),
+                                    expertStride: Int32(expertStride),
+                                    rows: Int32(n),
+                                    topK: Int32(layers[last.layer].shape.topK),
+                                    enableStart: Int32(last.start),
+                                    enableCount: Int32(gate.count - last.start)),
+                                layer: last.layer)
+                        }
+                        hitChain.zeroActiveArgs(count: gate.count)
+                        encoder.endEncoding()
+                        if usesWalkEvent {
+                            walkValue += 1
+                            let signalValue = walkValue
+                            commandBuffer.encodeSignalEvent(walkEvent, value: signalValue)
+                            timeline?.mark(\.encodeSeconds)
+                            try clock.time(\.layerEvalSeconds) {
+                                if let timeline { timeline.commit(commandBuffer) } else { commandBuffer.commit() }
+                                committed.append(commandBuffer)
+                                try wait(for: commandBuffer, value: signalValue)
+                            }
+                            timeline?.woke(commandBuffer)
                         } else {
-                            kernels.barrier(encoder)
-                            if isSplit, let nativePLE, let stagedPLE {
-                                let rowsIn = layer.rows!.hiddenIn
-                                nativePLE.encode(
-                                    into: encoder, staged: stagedPLE, before: rowsIn, after: rowsIn, gate: &gate)
-                                kernels.barrier(encoder)
+                            timeline?.mark(\.encodeSeconds)
+                            clock.time(\.layerEvalSeconds) {
+                                if let timeline { timeline.commit(commandBuffer) } else { commandBuffer.commit() }
+                                commandBuffer.waitUntilCompleted()
                             }
-                            layer.encodeRowsFront(encoder, rows: n, gate: &gate)
-                            kernels.barrier(encoder)
-                            encodeResolveSlots(encoder, layerIndex: L, multiRow: true, gate: &gate)
-                            if let prev = pendingEnable {
-                                hitChain.writeResolveParams(
-                                    Qwen4NativeHitChain.ResolveParams(
-                                        layerIndex: Int32(prev.layer),
-                                        expertStride: Int32(expertStride),
-                                        rows: Int32(n),
-                                        topK: Int32(layers[prev.layer].shape.topK),
-                                        enableStart: Int32(prev.start),
-                                        enableCount: Int32(gate.count - prev.start)),
-                                    layer: prev.layer)
+                            timeline?.woke(commandBuffer)
+                            if let error = commandBuffer.error {
+                                throw Qwen4Error.operatorInput(
+                                    "native verify: the hit-chain command buffer failed: \(error)")
                             }
-                            encoder.memoryBarrier(scope: .buffers)
-                            let enableStart = gate.count
-                            layer.encodeRowsExperts(
-                                encoder, rows: n, first: 0, count: n * layer.shape.topK, gate: &gate)
-                            kernels.barrier(encoder)
-                            layer.encodeRowsCombine(encoder, rows: n, gate: &gate)
-                            pendingEnable = (L, enableStart)
+                            clock.timings.layerGPUSeconds += commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
                         }
-                        encodedEnd = L + 1
-                    }
-                    if let last = pendingEnable {
-                        hitChain.writeResolveParams(
-                            Qwen4NativeHitChain.ResolveParams(
-                                layerIndex: Int32(last.layer),
-                                expertStride: Int32(expertStride),
-                                rows: Int32(n),
-                                topK: Int32(layers[last.layer].shape.topK),
-                                enableStart: Int32(last.start),
-                                enableCount: Int32(gate.count - last.start)),
-                            layer: last.layer)
-                    }
-                    hitChain.zeroActiveArgs(count: gate.count)
-                    encoder.endEncoding()
-                    if usesWalkEvent {
-                        walkValue += 1
-                        let signalValue = walkValue
-                        commandBuffer.encodeSignalEvent(walkEvent, value: signalValue)
-                        timeline?.mark(\.encodeSeconds)
-                        try clock.time(\.layerEvalSeconds) {
-                            if let timeline { timeline.commit(commandBuffer) } else { commandBuffer.commit() }
-                            committed.append(commandBuffer)
-                            try wait(for: commandBuffer, value: signalValue)
-                        }
-                        timeline?.woke(commandBuffer)
-                    } else {
-                        timeline?.mark(\.encodeSeconds)
-                        clock.time(\.layerEvalSeconds) {
-                            if let timeline { timeline.commit(commandBuffer) } else { commandBuffer.commit() }
-                            commandBuffer.waitUntilCompleted()
-                        }
-                        timeline?.woke(commandBuffer)
-                        if let error = commandBuffer.error {
-                            throw Qwen4Error.operatorInput(
-                                "native verify: the hit-chain command buffer failed: \(error)")
-                        }
-                        clock.timings.layerGPUSeconds += commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
-                    }
-                    clock.timings.layerWaits += 1
-                    try settle()
-                    timeline?.mark(\.settleSeconds)
+                        clock.timings.layerWaits += 1
+                        try settle()
+                        timeline?.mark(\.settleSeconds)
 
-                    let ctrl = hitChain.readControl()
-                    let encodedCount = encodedEnd - batchStart
-                    let stopped = ctrl.stopped != 0
-                    let hitEnd: Int
-                    if stopped {
-                        let missLayer = Int(ctrl.stoppedLayer)
-                        guard missLayer >= batchStart && missLayer < encodedEnd else {
-                            throw Qwen4Error.operatorInput(
-                                "native verify hit-chain: invalid stoppedLayer \(missLayer) for \(batchStart)..<\(encodedEnd)")
+                        let ctrl = hitChain.readControl()
+                        let encodedCount = encodedEnd - batchStart
+                        let stopped = ctrl.stopped != 0
+                        let hitEnd: Int
+                        if stopped {
+                            let missLayer = Int(ctrl.stoppedLayer)
+                            guard missLayer >= batchStart && missLayer < encodedEnd else {
+                                throw Qwen4Error.operatorInput(
+                                    "native verify hit-chain: invalid stoppedLayer \(missLayer) for \(batchStart)..<\(encodedEnd)")
+                            }
+                            hitEnd = missLayer
+                        } else {
+                            guard Int(ctrl.completedLayers) == encodedCount else {
+                                throw Qwen4Error.operatorInput(
+                                    "native verify hit-chain: completed \(ctrl.completedLayers) of \(encodedCount) layers")
+                            }
+                            hitEnd = encodedEnd
                         }
-                        hitEnd = missLayer
-                    } else {
-                        guard Int(ctrl.completedLayers) == encodedCount else {
-                            throw Qwen4Error.operatorInput(
-                                "native verify hit-chain: completed \(ctrl.completedLayers) of \(encodedCount) layers")
-                        }
-                        hitEnd = encodedEnd
-                    }
-                    verifyHitChainWindow.record(
-                        encoded: encodedCount, completed: hitEnd - batchStart, stopped: stopped)
+                        verifyHitChainWindow.record(
+                            encoded: encodedCount, completed: hitEnd - batchStart, stopped: stopped)
 
-                    var completedHits = [(layer: Int, experts: [Int])]()
-                    completedHits.reserveCapacity(hitEnd - batchStart)
-                    for L in batchStart..<hitEnd {
-                        let ids = layers[L].routedExperts(rows: n)
-                        routing.append(ids)
-                        let union = Array(Set(ids.flatMap { $0 })).sorted()
-                        unions.append(union.count)
-                        completedHits.append((L, union))
-                        if splits {
-                            trace?(.allHeld(unit: Qwen4Manifest.layerUnit(L), experts: union))
+                        var completedHits = [(layer: Int, experts: [Int])]()
+                        completedHits.reserveCapacity(hitEnd - batchStart)
+                        for L in batchStart..<hitEnd {
+                            let ids = layers[L].routedExperts(rows: n)
+                            routing.append(ids)
+                            let union = Array(Set(ids.flatMap { $0 })).sorted()
+                            unions.append(union.count)
+                            completedHits.append((L, union))
+                            if splits {
+                                trace?(.allHeld(unit: Qwen4Manifest.layerUnit(L), experts: union))
+                            }
                         }
-                    }
-                    batchPin.complete(recordingHits: completedHits)
-                    activePin = nil
-                    timeline?.mark(\.routingSeconds)
+                        batchPin.complete(recordingHits: completedHits)
+                        activePin = nil
+                        timeline?.mark(\.routingSeconds)
 
-                    if !stopped {
-                        index = encodedEnd
-                        return
+                        if !stopped {
+                            index = encodedEnd
+                            return
+                        }
+                        missIndex = hitEnd
                     }
 
-                    // Handle the miss at `hitEnd` (its front has already run and its
-                    // intermediates are intact in `rowsWorkspace`).
-                    let missIndex = hitEnd
+                    // Handle the miss (or bypassed) layer at `missIndex` (its front has
+                    // already run and its intermediates are intact in `rowsWorkspace`).
                     let layer = layers[missIndex]
                     let ids = layer.routedExperts(rows: n)
                     routing.append(ids)
                     let union = Array(Set(ids.flatMap { $0 })).sorted()
                     unions.append(union.count)
+                    timeline?.mark(\.routingSeconds)
                     func entries(_ run: [Int], stackRow: (Int) throws -> Int32) throws
                         -> [(stackRow: Int32, slots: [Int32])]
                     {

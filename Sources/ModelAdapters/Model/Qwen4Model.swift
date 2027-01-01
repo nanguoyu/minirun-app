@@ -61,7 +61,7 @@ public struct Qwen4ModelOptions: Sendable {
     /// when every expert is resident.
     public var heldExpertsPerLayer: Int = 0
     /// Optional explicit reader concurrency override for the expert store;
-    /// `nil` uses the capability-scaled default (`8` on iOS/iPadOS,
+    /// `nil` uses the capability-scaled default (`4` on iOS/iPadOS,
     /// `min(16, max(8, activeProcessorCount))` on macOS for v2 `EXPB` bundles;
     /// `3 * expertsPerToken` for v1 held pools).
     public var expertQueueDepth: Int? = nil

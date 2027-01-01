@@ -64,7 +64,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Minirun.xcodeproj/project.pbxproj",
-      "sha256": "6391ac86d0b3db009fd14bd9477f6e1cf607f69ae19a96e58ea651bf58129b76"
+      "sha256": "149ee429a5d981f1567cf2944a6e91ed5624c871231a929cf21d617b40b336d0"
     },
     {
       "kind": "file",
@@ -862,7 +862,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/Tests/Qwen4AppTests.swift",
-      "sha256": "38958792697f61c3b31b6df84c3bdbf19f698c56ededd5b15ccc30f87479188b"
+      "sha256": "70ab3d44c6484f0837837ec3e61280a321b9189acfc3ff3d3a82340d8c32b1f0"
     },
     {
       "kind": "file",
@@ -994,13 +994,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Apps/Minirun/project.yml",
-      "sha256": "2f7a6764437b9c74706bcb4aa3b46bba10670c71a0bc69482aae8badbda27b88"
+      "sha256": "595eeaaf623889b598a4ecc37f5cb26744718b3b29fb06b3e51b143d36d7c6a7"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "CHANGELOG.md",
-      "sha256": "3893368eb6b460a4df94341a17b71ef82c916805a5c196243d080901dc7bd881"
+      "sha256": "370b4fd63d2570dcdb1e8990b4b142ef06b001b5a7f38dcf2b507118a0680ebd"
     },
     {
       "kind": "file",
@@ -1048,13 +1048,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "README.md",
-      "sha256": "e721f011d1b92e4aa579fbadab4bac150a5d8a1240cd7b2cd1597fef04c8ab06"
+      "sha256": "b3c55dc9661b3329c0d621952bb1e22e55d623529a5955e0098281f7fce46187"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "README.zh-CN.md",
-      "sha256": "951a87024c26053fe9e13a66cd04944d7492ca3d3cd61ff4415c8ff5ec3b8388"
+      "sha256": "ca4afde9c10d668b60502ba177984ba51567badafb485db8b31273a10ab2f372"
     },
     {
       "kind": "file",
@@ -1726,7 +1726,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/MinirunRunners/Qwen4HeldExpertRule.swift",
-      "sha256": "7f570f6bc4b3604f4a28d8d3c1c64e6e110753c923c38f4cdc52706762a0a1e7"
+      "sha256": "6bb183df46f30fb33584b812a3e9eb497289684b4ea9709adf42e920bf6b8512"
     },
     {
       "kind": "file",
@@ -2032,7 +2032,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/Qwen4BundledExpertStreamer.swift",
-      "sha256": "77fdd21989fdff8557beb438fb601747c23ad1f6d17963f6a3a3afa2bed83da1"
+      "sha256": "3dc4ea1f104917c189abfda664b747998206a92aa3270b75d202ad3daa49cb43"
     },
     {
       "kind": "file",
@@ -2056,13 +2056,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/Qwen4ExpertSlabPool.swift",
-      "sha256": "3abb5410b1d990357815841b2264e139746236b30ed8f42650be37b007990b6d"
+      "sha256": "8e69aeda88a1d76c291c6b0a174a9bd355ef899d9b3a74287c5112f91eea3ad0"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Loading/Qwen4ExpertStore.swift",
-      "sha256": "bff37c0a4552e16bb92e55ad84284b3c80bbf7c11b66d2c8d6f04cca11b8f706"
+      "sha256": "3939dff6efa3e81eca91e396bba3c3274a941a72fd385a7686266d1742d1acdb"
     },
     {
       "kind": "file",
@@ -2368,7 +2368,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4Model.swift",
-      "sha256": "02cc84c2f59691aea83ed74b60840afedc306d57898b411a066bcd5166b6cec4"
+      "sha256": "9ac4cc588b8b9fd9a14da64711d7a8c11c457a15a678502b27bd8b233d9b6ea5"
     },
     {
       "kind": "file",
@@ -2398,13 +2398,13 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4NativePass.swift",
-      "sha256": "1d9008eb556a17b03160ff35e3e2025c747a6d1bd477653e36cc223c35b2c754"
+      "sha256": "4be03b849986a402fb5acbaa244d58ec33cf9ca0ab3b6ed4edc69424404d1849"
     },
     {
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Model/Qwen4NativePassVerify.swift",
-      "sha256": "04c6c9992ea817e2eb83e88d0e570a33bdc544dce4734612a17bde014acf18d5"
+      "sha256": "470fa5c01ad28410aec39aac18d314217edb8f314e467d01b23d8049d4593ec5"
     },
     {
       "kind": "file",
@@ -2824,7 +2824,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Sources/ModelAdapters/Operators/Qwen4NativeHitChain.swift",
-      "sha256": "11d5682e766ec8b808a9d7feba0a90fa96c233069178f3a789df78e3c6fc62e0"
+      "sha256": "1d4a4f1472f48ec0cd2bce9ca81afc2b9ede6fc68563bcfbb13eed11f589774b"
     },
     {
       "kind": "file",
@@ -4324,7 +4324,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4CleanMappingPlanTests.swift",
-      "sha256": "396608fdddfd3f986adf3f8a2432ee5ad04bfd06584e1cbf82dfd203220705df"
+      "sha256": "2cf61695cb9d9e6b9bf61a2f8c03132fe6dd058c0a94f2891d047c47a5acaa91"
     },
     {
       "kind": "file",
@@ -4342,7 +4342,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4DialLadderTests.swift",
-      "sha256": "2a8c11d2e367a25c1161f0d3125f2809b3d75f019aed511d9e6d545e5dcdaf4e"
+      "sha256": "e3bf3c2c0fe807f523d1f4267e5b9896294637a703c872c6d8fb4c9fe8c95c3d"
     },
     {
       "kind": "file",
@@ -4390,7 +4390,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4HeldExpertRuleTests.swift",
-      "sha256": "dd8cd06fbc771ee6adb8cae5c3e431abebef355c77a7f74f4afd3071a9abaf3a"
+      "sha256": "46bb927b28dbee87c335ddd8165ec59eb65fb7b9bf14a5978a61f47d607094a9"
     },
     {
       "kind": "file",
@@ -4408,7 +4408,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4MTPPlanTests.swift",
-      "sha256": "26929db850f91a87b7681cd6ca33e1f9076d9130d47dc6671a1619680992c917"
+      "sha256": "26e84afc8922e6acfaa588af77f76b8265ed0bbbe04162f78c70b15e1d1424bd"
     },
     {
       "kind": "file",
@@ -4420,7 +4420,7 @@
       "kind": "file",
       "mode": "0644",
       "path": "Tests/MinirunRunnersTests/Qwen4MemoryPlanTests.swift",
-      "sha256": "e12a596186eed10b9a1ca6f1395acfb1a6caa64bc8fe92d0201de307891f6109"
+      "sha256": "12db7c9d05e880cef5f56b7a13aef34db59889db52eb01323e55f8e7a7aadf37"
     },
     {
       "kind": "symlink",

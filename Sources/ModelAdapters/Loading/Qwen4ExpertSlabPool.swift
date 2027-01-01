@@ -78,14 +78,15 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         readTimings: DeepSeekV41ExpertReadTimings? = nil,
         bypassesFileCache: Bool = false,
         usesUBCVictimCache: Bool = false,
-        cachePolicy: Qwen4ExpertCachePolicy = .slru
+        cachePolicy: Qwen4ExpertCachePolicy = .slru,
+        readerQoS: DispatchQoS = Qwen4ExpertStore.defaultReaderQoS()
     ) throws {
         try self.init(
             container: container, width: width, queueDepth: queueDepth,
             verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
             readTimings: readTimings, bypassesFileCache: bypassesFileCache,
             usesUBCVictimCache: usesUBCVictimCache, ubcVictimCacheConfiguration: nil,
-            cachePolicy: cachePolicy, fill: nil)
+            cachePolicy: cachePolicy, readerQoS: readerQoS, fill: nil)
     }
 
     init(
@@ -97,6 +98,7 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         ubcVictimCacheConfiguration: Qwen4UBCVictimCache.Configuration? = nil,
         cachePolicy: Qwen4ExpertCachePolicy = .slru,
         slotBacking: ExpertSlotBacking = .perArrayAnonymous,
+        readerQoS: DispatchQoS = Qwen4ExpertStore.defaultReaderQoS(),
         fill: Fill?
     ) throws {
         let config = container.config
@@ -195,7 +197,7 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
             ubcVictimCacheConfiguration: ubcVictimCacheConfiguration,
             cachePolicy: cachePolicy,
             slotBacking: slotBacking,
-            readerQoS: .userInteractive,
+            readerQoS: readerQoS,
             allowsDirectMappedFullBank: false,
             fill: adaptedFill)
     }

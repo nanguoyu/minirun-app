@@ -363,9 +363,8 @@ final class Qwen4MTPPlanTests: XCTestCase {
                 "held=\(chosen.plan.heldExpertsPerLayer + 1) should not fit residency ceiling")
         }
 
-        // 8 GB iPhone (clean-mapped, 5.80 GB residency): with clean mmap decoupled from Jetsam
-        // dirty limits (`F-B2`), unlocks held = 36 with mtpDepth = 3 while keeping dirty under
-        // Jetsam 3/4 and total physical under both GPU residency and physical RAM 3/4.
+        // 8 GB iPhone (margin-bound under locked deviceBytes 3/4 ceiling): stays at
+        // held = 23 with mtpDepth = 3 while keeping total locked residency under ceilingBytes.
         var phoneCensus = Qwen4HeldExpertPlanTests.realCensus("a")
         phoneCensus.cleanMapping = Qwen4CleanMappingPlanTests.aMapping
         var phonePolicy = Qwen4MemoryPolicy.iPhone8GB
@@ -384,14 +383,19 @@ final class Qwen4MTPPlanTests: XCTestCase {
                 budgetBytes: phoneBudget, positions: 30 + 4_096 - 1, blockTokens: 30,
                 enabled: true, evidence: evidence))
         XCTAssertEqual(phoneChosen.mtp.depth, 3)
-        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 36)
+        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 23)
         XCTAssertNotNil(phoneChosen.plan.nativeDecodeBytes)
+        let phoneShortest = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: phoneCensus, config: config,
+            policy: phonePolicy.withContext(30 + 4_096 - 1), budgetBytes: 0,
+            heldExpertsPerLayer: phoneChosen.plan.heldExpertsPerLayer)
         XCTAssertLessThanOrEqual(
-            phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes, phoneRule.ceilingBytes)
+            phoneShortest.requiredBytes + phoneShortest.mappedResidentBytes,
+            phoneRule.ceilingBytes)
         XCTAssertLessThanOrEqual(
             phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes
                 + phoneChosen.plan.mappedResidentBytes + phoneCensus.cleanMapping.mtpDenseBytes,
-            phoneRule.physicalCeilingBytes)
+            phonePolicy.resolvedResidencyCeilingBytes)
 
         // Mac (residency = 24 GiB, not residency-bound): keeps mtpDepth = 3 within budget.
         var macPolicy = Qwen4MemoryPolicy.forMac(memoryBytes: 32 * gib)

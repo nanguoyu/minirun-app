@@ -64,16 +64,26 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     }
 
     /// Default concurrent reader count for v2 (`EXPB`) expert bundles:
-    /// `8` on iOS/iPadOS (covering top-8 decode misses without oversubscribing
-    /// mobile CPUs), and `min(16, max(8, activeProcessorCount))` on macOS
-    /// (scaling across 8–16+ core Macs to saturate NVMe queue depth during
-    /// single-row decode and multi-row MTP verify misses).
+    /// `4` on iOS/iPadOS (preventing 6-core CPU/NAND oversubscription and
+    /// scheduler starvation), and `min(16, max(8, activeProcessorCount))` on
+    /// macOS (scaling across 8-16+ core Macs to saturate NVMe queue depth
+    /// during single-row decode and multi-row MTP verify misses).
     public static func defaultBundledHeldReaderCount(
         activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount,
         isMobile: Bool = Qwen4ExpertStore.isMobilePlatform
     ) -> Int {
-        if isMobile { return 8 }
+        if isMobile { return 4 }
         return Swift.min(16, Swift.max(8, activeProcessorCount))
+    }
+
+    /// Default reader thread QoS for Qwen4 expert I/O pools: `.userInitiated`
+    /// on iOS/iPadOS (below the `.userInteractive` main decode thread so
+    /// 6-core schedulers and heartbeat timers are not starved), and
+    /// `.userInteractive` on macOS.
+    public static func defaultReaderQoS(
+        isMobile: Bool = Qwen4ExpertStore.isMobilePlatform
+    ) -> DispatchQoS {
+        isMobile ? .userInitiated : .userInteractive
     }
 
     /// Reader threads of a held pool.
@@ -83,7 +93,7 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
     /// Co-located v2 (`EXPB`) bundles read all three projections of one expert
     /// from one layer file in a single `preadv`: when `queueDepth` is `nil`,
     /// scale to ``defaultBundledHeldReaderCount(activeProcessorCount:isMobile:)``
-    /// (`8` on iOS/iPadOS, `min(16, max(8, activeProcessorCount))` on macOS);
+    /// (`4` on iOS/iPadOS, `min(16, max(8, activeProcessorCount))` on macOS);
     /// when a caller supplies an explicit positive `queueDepth` override, honor
     /// it verbatim (`max(1, explicit)`).
     static func heldReaderCount(
@@ -149,7 +159,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
                 container: container, slots: slots, queueDepth: resolvedStreamingDepth,
                 verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
                 readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
-                usesUBCVictimCache: expertsUseUBCVictimCache)
+                usesUBCVictimCache: expertsUseUBCVictimCache,
+                readerQoS: Self.defaultReaderQoS())
         } else {
             bundleStreamer = nil
         }
@@ -201,7 +212,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             verifiesTileDigests: verifiesTileDigests, readAccounting: accounting,
             readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
             usesUBCVictimCache: expertsUseUBCVictimCache,
-            cachePolicy: cachePolicy)
+            cachePolicy: cachePolicy,
+            readerQoS: Self.defaultReaderQoS())
         activeHeldReaderCount = readerCount
         for (layer, unit) in container.routedExpertUnits.enumerated() {
             layerOfUnit[unit] = layer
@@ -360,7 +372,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
                     container: container, slots: slots, queueDepth: streamingQueueDepth,
                     verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
                     readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
-                    usesUBCVictimCache: expertsUseUBCVictimCache)
+                    usesUBCVictimCache: expertsUseUBCVictimCache,
+                    readerQoS: Self.defaultReaderQoS())
                 made.countingPhase = phase
                 bundleStreamer = made
             }
@@ -392,7 +405,8 @@ public final class Qwen4ExpertStore: @unchecked Sendable {
             verifiesTileDigests: verifiesTileDigests, readAccounting: readAccounting,
             readTimings: readTimings, bypassesFileCache: expertsBypassFileCache,
             usesUBCVictimCache: expertsUseUBCVictimCache,
-            cachePolicy: expertCachePolicy)
+            cachePolicy: expertCachePolicy,
+            readerQoS: Self.defaultReaderQoS())
         made.countingPhase = phase
         held = made
         activeHeldReaderCount = readerCount

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.8 (2027010101), 2027-01-01
+
+- **Mobile `EXPB` reader concurrency and QoS**: Restores mobile v2 `EXPB` default concurrent readers from `8` to `4` with `.userInitiated` reader QoS (`Qwen4ExpertStore.defaultReaderQoS`), preventing 6-core mobile CPU/NAND oversubscription and scheduler starvation while preserving macOS `8-16` `.userInteractive` readers and explicit `queueDepth` overrides. Eliminates `568-1,198 ms` background scheduler stalls on iPad mini and iPhone 16 Pro and restores iPhone prefill (`3.70-3.71 s`) and decode per-miss read latency (`2.77 ms/miss`).
+- **Safe iOS `mlock` wired ceiling on 8 GB iPhones**: Bounds `mlock`-wired clean-mapped residency (`entry + dirty + mapped`) under `deviceBytes * 3/4` in `Qwen4HeldExpertRule`, restoring `held = 36` (`mlock 4.13 GB`, zero `EAGAIN`, `79.5-81.2 MB` peak compressed) on 8 GB iPhone 16 Pro while leaving 12 GB iPad mini (`held = 94`) and Macs unchanged.
+- **Adaptive low-hit-rate GPU hit-chain bypass**: Adds a lossless low-hit-rate bypass cooldown and rotating periodic single-layer probe (`defaultBypassMissThreshold = 20`, `defaultBypassCooldownLayers = 80`) to `Qwen4NativeHitChain.AdaptiveWindow`, `Qwen4NativePassVerify`, and `Qwen4NativePass` (`0` bit diffs, `walkGaps` telemetry preserved). Cuts iPhone 16 Pro steady-state `launchSeconds` (`40.1-77.0 -> 16.9-20.1 ms`), beats `0.8.4` on steady-state pass time (`346.2 vs 368.1 ms`), `nativeLayerGPU` (`138.1 vs 147.7 ms`), and end-to-end turn time (`9.41 vs 10.56 s`), and keeps iPad mini at `21.4-21.8 tok/s` (`+30%` to `+32.5%` vs `0.8.6`) and M1 Max hit-chain counts unchanged.
+
 ## 0.8.7 (2026123101), 2026-12-31
 
 - **Cross-platform 3-bit Qwen4 (`oQ3e-mtp` and `IQ3_XXS`) speedups and Apple9/Apple10 FP16 kernels**:

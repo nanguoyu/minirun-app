@@ -511,17 +511,16 @@ final class Qwen4AppTests: XCTestCase {
             let plan = try XCTUnwrap(balanced.qwen4Plan)
             XCTAssertEqual(plan.rung, .layerDenseAndHead)
             XCTAssertEqual(plan.mappedResidentBytes, 2_291_466_240)
-            // With clean mapping decoupled from Jetsam dirty limits (`F-B2`), clean
-            // read-only pages count against physical RAM 3/4 (`5.92 GB`) and the
-            // GPU residency ceiling (`5.67 GB`) rather than Jetsam 3/4 (`4.74 GB`),
-            // unlocking the GPU-bound width at Balanced (`3.48 GB`). Native decode
-            // further reclaims MLX cache + unattributed over-reservation.
+            // Native decode reclaims MLX cache + unattributed over-reservation
+            // beyond its own pass buffers, widening the held pool under the
+            // same 1/4 device margin (`ceilingBytes - mappedBytes`); non-native
+            // keeps 19 a layer.
             if native {
-                XCTAssertGreaterThanOrEqual(plan.heldExpertsPerLayer, 36)
-                XCTAssertEqual(plan.heldWidthChoice?.bound, .device)
+                XCTAssertGreaterThanOrEqual(plan.heldExpertsPerLayer, 22)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
             } else {
-                XCTAssertEqual(plan.heldExpertsPerLayer, 32)
-                XCTAssertEqual(plan.heldWidthChoice?.bound, .device)
+                XCTAssertEqual(plan.heldExpertsPerLayer, 19)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
             }
             XCTAssertFalse(balanced.balancedFundsTheRulesPool)
 
@@ -532,10 +531,7 @@ final class Qwen4AppTests: XCTestCase {
             XCTAssertEqual(
                 MRFormat.bytesDecimal(before.budgetBytes), "4.68 GB", "native \(native)")
             XCTAssertTrue(before.balancedFundsTheRulesPool)
-            if !native {
-                XCTAssertEqual(before.qwen4HeldExpertsPerLayer, 19)
-                XCTAssertGreaterThan(plan.heldExpertsPerLayer, before.qwen4HeldExpertsPerLayer)
-            }
+            if !native { XCTAssertEqual(before.qwen4HeldExpertsPerLayer, plan.heldExpertsPerLayer) }
             XCTAssertEqual(
                 unmapped.with(budgetBytes: share).qwen4HeldExpertsPerLayer, 0, "native \(native)")
             print(
@@ -1336,10 +1332,10 @@ final class Qwen4RealContainerDialTests: XCTestCase {
 
     /// Every figure of the dial reads at every budget, with the native pass
     /// and without; the container maps what the M1 Max's run recorded;
-    /// Balanced is 3.48 GB, with clean mapping decoupled from Jetsam dirty
-    /// limits so the GPU residency ceiling binds at 32 a layer without the
-    /// native pass and >= 36 with it; and no preset and no preset's rung
-    /// moves with the native switch.
+    /// Balanced is 3.48 GB, bounded by the locked `deviceBytes` 3/4 margin
+    /// (`ceilingBytes - mappedBytes`) at 19 a layer without the native pass
+    /// and >= 22 with it; and no preset and no preset's rung moves with the
+    /// native switch.
     func testThePhonesDialOverTheRealContainer() throws {
         guard let directory = Self.containerDirectory() else {
             throw XCTSkip(
@@ -1365,17 +1361,16 @@ final class Qwen4RealContainerDialTests: XCTestCase {
             XCTAssertEqual(balanced.budgetBytes, balanced.balancedShareBytes, "native \(native)")
             let plan = try XCTUnwrap(balanced.qwen4Plan, "native \(native)")
             XCTAssertEqual(plan.rung, .layerDenseAndHead, "native \(native)")
-            // With clean mapping decoupled from Jetsam dirty limits (`F-B2`), clean
-            // read-only pages count against physical RAM 3/4 (`5.92 GB`) and the
-            // GPU residency ceiling (`5.67 GB`) rather than Jetsam 3/4 (`4.74 GB`),
-            // unlocking the GPU-bound width at Balanced (`3.48 GB`). Native decode
-            // further reclaims MLX cache + unattributed over-reservation.
+            // Native decode reclaims MLX cache + unattributed over-reservation
+            // beyond its own pass buffers, widening the held pool under the
+            // same 1/4 device margin (`ceilingBytes - mappedBytes`); non-native
+            // keeps 19 a layer.
             if native {
-                XCTAssertGreaterThanOrEqual(plan.heldExpertsPerLayer, 36)
-                XCTAssertEqual(plan.heldWidthChoice?.bound, .device)
+                XCTAssertGreaterThanOrEqual(plan.heldExpertsPerLayer, 22)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
             } else {
-                XCTAssertEqual(plan.heldExpertsPerLayer, 32)
-                XCTAssertEqual(plan.heldWidthChoice?.bound, .device)
+                XCTAssertEqual(plan.heldExpertsPerLayer, 19)
+                XCTAssertEqual(plan.heldWidthChoice?.bound, .margin)
             }
             XCTAssertEqual(
                 AppModel.newChatPreset(

@@ -70,35 +70,84 @@ final class Qwen4NativeHitChain {
 
     /// AIMD speculative window tracking how many consecutive layers to encode
     /// into one hit-chain command buffer without $O(L^2)$ re-encoding on
-    /// miss-heavy workloads.
+    /// miss-heavy workloads, plus a lossless low-hit-rate bypass and periodic
+    /// single-layer probe so sustained miss-heavy workloads skip hit-chain
+    /// overhead while high-hit-rate workloads stay chained.
     struct AdaptiveWindow {
+        /// Default consecutive immediate-miss threshold (`completed == 0`) before
+        /// entering bypass cooldown. Conservative (`0.65^20 ≈ 1.8e-4`, ~98.9%
+        /// chained at 35% full-hit rate) while entering within the first half of
+        /// a 40-layer pass on sustained miss-heavy workloads (~97% bypassed at
+        /// 2% full-hit rate).
+        static let defaultBypassMissThreshold = 20
+        /// Default layers skipped between single-layer hit-chain probes once
+        /// bypassed. `80 + 1 = 81` is coprime to 40 layers, so consecutive
+        /// probes rotate across layer indices instead of sticking on one layer.
+        static let defaultBypassCooldownLayers = 80
+
         private(set) var size: Int
         let maxSize: Int
-        private var consecutiveImmediateMisses = 0
+        let bypassMissThreshold: Int
+        let bypassCooldownLayers: Int
+        private(set) var consecutiveImmediateMisses = 0
+        /// True while in the bypassed regime (counting down cooldown layers or
+        /// executing a single-layer probe). A probe miss immediately re-arms
+        /// `bypassRemaining = bypassCooldownLayers`; a probe hit exits bypass
+        /// and resumes AIMD chaining.
+        private(set) var bypassActive = false
+        private(set) var bypassRemaining = 0
 
-        init(initial: Int = 4, maxSize: Int) {
+        /// True when the next layer should bypass hit-chain encoding and run
+        /// the direct non-hit-chain walk.
+        var isBypassed: Bool { bypassRemaining > 0 }
+
+        init(
+            initial: Int = 4,
+            maxSize: Int,
+            bypassMissThreshold: Int = defaultBypassMissThreshold,
+            bypassCooldownLayers: Int = defaultBypassCooldownLayers
+        ) {
             self.maxSize = Swift.max(1, maxSize)
             self.size = Swift.min(self.maxSize, Swift.max(1, initial))
+            self.bypassMissThreshold = Swift.max(1, bypassMissThreshold)
+            self.bypassCooldownLayers = Swift.max(0, bypassCooldownLayers)
+        }
+
+        /// Consumes one bypassed layer from the active cooldown countdown.
+        mutating func consumeBypassLayer() {
+            guard bypassRemaining > 0 else { return }
+            bypassRemaining -= 1
         }
 
         mutating func record(encoded: Int, completed: Int, stopped: Bool) {
             if !stopped {
+                let wasBypassed = bypassActive
                 consecutiveImmediateMisses = 0
-                if encoded >= size {
+                bypassActive = false
+                bypassRemaining = 0
+                if wasBypassed {
+                    size = Swift.min(maxSize, 2)
+                } else if encoded >= size {
                     size = Swift.min(maxSize, Swift.max(size + 2, size * 2))
                 }
                 return
             }
             if completed == 0 {
                 consecutiveImmediateMisses += 1
-                if consecutiveImmediateMisses >= 2 {
+                if bypassCooldownLayers > 0 && (bypassActive || consecutiveImmediateMisses >= bypassMissThreshold) {
+                    bypassActive = true
+                    bypassRemaining = bypassCooldownLayers
+                    size = 1
+                } else if consecutiveImmediateMisses >= 2 {
                     size = 1
                 } else {
                     size = Swift.max(1, Swift.min(2, size / 2))
                 }
             } else {
                 consecutiveImmediateMisses = 0
-                size = Swift.max(2, Swift.min(maxSize, completed + 1))
+                bypassActive = false
+                bypassRemaining = 0
+                size = Swift.min(maxSize, Swift.max(2, completed + 1))
             }
         }
     }

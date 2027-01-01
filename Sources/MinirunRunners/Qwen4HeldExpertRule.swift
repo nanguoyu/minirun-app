@@ -41,15 +41,16 @@ import StorageCore
 /// - **The GPU's residency ceiling** counts every array the GPU holds,
 ///   mapped ones included, and its largest buffer the widest held array.
 ///
-/// A held width is allowed by the margin when its plan satisfies both
-/// separated ceilings (``marginCeilingBytes(mappedBytes:)``):
-/// - **Jetsam dirty headroom**: dirty footprint (`plan.requiredBytes`) stays at
-///   or under ``ceilingBytes`` (`deviceBytes - entryFootprintBytes - deviceBytes / 4`),
-///   since clean read-only `mmap` pages sit outside `phys_footprint`.
-/// - **Physical RAM headroom**: when mapped weights stay resident
-///   (``mappedBytesStayResident``), dirty footprint plus `mappedBytes` stays at
-///   or under ``physicalCeilingBytes``
-///   (`physicalMemoryBytes - entryFootprintBytes - physicalMemoryBytes / 4`).
+/// A held width is allowed by the margin when its plan requires at most
+/// ``ceilingBytes`` (`deviceBytes - entryFootprintBytes - deviceBytes / 4`),
+/// less what of the plan is mapped clean and stays resident via `mlock` or a
+/// wired limit (``marginCeilingBytes(mappedBytes:)``). Bounding
+/// `entry + dirty + mappedBytes` under `deviceBytes - deviceBytes / 4` keeps
+/// `mlock`-wired weights and held slabs safely below iOS's wired-memory
+/// ceiling on process-limited devices (such as 8 GB iPhones, where
+/// `processLimitBytes < physicalMemoryBytes`), while matching
+/// ``physicalCeilingBytes`` on Macs (`processLimitBytes == nil`) and 12 GB
+/// iPad mini (`processLimitBytes >= physicalMemoryBytes`).
 ///
 /// Nothing else moves: the rung, the refusal and the longest conversation are
 /// the budget's.
@@ -114,23 +115,24 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
         self.costProfile = costProfile
     }
 
-    /// What the rule keeps available of ``deviceBytes`` (dirty/Jetsam margin):
-    /// a quarter of the device's memory.
+    /// What the rule keeps available of ``deviceBytes``: a quarter of the
+    /// device's memory.
     public var marginBytes: UInt64 { deviceBytes / Self.marginDivisor }
 
     /// What the rule keeps available of ``physicalMemoryBytes``: a quarter of
     /// physical RAM.
     public var physicalMarginBytes: UInt64 { physicalMemoryBytes / Self.marginDivisor }
 
-    /// The device's memory for this process's dirty footprint: its limit, never
-    /// more than physical memory.
+    /// The device's memory for this process: its limit, never more than
+    /// physical memory.
     public var deviceBytes: UInt64 {
         Swift.min(processLimitBytes ?? physicalMemoryBytes, physicalMemoryBytes)
     }
 
-    /// The most dirty footprint (`plan.requiredBytes`) a plan may require with
-    /// the Jetsam/device margin kept: ``deviceBytes`` less the entry footprint
-    /// and ``marginBytes``; 0 when that is negative.
+    /// The most resident memory (`plan.requiredBytes`, plus `mappedBytes` when
+    /// ``mappedBytesStayResident`` is true) a plan may require above
+    /// ``entryFootprintBytes`` with ``marginBytes`` kept: ``deviceBytes`` less
+    /// the entry footprint and ``marginBytes``; 0 when that is negative.
     public var ceilingBytes: UInt64 {
         let taken = entryFootprintBytes.addingReportingOverflow(marginBytes)
         guard !taken.overflow, deviceBytes > taken.partialValue else { return 0 }
@@ -147,45 +149,35 @@ public struct Qwen4HeldExpertRule: Codable, Equatable, Sendable {
     }
 
     /// The most dirty footprint (`plan.requiredBytes`) a plan may require with
-    /// both margins kept when `mappedBytes` are mapped clean outside its dirty
-    /// footprint:
-    /// - **Jetsam dirty headroom**: `entry + dirty <= deviceBytes - deviceBytes / 4`
-    ///   (``ceilingBytes``), since clean read-only `mmap` pages sit outside
-    ///   `phys_footprint`.
-    /// - **Physical RAM headroom**: when ``mappedBytesStayResident`` is true,
-    ///   `entry + dirty + mappedBytes <= physicalMemoryBytes - physicalMemoryBytes / 4`
-    ///   (``physicalCeilingBytes`` less `mappedBytes`).
+    /// the margin kept when `mappedBytes` are mapped clean outside its dirty
+    /// footprint: ``ceilingBytes`` (`deviceBytes - entryFootprintBytes - deviceBytes / 4`)
+    /// less `mappedBytes` when ``mappedBytesStayResident`` is true and
+    /// `mappedBytes > 0`, else ``ceilingBytes``; 0 when that is negative.
     ///
-    /// Takes the tighter of the two; 0 when either is negative. When
-    /// `mappedBytes == 0` or `mappedBytesStayResident == false`, this equals
-    /// ``ceilingBytes``.
+    /// Because `deviceBytes == min(processLimitBytes ?? physicalMemoryBytes, physicalMemoryBytes)`,
+    /// this bounds `entry + dirty + mappedBytes` under `deviceBytes * 3 / 4` on
+    /// process-limited devices (keeping `mlock`-wired clean-mapped weights and
+    /// held slabs below iOS's wired-memory ceiling on 8 GB iPhones), while
+    /// equaling ``physicalCeilingBytes`` less `mappedBytes` on Macs
+    /// (`processLimitBytes == nil`) and 12 GB iPad mini
+    /// (`processLimitBytes >= physicalMemoryBytes`).
     public func marginCeilingBytes(mappedBytes: UInt64) -> UInt64 {
         guard mappedBytesStayResident, mappedBytes > 0 else { return ceilingBytes }
-        let physicalDirtyCeiling =
-            physicalCeilingBytes > mappedBytes ? physicalCeilingBytes - mappedBytes : 0
-        return Swift.min(ceilingBytes, physicalDirtyCeiling)
+        return ceilingBytes > mappedBytes ? ceilingBytes - mappedBytes : 0
     }
 
     /// Memory headroom remaining after `entryFootprintBytes` and the base
-    /// `plan`, taking the tighter of Jetsam dirty headroom (`processLimitBytes`,
-    /// excluding clean-mapped bytes) and physical RAM headroom
-    /// (`physicalMemoryBytes`, including `plan.mappedResidentBytes` when
-    /// ``mappedBytesStayResident`` is true); 0 when none remains.
+    /// `plan`'s resident footprint (`plan.requiredBytes`, plus
+    /// `plan.mappedResidentBytes` when ``mappedBytesStayResident`` is true),
+    /// measured against ``deviceBytes`` consistently with
+    /// ``marginCeilingBytes(mappedBytes:)``; 0 when none remains.
     public func availableHeadroomBytes(after plan: Qwen4MemoryPlan) -> UInt64 {
-        let dirtyTaken = entryFootprintBytes.addingReportingOverflow(plan.requiredBytes)
-        guard !dirtyTaken.overflow else { return 0 }
-        let dirtyCap = processLimitBytes ?? physicalMemoryBytes
-        let dirtyHeadroom =
-            dirtyCap > dirtyTaken.partialValue ? dirtyCap - dirtyTaken.partialValue : 0
-
-        let mapped = mappedBytesStayResident ? plan.mappedResidentBytes : 0
-        let physTaken = dirtyTaken.partialValue.addingReportingOverflow(mapped)
-        guard !physTaken.overflow else { return 0 }
-        let physHeadroom =
-            physicalMemoryBytes > physTaken.partialValue
-            ? physicalMemoryBytes - physTaken.partialValue : 0
-
-        return Swift.min(dirtyHeadroom, physHeadroom)
+        let basePhysical = plan.requiredBytes.addingReportingOverflow(
+            mappedBytesStayResident ? plan.mappedResidentBytes : 0)
+        guard !basePhysical.overflow else { return 0 }
+        let taken = entryFootprintBytes.addingReportingOverflow(basePhysical.partialValue)
+        guard !taken.overflow, deviceBytes > taken.partialValue else { return 0 }
+        return deviceBytes - taken.partialValue
     }
 
     /// Predicted decode pass duration in seconds at held `width`, combining
