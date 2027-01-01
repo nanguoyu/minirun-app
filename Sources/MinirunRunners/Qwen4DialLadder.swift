@@ -345,27 +345,51 @@ public struct Qwen4DialLadder: Sendable, Equatable {
         guard enabled, mtp.depth == 0, plan.heldExpertsPerLayer > 0, census.mtpDenseBytes > 0,
             census.mtpExpertBytes > 0
         else { return (plan, mtp) }
-        // The GPU holds the mapped weights, the head's too, beside both.
-        let mapped = plan.mappedResidentBytes + census.cleanMapping.mtpDenseBytes
+        // The GPU working-set ceiling counts only permanent Metal GPU residency
+        // (including clean-mapped dense weights of both the main model and MTP,
+        // excluding CPU-only / already-deducted reserves). Process footprint
+        // (`reduced.requiredBytes + terms.bytes <= budgetBytes`) remains strict.
         let residency = plan.policy.resolvedResidencyCeilingBytes
-        let effectiveCeiling = Swift.min(budgetBytes, residency > mapped ? residency - mapped : 0)
+        let (residencyPlusNonGPU, addOverflow) = residency.addingReportingOverflow(
+            plan.nonGPUResidencyBytes)
+        let residencyBudget = addOverflow ? UInt64.max : residencyPlusNonGPU
+        let cleanMTPDense = census.cleanMapping.mtpDenseBytes
         // Keep the plan's native-pass status: never attach the pass to a plan
         // that fell back to MLX, and never drop a native plan to MLX (or to
         // held = 0, which the native pass refuses) just to turn on MTP.
         let preservesNative = plan.nativeDecodeBytes != nil
         let sizingLadder = preservesNative ? self : withoutNativePass
+        struct ProbeKey: Hashable {
+            let budget: UInt64
+            let gpu: UInt64
+        }
+        func targetBudget(budgetReserve: UInt64, gpuReserve: UInt64) -> UInt64 {
+            let budgetLimit = budgetBytes > budgetReserve ? budgetBytes - budgetReserve : 0
+            let (gpuFixed, fixedOverflow) = plan.mappedResidentBytes.addingReportingOverflow(gpuReserve)
+            let gpuLimit: UInt64
+            if fixedOverflow || gpuFixed >= residencyBudget {
+                gpuLimit = 0
+            } else {
+                gpuLimit = residencyBudget - gpuFixed
+            }
+            return Swift.min(budgetLimit, gpuLimit)
+        }
         for depth in evidence.gainingDepths(rung: plan.rung) {
             let gate = evidence.gate(rung: plan.rung, depth: depth)
             let reason = "depth \(depth), held experts sized after it"
             var best: (plan: Qwen4MemoryPlan, mtp: Qwen4MTPPlan)?
-            var reserve = Qwen4MTPPlan.terms(
-                depth: depth, plan: plan, census: census, config: config
-            ).bytes
-            var tried = Set<UInt64>()
+            let initialTerms = Qwen4MTPPlan.terms(
+                depth: depth, plan: plan, census: census, config: config)
+            var budgetReserve = initialTerms.bytes
+            var gpuReserve = initialTerms.gpuResidentBytes(cleanMappedDenseBytes: cleanMTPDense)
+            var tried = Set<ProbeKey>()
             for _ in 0..<4 {
-                guard reserve < effectiveCeiling, tried.insert(reserve).inserted else { break }
+                let target = targetBudget(budgetReserve: budgetReserve, gpuReserve: gpuReserve)
+                guard target > 0,
+                    tried.insert(ProbeKey(budget: budgetReserve, gpu: gpuReserve)).inserted
+                else { break }
                 let reduced = sizingLadder.plan(
-                    plan.rung, positions: positions, budgetBytes: effectiveCeiling - reserve,
+                    plan.rung, positions: positions, budgetBytes: target,
                     blockTokens: blockTokens, sizesHeldExpertsByBudget: holdsExperts,
                     previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
                 if preservesNative, Self.nativePassRefusal(on: reduced) != nil {
@@ -377,23 +401,28 @@ public struct Qwen4DialLadder: Sendable, Equatable {
                     }
                     let minHeldPlan = Qwen4MemoryPlan.plan(
                         rung: plan.rung, census: census, config: config, policy: stated,
-                        budgetBytes: effectiveCeiling - reserve, blockTokens: blockTokens,
+                        budgetBytes: target, blockTokens: blockTokens,
                         heldExpertsPerLayer: config.expertsPerToken,
                         previousHeldExpertsPerLayer: previousHeldExpertsPerLayer)
-                    let minReserve = Qwen4MTPPlan.terms(
-                        depth: depth, plan: minHeldPlan, census: census, config: config
-                    ).bytes
-                    guard minReserve < reserve else { break }
-                    reserve = minReserve
+                    let minTerms = Qwen4MTPPlan.terms(
+                        depth: depth, plan: minHeldPlan, census: census, config: config)
+                    let minBudgetReserve = minTerms.bytes
+                    let minGPUReserve = minTerms.gpuResidentBytes(
+                        cleanMappedDenseBytes: cleanMTPDense)
+                    guard minBudgetReserve < budgetReserve || minGPUReserve < gpuReserve else {
+                        break
+                    }
+                    budgetReserve = minBudgetReserve
+                    gpuReserve = minGPUReserve
                     continue
                 }
                 let terms = Qwen4MTPPlan.terms(
                     depth: depth, plan: reduced, census: census, config: config,
                     gate: gate, reason: reason)
-                // The GPU holds the mapped weights, the head's too, beside both.
-                let onGPU =
-                    reduced.requiredBytes + terms.bytes + reduced.mappedResidentBytes
-                    + census.cleanMapping.mtpDenseBytes
+                // Compare strictly against permanent Metal GPU residency without
+                // double-charging CPU-only or already-deducted reserves.
+                let termsGPU = terms.gpuResidentBytes(cleanMappedDenseBytes: cleanMTPDense)
+                let onGPU = reduced.gpuResidentBytes + termsGPU
                 let heldBufferFits =
                     reduced.heldExpertsPerLayer == 0
                     || Swift.max(
@@ -414,15 +443,16 @@ public struct Qwen4DialLadder: Sendable, Equatable {
                         best = (reduced, terms)
                     }
                     // Shrinking held experts shrinks MTP's held-layer slab: if
-                    // `terms.bytes < reserve`, probe once more to recover any
+                    // either reserve shrank, probe once more to recover any
                     // expert or pass width the freed bytes hold.
-                    guard terms.bytes < reserve else { break }
+                    guard terms.bytes < budgetReserve || termsGPU < gpuReserve else { break }
                 } else {
-                    // If `reduced`'s terms grew above `reserve` (e.g. a longer
-                    // pass or streaming pool), retry with the larger reserve.
-                    guard terms.bytes > reserve else { break }
+                    // If `reduced`'s terms grew above our probe reserve (e.g. a
+                    // longer pass or streaming pool), retry with the larger reserve.
+                    guard terms.bytes > budgetReserve || termsGPU > gpuReserve else { break }
                 }
-                reserve = terms.bytes
+                budgetReserve = terms.bytes
+                gpuReserve = termsGPU
             }
             if let best { return best }
         }

@@ -48,6 +48,17 @@ extension DownloadProgress {
     }
 }
 
+extension Error {
+    /// Whether this error represents task or HTTP request cancellation,
+    /// including ``HTTPTransportError/cancelled`` thrown by
+    /// ``URLSessionTransport`` when an in-flight Swift task is cancelled.
+    var isRequestCancellation: Bool {
+        self is CancellationError
+            || (self as? HTTPTransportError) == .cancelled
+            || (self as? URLError)?.code == .cancelled
+    }
+}
+
 extension AppModel {
     /// The update state of `artifact`, nil until ``checkForUpdate(of:)`` has
     /// looked.
@@ -61,9 +72,123 @@ extension AppModel {
     /// A copy verified at the pinned commit retires what is left of its
     /// update's transfer records.
     func checkForUpdate(of artifact: DiscoveredArtifact) async {
-        await installed.checkForUpdate(artifact, updateJobs: await downloadManager.updateJobs())
+        let updateJobs = await downloadManager.updateJobs()
+        let hasPendingUpdate = updateJobs.contains {
+            Self.isSameFolder($0.destinationPath, artifact.rootPath)
+                && ($0.state == .paused || $0.state == .running || $0.state == .verifying)
+        }
+        if !hasPendingUpdate {
+            switch await resolveNewerListedRevisionIfNeeded(for: artifact) {
+            case .proceed:
+                break
+            case .cancelled:
+                return
+            case .failed:
+                installed.noteUpdateCheckFailed(for: artifact)
+                return
+            }
+        }
+        await installed.checkForUpdate(artifact, updateJobs: updateJobs)
         if case .current? = updateState(of: artifact) {
             await retireUpdateJobs(of: artifact.rootPath)
+        }
+    }
+
+    /// Wait for any in-flight published-model listing or fetch it now so
+    /// ``checkForUpdate(of:)`` sees the Hub's current pinned commit.
+    private func ensureLivePublishedModelsForUpdateCheck() async {
+        guard allowsLiveCatalogRefresh else { return }
+        if publishedModelsOrigin == .live { return }
+        if isRefreshingPublishedModels {
+            while isRefreshingPublishedModels {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            if publishedModelsOrigin == .live { return }
+        }
+        await refreshPublishedModels()
+    }
+
+    private enum RevisionResolutionOutcome {
+        case proceed
+        case cancelled
+        case failed
+    }
+
+    /// Before comparing `artifact` against `snapshot`, check whether a newer
+    /// pinned commit of the same repository is published and safe to adopt.
+    ///
+    /// Adopting a newer commit is safe when `snapshot.retained` carries a
+    /// matching earlier-commit entry (so the verified local copy keeps its
+    /// identity until it updates) or when this build's runtime cannot accept
+    /// the copy as it stands (`.runtimeFilesUnavailable`). Already-runnable
+    /// copies without an earlier-commit retention keep their cached descriptor
+    /// so an unrelated commit never turns an offline copy unverified.
+    ///
+    /// Returns `.failed` when a required live check failed (e.g. offline), so
+    /// the caller surfaces `.checkFailed` ("Try Again") instead of falsely
+    /// declaring an out-of-date copy `.current`, and `.cancelled` when the task
+    /// or underlying HTTP request was cancelled so no failure state is written.
+    private func resolveNewerListedRevisionIfNeeded(
+        for artifact: DiscoveredArtifact
+    ) async -> RevisionResolutionOutcome {
+        guard allowsLiveCatalogRefresh,
+            let modelID = artifact.model,
+            let listed = snapshot.descriptor(modelID)?.source.repo
+        else { return .proceed }
+
+        let matchingEarlierCommit = snapshot.retained.first {
+            $0.model == modelID && $0.isEarlierCommitOfListing
+                && $0.isRepository(listed.repoID) && $0.holds(artifact.index)
+        }
+        let runtimeRejectsCopy = runtimeRejects(artifact)
+        guard matchingEarlierCommit != nil || runtimeRejectsCopy else { return .proceed }
+
+        let listedStillAtEarlierCommit = matchingEarlierCommit?.pinnedRevision == listed.revision
+        let bundledRepo = ModelCatalog.bundled.descriptor(modelID)?.source.repo
+        let bundledHasNewerCommit =
+            bundledRepo.map {
+                $0.repoID.caseInsensitiveCompare(listed.repoID) == .orderedSame
+                    && $0.revision != listed.revision && $0.isPinnedCommit
+            } ?? false
+
+        if publishedModelsOrigin != .live
+            && (listedStillAtEarlierCommit || bundledHasNewerCommit || runtimeRejectsCopy)
+        {
+            await ensureLivePublishedModelsForUpdateCheck()
+            if Task.isCancelled { return .cancelled }
+            if publishedModelsOrigin != .live && catalogError == nil {
+                return .cancelled
+            }
+        }
+
+        guard publishedModelsOrigin == .live else {
+            if listedStillAtEarlierCommit || (runtimeRejectsCopy && bundledHasNewerCommit) {
+                return .failed
+            }
+            return .proceed
+        }
+        guard
+            let liveReference = publishedModels.first(where: {
+                $0.id == modelID
+                    && $0.repository.repoID.caseInsensitiveCompare(listed.repoID) == .orderedSame
+            })
+        else {
+            return .proceed
+        }
+
+        guard liveReference.repository.revision != listed.revision,
+            liveReference.repository.isPinnedCommit
+        else {
+            return .proceed
+        }
+
+        do {
+            _ = try await resolvePublishedModel(liveReference)
+            return .proceed
+        } catch {
+            if error.isRequestCancellation { return .cancelled }
+            return .failed
         }
     }
 

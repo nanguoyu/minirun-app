@@ -153,9 +153,62 @@ final class RetainedPublicationTests: XCTestCase {
         let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertEqual(Set(object.keys), ["schemaVersion", "generatedAt", "origin", "models"])
         let decoded = try MinirunKitJSON.decoder().decode(ModelCatalogSnapshot.self, from: data)
-        XCTAssertEqual(decoded.retained, RetainedPublications.all)
+        XCTAssertEqual(decoded.retained, RetainedPublications.defaultRetained)
         XCTAssertEqual(decoded.models, snapshot.models)
         XCTAssertEqual(snapshot.labelled(.cached).retained, [])
+    }
+
+    func testDeepSeekV4FlashEarlierCommitRetainsPreTokenizerCopyOnly() throws {
+        let earlier = RetainedPublications.deepseekV4FlashEarlier
+        XCTAssertTrue(earlier.isEarlierCommitOfListing)
+        XCTAssertTrue(earlier.lacksChatMetadata)
+        XCTAssertFalse(RetainedPublications.all.contains(earlier))
+        XCTAssertFalse(
+            RetainedPublications.isRetained(
+                repositoryID: "nanguoyu/DeepSeek-V4-Flash-0731-minirun"))
+
+        let catalog = ModelCatalog.bundled
+        let listed = try XCTUnwrap(catalog.descriptor(.deepseekV4Flash))
+        XCTAssertEqual(listed.source.repo?.revision, "44467e2442de88338cc2491204573902084ef4f3")
+
+        let index37bfd = ArtifactIndexIdentity.parse(try RecordedFixtures.indexJSON(RecordedFixtures.deepseekV4Flash))
+        XCTAssertEqual(
+            catalog.retainedPublication(for: .deepseekV4Flash, index: index37bfd), earlier)
+        XCTAssertEqual(
+            catalog.publication(for: .deepseekV4Flash, index: index37bfd), earlier.descriptor)
+
+        let index4446Data = try JSONSerialization.data(
+            withJSONObject: [
+                "source_repo": earlier.sourceRepository,
+                "source_revision": earlier.sourceRevision,
+                "relationship": "byte-preserving repack",
+                "units": [["unit": "global00", "files": 577, "bytes": 166_893_192_184]],
+                "total_bytes": 166_893_192_184,
+                "configuration": [
+                    "file": "config.json", "bytes": 1_888,
+                    "sha256": String(repeating: "a", count: 64),
+                    "source_repo": earlier.sourceRepository,
+                    "source_revision": earlier.sourceRevision,
+                ],
+                "tokenizer": [
+                    "file": "tokenizer.json", "bytes": 6_367_146,
+                    "sha256": String(repeating: "b", count: 64),
+                    "source_repo": earlier.sourceRepository,
+                    "source_revision": earlier.sourceRevision,
+                    "license": "LICENSE",
+                ],
+            ] as [String: Any])
+        let index4446 = ArtifactIndexIdentity.parse(index4446Data)
+        XCTAssertNotNil(index4446.configuration)
+        XCTAssertNotNil(index4446.tokenizer)
+        XCTAssertNil(catalog.retainedPublication(for: .deepseekV4Flash, index: index4446))
+        XCTAssertEqual(catalog.publication(for: .deepseekV4Flash, index: index4446), listed)
+
+        // When a cached snapshot still lists 37bfd0311d68 itself, the copy
+        // answers to that listing rather than a retained earlier commit.
+        let cached087 = ModelCatalogSnapshot(
+            generatedAt: Date(), origin: .cached, models: [earlier.descriptor])
+        XCTAssertNil(cached087.retainedPublication(for: .deepseekV4Flash, index: index37bfd))
     }
 
     /// A transfer of one release must not adopt a folder that holds another;

@@ -338,15 +338,17 @@ final class Qwen4MTPPlanTests: XCTestCase {
             XCTAssertEqual(chosen.mtp.gate, .calibrated)
             XCTAssertNotNil(chosen.plan.nativeDecodeBytes)
             XCTAssertTrue(
-                (73...75).contains(chosen.plan.heldExpertsPerLayer),
-                "expected held in 73...75, got \(chosen.plan.heldExpertsPerLayer)")
+                (76...78).contains(chosen.plan.heldExpertsPerLayer),
+                "expected held in 76...78, got \(chosen.plan.heldExpertsPerLayer)")
             XCTAssertLessThanOrEqual(chosen.plan.requiredBytes + chosen.mtp.bytes, budget)
             let onGPU =
-                chosen.plan.requiredBytes + chosen.mtp.bytes + chosen.plan.mappedResidentBytes
-                + mappedCensus.cleanMapping.mtpDenseBytes
+                chosen.plan.gpuResidentBytes
+                + chosen.mtp.gpuResidentBytes(
+                    cleanMappedDenseBytes: mappedCensus.cleanMapping.mtpDenseBytes)
             XCTAssertLessThanOrEqual(onGPU, 8 * gib)
 
-            // Verify stepping down by the minimum experts required: held + 1 must exceed residency.
+            // Verify stepping down by the minimum experts required: held + 1 must exceed residency
+            // (or hit the base plan's own held ceiling without MTP).
             var statedPolicy = iPadPolicy.withContext(positions)
             statedPolicy.residencyCeilingBytes = 8 * gib
             let oneWider = Qwen4MemoryPlan.plan(
@@ -356,8 +358,9 @@ final class Qwen4MTPPlanTests: XCTestCase {
             let widerTerms = Qwen4MTPPlan.terms(
                 depth: 3, plan: oneWider, census: mappedCensus, config: config)
             let widerOnGPU =
-                oneWider.requiredBytes + widerTerms.bytes + oneWider.mappedResidentBytes
-                + mappedCensus.cleanMapping.mtpDenseBytes
+                oneWider.gpuResidentBytes
+                + widerTerms.gpuResidentBytes(
+                    cleanMappedDenseBytes: mappedCensus.cleanMapping.mtpDenseBytes)
             XCTAssertGreaterThan(
                 widerOnGPU, 8 * gib,
                 "held=\(chosen.plan.heldExpertsPerLayer + 1) should not fit residency ceiling")
@@ -680,5 +683,18 @@ final class Qwen4MTPPlanTests: XCTestCase {
         let legacyData = try JSONSerialization.data(withJSONObject: legacyJSON)
         let decodedLegacy = try JSONDecoder().decode(Qwen4ByteCensus.self, from: legacyData)
         XCTAssertEqual(decodedLegacy, oq4WithoutMTPTiles)
+
+        // Legacy serialized Qwen4MTPPlan JSON without `hostLogitsBytes` decodes cleanly.
+        let sampleMTP = Qwen4MTPPlan.terms(
+            depth: 3, plan: oq4PlanAfter, census: oq4WithMTPTiles, config: realConfig)
+        XCTAssertEqual(sampleMTP.hostLogitsBytes, UInt64(4 * realConfig.vocabularySize * 8))
+        let mtpEncoded = try JSONEncoder().encode(sampleMTP)
+        var legacyMTPJSON = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: mtpEncoded) as? [String: Any])
+        legacyMTPJSON.removeValue(forKey: "hostLogitsBytes")
+        let decodedLegacyMTP = try JSONDecoder().decode(
+            Qwen4MTPPlan.self, from: try JSONSerialization.data(withJSONObject: legacyMTPJSON))
+        XCTAssertEqual(decodedLegacyMTP.hostLogitsBytes, 0)
+        XCTAssertEqual(decodedLegacyMTP.bytes, sampleMTP.bytes)
     }
 }

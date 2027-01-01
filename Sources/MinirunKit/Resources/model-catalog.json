@@ -13,20 +13,20 @@
         "kind" : "huggingFaceRepo",
         "repo" : {
           "repoId" : "nanguoyu/DeepSeek-V4-Flash-0731-minirun",
-          "revision" : "37bfd0311d681018c5bb74a24625c0522c1f0883"
+          "revision" : "44467e2442de88338cc2491204573902084ef4f3"
         }
       },
       "payloadBytes" : 166893192184,
-      "metadataBytes" : 527260,
+      "metadataBytes" : 6899052,
       "payloadFileCount" : 577,
-      "metadataFileCount" : 51,
+      "metadataFileCount" : 53,
       "largestFileBytes" : 1140867072,
       "minimumBudgetBytes" : 2000000000,
       "runner" : "decodeRunner",
       "licenseName" : "MIT (repository tag license:mit)",
       "licenseAcknowledgementRequired" : true,
       "notes" : [
-        "628 files: 577 payload, 51 metadata. The counts and byte totals were walked from the repository tree on 2026-08-11 and match this repo's own index.json exactly.",
+        "630 files: 577 payload, 53 metadata. The counts and byte totals were walked from the repository tree at 44467e2442de88338cc2491204573902084ef4f3 on 2026-09-12 and include config.json and tokenizer.json.",
         "This build decodes it. The floor is the admitted product envelope; a larger budget pins deterministic layers through the memory dial."
       ]
     },

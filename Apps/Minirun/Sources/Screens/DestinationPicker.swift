@@ -824,6 +824,9 @@ struct DestinationProbe {
     private func spaceVerdict(
         at directory: URL, target: URL, space: FreeSpace?, neededBytes: UInt64
     ) -> SpaceVerdict? {
+        if model.storage.supportsPersistentFileIDs(at: target) == false {
+            return .refused(.persistentFileIDsUnavailable(path: directory.path))
+        }
         guard let space else { return nil }
         let headroom = DownloadSettings.options().freeSpaceHeadroomBytes(for: space)
         #if DEBUG

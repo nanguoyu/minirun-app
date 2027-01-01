@@ -385,6 +385,9 @@ public actor DownloadManager: DownloadManaging {
         let headroom = options.freeSpaceHeadroomBytes(for: FreeSpace(info))
         try Self.validateCapacityArithmetic(requiredBytes: required, headroomBytes: headroom)
 
+        if storage.supportsPersistentFileIDs(at: destination.directory) == false {
+            refusals.append(.persistentFileIDsUnavailable(path: info.resolvedPath))
+        }
         if info.pathExists && !info.pathIsWritable {
             refusals.append(
                 .destinationNotWritable(
@@ -822,6 +825,13 @@ public actor DownloadManager: DownloadManaging {
                 restored.append(saved.job)
                 continue
             }
+            if saved.update == nil, saved.runState == .finished, saved.verificationProof != nil {
+                // A finished download retained only to replay its verification
+                // proof into the ledger on relaunch is not a resumable
+                // transfer. Leave its durable state intact without installing
+                // a paused job.
+                continue
+            }
 
             do {
                 let options = try saved.options.validated()
@@ -886,7 +896,8 @@ public actor DownloadManager: DownloadManaging {
                         plan: saved.plan, pathsByFile: validated.pathsByFile,
                         update: saved.update, recorded: saved.fileStates),
                     runState: durableState, createdAt: saved.createdAt, updatedAt: now,
-                    update: saved.update)
+                    update: saved.update,
+                    verificationProof: saved.verificationProof)
                 // The rewritten bookmark, disk-derived file states and paused
                 // lifecycle become durable before this process advertises the
                 // restored job.
@@ -1398,13 +1409,6 @@ public actor DownloadManager: DownloadManaging {
         let elapsed = Date().timeIntervalSince(jobs[id]?.startedAt ?? Date())
         let counters = jobs[id]?.counters
         let written = progress(of: id).verifiedBytes + progress(of: id).fetchedUnverifiedBytes
-        jobs[id]?.runState = report.isComplete ? .finished : .failed
-        do {
-            try persist(id)
-        } catch {
-            finishFailed(id, persistenceFailure(error, job: id))
-            return
-        }
         // What this job can prove about each file it placed: the published
         // digest it was read against, and the physical object the closing pass
         // found it in. Both halves are required, so a file whose bytes nobody
@@ -1430,6 +1434,17 @@ public actor DownloadManager: DownloadManaging {
             meanBytesPerSecond: elapsed > 0 ? Double(written) / elapsed : 0,
             verification: report,
             filesVerified: report.isComplete ? filesVerified : [])
+        let proof: DownloadVerificationProof? =
+            report.isComplete && jobs[id]?.state.update == nil
+            ? (try? DownloadVerificationProof(plan: plan, summary: summary))
+            : nil
+        jobs[id]?.runState = report.isComplete ? .finished : .failed
+        do {
+            try persist(id, verificationProof: proof)
+        } catch {
+            finishFailed(id, persistenceFailure(error, job: id))
+            return
+        }
         if report.isComplete {
             hub.emit(.finished(summary), for: id)
         } else {
@@ -3078,7 +3093,9 @@ public actor DownloadManager: DownloadManaging {
             createdAt: state.createdAt, updatedAt: Date(), update: state.update)
     }
 
-    private func persist(_ id: DownloadJobID) throws {
+    private func persist(
+        _ id: DownloadJobID, verificationProof: DownloadVerificationProof? = nil
+    ) throws {
         guard var job = jobs[id] else { throw DownloadError.unknownJob(id) }
         job.state = DownloadJobState(
             job: job.state.job, plan: job.state.plan,
@@ -3090,7 +3107,8 @@ public actor DownloadManager: DownloadManaging {
             artifactRootInode: job.state.artifactRootInode,
             options: job.state.options, fileStates: job.state.fileStates,
             runState: job.runState, createdAt: job.state.createdAt, updatedAt: Date(),
-            update: job.state.update)
+            update: job.state.update,
+            verificationProof: verificationProof ?? (job.runState == .finished ? job.state.verificationProof : nil))
         jobs[id] = job
         try saveState(job.state)
     }

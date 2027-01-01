@@ -977,6 +977,29 @@ public struct Qwen4MemoryPlan: Codable, Equatable, Sendable {
     /// The budget this rung needs.
     public var requiredBytes: UInt64 { derivedBytes + transientExecutionBytes + mlxCacheBytes }
 
+    /// CPU-only or already-accounted reserves inside ``requiredBytes`` that do
+    /// not occupy permanent Metal GPU working-set buffers beside
+    /// ``Qwen4MemoryPolicy/resolvedResidencyCeilingBytes`` (which already
+    /// deducts the live entry baseline plus the 256 MiB non-weight Metal
+    /// pipeline/queue/compositor reserve):
+    /// - ``transientExecutionBytes`` (unattributed host/runtime overhead);
+    /// - ``mlxCacheBytes`` when the native decode pass runs
+    ///   (`nativeDecodeBytes != nil`, cleared after prefill and covered by
+    ///   `gpuQueueAndCompositorHeadroomBytes`).
+    public var nonGPUResidencyBytes: UInt64 {
+        transientExecutionBytes + (nativeDecodeBytes != nil ? mlxCacheBytes : 0)
+    }
+
+    /// Permanent Metal GPU residency of this plan: pinned weights (both dirty
+    /// and clean-mapped), held/streamed expert buffers, KV/recurrent states,
+    /// pass transient, and native Metal buffers, excluding CPU-only or
+    /// already-deducted reserves (``nonGPUResidencyBytes``).
+    public var gpuResidentBytes: UInt64 {
+        let dirtyGPU = requiredBytes > nonGPUResidencyBytes
+            ? requiredBytes - nonGPUResidencyBytes : 0
+        return dirtyGPU + mappedResidentBytes
+    }
+
     /// The context the plan is priced for, in positions.
     public var contextPositions: Int { policy.maximumPositions ?? 1 }
 

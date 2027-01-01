@@ -99,6 +99,10 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
     /// this says which files on disk it replaces and which it removes. Nil for
     /// every other job, and in every record written before updates existed.
     public let update: DownloadUpdateIntent?
+    /// Per-file digest proof captured when a transfer finishes cleanly so an
+    /// interrupted handoff into the verification ledger can be replayed on the
+    /// next launch without re-hashing the downloaded model.
+    public let verificationProof: DownloadVerificationProof?
 
     public init(
         job: DownloadJobID, plan: DownloadPlan, destinationPath: String,
@@ -107,7 +111,8 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
         artifactRootDevice: UInt64? = nil, artifactRootInode: UInt64? = nil,
         options: DownloadOptions,
         fileStates: [String: FileState], runState: DownloadJobSummary.JobState? = nil,
-        createdAt: Date, updatedAt: Date, update: DownloadUpdateIntent? = nil
+        createdAt: Date, updatedAt: Date, update: DownloadUpdateIntent? = nil,
+        verificationProof: DownloadVerificationProof? = nil
     ) {
         self.job = job
         self.plan = plan
@@ -124,6 +129,7 @@ public struct DownloadJobState: Codable, Sendable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.update = update
+        self.verificationProof = verificationProof
     }
 }
 

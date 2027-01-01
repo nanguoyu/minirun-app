@@ -2698,6 +2698,93 @@ final class DownloadManagerTests: XCTestCase {
         XCTAssertEqual(check.requiredBytes, plan.totalBytes - UInt64(whole.count))
     }
 
+    /// P1-1: Preflight and start refuse a volume that lacks persistent file
+    /// identifiers (exFAT / FAT32) before downloading a single byte, and
+    /// `DownloadError.persistentFileIDsUnavailable` round-trips through Codable.
+    func testPreflightRefusesVolumeWithoutPersistentFileIDs() async throws {
+        let base = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let nonPersistent = NonPersistentIDStorage(base: base)
+        let manager = makeManager(storage: nonPersistent)
+        let plan = try await manager.plan(for: descriptor())
+
+        let check = try await manager.preflight(
+            plan, into: DownloadDestination(directory: destination), options: testOptions())
+        XCTAssertFalse(check.fits)
+        XCTAssertTrue(
+            check.refusals.contains {
+                if case .persistentFileIDsUnavailable = $0 { return true }
+                return false
+            }, "expected persistentFileIDsUnavailable refusal, got \(check.refusals)")
+
+        let encoded = try MinirunKitJSON.encoder().encode(check)
+        let decoded = try MinirunKitJSON.decoder().decode(DownloadPreflight.self, from: encoded)
+        XCTAssertEqual(decoded.refusals, check.refusals)
+
+        do {
+            _ = try await manager.start(
+                plan, into: DownloadDestination(directory: destination), options: testOptions())
+            XCTFail("start must refuse a volume without persistent file identifiers")
+        } catch let error as DownloadError {
+            guard case .persistentFileIDsUnavailable = error else {
+                return XCTFail("expected persistentFileIDsUnavailable, got \(error)")
+            }
+        }
+    }
+
+    /// P1-4: A finished download durably persists its per-file
+    /// `DownloadVerificationProof` in `DownloadJobState` so an interrupted
+    /// ledger handoff can be replayed on the next launch.
+    func testFinishedDownloadPersistsVerificationProofInStateStore() async throws {
+        let store = InMemoryDownloadStateStore()
+        let manager = makeManager(stateStore: store)
+        let plan = try await manager.plan(for: descriptor())
+        let job = try await manager.start(
+            plan, into: DownloadDestination(directory: destination), options: testOptions())
+        let events = await drainEvents(of: manager, job: job)
+        XCTAssertNotNil(events.summary)
+
+        let saved = try XCTUnwrap(try store.load(job))
+        XCTAssertEqual(saved.runState, .finished)
+        let proof = try XCTUnwrap(
+            saved.verificationProof,
+            "finished download state must persist DownloadVerificationProof")
+        XCTAssertEqual(proof.model, plan.model)
+        XCTAssertEqual(proof.repository, plan.repo)
+        XCTAssertEqual(proof.files.count, plan.files.count)
+    }
+
+    /// A1: A finished job kept in durable state solely to replay its
+    /// `DownloadVerificationProof` on relaunch must NOT be converted into a
+    /// paused resumable job by `restorePersistedJobs()`.
+    func testRestorePersistedJobsSkipsFinishedJobHoldingVerificationProofWithoutPausing()
+        async throws
+    {
+        let store = InMemoryDownloadStateStore()
+        let firstManager = makeManager(stateStore: store)
+        let plan = try await firstManager.plan(for: descriptor())
+        let job = try await firstManager.start(
+            plan, into: DownloadDestination(directory: destination), options: testOptions())
+        let events = await drainEvents(of: firstManager, job: job)
+        XCTAssertNotNil(events.summary)
+
+        let before = try XCTUnwrap(try store.load(job))
+        XCTAssertEqual(before.runState, .finished)
+        XCTAssertNotNil(before.verificationProof)
+
+        let relaunchedManager = makeManager(stateStore: store)
+        let report = try await relaunchedManager.restorePersistedJobs()
+        XCTAssertTrue(report.restoredJobs.isEmpty)
+        XCTAssertTrue(report.failures.isEmpty)
+        let jobs = await relaunchedManager.jobs()
+        XCTAssertTrue(jobs.isEmpty)
+
+        let after = try XCTUnwrap(try store.load(job))
+        XCTAssertEqual(after.runState, .finished)
+        XCTAssertEqual(after.verificationProof, before.verificationProof)
+    }
+
     // MARK: - Job bookkeeping
 
     func testJobsReportTheirStateAndTheirProgressPartitionsThePlan() async throws {
@@ -2919,4 +3006,28 @@ private final class CapacityRefusingStorage: StorageManaging, @unchecked Sendabl
     func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark {
         try base.resolveBookmarkData(data)
     }
+}
+
+private final class NonPersistentIDStorage: StorageManaging, @unchecked Sendable {
+    private let base: StorageManager
+    init(base: StorageManager) { self.base = base }
+    func volumes() throws -> [VolumeDescriptor] { try base.volumes() }
+    func describe(_ url: URL) -> StorageInfo { base.describe(url) }
+    func freeSpace(at url: URL) -> FreeSpace { base.freeSpace(at: url) }
+    func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
+        base.canHold(bytes: bytes, at: url, headroomBytes: headroomBytes)
+    }
+    func scope(for url: URL) throws -> StorageScope { try base.scope(for: url) }
+    func remember(_ url: URL, as key: StorageKey) throws -> StorageBookmark {
+        try base.remember(url, as: key)
+    }
+    func resolve(_ key: StorageKey) throws -> StorageScope { try base.resolve(key) }
+    func bookmark(_ key: StorageKey) -> StorageBookmark? { base.bookmark(key) }
+    func forget(_ key: StorageKey) { base.forget(key) }
+    func knownLocations() -> [StorageKey] { base.knownLocations() }
+    func bookmarkData(for url: URL) throws -> Data { try base.bookmarkData(for: url) }
+    func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark {
+        try base.resolveBookmarkData(data)
+    }
+    func supportsPersistentFileIDs(at url: URL) -> Bool? { false }
 }

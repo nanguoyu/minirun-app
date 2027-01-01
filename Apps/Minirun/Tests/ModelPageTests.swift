@@ -391,6 +391,99 @@ final class ModelPagePresentationTests: XCTestCase {
                 for: .updateAvailable(bytes: 1), offersShowFiles: false, canRemove: true),
             [.checkFiles, .showInFinder, .removeDownload])
     }
+
+    /// P0-1: On `.needsCheck`, removal errors and verification check notices
+    /// (with their `Copy Details` and `Download Again` action) must surface
+    /// instead of being shadowed by the generic first-chat prompt, while
+    /// blocking state notices on other states remain intact.
+    func testResolvedNoticeSurfacesVerificationAndRemovalErrorsOverNeedsCheckPrompt() {
+        // With no removal or check notice, `.needsCheck` shows the generic prompt.
+        XCTAssertEqual(
+            ModelPagePresentation.resolvedNotice(for: .needsCheck, model: "DeepSeek V4.1")?.text,
+            "Check this model's files before the first chat.")
+
+        // Damaged files notice keeps `.downloadAgain` and `details`.
+        let damaged = UserNotice(
+            "2 files didn't download correctly.", kind: .failure, action: .downloadAgain,
+            details: "Checked every published file: 2 with a wrong digest.")
+        let resolvedDamaged = ModelPagePresentation.resolvedNotice(
+            for: .needsCheck, model: "DeepSeek V4.1", check: damaged)
+        XCTAssertEqual(resolvedDamaged, damaged)
+
+        // Generic check failure strips redundant `.checkFiles` (primary button
+        // is already Check Files) while keeping `.failure` and `details`.
+        let checkFailed = UserNotice(
+            "The file check couldn't finish. Try again.", kind: .failure, action: .checkFiles,
+            details: "ENXIO")
+        let resolvedFailed = ModelPagePresentation.resolvedNotice(
+            for: .needsCheck, model: "DeepSeek V4.1", check: checkFailed)
+        XCTAssertEqual(resolvedFailed?.text, checkFailed.text)
+        XCTAssertEqual(resolvedFailed?.kind, .failure)
+        XCTAssertNil(resolvedFailed?.action)
+        XCTAssertEqual(resolvedFailed?.details, "ENXIO")
+
+        // Removal failure beats both check notice and generic `.needsCheck` prompt.
+        let removal = UserNotice("That didn't work. Try again.", details: "EPERM")
+        XCTAssertEqual(
+            ModelPagePresentation.resolvedNotice(
+                for: .needsCheck, model: "DeepSeek V4.1", removal: removal, check: damaged),
+            removal)
+
+        // While `.checking`, background refusal notice surfaces.
+        let keepOpen = UserNotice.keepOpenToFinishChecking(details: "unavailable")
+        XCTAssertEqual(
+            ModelPagePresentation.resolvedNotice(
+                for: .checking, model: "DeepSeek V4.1", check: keepOpen),
+            keepOpen)
+
+        // Blocking state notices on non-`.needsCheck` states still win.
+        let outOfDate = UserNotice(ModelPagePresentation.outOfDate(model: "Qwen4"))
+        XCTAssertEqual(
+            ModelPagePresentation.resolvedNotice(
+                for: .readyCannotChat(outOfDate), model: "Qwen4", check: damaged),
+            outOfDate)
+    }
+
+    /// A3: Active transfer, update, and removal states own their own progress
+    /// and error UI and must never stack stale `check` or `removal` notices.
+    func testResolvedNoticeSuppressesStaleCheckAndRemovalNoticesDuringActiveTransfersAndRemovals() {
+        let damaged = UserNotice(
+            "3 files didn't download correctly.", kind: .failure,
+            action: .downloadAgain, details: "digest mismatch")
+        let removal = UserNotice("That didn't work. Try again.", details: "EPERM")
+        let activeStates: [ModelPageState] = [
+            .downloading(.starting),
+            .downloading(.downloading(bytes: 100, total: 1000, secondsLeft: 18)),
+            .downloading(.paused(bytes: 100, total: 1000)),
+            .downloading(.failed(bytes: 100, total: 1000, reason: nil)),
+            .updating(bytes: 100, total: 1000),
+            .updatePaused(bytes: 100, total: 1000),
+            .checkingUpdate,
+            .removing,
+        ]
+        for state in activeStates {
+            XCTAssertNil(
+                ModelPagePresentation.resolvedNotice(
+                    for: state, model: "DeepSeek V4.1", removal: removal, check: damaged),
+                "stale notice leaked during \(state)")
+        }
+
+        // `.checking` surfaces keep-open notice, but suppresses unrelated removal notice.
+        let keepOpen = UserNotice.keepOpenToFinishChecking(details: "unavailable")
+        XCTAssertEqual(
+            ModelPagePresentation.resolvedNotice(
+                for: .checking, model: "DeepSeek V4.1", removal: removal, check: keepOpen),
+            keepOpen)
+        XCTAssertNil(
+            ModelPagePresentation.resolvedNotice(
+                for: .checking, model: "DeepSeek V4.1", removal: removal, check: nil))
+
+        // `.needsCheck` still surfaces error notices and `Copy Details`.
+        XCTAssertEqual(
+            ModelPagePresentation.resolvedNotice(
+                for: .needsCheck, model: "DeepSeek V4.1", check: damaged),
+            damaged)
+    }
 }
 
 /// The page's other composed strings: the line under the name, the Technical

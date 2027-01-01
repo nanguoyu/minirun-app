@@ -115,6 +115,18 @@ public enum ArtifactVerificationError: Error, Equatable, CustomStringConvertible
             return "cancelled"
         }
     }
+
+    /// Whether this failure came from a removable drive disappearing or an
+    /// underlying storage I/O disconnect (`ENXIO`, `EIO`, `ENODEV`, `ESTALE`)
+    /// rather than damaged bytes or links inside the folder.
+    public var isDriveDisconnect: Bool {
+        guard case .filesystemUnavailable(_, let reason) = self else { return false }
+        let disconnectStrings = [ENXIO, EIO, ENODEV, ESTALE].map {
+            String(cString: strerror($0)).lowercased()
+        }
+        let lowered = reason.lowercased()
+        return disconnectStrings.contains { !$0.isEmpty && lowered.contains($0) }
+    }
 }
 
 /// A test seam at the same cancellation checkpoint the streaming digester
@@ -124,6 +136,7 @@ struct ArtifactVerifierHooks: Sendable {
     var digestCheckpoint: @Sendable (String) -> Void
     var digestStarted: @Sendable (String) -> Void
     var digestFinished: @Sendable (String) -> Void
+    var digestOverride: (@Sendable (Int32, RepoFile) throws -> FileDigest)?
     var volumeSupportsPersistentIDs: @Sendable (URL) throws -> Bool?
     var descriptorSupportsPersistentIDs: @Sendable (Int32, String) throws -> Bool?
     var descriptorPersistentVolumeIdentity:
@@ -133,6 +146,7 @@ struct ArtifactVerifierHooks: Sendable {
         digestCheckpoint: @escaping @Sendable (String) -> Void = { _ in },
         digestStarted: @escaping @Sendable (String) -> Void = { _ in },
         digestFinished: @escaping @Sendable (String) -> Void = { _ in },
+        digestOverride: (@Sendable (Int32, RepoFile) throws -> FileDigest)? = nil,
         volumeSupportsPersistentIDs: @escaping @Sendable (URL) throws -> Bool? = {
             try ArtifactFilesystemEvidence.persistentIDCapability(at: $0)
         },
@@ -150,6 +164,7 @@ struct ArtifactVerifierHooks: Sendable {
         self.digestCheckpoint = digestCheckpoint
         self.digestStarted = digestStarted
         self.digestFinished = digestFinished
+        self.digestOverride = digestOverride
         self.volumeSupportsPersistentIDs = volumeSupportsPersistentIDs
         self.descriptorSupportsPersistentIDs = descriptorSupportsPersistentIDs
         self.descriptorPersistentVolumeIdentity = descriptorPersistentVolumeIdentity
@@ -384,7 +399,9 @@ public actor ArtifactVerifier {
                 do {
                     let identity = try ArtifactFilesystemEvidence.identity(
                         of: descriptor, path: root.path, expectedDirectory: true)
-                    guard identity == authority.artifactIdentity else {
+                    guard ArtifactFilesystemObjectKey(identity)
+                        == ArtifactFilesystemObjectKey(authority.artifactIdentity)
+                    else {
                         throw ArtifactFilesystemEvidenceError.changed(path: root.path)
                     }
                     rootDescriptor = descriptor
@@ -456,7 +473,10 @@ public actor ArtifactVerifier {
 
         var carriedForwardCount = 0
         var digestedCount = 0
-        var matched: [ArtifactVerifiedFile] = []
+        // Preserve every unvisited file from the prior checkpoint so
+        // re-hashing an early metadata file never wipes out hundreds of
+        // gigabytes of already-verified later files.
+        var checkpointFiles: [String: ArtifactVerifiedFile] = resumable
 
         var ok: [String] = []
         var missing: [String] = []
@@ -467,6 +487,22 @@ public actor ArtifactVerifier {
         var bytesChecked: UInt64 = 0
         var verifiedFiles: [ArtifactVerifiedFile] = []
         var seenObjects: [ArtifactFilesystemObjectKey: String] = [:]
+
+        func persistCheckpoint() {
+            guard !checkpointFiles.isEmpty else {
+                checkpoints?.discard(rootPath: artifact.rootPath, kind: request.kind)
+                return
+            }
+            checkpoints?.record(
+                ArtifactVerificationCheckpoint(
+                    rootPath: artifact.rootPath, model: model, repository: repo,
+                    treeIdentity: treeIdentity,
+                    selectedPlanIdentity: selectedPlanIdentity,
+                    requestKind: request.kind,
+                    persistentVolume: persistentVolume, root: rootIdentity,
+                    updatedAt: Date(),
+                    files: checkpointFiles.values.sorted { $0.path < $1.path }))
+        }
 
         for (offset, file) in selected.enumerated() {
             try Task.checkCancellation()
@@ -482,9 +518,21 @@ public actor ArtifactVerifier {
                     file.path, beneath: rootDescriptor)
             } catch let error as ArtifactFilesystemEvidenceError where error.isMissing {
                 missing.append(file.path)
+                if checkpointFiles.removeValue(forKey: file.path) != nil {
+                    persistCheckpoint()
+                }
                 continue
             } catch {
+                if let reason = Self.driveDisconnectReason(
+                    for: error, rootDescriptor: rootDescriptor)
+                {
+                    throw ArtifactVerificationError.filesystemUnavailable(
+                        path: file.path, reason: reason)
+                }
                 unreadable[file.path] = String(describing: error)
+                if checkpointFiles.removeValue(forKey: file.path) != nil {
+                    persistCheckpoint()
+                }
                 continue
             }
             defer { _ = close(descriptor) }
@@ -494,7 +542,16 @@ public actor ArtifactVerifier {
                 before = try ArtifactFilesystemEvidence.identity(
                     of: descriptor, path: file.path, expectedDirectory: false)
             } catch {
+                if let reason = Self.driveDisconnectReason(
+                    for: error, rootDescriptor: rootDescriptor)
+                {
+                    throw ArtifactVerificationError.filesystemUnavailable(
+                        path: file.path, reason: reason)
+                }
                 unreadable[file.path] = String(describing: error)
+                if checkpointFiles.removeValue(forKey: file.path) != nil {
+                    persistCheckpoint()
+                }
                 continue
             }
             guard before.sizeBytes == file.sizeBytes else {
@@ -502,6 +559,9 @@ public actor ArtifactVerifier {
                     SizeMismatch(
                         path: file.path, expected: file.sizeBytes,
                         found: before.sizeBytes))
+                if checkpointFiles.removeValue(forKey: file.path) != nil {
+                    persistCheckpoint()
+                }
                 bytesChecked = try Self.checkedAdding(
                     bytesChecked, before.sizeBytes,
                     context: "bytes checked after '\(file.path)'")
@@ -553,7 +613,7 @@ public actor ArtifactVerifier {
                     filesystem: before)
                 ok.append(file.path)
                 verifiedFiles.append(carried)
-                matched.append(carried)
+                checkpointFiles[file.path] = carried
                 if accepted.isCarriedForward { carriedForwardCount += 1 }
                 bytesChecked = try Self.checkedAdding(
                     bytesChecked, file.sizeBytes,
@@ -570,7 +630,16 @@ public actor ArtifactVerifier {
                 before = try ArtifactFilesystemEvidence.identityForRecord(
                     of: descriptor, path: file.path, documentIDNotes: &documentIDNotes)
             } catch {
+                if let reason = Self.driveDisconnectReason(
+                    for: error, rootDescriptor: rootDescriptor)
+                {
+                    throw ArtifactVerificationError.filesystemUnavailable(
+                        path: file.path, reason: reason)
+                }
                 unreadable[file.path] = String(describing: error)
+                if checkpointFiles.removeValue(forKey: file.path) != nil {
+                    persistCheckpoint()
+                }
                 continue
             }
 
@@ -593,25 +662,21 @@ public actor ArtifactVerifier {
                     filesystem: after)
                 if digest == file.digest {
                     ok.append(file.path)
-                    matched.append(checked)
+                    checkpointFiles[file.path] = checked
                     // Per file, and not per batch. One K3 payload is minutes of
                     // reading over USB and the record is a few hundred bytes
                     // per entry, so the write is free next to the work it
                     // protects — and a pass killed mid-file loses only that
                     // file rather than a window of them.
-                    checkpoints?.record(
-                        ArtifactVerificationCheckpoint(
-                            rootPath: artifact.rootPath, model: model, repository: repo,
-                            treeIdentity: treeIdentity,
-                            selectedPlanIdentity: selectedPlanIdentity,
-                            requestKind: request.kind,
-                            persistentVolume: persistentVolume, root: rootIdentity,
-                            updatedAt: Date(), files: matched))
+                    persistCheckpoint()
                 } else {
                     wrongDigest.append(
                         DigestMismatch(
                             path: file.path, algorithm: file.digest.algorithm,
                             expected: file.digest.hex, found: digest.hex))
+                    if checkpointFiles.removeValue(forKey: file.path) != nil {
+                        persistCheckpoint()
+                    }
                 }
                 verifiedFiles.append(checked)
             } catch is CancellationError {
@@ -619,7 +684,16 @@ public actor ArtifactVerifier {
             } catch let error as ArtifactVerificationError {
                 throw error
             } catch {
+                if let reason = Self.driveDisconnectReason(
+                    for: error, rootDescriptor: rootDescriptor)
+                {
+                    throw ArtifactVerificationError.filesystemUnavailable(
+                        path: file.path, reason: reason)
+                }
                 unreadable[file.path] = String(describing: error)
+                if checkpointFiles.removeValue(forKey: file.path) != nil {
+                    persistCheckpoint()
+                }
             }
             bytesChecked = try Self.checkedAdding(
                 bytesChecked, file.sizeBytes,
@@ -650,7 +724,8 @@ public actor ArtifactVerifier {
         if report.isComplete {
             let rootAfter = try ArtifactFilesystemEvidence.identity(
                 of: rootDescriptor, path: root.path, expectedDirectory: true)
-            guard rootAfter == rootIdentity else {
+            guard ArtifactFilesystemObjectKey(rootAfter) == ArtifactFilesystemObjectKey(rootIdentity)
+            else {
                 ledger.forget(rootPath: artifact.rootPath)
                 checkpoints?.discard(rootPath: artifact.rootPath, kind: nil)
                 throw ArtifactVerificationError.filesystemChanged(
@@ -844,7 +919,9 @@ public actor ArtifactVerifier {
                 do {
                     let identity = try ArtifactFilesystemEvidence.identity(
                         of: duplicate, path: root.path, expectedDirectory: true)
-                    guard identity == authority.artifactIdentity else {
+                    guard ArtifactFilesystemObjectKey(identity)
+                        == ArtifactFilesystemObjectKey(authority.artifactIdentity)
+                    else {
                         throw ArtifactFilesystemEvidenceError.changed(path: root.path)
                     }
                     rootDescriptor = duplicate
@@ -935,7 +1012,8 @@ public actor ArtifactVerifier {
         try Task.checkCancellation()
         let rootAfter = try ArtifactFilesystemEvidence.identity(
             of: rootDescriptor, path: root.path, expectedDirectory: true)
-        guard rootAfter == rootIdentity else {
+        guard ArtifactFilesystemObjectKey(rootAfter) == ArtifactFilesystemObjectKey(rootIdentity)
+        else {
             throw ArtifactVerificationError.filesystemChanged(
                 path: root.path,
                 reason: "the artifact directory metadata moved while its evidence was recorded")
@@ -989,9 +1067,13 @@ public actor ArtifactVerifier {
         let checkpoint = hooks.digestCheckpoint
         let started = hooks.digestStarted
         let finished = hooks.digestFinished
+        let digestOverride = hooks.digestOverride
         let hashing = Task.detached(priority: .utility) {
             started(file.path)
             defer { finished(file.path) }
+            if let digestOverride {
+                return try digestOverride(descriptor, file)
+            }
             return try FileDigestComputer.digest(
                 ofOpenFileDescriptor: descriptor, algorithm: file.digest.algorithm,
                 cancellationRequested: {
@@ -1128,6 +1210,44 @@ public actor ArtifactVerifier {
             throw ArtifactVerificationError.arithmeticOverflow(context: context)
         }
         return sum
+    }
+
+    private static func disconnectErrno(of error: Error) -> Int32? {
+        let disconnectCodes: Set<Int32> = [ENXIO, EIO, ENODEV, ESTALE]
+        if case ArtifactFilesystemEvidenceError.cannotOpen(_, let code) = error,
+            disconnectCodes.contains(code)
+        {
+            return code
+        }
+        if case ArtifactFilesystemEvidenceError.cannotStat(_, let code) = error,
+            disconnectCodes.contains(code)
+        {
+            return code
+        }
+        if let posix = error as? POSIXError, disconnectCodes.contains(posix.code.rawValue) {
+            return posix.code.rawValue
+        }
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain, disconnectCodes.contains(Int32(ns.code)) {
+            return Int32(ns.code)
+        }
+        return nil
+    }
+
+    private static func driveDisconnectReason(
+        for error: Error, rootDescriptor: Int32
+    ) -> String? {
+        if let code = disconnectErrno(of: error) {
+            return String(cString: strerror(code))
+        }
+        var status = stat()
+        if fstat(rootDescriptor, &status) != 0 {
+            let code = errno
+            if code == ENXIO || code == EIO || code == ENODEV || code == ESTALE {
+                return String(cString: strerror(code))
+            }
+        }
+        return nil
     }
 
     private static func filesystemError(

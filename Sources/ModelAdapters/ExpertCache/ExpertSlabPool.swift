@@ -1985,6 +1985,12 @@ public final class ExpertSlabPool: @unchecked Sendable {
         try slabFor(layer).stacks
     }
 
+    /// Returns the layer index registered for `unitID` (e.g. `"mtp00"`), or
+    /// `nil` when the pool has no layout for that unit.
+    public func layerIndex(forUnit unitID: String) -> Int? {
+        layers.values.first(where: { $0.unitID == unitID })?.layer
+    }
+
     /// Orders the recency stamps and SLRU protected flags of `layer`'s slab
     /// from a completed prefill pass's expert ranking without reading storage,
     /// allocating memory, or modifying read/hit/eviction counters.

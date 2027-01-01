@@ -30,7 +30,7 @@ public struct ModelCatalogSnapshot: Codable, Sendable, Equatable {
     public init(
         schemaVersion: Int = ModelCatalogSnapshot.currentSchemaVersion,
         generatedAt: Date, origin: Origin, models: [ModelDescriptor],
-        retained: [RetainedPublication] = RetainedPublications.all
+        retained: [RetainedPublication] = RetainedPublications.defaultRetained
     ) {
         self.schemaVersion = schemaVersion
         self.generatedAt = generatedAt

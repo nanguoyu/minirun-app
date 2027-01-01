@@ -394,6 +394,167 @@ final class ArtifactVerificationResumeTests: XCTestCase {
         XCTAssertEqual(resumed.digestedPaths.count, files.count - 2)
     }
 
+    /// P1-5: Re-hashing an early file whose metadata moved (such as `index.json`
+    /// or `README.md`) must preserve all later, unvisited files already stored
+    /// in the checkpoint rather than overwriting the checkpoint with only the
+    /// single early file.
+    func testResumingAfterEarlyFileRehashPreservesUnvisitedCheckpointEntries() async throws {
+        let files = repoFiles()
+        let catalog = makeCatalog(files: files)
+        let checkpoints = InMemoryVerificationCheckpointStore()
+        let ledger = makeLedger()
+        let artifact = try discover(catalog: catalog, ledger: ledger)
+
+        // Pass 1: interrupt while hashing the 5th file so 4 files
+        // (`index.json`, `layer00`, `layer01`, `layer02`) are checkpointed.
+        let firstLedger = DigestLedger(pauseAfterStarts: 5)
+        let firstPass = Task {
+            try await makeVerifier(
+                catalog: catalog, ledger: ledger, checkpoints: checkpoints, files: files,
+                digestLedger: firstLedger
+            ).verify(artifact, .full)
+        }
+        await firstLedger.waitUntilPaused()
+        firstPass.cancel()
+        firstLedger.resume()
+        _ = try? await firstPass.value
+
+        let key = checkpointKey(artifact: artifact, files: files)
+        let initialSaved = try XCTUnwrap(checkpoints.checkpoint(matching: key))
+        XCTAssertEqual(initialSaved.files.count, 4)
+
+        // Touch `index.json` (first in sorted order) so its mtime moves while
+        // its contents still match the published digest; this forces pass 2 to
+        // re-hash `index.json` before visiting `layer00..layer02`.
+        let indexURL = artifactURL.appendingPathComponent("index.json")
+        let indexData = try Data(contentsOf: indexURL)
+        try indexData.write(to: indexURL, options: .atomic)
+
+        // Pass 2: after `index.json` finishes re-hashing, pause on the very
+        // next file that has to be digested (`layer03/weights.bin`, start #2)
+        // — or even if cancelled right after `index.json` finishes — the
+        // checkpoint MUST still contain all 4 files, not shrink to 1.
+        let secondLedger = DigestLedger(pauseAfterStarts: 2)
+        let secondPass = Task {
+            try await makeVerifier(
+                catalog: catalog, ledger: ledger, checkpoints: checkpoints, files: files,
+                digestLedger: secondLedger
+            ).verify(artifact, .full)
+        }
+        await secondLedger.waitUntilPaused()
+        secondPass.cancel()
+        secondLedger.resume()
+        _ = try? await secondPass.value
+
+        let afterSecond = try XCTUnwrap(checkpoints.checkpoint(matching: key))
+        XCTAssertEqual(
+            afterSecond.files.count, 4,
+            "re-hashing index.json must preserve the 3 unvisited checkpointed payloads")
+        XCTAssertEqual(
+            Set(afterSecond.files.map(\.path)),
+            Set(initialSaved.files.map(\.path)))
+    }
+
+    /// P1-5: Finder or Files creating `.DS_Store` inside the artifact root
+    /// directory during a long verification pass bumps the directory's mtime
+    /// without replacing the directory inode or touching any verified file.
+    /// The pass must still succeed and record durable evidence.
+    func testFinderDSStoreCreatedMidPassDoesNotDiscardVerification() async throws {
+        let files = repoFiles()
+        let catalog = makeCatalog(files: files)
+        let checkpoints = InMemoryVerificationCheckpointStore()
+        let ledger = makeLedger()
+        let artifact = try discover(catalog: catalog, ledger: ledger)
+        let authority = try ArtifactVerificationRoot.open(
+            relativeComponents: ["artifact"], beneath: location)
+
+        let midPass = DigestLedger(pauseAfterStarts: 2)
+        let pass = Task {
+            try await makeVerifier(
+                catalog: catalog, ledger: ledger, checkpoints: checkpoints, files: files,
+                digestLedger: midPass
+            ).verify(artifact, .full, rootedAt: authority)
+        }
+        await midPass.waitUntilPaused()
+        // Simulate Finder/Files writing `.DS_Store` into the artifact root while
+        // the verification pass is running.
+        try Data("Bud1".utf8).write(to: artifactURL.appendingPathComponent(".DS_Store"))
+        midPass.resume()
+
+        let report = try await pass.value
+        XCTAssertTrue(report.isComplete)
+        XCTAssertEqual(
+            try discover(catalog: catalog, ledger: ledger).verification, .fullyVerified)
+
+        // Creating another sidecar file after verification must not invalidate
+        // the durable verification record or runtime authority either.
+        try Data("thumb".utf8).write(to: artifactURL.appendingPathComponent(".DS_Store"))
+        let redicovered = try discover(catalog: catalog, ledger: ledger)
+        XCTAssertEqual(redicovered.verification, .fullyVerified)
+        let record = try XCTUnwrap(
+            ledger.record(
+                matching: ArtifactVerificationLookup(
+                    rootPath: redicovered.rootPath, model: .kimiK3,
+                    repository: HuggingFaceRepoRef(
+                        repoID: "fixture/K3-minirun", revision: Self.revision),
+                    index: redicovered.index)))
+        let freshRoot = try ArtifactVerificationRoot.open(
+            relativeComponents: ["artifact"], beneath: location)
+        XCTAssertNoThrow(
+            try ArtifactRuntimeAuthority(
+                root: freshRoot, evidence: try XCTUnwrap(record.evidence)))
+    }
+
+    /// P1-2: A mid-pass USB drive disconnect (`ENXIO` / `EIO`) aborts cleanly
+    /// with `.filesystemUnavailable` (`isDriveDisconnect == true`) without
+    /// wiping the checkpoint from earlier files or calling the model damaged.
+    func testMidPassDriveDisconnectThrowsFilesystemUnavailableAndPreservesCheckpoint() async throws
+    {
+        let files = repoFiles()
+        let catalog = makeCatalog(files: files)
+        let checkpoints = InMemoryVerificationCheckpointStore()
+        let ledger = makeLedger()
+        let artifact = try discover(catalog: catalog, ledger: ledger)
+
+        let tree = HuggingFaceTreeClient(
+            transport: ResumeTreeTransport(body: treeBody(files)),
+            endpoint: URL(string: "https://resume.invalid")!)
+        let countLock = NSLock()
+        var digested = 0
+        let verifier = ArtifactVerifier(
+            tree: tree, catalog: catalog, ledger: ledger, checkpoints: checkpoints,
+            hooks: ArtifactVerifierHooks(
+                digestOverride: { descriptor, file in
+                    let n = countLock.withLock { () -> Int in
+                        digested += 1
+                        return digested
+                    }
+                    if n == 3 {
+                        throw POSIXError(.ENXIO)
+                    }
+                    return try FileDigestComputer.digest(
+                        ofOpenFileDescriptor: descriptor, algorithm: file.digest.algorithm)
+                },
+                volumeSupportsPersistentIDs: { _ in true },
+                descriptorSupportsPersistentIDs: { _, _ in true }))
+
+        do {
+            _ = try await verifier.verify(artifact, .full)
+            XCTFail("ENXIO mid-pass must throw filesystemUnavailable")
+        } catch let error as ArtifactVerificationError {
+            guard case .filesystemUnavailable = error else {
+                return XCTFail("expected filesystemUnavailable, got \(error)")
+            }
+            XCTAssertTrue(error.isDriveDisconnect, "ENXIO must be classified as a drive disconnect")
+        }
+
+        let key = checkpointKey(artifact: artifact, files: files)
+        let saved = try XCTUnwrap(
+            checkpoints.checkpoint(matching: key),
+            "drive disconnect must preserve the checkpoint from the first 2 completed files")
+        XCTAssertEqual(saved.files.count, 2)
+    }
+
     // MARK: - Fixture
 
     private static let readme = Data("resume fixture\n".utf8)

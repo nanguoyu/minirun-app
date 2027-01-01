@@ -728,6 +728,7 @@ final class DownloadController {
             case .cancelled:
                 state = .cancelled(Self.snapshot(from: progress, plan: plan))
             case .invalidOption, .destinationNotWritable, .destinationIsReadOnlyVolume,
+                .persistentFileIDsUnavailable,
                 .revisionMoved, .rangeNotSupported, .sizeMismatch, .digestMismatch,
                 .digestUnavailable, .unknownJob, .jobNotPaused, .jobAlreadyRunning,
                 .statePersistenceFailed, .spaceUnknown:
@@ -1010,6 +1011,8 @@ enum DestinationRefusal: Equatable, Sendable {
     /// Too little space, counting the space the app keeps free.
     case insufficientSpace(neededBytes: UInt64, detail: String)
     case readOnly(detail: String)
+    /// The drive lacks persistent file identifiers (such as exFAT or FAT32).
+    case requiresAPFS(detail: String)
     /// The folder cannot be written or created.
     case cannotSave(detail: String)
     /// The drive does not report its free space.
@@ -1047,6 +1050,8 @@ enum DestinationRefusal: Equatable, Sendable {
                 neededBytes: overflowed ? .max : total, detail: error.description)
         case .destinationIsReadOnlyVolume:
             self = .readOnly(detail: error.description)
+        case .persistentFileIDsUnavailable:
+            self = .requiresAPFS(detail: error.description)
         case .destinationNotWritable:
             self = .cannotSave(detail: error.description)
         case .spaceUnknown:
@@ -1070,6 +1075,8 @@ enum DestinationRefusal: Equatable, Sendable {
                 details: detail)
         case .readOnly(let detail):
             return UserNotice("This drive is read-only.", details: detail)
+        case .requiresAPFS(let detail):
+            return UserNotice("This drive needs APFS format to store models.", details: detail)
         case .cannotSave(let detail):
             return UserNotice(
                 "Minirun can't save to this folder. Choose another.", details: detail)

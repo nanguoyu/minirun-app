@@ -460,22 +460,28 @@ struct ModelPageStateBlock: View {
     }
 
     /// The state's notice, then what the last check or removal of the copy
-    /// left to say.
+    /// left to say. On `.needsCheck`, a removal failure or check notice
+    /// replaces the generic first-chat prompt so errors and `Copy Details`
+    /// remain reachable.
     private var notice: UserNotice? {
         let name =
             showsDescribedCopy
             ? model.displayName(of: modelID)
             : (model.entry(modelID)?.descriptor.compactName ?? modelID.rawValue)
-        if let notice = ModelPagePresentation.notice(for: state, model: name) { return notice }
-        guard showsDescribedCopy else { return nil }
-        let copies = model.installed.installations(of: modelID)
-        if let removal = copies.lazy.compactMap(model.localCopyRemovalNotice).first {
-            return removal
+        let removal: UserNotice?
+        let check: UserNotice?
+        if showsDescribedCopy {
+            let copies = model.installed.installations(of: modelID)
+            removal = copies.lazy.compactMap(model.localCopyRemovalNotice).first
+            check = model.installed.copyToCheck(for: modelID).flatMap {
+                model.installed.verificationNotices[$0.rootPath]
+            }
+        } else {
+            removal = nil
+            check = nil
         }
-        guard let copy = model.installed.copyToCheck(for: modelID),
-            let check = model.installed.verificationNotices[copy.rootPath]
-        else { return nil }
-        return ModelPagePresentation.checkNotice(check, for: state)
+        return ModelPagePresentation.resolvedNotice(
+            for: state, model: name, removal: removal, check: check)
     }
 }
 
@@ -1206,6 +1212,37 @@ enum ModelPagePresentation {
             notice.action = nil
         }
         return notice
+    }
+
+    /// Resolves the single notice displayed under the model page header.
+    /// Active transfer, update, and removal states own their own progress and
+    /// error UI so stale check or removal notices never stack beneath them.
+    /// On `.needsCheck`, any removal failure or check notice (such as damaged
+    /// files, APFS requirement, links, or stopped check) beats the generic
+    /// first-chat prompt so the user sees the real error and `Copy Details`.
+    /// On `.checking`, a check notice (such as the keep-open background notice)
+    /// surfaces beside the progress bar.
+    static func resolvedNotice(
+        for state: ModelPageState, model: String,
+        removal: UserNotice? = nil, check: UserNotice? = nil
+    ) -> UserNotice? {
+        switch state {
+        case .downloading, .updating, .updatePaused, .checkingUpdate, .removing:
+            return nil
+        case .needsCheck:
+            if let removal { return removal }
+            if let check { return checkNotice(check, for: state) }
+            return notice(for: state, model: model)
+        case .checking:
+            if let check { return checkNotice(check, for: state) }
+            return notice(for: state, model: model)
+        case .notDownloaded, .notSupported, .readyCannotChat, .driveAway, .incomplete,
+            .updateFailed, .updateUnfinished, .updateCheckFailed, .unsupported:
+            return notice(for: state, model: model)
+        case .ready, .readyNewerRelease, .readyUpdateAvailable, .updateAvailable:
+            if let removal { return removal }
+            return check.map { checkNotice($0, for: state) }
+        }
     }
 
     /// The one button, or nil when the state has none.

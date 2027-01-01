@@ -82,6 +82,19 @@ public final class Qwen4NativeMTP {
     private var registeredResidencyBuffers: [MTLBuffer] = []
     private var registeredRowsBuffers: [MTLBuffer] = []
 
+    // 1-layer GPU slot-resolve hit-chain state (shared with `Qwen4NativePass`
+    // in production so zero extra buffers are allocated; allocated lazily only
+    // for standalone held-pool tests without a parent `Qwen4NativePass`).
+    private let sharedHitChain: Qwen4NativeHitChain?
+    private var ownHitChain: Qwen4NativeHitChain?
+    private weak var attachedSlotTablePool: Qwen4ExpertSlabPool?
+    private var boundSlabGeneration: UInt64 = 0
+
+    /// Observability counters (unit tests & diagnostics).
+    private(set) var lastRunCommandBufferCount = 0
+    private(set) var hitChainHits = 0
+    private(set) var hitChainMisses = 0
+
     /// Tests only: forces multi-run expert-major execution on `n = 2...4` even
     /// when experts are resident or the held pool is wide enough for the union.
     var expertRunWidthForTesting: Int?
@@ -116,6 +129,7 @@ public final class Qwen4NativeMTP {
         mtpLayer.activationBytes
             + (mtpLayer.rows?.buffer.length ?? 0)
             + (ownRowsWorkspace?.bytes ?? 0)
+            + (ownHitChain?.allocatedBytes ?? 0)
             + fusionBufferBytes
             + fusionBinder.copiedBytes
             + mtpHead.allocatedBytes
@@ -169,7 +183,8 @@ public final class Qwen4NativeMTP {
         behaviour: Qwen4ArtifactBehaviour,
         eps: Float,
         kernels: Qwen4NativeLayer.Kernels,
-        workspace sharedWorkspace: Qwen4NativeLayer.Workspace? = nil
+        workspace sharedWorkspace: Qwen4NativeLayer.Workspace? = nil,
+        hitChain sharedHitChain: Qwen4NativeHitChain? = nil
     ) throws {
         guard Self.supports(weights: weights, head: head) else {
             throw Qwen4Error.unsupportedArchitecture(
@@ -311,6 +326,7 @@ public final class Qwen4NativeMTP {
         self.normEmbedTG = normEmbedTG
         self.normHiddenTG = normHiddenTG
         self.rowCapacity = initRows
+        self.sharedHitChain = sharedHitChain
 
         self.embeddedStaging = try makeBuf(initRows * D * e)
         self.streamsStaging = try makeBuf(initRows * S * D * e)
@@ -335,12 +351,113 @@ public final class Qwen4NativeMTP {
     }
 
     deinit {
+        if let ownHitChain,
+            attachedSlotTablePool?.attachedGPUSlotTable === ownHitChain.slotTableBuffer
+        {
+            attachedSlotTablePool?.detachGPUSlotTable()
+        }
         if let residency = kernels.residency {
-            let toRemove = registeredResidencyBuffers + registeredRowsBuffers
+            var toRemove = registeredResidencyBuffers + registeredRowsBuffers
+            if let ownHitChain { toRemove += ownHitChain.allBuffers }
             if !toRemove.isEmpty {
                 residency.remove(toRemove, commit: true)
             }
         }
+    }
+
+    // MARK: - 1-layer GPU hit-chain helpers
+
+    /// Resolves the shared `Qwen4NativeHitChain` (or lazily allocates a
+    /// standalone one for tests without a parent `Qwen4NativePass`), binds
+    /// `mtp00`'s live slab stacks when needed, and ensures `pool`'s GPU slot
+    /// table is attached to `hitChain.slotTableBuffer`.
+    private func prepareHitChain(
+        for pool: Qwen4ExpertSlabPool, layerIndex: Int
+    ) throws -> Qwen4NativeHitChain {
+        let expertCount = mtpLayer.shape.experts
+        let hc: Qwen4NativeHitChain
+        if let shared = sharedHitChain,
+            layerIndex < shared.layerCount,
+            shared.expertCount == expertCount
+        {
+            hc = shared
+        } else if let own = ownHitChain,
+            layerIndex < own.layerCount,
+            own.expertCount == expertCount
+        {
+            hc = own
+        } else {
+            let made = try Qwen4NativeHitChain(
+                device: kernels.device,
+                layerCount: Swift.max(1, layerIndex + 1),
+                expertCount: expertCount,
+                bufferOptions: kernels.sharedBufferOptions)
+            if let old = ownHitChain {
+                if attachedSlotTablePool?.attachedGPUSlotTable === old.slotTableBuffer {
+                    attachedSlotTablePool?.detachGPUSlotTable()
+                }
+                kernels.residency?.replace(removing: old.allBuffers, adding: made.allBuffers, commit: true)
+            } else {
+                kernels.residency?.add(made.allBuffers, commit: true)
+            }
+            ownHitChain = made
+            hc = made
+        }
+
+        // Ensure `slabs[layerIndex]` is allocated and bound before attaching
+        // the GPU slot table or pinning the GPU batch.
+        let gen = pool.slabGeneration
+        if attachedSlotTablePool !== pool || boundSlabGeneration != gen || mtpLayer.boundExpertsKey == nil {
+            try mtpLayer.bindExperts(try pool.slabStacks(layer: layerIndex))
+            boundSlabGeneration = gen
+        }
+        if pool.attachedGPUSlotTable !== hc.slotTableBuffer {
+            if ownHitChain === hc,
+                attachedSlotTablePool !== pool,
+                attachedSlotTablePool?.attachedGPUSlotTable === hc.slotTableBuffer
+            {
+                attachedSlotTablePool?.detachGPUSlotTable()
+            }
+            try pool.attachGPUSlotTable(
+                hc.slotTableBuffer, layerCount: hc.layerCount, expertCount: hc.expertCount)
+        }
+        attachedSlotTablePool = pool
+        return hc
+    }
+
+    /// Encodes `q4n_resolve_expert_slots` (single-row) or
+    /// `q4n_resolve_expert_slots_rows` (multi-row) for `mtpLayer`.
+    private func encodeResolveSlots(
+        _ encoder: MTLComputeCommandEncoder,
+        hitChain: Qwen4NativeHitChain,
+        layerIndex: Int,
+        multiRow: Bool
+    ) {
+        let idsRef: Qwen4NativeLayer.Ref
+        let outRef: Qwen4NativeLayer.Ref
+        let pipelineName: String
+        if multiRow {
+            let r = mtpLayer.rows!
+            idsRef = r.ref(r.layout.ids)
+            outRef = r.ref(r.layout.entries)
+            pipelineName = "q4n_resolve_expert_slots_rows"
+        } else {
+            idsRef = mtpLayer.ids
+            outRef = mtpLayer.slots
+            pipelineName = "q4n_resolve_expert_slots"
+        }
+        encoder.setComputePipelineState(mtpLayer.pipelines[pipelineName]!)
+        encoder.setBuffer(idsRef.buffer, offset: idsRef.offset, index: 0)
+        encoder.setBuffer(hitChain.slotTableBuffer, offset: 0, index: 1)
+        encoder.setBuffer(outRef.buffer, offset: outRef.offset, index: 2)
+        encoder.setBuffer(hitChain.controlBuffer, offset: 0, index: 3)
+        encoder.setBuffer(hitChain.controlBuffer, offset: hitChain.templateArgsOffset, index: 4)
+        encoder.setBuffer(hitChain.controlBuffer, offset: hitChain.activeArgsOffset, index: 5)
+        encoder.setBuffer(
+            hitChain.controlBuffer, offset: hitChain.resolveParamsOffset(layer: layerIndex), index: 6)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: 1, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
     }
 
     // MARK: - Input fusion
@@ -658,6 +775,7 @@ public final class Qwen4NativeMTP {
             }
 
             let draftResult = drafts ? try mtpHead.readMarginResult() : nil
+            lastRunCommandBufferCount = 1
             var nextCache = cache
             mtpLayer.commitAppended(to: &nextCache)
             eval(nextCache.arrays)
@@ -665,29 +783,123 @@ public final class Qwen4NativeMTP {
             return (mtpLayer.outputHidden, draftResult)
         }
 
-        // Held expert pool: CB 1 (embed? + fusion + front), host route + lease, CB 2 (back + optional margin head).
+        // Held expert pool: when backed by a real slab pool, fuse fusion + front
+        // + GPU slot resolve + gated (back + optional margin head) into ONE
+        // command buffer on all-hit; on any miss, release the batch pin without
+        // mutating SLRU state and run CB 2 (back + optional margin head) after
+        // acquiring the missed experts via `operand`.
         guard let experts else {
             throw Qwen4Error.operatorInput("native MTP: held experts store missing")
         }
-        guard let cb1 = kernels.makeCommandBuffer(),
-            let enc1 = kernels.makeComputeEncoder(on: cb1)
-        else {
-            throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
+        var ranFront = false
+        if let heldPool = experts.heldSlabPool,
+            heldPool.width <= Int(Int16.max),
+            mtpLayer.shape.topK <= 8,
+            let mtpLayerIdx = heldPool.layerIndex(forUnit: unit)
+        {
+            let hc = try prepareHitChain(for: heldPool, layerIndex: mtpLayerIdx)
+            if let batchPin = heldPool.beginGPUBatch(layers: mtpLayerIdx..<(mtpLayerIdx + 1)) {
+                var activePin: ExpertSlabPool.GPUBatchPin? = batchPin
+                defer { activePin?.releaseWithoutHits() }
+
+                guard let cb1 = kernels.makeCommandBuffer(),
+                    let enc1 = kernels.makeComputeEncoder(on: cb1)
+                else {
+                    throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
+                }
+                var enc1Ended = false
+                defer { if !enc1Ended { enc1.endEncoding() } }
+                hc.resetControl()
+                var gate = hc.makeGate()
+                if let embedEncode {
+                    embedEncode(enc1)
+                    kernels.barrier(enc1)
+                }
+                encodeFusion(
+                    into: enc1, embedded: embedRef, streams: streamsRef, rows: 1,
+                    output: mtpLayer.hiddenIn)
+                kernels.barrier(enc1)
+                mtpLayer.encode(enc1, only: nil, part: .front)
+                kernels.barrier(enc1)
+                encodeResolveSlots(enc1, hitChain: hc, layerIndex: mtpLayerIdx, multiRow: false)
+                enc1.memoryBarrier(scope: .buffers)
+                let enableStart = gate.count
+                mtpLayer.encode(enc1, only: nil, part: .back, gate: &gate)
+                if drafts {
+                    kernels.barrier(enc1)
+                    try mtpHead.encodeMargin(
+                        into: enc1, streams: Qwen4NativeLayer.Ref(mtpLayer.hiddenOut),
+                        draftTokenIDs: draftTokenIDs, draftTokenVersion: draftTokenVersion,
+                        gate: &gate)
+                }
+                hc.writeResolveParams(
+                    Qwen4NativeHitChain.ResolveParams(
+                        layerIndex: Int32(mtpLayerIdx),
+                        expertStride: Int32(mtpLayer.shape.experts),
+                        rows: 1,
+                        topK: Int32(mtpLayer.shape.topK),
+                        enableStart: Int32(enableStart),
+                        enableCount: Int32(gate.count - enableStart)),
+                    layer: mtpLayerIdx)
+                hc.zeroActiveArgs(count: gate.count)
+                enc1Ended = true
+                enc1.endEncoding()
+                cb1.commit()
+                cb1.waitUntilCompleted()
+                if let error = cb1.error {
+                    throw Qwen4Error.operatorInput("native MTP: hit-chain command buffer failed: \(error)")
+                }
+
+                let ctrl = hc.readControl()
+                if ctrl.stopped == 0 {
+                    guard ctrl.completedLayers == 1 else {
+                        throw Qwen4Error.operatorInput(
+                            "native MTP hit-chain: completed \(ctrl.completedLayers) of 1 layer")
+                    }
+                    let ids = mtpLayer.routedExperts
+                    let union = Array(Set(ids)).sorted()
+                    batchPin.complete(recordingHits: [(layer: mtpLayerIdx, experts: union)])
+                    activePin = nil
+                    hitChainHits += 1
+                    lastRunCommandBufferCount = 1
+                    let draftResult = drafts ? try mtpHead.readMarginResult() : nil
+                    var nextCache = cache
+                    mtpLayer.commitAppended(to: &nextCache)
+                    eval(nextCache.arrays)
+                    cache = nextCache
+                    return (mtpLayer.outputHidden, draftResult)
+                }
+                guard Int(ctrl.stoppedLayer) == mtpLayerIdx else {
+                    throw Qwen4Error.operatorInput(
+                        "native MTP hit-chain: invalid stoppedLayer \(ctrl.stoppedLayer) for \(mtpLayerIdx)")
+                }
+                batchPin.releaseWithoutHits()
+                activePin = nil
+                hitChainMisses += 1
+                ranFront = true
+            }
         }
-        if let embedEncode {
-            embedEncode(enc1)
+        if !ranFront {
+            guard let cb1 = kernels.makeCommandBuffer(),
+                let enc1 = kernels.makeComputeEncoder(on: cb1)
+            else {
+                throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
+            }
+            if let embedEncode {
+                embedEncode(enc1)
+                kernels.barrier(enc1)
+            }
+            encodeFusion(
+                into: enc1, embedded: embedRef, streams: streamsRef, rows: 1,
+                output: mtpLayer.hiddenIn)
             kernels.barrier(enc1)
-        }
-        encodeFusion(
-            into: enc1, embedded: embedRef, streams: streamsRef, rows: 1,
-            output: mtpLayer.hiddenIn)
-        kernels.barrier(enc1)
-        mtpLayer.encode(enc1, only: nil, part: .front)
-        enc1.endEncoding()
-        cb1.commit()
-        cb1.waitUntilCompleted()
-        if let error = cb1.error {
-            throw Qwen4Error.operatorInput("native MTP: front command buffer failed: \(error)")
+            mtpLayer.encode(enc1, only: nil, part: .front)
+            enc1.endEncoding()
+            cb1.commit()
+            cb1.waitUntilCompleted()
+            if let error = cb1.error {
+                throw Qwen4Error.operatorInput("native MTP: front command buffer failed: \(error)")
+            }
         }
 
         let ids = mtpLayer.routedExperts
@@ -735,6 +947,7 @@ public final class Qwen4NativeMTP {
         }
 
         let draftResult = drafts ? try mtpHead.readMarginResult() : nil
+        lastRunCommandBufferCount = 2
         cache = nextCache
         return (mtpLayer.outputHidden, draftResult)
     }
@@ -816,26 +1029,129 @@ public final class Qwen4NativeMTP {
         try mtpLayer.setCacheRows(cache, rows: n)
         try mtpLayer.checkReady()
 
-        // CB 1: [embed?] + fusion -> rows.hiddenIn + rows front.
-        guard let cb1 = kernels.makeCommandBuffer(),
-            let enc1 = kernels.makeComputeEncoder(on: cb1)
-        else {
-            throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
+        // Held slab pool 1-layer GPU hit-chain fast path: fuse [embed?] + fusion
+        // + rows front + GPU slot resolve + gated (rows experts + rows combine +
+        // optional margin head) into ONE command buffer on all-hit. On any miss
+        // (including `union.count > heldPool.width`), release the pin untouched
+        // and fall through to the multi-run CPU `operand` back path.
+        var ranFront = false
+        if !resident,
+            expertRunWidthForTesting == nil,
+            let heldPool = experts?.heldSlabPool,
+            heldPool.width <= Int(Int16.max),
+            mtpLayer.shape.topK <= 8,
+            n * mtpLayer.shape.topK <= 64,
+            let mtpLayerIdx = heldPool.layerIndex(forUnit: unit)
+        {
+            let hc = try prepareHitChain(for: heldPool, layerIndex: mtpLayerIdx)
+            if let batchPin = heldPool.beginGPUBatch(layers: mtpLayerIdx..<(mtpLayerIdx + 1)) {
+                var activePin: ExpertSlabPool.GPUBatchPin? = batchPin
+                defer { activePin?.releaseWithoutHits() }
+
+                guard let cb1 = kernels.makeCommandBuffer(),
+                    let enc1 = kernels.makeComputeEncoder(on: cb1)
+                else {
+                    throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
+                }
+                var enc1Ended = false
+                defer { if !enc1Ended { enc1.endEncoding() } }
+                hc.resetControl()
+                var gate = hc.makeGate()
+                if let embedEncode {
+                    embedEncode(enc1)
+                    kernels.barrier(enc1)
+                }
+                encodeFusion(
+                    into: enc1, embedded: embedRef, streams: streamsRef, rows: n,
+                    output: mtpLayer.rows!.hiddenIn)
+                kernels.barrier(enc1)
+                mtpLayer.encodeRowsFront(enc1, rows: n)
+                kernels.barrier(enc1)
+                encodeResolveSlots(enc1, hitChain: hc, layerIndex: mtpLayerIdx, multiRow: true)
+                enc1.memoryBarrier(scope: .buffers)
+                let enableStart = gate.count
+                mtpLayer.encodeRowsExperts(
+                    enc1, rows: n, first: 0, count: n * mtpLayer.shape.topK, gate: &gate)
+                kernels.barrier(enc1)
+                mtpLayer.encodeRowsCombine(enc1, rows: n, gate: &gate)
+                if drafts {
+                    kernels.barrier(enc1)
+                    let lastOffset = (n - 1) * streams * hidden * kernels.activationBytes
+                    let lastRef = Qwen4NativeLayer.Ref(mtpLayer.rows!.hiddenOut, offset: lastOffset)
+                    try mtpHead.encodeMargin(
+                        into: enc1, streams: lastRef, draftTokenIDs: draftTokenIDs,
+                        draftTokenVersion: draftTokenVersion, gate: &gate)
+                }
+                hc.writeResolveParams(
+                    Qwen4NativeHitChain.ResolveParams(
+                        layerIndex: Int32(mtpLayerIdx),
+                        expertStride: Int32(mtpLayer.shape.experts),
+                        rows: Int32(n),
+                        topK: Int32(mtpLayer.shape.topK),
+                        enableStart: Int32(enableStart),
+                        enableCount: Int32(gate.count - enableStart)),
+                    layer: mtpLayerIdx)
+                hc.zeroActiveArgs(count: gate.count)
+                enc1Ended = true
+                enc1.endEncoding()
+                cb1.commit()
+                cb1.waitUntilCompleted()
+                if let error = cb1.error {
+                    throw Qwen4Error.operatorInput("native MTP: rows hit-chain command buffer failed: \(error)")
+                }
+
+                let ctrl = hc.readControl()
+                if ctrl.stopped == 0 {
+                    guard ctrl.completedLayers == 1 else {
+                        throw Qwen4Error.operatorInput(
+                            "native MTP rows hit-chain: completed \(ctrl.completedLayers) of 1 layer")
+                    }
+                    let ids = mtpLayer.routedExperts(rows: n)
+                    let union = Array(Set(ids.flatMap { $0 })).sorted()
+                    batchPin.complete(recordingHits: [(layer: mtpLayerIdx, experts: union)])
+                    activePin = nil
+                    hitChainHits += 1
+                    lastRunCommandBufferCount = 1
+                    let draftResult = drafts ? try mtpHead.readMarginResult() : nil
+                    var nextCache = cache
+                    mtpLayer.commitRows(count: n, to: &nextCache)
+                    eval(nextCache.arrays)
+                    cache = nextCache
+                    return (mtpLayer.rowsOutputHidden(n), draftResult)
+                }
+                guard Int(ctrl.stoppedLayer) == mtpLayerIdx else {
+                    throw Qwen4Error.operatorInput(
+                        "native MTP rows hit-chain: invalid stoppedLayer \(ctrl.stoppedLayer) for \(mtpLayerIdx)")
+                }
+                batchPin.releaseWithoutHits()
+                activePin = nil
+                hitChainMisses += 1
+                ranFront = true
+            }
         }
-        if let embedEncode {
-            embedEncode(enc1)
+
+        if !ranFront {
+            // CB 1: [embed?] + fusion -> rows.hiddenIn + rows front.
+            guard let cb1 = kernels.makeCommandBuffer(),
+                let enc1 = kernels.makeComputeEncoder(on: cb1)
+            else {
+                throw Qwen4Error.operatorInput("native MTP: no command buffer or compute encoder")
+            }
+            if let embedEncode {
+                embedEncode(enc1)
+                kernels.barrier(enc1)
+            }
+            encodeFusion(
+                into: enc1, embedded: embedRef, streams: streamsRef, rows: n,
+                output: mtpLayer.rows!.hiddenIn)
             kernels.barrier(enc1)
-        }
-        encodeFusion(
-            into: enc1, embedded: embedRef, streams: streamsRef, rows: n,
-            output: mtpLayer.rows!.hiddenIn)
-        kernels.barrier(enc1)
-        mtpLayer.encodeRowsFront(enc1, rows: n)
-        enc1.endEncoding()
-        cb1.commit()
-        cb1.waitUntilCompleted()
-        if let error = cb1.error {
-            throw Qwen4Error.operatorInput("native MTP: rows front command buffer failed: \(error)")
+            mtpLayer.encodeRowsFront(enc1, rows: n)
+            enc1.endEncoding()
+            cb1.commit()
+            cb1.waitUntilCompleted()
+            if let error = cb1.error {
+                throw Qwen4Error.operatorInput("native MTP: rows front command buffer failed: \(error)")
+            }
         }
 
         let ids = mtpLayer.routedExperts(rows: n)
@@ -925,6 +1241,7 @@ public final class Qwen4NativeMTP {
         if !cacheEvaluated { eval(nextCache.arrays) }
 
         let draftResult = drafts ? try mtpHead.readMarginResult() : nil
+        lastRunCommandBufferCount = 1 + runs.count
         cache = nextCache
         return (mtpLayer.rowsOutputHidden(n), draftResult)
     }

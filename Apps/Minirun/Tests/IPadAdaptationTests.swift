@@ -714,4 +714,75 @@ extension IPadAdaptationTests {
         model.handleMemoryPressure()
         XCTAssertEqual(cleanupCalls, 2)
     }
+
+    /// P1-3: While a foreground file verification pass is in flight, the idle
+    /// timer stays disabled so iPadOS does not auto-lock the screen mid-check.
+    func testIdleTimerStaysDisabledDuringForegroundVerification() async throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-idle-verify-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let artifactDir = scratch.appendingPathComponent("k3-copy", isDirectory: true)
+        try FileManager.default.createDirectory(at: artifactDir, withIntermediateDirectories: true)
+        try Data(
+            """
+            {"format":"quantized_tile_container","source_repo":"moonshotai/Kimi-K3",
+             "source_revision":"9f62e4e9fffbd0a83ddd60e1c209d828994b3569",
+             "files":372,"bytes":1559976181760}
+            """.utf8
+        ).write(to: artifactDir.appendingPathComponent("index.json"))
+
+        let storage = StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
+        var gateContinuation: CheckedContinuation<Void, Never>?
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            verificationOperation: { artifact, _, _, _, _ in
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    gateContinuation = continuation
+                }
+                return VerificationReport(
+                    job: DownloadJobID(), model: artifact.model ?? .kimiK3,
+                    depth: .digestEverything, checkedAt: Date(),
+                    ok: ["index.json"], missing: [], wrongSize: [], wrongDigest: [],
+                    unreadable: [:], extraneous: [])
+            })
+        installed.addLocation(scratch)
+        for _ in 0..<400 where installed.isScanning || installed.scanCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let copy = try XCTUnwrap(installed.preferredArtifact(for: .kimiK3))
+
+        let model = AppModel(
+            entries: CatalogFixtures.all,
+            catalogSnapshot: CatalogFixtures.snapshot,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: storage,
+            downloadServices: .unavailable("test"),
+            installed: installed,
+            startDiscovery: false)
+        let lifecycle = RecordingAppProcessLifecycle()
+        model.processLifecycle = lifecycle
+        model.transitionScene(to: .active)
+        XCTAssertFalse(lifecycle.isIdleTimerDisabled)
+
+        let task = Task { await installed.verify(copy, .full) }
+        for _ in 0..<400 where gateContinuation == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(lifecycle.isWorkActivityActive)
+        XCTAssertTrue(
+            lifecycle.isIdleTimerDisabled,
+            "idle timer must stay disabled while verification runs in the foreground")
+
+        model.transitionScene(to: .inactive)
+        XCTAssertFalse(lifecycle.isIdleTimerDisabled)
+        model.transitionScene(to: .active)
+        XCTAssertTrue(lifecycle.isIdleTimerDisabled)
+
+        gateContinuation?.resume()
+        await task.value
+        XCTAssertFalse(lifecycle.isIdleTimerDisabled)
+    }
 }

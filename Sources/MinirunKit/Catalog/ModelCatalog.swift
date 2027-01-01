@@ -132,18 +132,25 @@ public actor ModelCatalog {
                     + "at \(reference.repository.revision)")
         }
 
-        let existing =
-            (memo ?? (try? cache?.load()) ?? bundledSnapshot)
-            .reconcilingWithBundledRecognition()
+        let cachedExisting: ModelCatalogSnapshot?
+        if let memo, memo.origin != .bundled {
+            cachedExisting = memo
+        } else if let loaded = try? cache?.load(), loaded.origin != .bundled {
+            cachedExisting = loaded
+        } else {
+            cachedExisting = nil
+        }
+        let existingModels = cachedExisting?.reconcilingWithBundledRecognition().models ?? []
         let repositoryID = reference.repository.repoID
-        var models = existing.models.filter { model in
+        var models = existingModels.filter { model in
             guard model.id != descriptor.id else { return false }
             return model.source.repo?.repoID.caseInsensitiveCompare(repositoryID) != .orderedSame
         }
         models.append(descriptor)
         let merged = ModelCatalogSnapshot(
             generatedAt: Date(), origin: .live,
-            models: models.sorted { $0.id.rawValue < $1.id.rawValue })
+            models: models.sorted { $0.id.rawValue < $1.id.rawValue },
+            retained: cachedExisting?.retained ?? bundledSnapshot.retained)
         memo = merged
         guard let cache else {
             return CatalogRefreshResult(snapshot: merged, cacheWarning: nil)

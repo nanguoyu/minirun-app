@@ -206,6 +206,9 @@ extension Qwen4NativeLayer {
         var hiddenOut: MTLBuffer
         /// `name/rows`.
         var pipelines = [String: MTLComputePipelineState]()
+        /// Pipeline keys (`name/rows`) compiled against the dedicated
+        /// 1-row-per-simdgroup (`*_1r`) single-read 3/4-bit entrypoints.
+        var oneRowPipelines = Set<String>()
         /// The routed-expert row groups a gate and up threadgroup takes:
         /// what the pipeline holds, capped at 4 (256 threads/TG, 32 tiles at
         /// I = 512).
@@ -252,6 +255,16 @@ extension Qwen4NativeLayer {
             throw Qwen4Error.unsupportedArchitecture("native rows: no buffer of \(layout.length) B")
         }
         let made = Rows(workspace: workspace, buffer: buffer, layout: layout, hiddenIn: hiddenIn, hiddenOut: hiddenOut)
+        let isBF16 = kernels.activationBytes == 2
+        func is34(_ bits: Int) -> Bool { bits == 3 || bits == 4 }
+        func isUniform34(_ m: Matrix) -> Bool {
+            let b0 = m.partQuant(0).0
+            return is34(b0) && m.partQuant(1).0 == b0 && m.partQuant(2).0 == b0 && m.partQuant(3).0 == b0
+        }
+        let downKAligned = ((shape.streams * shape.hidden) / 8) % 512 == 0
+        let upKAligned = shape.lowRank % 512 == 0
+        let inKAligned = shape.hidden % 512 == 0
+        let outKAligned = (Int(attention.vDim) / 2) % 512 == 0
         func bg(_ m: Matrix) -> (Int, Int) { (m.bits, m.groupSize) }
         for n in 1...workspace.rows {
             func add(
@@ -262,32 +275,71 @@ extension Qwen4NativeLayer {
                 made.pipelines["\(key)/\(n)"] = try kernels.specializedRows(
                     name, a, b, c, d, rows: n, aligned: aligned)
             }
+            func addOneRowOrFallback(
+                _ key: String, _ baseName: String, _ oneRowName: String, _ eligible: Bool, _ minThreads: Int,
+                _ a: (Int, Int), _ b: (Int, Int) = (8, 64), _ c: (Int, Int) = (8, 64), _ d: (Int, Int) = (8, 64),
+                aligned: Bool = true
+            ) throws {
+                if eligible {
+                    let pipe = try kernels.specializedRows(oneRowName, a, b, c, d, rows: n, aligned: aligned)
+                    if pipe.maxTotalThreadsPerThreadgroup >= minThreads {
+                        made.pipelines["\(key)/\(n)"] = pipe
+                        made.oneRowPipelines.insert("\(key)/\(n)")
+                        return
+                    }
+                }
+                try add(key, baseName, a, b, c, d, aligned: aligned)
+            }
             try add("q4n_stream_norms_rows", "q4n_stream_norms_rows", (8, 64))
-            try add("q4n_mixer_down_rows/attention", "q4n_mixer_down_rows",
-                attentionDown.partQuant(0), attentionDown.partQuant(1),
+            try addOneRowOrFallback(
+                "q4n_mixer_down_rows/attention", "q4n_mixer_down_rows", "q4n_mixer_down_rows_1r",
+                isBF16 && n >= 3 && downKAligned
+                    && is34(attentionDown.partQuant(0).0)
+                    && attentionDown.partQuant(0).0 == attentionDown.partQuant(1).0,
+                256, attentionDown.partQuant(0), attentionDown.partQuant(1),
                 aligned: attentionDown.isPacked2ByteAligned)
-            try add("q4n_mixer_up_rows/attention", "q4n_mixer_up_rows", bg(attentionUp),
+            try addOneRowOrFallback(
+                "q4n_mixer_up_rows/attention", "q4n_mixer_up_rows", "q4n_mixer_up_rows_1r",
+                isBF16 && n >= 3 && upKAligned && is34(attentionUp.bits),
+                128 * shape.streams, bg(attentionUp),
                 aligned: attentionUp.isPacked2ByteAligned)
-            try add("q4n_mixer_down_rows/feedForward", "q4n_mixer_down_rows",
-                feedForwardDown.partQuant(0), feedForwardDown.partQuant(1),
+            try addOneRowOrFallback(
+                "q4n_mixer_down_rows/feedForward", "q4n_mixer_down_rows", "q4n_mixer_down_rows_1r",
+                isBF16 && n >= 3 && downKAligned
+                    && is34(feedForwardDown.partQuant(0).0)
+                    && feedForwardDown.partQuant(0).0 == feedForwardDown.partQuant(1).0,
+                256, feedForwardDown.partQuant(0), feedForwardDown.partQuant(1),
                 aligned: feedForwardDown.isPacked2ByteAligned)
-            try add("q4n_mixer_up_rows/feedForward", "q4n_mixer_up_rows", bg(feedForwardUp),
+            try addOneRowOrFallback(
+                "q4n_mixer_up_rows/feedForward", "q4n_mixer_up_rows", "q4n_mixer_up_rows_1r",
+                isBF16 && n >= 3 && upKAligned && is34(feedForwardUp.bits),
+                128 * shape.streams, bg(feedForwardUp),
                 aligned: feedForwardUp.isPacked2ByteAligned)
             if let part = gatedDeltaNetPart {
-                try add("q4n_gdn_in_rows", "q4n_gdn_in_rows",
-                    part.inProjection.partQuant(0), part.inProjection.partQuant(1),
+                try addOneRowOrFallback(
+                    "q4n_gdn_in_rows", "q4n_gdn_in_rows", "q4n_gdn_in_rows_1r",
+                    isBF16 && n >= 3 && inKAligned && isUniform34(part.inProjection),
+                    256, part.inProjection.partQuant(0), part.inProjection.partQuant(1),
                     part.inProjection.partQuant(2), part.inProjection.partQuant(3),
                     aligned: part.inProjection.isPacked2ByteAligned)
                 try add("q4n_gdn_recurrence_rows", "q4n_gdn_recurrence_rows", (8, 64))
-                try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection),
+                try addOneRowOrFallback(
+                    "q4n_out_update_rows", "q4n_out_update_rows", "q4n_out_update_rows_1r",
+                    isBF16 && n >= 3 && outKAligned && is34(part.outProjection.bits),
+                    256, bg(part.outProjection),
                     aligned: part.outProjection.isPacked2ByteAligned)
             } else if let part = sparseAttentionPart {
-                try add("q4n_qsa_in_rows", "q4n_qsa_in_rows",
-                    part.inProjection.partQuant(0), part.inProjection.partQuant(1),
+                try addOneRowOrFallback(
+                    "q4n_qsa_in_rows", "q4n_qsa_in_rows", "q4n_qsa_in_rows_1r",
+                    isBF16 && n >= 3 && inKAligned && isUniform34(part.inProjection),
+                    256, part.inProjection.partQuant(0), part.inProjection.partQuant(1),
                     part.inProjection.partQuant(2), part.inProjection.partQuant(3),
                     aligned: part.inProjection.isPacked2ByteAligned)
                 try add("q4n_qsa_attend_rows", "q4n_qsa_attend_rows", (8, 64))
-                try add("q4n_out_update_rows", "q4n_out_update_rows", bg(part.outProjection),
+                try addOneRowOrFallback(
+                    "q4n_out_update_rows", "q4n_out_update_rows", "q4n_out_update_rows_1r",
+                    isBF16 && n >= 3 && outKAligned && is34(part.outProjection.bits),
+                    256, bg(part.outProjection),
                     aligned: part.outProjection.isPacked2ByteAligned)
             }
             try add("q4n_router_shared_rows", "q4n_router_shared_rows",
@@ -691,16 +743,23 @@ extension Qwen4NativeLayer {
                 params(p, at: 6)
                 dispatch(size((s.hidden + 7) / 8), size(32 * s.streams))
             } else {
-                pipeline("q4n_mixer_down_rows/" + role)
+                let downPipeKey = "q4n_mixer_down_rows/" + role
+                pipeline(downPipeKey)
                 buffers([r(normed), down.packed, down.scales, down.biases, r(low)])
                 params(p, at: 5)
                 buffers(down.arrays(ofPart: 1), from: 6)
-                let mixerRows = 4 * mixerRowGroups
-                dispatch(size((mixRows + mixerRows - 1) / mixerRows), size(256 * mixerRowGroups))
-                pipeline("q4n_mixer_up_rows/" + role)
+                if rows.oneRowPipelines.contains("\(downPipeKey)/\(n)") {
+                    dispatch(size((mixRows + 7) / 8), size(256))
+                } else {
+                    let mixerRows = 4 * mixerRowGroups
+                    dispatch(size((mixRows + mixerRows - 1) / mixerRows), size(256 * mixerRowGroups))
+                }
+                let upPipeKey = "q4n_mixer_up_rows/" + role
+                pipeline(upPipeKey)
                 buffers([r(low), r(normed), up.packed, up.scales, up.biases, r(mixed)])
                 params(p, at: 6)
-                dispatch(size(s.hidden / 4), size(32 * s.streams))
+                let useUp1R = rows.oneRowPipelines.contains("\(upPipeKey)/\(n)")
+                dispatch(size(s.hidden / 4), size(useUp1R ? 128 * s.streams : 32 * s.streams))
             }
         }
         func outUpdate(_ x: MTLBuffer, _ projection: Matrix) {
@@ -719,7 +778,11 @@ extension Qwen4NativeLayer {
                     r(w.hiddenMid),
                 ])
                 params(attention, at: 7)
-                dispatch(size((s.hidden + 7) / 8), size(128))
+                if rows.oneRowPipelines.contains("q4n_out_update_rows/\(n)") {
+                    dispatch(size((s.hidden + 7) / 8), size(256))
+                } else {
+                    dispatch(size((s.hidden + 7) / 8), size(128))
+                }
             }
         }
 
@@ -749,7 +812,8 @@ extension Qwen4NativeLayer {
                 params(attention, at: 13)
                 otherParts(part.inProjection, from: 14)
                 buffers([rows.ref(layout.rawRows)], from: 23)
-                dispatch(size((part.inProjection.rows + 7) / 8), size(64))
+                let useIn1R = rows.oneRowPipelines.contains("q4n_gdn_in_rows/\(n)")
+                dispatch(size((part.inProjection.rows + 7) / 8), size(useIn1R ? 256 : 64))
             }
             current += 1
             if only == nil || only == current {
@@ -784,7 +848,8 @@ extension Qwen4NativeLayer {
                 ])
                 params(attention, at: 5)
                 otherParts(part.inProjection, from: 6)
-                dispatch(size((part.inProjection.rows + 7) / 8), size(64))
+                let useIn1R = rows.oneRowPipelines.contains("q4n_qsa_in_rows/\(n)")
+                dispatch(size((part.inProjection.rows + 7) / 8), size(useIn1R ? 256 : 64))
             }
             // Each row's norms, RoPE and key at its position, in order: a
             // row's group key reads the raw keys of the rows before it.

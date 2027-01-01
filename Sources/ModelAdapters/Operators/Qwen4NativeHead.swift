@@ -964,7 +964,8 @@ public final class Qwen4NativeHead {
         into encoder: MTLComputeCommandEncoder,
         streams inputRef: Qwen4NativeLayer.Ref,
         draftTokenIDs: [UInt32]? = nil,
-        draftTokenVersion: UInt64 = 0
+        draftTokenVersion: UInt64 = 0,
+        gate: UnsafeMutablePointer<Qwen4IndirectDispatchGate>? = nil
     ) throws {
         guard !allocatesLogits, let partialTop2Val, let outMargin, let argmaxMarginFinalPipeline,
             let draftTokenIDsBuf
@@ -1034,15 +1035,24 @@ public final class Qwen4NativeHead {
             D: Int32(hidden), S: Int32(streams), L: Int32(lowRank), V: Int32(vocabularySize),
             activeV: Int32(activeV), normMode: normMode, eps: eps, numTGs: Int32(activeTGs))
 
+        @inline(__always)
+        func emit(_ groups: MTLSize, _ threads: MTLSize) {
+            if let gate {
+                gate.pointee.dispatch(encoder, groups: groups, threads: threads)
+            } else {
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threads)
+            }
+        }
+
         // 0. Stream RMSNorms: grid (S, 1), TG (normTG).
         encoder.setComputePipelineState(streamNormsPipeline)
         encoder.setBuffer(inputRef.buffer, offset: inputRef.offset, index: 0)
         encoder.setBuffer(normWeight.buffer, offset: normWeight.offset, index: 1)
         encoder.setBuffer(normed, offset: 0, index: 2)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 3)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: streams, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: normTG, height: 1, depth: 1))
+            MTLSize(width: normTG, height: 1, depth: 1))
 
         // 1. Final mixer down: grid (ceil(L / 8), 1), TG (64).
         kernels.barrier(encoder)
@@ -1053,9 +1063,9 @@ public final class Qwen4NativeHead {
         encoder.setBuffer(mixerDown.biases.buffer, offset: mixerDown.biases.offset, index: 3)
         encoder.setBuffer(low, offset: 0, index: 4)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 5)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: (lowRank + 7) / 8, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+            MTLSize(width: 64, height: 1, depth: 1))
 
         // 2. Final mixer up + mean over streams: grid (ceil(D / 4), 1), TG (32 * S).
         kernels.barrier(encoder)
@@ -1067,9 +1077,9 @@ public final class Qwen4NativeHead {
         encoder.setBuffer(mixerUp.biases.buffer, offset: mixerUp.biases.offset, index: 4)
         encoder.setBuffer(mixed, offset: 0, index: 5)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 6)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: (hidden + 3) / 4, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32 * streams, height: 1, depth: 1))
+            MTLSize(width: 32 * streams, height: 1, depth: 1))
 
         // 3. Zero-logits lm_head + per-TG top-1/top-2 & finite partials.
         kernels.barrier(encoder)
@@ -1083,9 +1093,9 @@ public final class Qwen4NativeHead {
         encoder.setBuffer(partialTop2Val, offset: 0, index: 6)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 7)
         encoder.setBuffer(draftTokenIDsBuf, offset: 0, index: 8)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: activeTGs, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: 32 * effectiveSG, height: 1, depth: 1))
+            MTLSize(width: 32 * effectiveSG, height: 1, depth: 1))
 
         // 4. Final top-1 + top-2 margin + finite reduction: grid (1, 1).
         kernels.barrier(encoder)
@@ -1098,9 +1108,9 @@ public final class Qwen4NativeHead {
         encoder.setBuffer(outMargin, offset: 0, index: 4)
         encoder.setBuffer(outNonFinite, offset: 0, index: 5)
         encoder.setBytes(&params, length: MemoryLayout<Parameters>.stride, index: 6)
-        encoder.dispatchThreadgroups(
+        emit(
             MTLSize(width: 1, height: 1, depth: 1),
-            threadsPerThreadgroup: MTLSize(width: argmaxTG, height: 1, depth: 1))
+            MTLSize(width: argmaxTG, height: 1, depth: 1))
     }
 
     /// Reads the single-row top-1 id and top-1 minus top-2 margin written by

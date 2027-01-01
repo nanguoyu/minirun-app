@@ -454,7 +454,7 @@ public final class Qwen4NativeLayer {
                 rowsLibrary = library
                 let madeCache = Qwen4NativePipelineCache(
                     device: device, label: "qwen4-layer-rows", source: source,
-                    compileSignature: "\(compileSignature)|rowsMax=\(Qwen4NativeLayerRowsKernels.maximumRows)",
+                    compileSignature: "\(compileSignature)|rowsMax=\(Qwen4NativeLayerRowsKernels.maximumRows)|rsr=1",
                     cacheDirectory: pipelineCacheDirectory)
                 rowsPipelineCache = madeCache
                 rowsCache = madeCache

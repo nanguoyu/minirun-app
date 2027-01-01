@@ -588,7 +588,9 @@ public final class ArtifactVerificationRoot: @unchecked Sendable {
 
         let heldArtifact = try ArtifactFilesystemEvidence.identity(
             of: artifactDescriptor, path: rootURL.path, expectedDirectory: true)
-        guard heldArtifact == artifactIdentity else {
+        guard ArtifactFilesystemObjectKey(heldArtifact)
+            == ArtifactFilesystemObjectKey(artifactIdentity)
+        else {
             throw ArtifactFilesystemEvidenceError.changed(path: rootURL.path)
         }
 
@@ -597,7 +599,9 @@ public final class ArtifactVerificationRoot: @unchecked Sendable {
         defer { _ = close(replayed) }
         let replayedIdentity = try ArtifactFilesystemEvidence.identity(
             of: replayed, path: rootURL.path, expectedDirectory: true)
-        guard replayedIdentity == artifactIdentity else {
+        guard ArtifactFilesystemObjectKey(replayedIdentity)
+            == ArtifactFilesystemObjectKey(artifactIdentity)
+        else {
             throw ArtifactFilesystemEvidenceError.changed(path: rootURL.path)
         }
 
@@ -1260,7 +1264,7 @@ public final class ArtifactRuntimeAuthority: @unchecked Sendable {
                 throw ArtifactFilesystemEvidenceError.changed(path: root.rootURL.path)
             }
         }
-        guard ArtifactFilesystemEvidence.durableIdentityMatches(
+        guard ArtifactFilesystemEvidence.durableDirectoryIdentityMatches(
             current: root.artifactIdentity, stored: evidence.root,
             persistentVolume: evidence.persistentVolume)
         else {
@@ -1436,6 +1440,49 @@ enum ArtifactFilesystemEvidence {
         return values.volumeSupportsPersistentIDs
     }
 
+    /// Whether the volume containing `url` (or its nearest existing ancestor
+    /// directory) reports both persistent file object identifiers
+    /// (`VOL_CAP_FMT_PERSISTENTOBJECTIDS`) and a canonical volume UUID
+    /// (`ATTR_VOL_UUID`). Returns `nil` when access is blocked (such as an
+    /// unscoped sandbox path) rather than walking up past permission errors
+    /// onto another volume.
+    static func supportsPersistentFileIDs(at url: URL) -> Bool? {
+        var candidate = url.standardizedFileURL.resolvingSymlinksInPath()
+        while true {
+            let opened: (fd: Int32, code: Int32) = candidate.withUnsafeFileSystemRepresentation {
+                path in
+                guard let path else { return (-1, EINVAL) }
+                let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                return fd >= 0 ? (fd, 0) : (-1, errno)
+            }
+            if opened.fd >= 0 {
+                let fd = opened.fd
+                defer { _ = close(fd) }
+                do {
+                    guard try persistentIDCapability(of: fd, path: candidate.path) == true else {
+                        return false
+                    }
+                    return try persistentVolumeIdentity(of: fd, path: candidate.path) != nil
+                } catch let error as ArtifactFilesystemEvidenceError {
+                    if case .cannotStat(_, let code) = error,
+                        code == ENOTSUP || code == EOPNOTSUPP || code == EINVAL
+                    {
+                        return false
+                    }
+                    return nil
+                } catch {
+                    return nil
+                }
+            }
+            guard opened.code == ENOENT || opened.code == ENOTDIR else {
+                return nil
+            }
+            let parent = candidate.deletingLastPathComponent().standardizedFileURL
+            if parent.path == candidate.path { return nil }
+            candidate = parent
+        }
+    }
+
     /// Query volume identity semantics from the descriptor whose objects will
     /// actually be evidenced. A path-based `URLResourceValues` query can race
     /// onto another mounted volume even while the verifier safely holds the
@@ -1502,6 +1549,23 @@ enum ArtifactFilesystemEvidence {
             && current.modificationNanoseconds == stored.modificationNanoseconds
             && current.statusChangeSeconds == stored.statusChangeSeconds
             && current.statusChangeNanoseconds == stored.statusChangeNanoseconds
+    }
+
+    /// Directory identity tracks the directory object itself (`inode` on a
+    /// persistent volume, or `device + inode` on a legacy record). Directory
+    /// timestamps and entry size move whenever Finder, Files, or Spotlight
+    /// creates a `.DS_Store` or thumbnail sidecar inside the folder without
+    /// altering any verified model file; every verified file continues to
+    /// require exact ``durableIdentityMatches(current:stored:persistentVolume:)``.
+    static func durableDirectoryIdentityMatches(
+        current: ArtifactFilesystemIdentity,
+        stored: ArtifactFilesystemIdentity,
+        persistentVolume: ArtifactPersistentVolumeIdentity?
+    ) -> Bool {
+        guard persistentVolume != nil else {
+            return ArtifactFilesystemObjectKey(current) == ArtifactFilesystemObjectKey(stored)
+        }
+        return current.inode == stored.inode
     }
 
     static func openPayload(_ path: String, beneath root: Int32) throws -> Int32 {
@@ -1602,7 +1666,7 @@ enum ArtifactFilesystemEvidence {
             }
         }
         let rootBefore = opened.identity
-        guard durableIdentityMatches(
+        guard durableDirectoryIdentityMatches(
             current: rootBefore, stored: evidence.root,
             persistentVolume: evidence.persistentVolume)
         else {
@@ -1621,7 +1685,8 @@ enum ArtifactFilesystemEvidence {
         }
         defer { _ = close(current.descriptor) }
         let pathIdentity = current.identity
-        guard pathIdentity == rootBefore else {
+        guard ArtifactFilesystemObjectKey(pathIdentity) == ArtifactFilesystemObjectKey(rootBefore)
+        else {
             throw ArtifactFilesystemEvidenceError.changed(path: rootURL.path)
         }
     }
@@ -1644,7 +1709,7 @@ enum ArtifactFilesystemEvidence {
             }
         }
         let rootBefore = try hooks.filesystemIdentity(root, rootPath, true)
-        guard durableIdentityMatches(
+        guard durableDirectoryIdentityMatches(
             current: rootBefore, stored: evidence.root,
             persistentVolume: evidence.persistentVolume)
         else {
@@ -1694,7 +1759,8 @@ enum ArtifactFilesystemEvidence {
         _ = try validateFiles(exactCurrentIdentities: firstPass)
 
         let rootAfter = try hooks.filesystemIdentity(root, rootPath, true)
-        guard rootAfter == rootBefore else {
+        guard ArtifactFilesystemObjectKey(rootAfter) == ArtifactFilesystemObjectKey(rootBefore)
+        else {
             throw ArtifactFilesystemEvidenceError.changed(path: rootPath)
         }
     }

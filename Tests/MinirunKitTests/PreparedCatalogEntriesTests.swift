@@ -18,7 +18,7 @@ final class PreparedCatalogEntriesTests: XCTestCase {
         let url = try XCTUnwrap(BundledCatalog.resourceURL())
         XCTAssertEqual(
             FileDigestComputer.sha256(of: try Data(contentsOf: url)),
-            "f8facc862f778a88aedfe1ecf0eaf683225125847779e88c956da8402e0a6f23")
+            "eab9791dde2ca7fbc581e9b526c9a1fb55610150063765e0214d8b4254f742f7")
         XCTAssertEqual(ModelCatalog.bundled.models.count, 7)
     }
 

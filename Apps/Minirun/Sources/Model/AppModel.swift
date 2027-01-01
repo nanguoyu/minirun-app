@@ -930,11 +930,13 @@ final class AppModel {
             if localAPIServer.isRunning || isLocalAPIServerGenerating { return true }
         #endif
         return run.isRunning || hasActiveDownload || installed.verificationInFlight != nil
+            || installed.hasActiveDownloadEvidenceWork
     }
 
     func updateProcessLifecycle() {
         processLifecycle.setWorkActivityActive(hasActiveProcessWork)
-        processLifecycle.setIdleTimerDisabled(run.isRunning && sceneState == .active)
+        processLifecycle.setIdleTimerDisabled(
+            (run.isRunning || installed.verificationInFlight != nil) && sceneState == .active)
     }
 
     private func beginBackgroundStopDrain() {
@@ -1114,7 +1116,7 @@ final class AppModel {
             }
         }
         continuedDownloads.removeAll { controller in left.contains { $0 === controller } }
-        guard !held.isEmpty else { return nil }
+        guard !held.isEmpty || installed.hasActiveDownloadEvidenceWork else { return nil }
         for controller in held where !continuedDownloads.contains(where: { $0 === controller }) {
             continuedDownloads.append(controller)
         }
@@ -1362,6 +1364,14 @@ final class AppModel {
 
     private(set) var entries: [CatalogEntry]
     private(set) var snapshot: ModelCatalogSnapshot
+    /// Model IDs whose descriptors in ``snapshot`` came from a live Hub
+    /// resolution or a persisted live/cached snapshot rather than from the
+    /// build's bundled recognition fallback.
+    private var resolvedCatalogIDs: Set<ModelID>
+    /// Bundled recognition descriptors merged back into partial live/cached
+    /// snapshots so offline verified local models on disk never lose identity
+    /// or chat availability when another repository is resolved individually.
+    private let recognitionFallback: ModelCatalogSnapshot?
     /// Metadata derived from the exact rooted artifact most recently prepared
     /// for this model. It is deliberately launch-local: discovery and complete
     /// verification remain the authority for whether a copy may run, while
@@ -1420,6 +1430,7 @@ final class AppModel {
     /// in one launch. The follow-up resolves only the matching repository, not
     /// every published model tree.
     private var didRequestPublishedRefreshForLocalDivergence = false
+    private var isRefreshingPublishedForLocalDivergence = false
     /// False for every ephemeral review/refusal model. Such a model must not
     /// touch the network or the product catalog cache merely because a sample
     /// Models screen appeared.
@@ -1525,6 +1536,9 @@ final class AppModel {
         /// only from a successful live refresh or its successful cache.
         entries injectedEntries: [CatalogEntry]? = nil,
         catalogSnapshot injectedSnapshot: ModelCatalogSnapshot? = nil,
+        initialPublishedModels: [PublishedModelReference]? = nil,
+        initialResolvedCatalogIDs: Set<ModelID>? = nil,
+        recognitionFallback: ModelCatalogSnapshot? = nil,
         catalogService injectedCatalogService: ModelCatalog? = nil,
         catalogCache injectedCatalogCache: (any CatalogCache)? = nil,
         allowsLiveCatalogRefresh: Bool = true,
@@ -1583,7 +1597,16 @@ final class AppModel {
         let entries = injectedEntries ?? AppCatalogAdapter.entries(from: initialSnapshot)
         self.entries = entries
         self.snapshot = initialSnapshot
-        self.publishedModels = Self.publishedReferences(from: initialSnapshot)
+        self.recognitionFallback = recognitionFallback
+        if let initialResolvedCatalogIDs {
+            self.resolvedCatalogIDs = initialResolvedCatalogIDs
+        } else if injectedEntries != nil || initialSnapshot.origin != .bundled {
+            self.resolvedCatalogIDs = Set(entries.map(\.id))
+        } else {
+            self.resolvedCatalogIDs = []
+        }
+        self.publishedModels =
+            initialPublishedModels ?? Self.publishedReferences(from: initialSnapshot)
         self.publishedModelsOrigin = initialSnapshot.origin
         self.hasCompletedPublishedModelLoad =
             injectedEntries != nil || initialSnapshot.origin != .bundled
@@ -1593,7 +1616,8 @@ final class AppModel {
             self.catalogCache = injectedCatalogCache
         } else {
             let cache: any CatalogCache = injectedCatalogCache ?? FileCatalogCache.default
-            self.catalogService = ModelCatalog(bundled: initialSnapshot, cache: cache)
+            self.catalogService = ModelCatalog(
+                bundled: recognitionFallback ?? initialSnapshot, cache: cache)
             self.catalogCache = cache
         }
         self.runtimes = injectedRuntimes
@@ -1845,6 +1869,13 @@ final class AppModel {
         installed.onVerificationStateChanged = { [weak self] _ in
             self?.updateProcessLifecycle()
         }
+        installed.onPendingDownloadEvidenceChanged = { [weak self] _ in
+            self?.updateProcessLifecycle()
+            self?.refreshDownloadContinuation()
+        }
+        installed.onDownloadEvidenceSettled = { [weak self] rootPath in
+            self?.retireSettledFinishedDownloads(at: rootPath)
+        }
         self.userDefaultsObserver = NotificationObserverToken(
             name: UserDefaults.didChangeNotification,
             object: userDefaults
@@ -1980,13 +2011,20 @@ final class AppModel {
         // (`publishedModelsForPresentation`) — but it is enough to name what is
         // already on the disk, which is what a scan needs and what the ledger
         // is entitled to be asked with.
-        let initialSnapshot = cachedSnapshot
-            ?? ProductCatalogPolicy.applying(to: ModelCatalog.bundled)
+        let bundledRecognition = ProductCatalogPolicy.applying(to: ModelCatalog.bundled)
+        let initialResolvedCatalogIDs: Set<ModelID> =
+            cachedSnapshot.map { Set($0.models.map(\.id)) } ?? []
+        let initialPublishedModels: [PublishedModelReference] =
+            cachedSnapshot.map(Self.publishedReferences(from:)) ?? []
+        let initialSnapshot =
+            cachedSnapshot.map {
+                Self.mergingBundledRecognition(into: $0, bundled: bundledRecognition)
+            } ?? bundledRecognition
         let catalogService = catalogService
             ?? hubTransport.map {
                 ModelCatalog(
                     live: HuggingFaceCatalogSource(transport: $0),
-                    bundled: initialSnapshot, cache: effectiveCatalogCache)
+                    bundled: bundledRecognition, cache: effectiveCatalogCache)
             }
         let shouldLoadPublishedModels =
             cachedSnapshot == nil || loadedCache?.needsPublishedRefresh == true
@@ -2029,6 +2067,9 @@ final class AppModel {
         // fixture. What is on the disk comes from the scan or from nowhere.
         let model = AppModel(
             catalogSnapshot: initialSnapshot,
+            initialPublishedModels: initialPublishedModels,
+            initialResolvedCatalogIDs: initialResolvedCatalogIDs,
+            recognitionFallback: bundledRecognition,
             catalogService: catalogService, catalogCache: effectiveCatalogCache,
             runtimes: .product,
             store: conversations.store,
@@ -2074,9 +2115,31 @@ final class AppModel {
 
     private static var bundledRecognizedReposFingerprint: String {
         HuggingFaceCatalogSource.recognizedRepos.keys
-            .map { $0.lowercased() }
+            .map { repoID -> String in
+                let lowered = repoID.lowercased()
+                let pinned = ModelCatalog.bundled.models.first {
+                    $0.source.repo?.repoID.caseInsensitiveCompare(repoID) == .orderedSame
+                }?.source.repo?.revision ?? ""
+                return pinned.isEmpty ? lowered : "\(lowered)@\(pinned)"
+            }
             .sorted()
             .joined(separator: "\n")
+    }
+
+    /// Whether a cached descriptor holds an earlier commit listed in
+    /// ``RetainedPublications/earlierCommits`` while this build's bundled
+    /// catalogue already pins a newer commit of the same repository.
+    private static func isStaleEarlierCommitCacheEntry(_ descriptor: ModelDescriptor) -> Bool {
+        guard let cachedRepo = descriptor.source.repo,
+            let bundledRepo = ModelCatalog.bundled.descriptor(descriptor.id)?.source.repo,
+            cachedRepo.repoID.caseInsensitiveCompare(bundledRepo.repoID) == .orderedSame,
+            cachedRepo.revision != bundledRepo.revision
+        else { return false }
+        return RetainedPublications.earlierCommits.contains { retained in
+            retained.model == descriptor.id
+                && retained.isRepository(cachedRepo.repoID)
+                && retained.pinnedRevision == cachedRepo.revision
+        }
     }
 
     /// The product accepts only a previous successful Hugging Face response as
@@ -2088,7 +2151,7 @@ final class AppModel {
         guard let cached = try? cache.load(),
             cached.origin == .live || cached.origin == .cached
         else { return nil }
-        let upgraded = ProductCatalogPolicy.applying(to: cached).labelled(.cached)
+        let reconciled = ProductCatalogPolicy.applying(to: cached).labelled(.cached)
         let promotedUnrecognized = cached.models.contains { raw in
             guard ProductCatalogPolicy.includes(raw) else { return false }
             let recognized = raw.carryingThisBuildsRecognition()
@@ -2096,7 +2159,17 @@ final class AppModel {
                 || recognized.architecture != raw.architecture
                 || recognized.layout != raw.layout
         }
-        if promotedUnrecognized {
+        let filteredModels = reconciled.models.filter { !Self.isStaleEarlierCommitCacheEntry($0) }
+        let evictedEarlierCommit = filteredModels.count != reconciled.models.count
+        let upgraded = evictedEarlierCommit
+            ? ModelCatalogSnapshot(
+                schemaVersion: reconciled.schemaVersion,
+                generatedAt: reconciled.generatedAt,
+                origin: reconciled.origin,
+                models: filteredModels,
+                retained: reconciled.retained)
+            : reconciled
+        if promotedUnrecognized || evictedEarlierCommit {
             // Persist the reconciled snapshot so subsequent launches read the
             // upgraded recognition directly from disk instead of staying stale
             // or repeating launch-time Hugging Face work.
@@ -2118,7 +2191,8 @@ final class AppModel {
         return LoadedCatalogCache(
             snapshot: upgraded,
             needsPublishedRefresh:
-                promotedUnrecognized || missingBundledNeedsOneTimeRefresh || containsRetiredRepo)
+                promotedUnrecognized || evictedEarlierCommit
+                || missingBundledNeedsOneTimeRefresh || containsRetiredRepo)
     }
 
     /// A recent saved catalog normally prevents launch-time network work. One
@@ -2160,10 +2234,19 @@ final class AppModel {
         #endif
         schedulePublishedResolutionForLocalModels(in: report)
         guard !didRequestPublishedRefreshForLocalDivergence,
+            !isRefreshingPublishedForLocalDivergence,
+            !isRefreshingPublishedModels,
             Self.cachedCatalogNeedsRefresh(snapshot: snapshot, report: report)
         else { return }
-        didRequestPublishedRefreshForLocalDivergence = true
-        Task { await refreshPublishedModels() }
+        isRefreshingPublishedForLocalDivergence = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isRefreshingPublishedForLocalDivergence = false }
+            await self.refreshPublishedModels()
+            if self.publishedModelsOrigin == .live, self.catalogError == nil {
+                self.didRequestPublishedRefreshForLocalDivergence = true
+            }
+        }
     }
 
     /// Bind Qwen4's publication: fetch its tree and add its entry to the
@@ -2174,7 +2257,7 @@ final class AppModel {
             !binding.isPreparing
         else { return }
         if binding.descriptor != nil {
-            applyCatalog(snapshot, replacingPublishedModels: false)
+            applyCatalog(snapshot, replacingPublishedModels: false, updatingResolvedIDs: false)
         } else {
             modelsAwaitingBinding.insert(.qwen4_35BA3B)
         }
@@ -2187,7 +2270,8 @@ final class AppModel {
             do {
                 try await binding.bindPublication()
                 guard let self else { return }
-                self.applyCatalog(self.snapshot, replacingPublishedModels: false)
+                self.applyCatalog(
+                    self.snapshot, replacingPublishedModels: false, updatingResolvedIDs: false)
             } catch {
                 binding.noteRefusal(error)
             }
@@ -4212,7 +4296,10 @@ final class AppModel {
             let started = await controller.start(
                 destination: destination.directory, scope: destination.scope,
                 options: DownloadSettings.options())
-            guard !started else { return }
+            if started {
+                installed.clearVerificationNotice(for: copy)
+                return
+            }
             installed.downloadAgainFailed(
                 copy,
                 notice: controller.actionNotice
@@ -4321,12 +4408,40 @@ final class AppModel {
     /// Returns what is left of `saved` for the restore to account for: a
     /// record that could not be removed stays, and is restored as before.
     static func retireFinishedDownloads(
-        _ saved: [DownloadJobState], in store: any DownloadStateStore
+        _ saved: [DownloadJobState], in store: any DownloadStateStore,
+        canRetire: (DownloadJobState) -> Bool = { _ in true }
     ) -> [DownloadJobState] {
         saved.filter { state in
-            guard state.runState == .finished, state.update == nil else { return true }
+            guard state.update == nil,
+                state.runState == .finished || state.verificationProof != nil,
+                canRetire(state)
+            else { return true }
             return (try? store.remove(state.job)) == nil
         }
+    }
+
+    private func retireSettledFinishedDownloads(at rootPath: String) {
+        guard let downloadStateStore else { return }
+        let target = InstalledModels.canonicalEvidenceKey(for: rootPath)
+        guard let all = try? downloadStateStore.all() else { return }
+        var removedController = false
+        for state in all where state.update == nil
+            && (state.runState == .finished || state.verificationProof != nil)
+        {
+            let path = InstalledModels.canonicalEvidenceKey(for: state.destinationPath)
+            guard path == target else { continue }
+            try? downloadStateStore.remove(state.job)
+            pendingRestoredDownloads.removeValue(forKey: state.job)
+            if let controller = downloadJobs.removeValue(forKey: state.job) {
+                let id = controller.model
+                if selectedDownloadJob[id] == state.job {
+                    selectedDownloadJob[id] = downloadJobs(for: id).first?.jobID
+                }
+                if let entry = entry(id) { ensureDownloadDraft(for: entry) }
+                removedController = true
+            }
+        }
+        if removedController { updateProcessLifecycle() }
     }
 
     private func performDownloadRestore() async -> Bool {
@@ -4340,7 +4455,16 @@ final class AppModel {
         let savedBefore: [DownloadJobState]
         do {
             savedBefore = Self.retireFinishedDownloads(
-                try downloadStateStore.all(), in: downloadStateStore)
+                try downloadStateStore.all(), in: downloadStateStore
+            ) { state in
+                if installed.hasPositiveVerificationRecord(at: state.destinationPath) {
+                    return true
+                }
+                if state.verificationProof == nil {
+                    return true
+                }
+                return false
+            }
         } catch {
             downloadServiceError = "saved transfers could not be read: \(error)"
             return false
@@ -4353,6 +4477,10 @@ final class AppModel {
                 duplicateStateIDs.insert(state.job)
             }
         }
+        let pendingProofFinishedJobs = savedBefore.filter {
+            $0.update == nil && $0.runState == .finished && $0.verificationProof != nil
+        }
+        let pendingProofFinishedIDs = Set(pendingProofFinishedJobs.map(\.job))
         guard duplicateStateIDs.isEmpty else {
             downloadRecoveryIssues = duplicateStateIDs.sorted {
                 $0.rawValue.uuidString < $1.rawValue.uuidString
@@ -4486,12 +4614,26 @@ final class AppModel {
             noteStructuralFailure(job, "the manager reported this job as both restored and failed")
         }
 
+        for job in pendingProofFinishedIDs {
+            if let before = savedBeforeByID[job], let after = states[job], before != after {
+                noteStructuralFailure(
+                    job, "the manager modified a finished job waiting for proof replay")
+            }
+        }
+
+        let restorableSavedIDs = savedIDs.subtracting(pendingProofFinishedIDs)
         let accountedIDs = restoredIDs.union(failureIDs)
-        for job in savedIDs.subtracting(accountedIDs) {
+        for job in restorableSavedIDs.subtracting(accountedIDs) {
             noteStructuralFailure(job, "the manager omitted this saved job from its restore report")
         }
-        for job in accountedIDs.subtracting(savedIDs) {
-            noteStructuralFailure(job, "the manager reported a job that was not in durable state")
+        for job in accountedIDs.subtracting(restorableSavedIDs) {
+            if pendingProofFinishedIDs.contains(job) {
+                noteStructuralFailure(
+                    job, "the manager restored or failed a finished job waiting for proof replay")
+            } else {
+                noteStructuralFailure(
+                    job, "the manager reported a job that was not in durable state")
+            }
         }
         for job in restoredIDs.subtracting(Set(summaries.keys)) {
             noteStructuralFailure(job, "the manager restored this job without a summary")
@@ -4589,6 +4731,18 @@ final class AppModel {
             } else {
                 pendingRestoredDownloads[state.job] = PendingRestoredDownload(
                     state: state, summary: summary)
+            }
+        }
+        for state in pendingProofFinishedJobs {
+            guard let proof = state.verificationProof,
+                !installed.hasPositiveVerificationRecord(at: state.destinationPath)
+            else { continue }
+            let destination = URL(fileURLWithPath: state.destinationPath, isDirectory: true)
+            switch replayPendingDownloadProof(state: state, destination: destination, proof: proof) {
+            case .replayed, .deferredForUnmountedVolume:
+                break
+            case .retire:
+                try? downloadStateStore.remove(state.job)
             }
         }
         if restorationIncomplete, downloadServiceError == nil {
@@ -4813,6 +4967,187 @@ final class AppModel {
         pendingRestoredDownloads = stillPending
     }
 
+    private enum PendingProofReplayOutcome {
+        case replayed
+        case deferredForUnmountedVolume
+        case retire
+    }
+
+    private static func directoryExistsUnderActiveScope(at url: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+    }
+
+    private static func childURL(
+        for destination: URL, underScopedParent scopedParent: URL, recordedParentPath: String
+    ) -> URL? {
+        let recordedParent = URL(
+            fileURLWithPath: InstalledModels.canonicalEvidenceKey(for: recordedParentPath),
+            isDirectory: true
+        ).pathComponents
+        let target = URL(
+            fileURLWithPath: InstalledModels.canonicalEvidenceKey(for: destination.path),
+            isDirectory: true
+        ).pathComponents
+        guard target.count >= recordedParent.count,
+            Array(target.prefix(recordedParent.count)) == recordedParent
+        else { return nil }
+        var child = scopedParent.standardizedFileURL
+        for component in target.dropFirst(recordedParent.count) {
+            child.appendPathComponent(component, isDirectory: true)
+        }
+        return child
+    }
+
+    private func registerVerifiedDestination(
+        state: DownloadJobState, destination: URL, proof: DownloadVerificationProof?
+    ) -> String? {
+        // Not `addLocation`. A download lands inside the folder the operator
+        // picked, and that folder is usually a location they registered long
+        // ago; adding the artifact directory as a second location gives the
+        // scanner two roots over one tree, and the model page then lists the
+        // same copy twice and verifies it twice.
+        //
+        // When the operator picked a fresh non-artifact parent folder that
+        // nothing covers yet, register that parent folder through the
+        // durable parent bookmark minted at start time so subsequent
+        // downloads can save siblings beside this copy rather than seeing
+        // an empty Save to list.
+        var registeredParent = false
+        if let parentPath = state.parentPath,
+            let parentBookmark = state.parentBookmark,
+            installed.coveringLocationPath(
+                of: URL(fileURLWithPath: parentPath, isDirectory: true)) == nil,
+            let parentResolved = try? storage.resolveBookmarkData(parentBookmark)
+        {
+            defer { parentResolved.scope.release() }
+            let expectedParent = InstalledModels.canonicalEvidenceKey(for: parentPath)
+            let parentCanonical = InstalledModels.canonicalEvidenceKey(
+                for: parentResolved.scope.url.path)
+            let destComponents = URL(
+                fileURLWithPath: InstalledModels.canonicalEvidenceKey(for: destination.path),
+                isDirectory: true
+            ).pathComponents
+            let parentComponents = URL(
+                fileURLWithPath: parentCanonical, isDirectory: true
+            ).pathComponents
+            if parentCanonical == expectedParent,
+                destComponents.count > parentComponents.count,
+                Array(destComponents.prefix(parentComponents.count)) == parentComponents,
+                !ArtifactFolderPolicy.isArtifactRoot(parentResolved.scope.url)
+            {
+                installed.registerDownloadDestination(parentResolved.scope.url)
+                if case .added = installed.lastAddOutcome {
+                    registeredParent = true
+                } else if case .alreadyRegistered = installed.lastAddOutcome {
+                    registeredParent = true
+                }
+            }
+        }
+        if !registeredParent {
+            installed.registerDownloadDestination(destination)
+        }
+        switch installed.lastAddOutcome {
+        case .added, .alreadyRegistered:
+            // The transfer read every published file against the published
+            // digests. Hand that over so the copy reads verified without a
+            // third pass over the drive (ADR 0019).
+            if state.update != nil {
+                // An update's transfer holds only what changed; the copy
+                // moves to the new commit by the verifier's carry-forward.
+                let installed = self.installed
+                Task { [weak self] in
+                    await installed.finishUpdate(at: destination)
+                    await self?.retireUpdateJobsIfCurrent(at: destination)
+                }
+            } else if let proof {
+                installed.recordDownloadVerification(proof)
+            }
+            return nil
+        case .failed(let reason):
+            return "the finished download could not be registered as a folder: \(reason)"
+        case .cancelled:
+            return "the finished download could not be registered as a folder"
+        case nil:
+            return "the finished download produced no folder registration result"
+        }
+    }
+
+    private func replayPendingDownloadProof(
+        state: DownloadJobState, destination: URL, proof: DownloadVerificationProof
+    ) -> PendingProofReplayOutcome {
+        if let bookmark = state.destinationBookmark,
+            let resolved = try? storage.resolveBookmarkData(bookmark)
+        {
+            defer { resolved.scope.release() }
+            let destinationCanonical = InstalledModels.canonicalEvidenceKey(for: destination.path)
+            let recordedCanonical = InstalledModels.canonicalEvidenceKey(
+                for: state.destinationPath)
+            let resolvedCanonical = InstalledModels.canonicalEvidenceKey(
+                for: resolved.scope.url.path)
+            if resolvedCanonical == destinationCanonical,
+                recordedCanonical == destinationCanonical
+            {
+                guard Self.directoryExistsUnderActiveScope(at: resolved.scope.url) else {
+                    return .retire
+                }
+                if registerVerifiedDestination(
+                    state: state, destination: resolved.scope.url, proof: proof) == nil
+                {
+                    return .replayed
+                }
+            }
+        }
+
+        if let covering = installed.coveringLocation(of: destination) {
+            if covering.isMounted == false {
+                return .deferredForUnmountedVolume
+            }
+            if let scope = try? storage.resolve(covering.key) {
+                defer { scope.release() }
+                guard let child = Self.childURL(
+                    for: destination, underScopedParent: scope.url,
+                    recordedParentPath: covering.recordedPath),
+                    Self.directoryExistsUnderActiveScope(at: child)
+                else {
+                    return .retire
+                }
+                installed.recordDownloadVerification(proof)
+                return .replayed
+            }
+            return .deferredForUnmountedVolume
+        }
+
+        if let parentPath = state.parentPath,
+            let parentBookmark = state.parentBookmark,
+            let parentResolved = try? storage.resolveBookmarkData(parentBookmark)
+        {
+            defer { parentResolved.scope.release() }
+            guard let child = Self.childURL(
+                for: destination, underScopedParent: parentResolved.scope.url,
+                recordedParentPath: parentPath),
+                Self.directoryExistsUnderActiveScope(at: child)
+            else {
+                return .retire
+            }
+            if !ArtifactFolderPolicy.isArtifactRoot(parentResolved.scope.url) {
+                installed.registerDownloadDestination(parentResolved.scope.url)
+            } else {
+                installed.registerDownloadDestination(child)
+            }
+            switch installed.lastAddOutcome {
+            case .added, .alreadyRegistered:
+                installed.recordDownloadVerification(proof)
+                return .replayed
+            default:
+                return .retire
+            }
+        }
+
+        return .retire
+    }
+
     private func registerDownloadedArtifact(
         job: DownloadJobID, at destination: URL, proof: DownloadVerificationProof?
     ) {
@@ -4835,73 +5170,8 @@ final class AppModel {
             else {
                 throw StorageError.volumeUnavailable(path: destination.path)
             }
-            // Not `addLocation`. A download lands inside the folder the operator
-            // picked, and that folder is usually a location they registered long
-            // ago; adding the artifact directory as a second location gives the
-            // scanner two roots over one tree, and the model page then lists the
-            // same copy twice and verifies it twice.
-            //
-            // When the operator picked a fresh non-artifact parent folder that
-            // nothing covers yet, register that parent folder through the
-            // durable parent bookmark minted at start time so subsequent
-            // downloads can save siblings beside this copy rather than seeing
-            // an empty Save to list.
-            var registeredParent = false
-            if let parentPath = state.parentPath,
-                let parentBookmark = state.parentBookmark,
-                installed.coveringLocationPath(
-                    of: URL(fileURLWithPath: parentPath, isDirectory: true)) == nil,
-                let parentResolved = try? storage.resolveBookmarkData(parentBookmark)
-            {
-                defer { parentResolved.scope.release() }
-                let expectedParent = URL(fileURLWithPath: parentPath, isDirectory: true)
-                    .standardizedFileURL
-                let parentURL = parentResolved.scope.url.standardizedFileURL
-                let destComponents = destination.standardizedFileURL.pathComponents
-                let parentComponents = parentURL.pathComponents
-                if parentURL == expectedParent,
-                    destComponents.count > parentComponents.count,
-                    Array(destComponents.prefix(parentComponents.count)) == parentComponents,
-                    !ArtifactFolderPolicy.isArtifactRoot(parentURL)
-                {
-                    installed.registerDownloadDestination(parentResolved.scope.url)
-                    if case .added = installed.lastAddOutcome {
-                        registeredParent = true
-                    } else if case .alreadyRegistered = installed.lastAddOutcome {
-                        registeredParent = true
-                    }
-                }
-            }
-            if !registeredParent {
-                installed.registerDownloadDestination(destination)
-            }
-            switch installed.lastAddOutcome {
-            case .added, .alreadyRegistered:
-                artifactRegistrationError = nil
-                // The transfer read every published file against the published
-                // digests. Hand that over so the copy reads verified without a
-                // third pass over the drive (ADR 0019).
-                if state.update != nil {
-                    // An update's transfer holds only what changed; the copy
-                    // moves to the new commit by the verifier's carry-forward.
-                    let installed = self.installed
-                    Task { [weak self] in
-                        await installed.finishUpdate(at: destination)
-                        await self?.retireUpdateJobsIfCurrent(at: destination)
-                    }
-                } else if let proof {
-                    installed.recordDownloadVerification(proof)
-                }
-            case .failed(let reason):
-                artifactRegistrationError =
-                    "the finished download could not be registered as a folder: \(reason)"
-            case .cancelled:
-                artifactRegistrationError =
-                    "the finished download could not be registered as a folder"
-            case nil:
-                artifactRegistrationError =
-                    "the finished download produced no folder registration result"
-            }
+            artifactRegistrationError = registerVerifiedDestination(
+                state: state, destination: destination, proof: proof)
         } catch {
             artifactRegistrationError =
                 "the finished download could not be registered as a folder: \(error)"
@@ -5260,12 +5530,52 @@ final class AppModel {
         entries.sorted { $0.descriptor.totalBytes > $1.descriptor.totalBytes }
     }
 
+    /// Whether `id` was resolved from a live Hub response, a persisted
+    /// live/cached snapshot, or an active publication binding (as opposed to
+    /// being present in `snapshot` solely as an unresolved bundled recognition
+    /// fallback).
+    private func isResolvedCatalogEntry(_ id: ModelID) -> Bool {
+        if resolvedCatalogIDs.contains(id) { return true }
+        if qwen4?.descriptor?.id == id { return true }
+        return false
+    }
+
+    /// Merge unresolved bundled recognition descriptors into a partial live or
+    /// cached snapshot so verified local models on disk retain their identity,
+    /// verification authority, and chat availability while resolved descriptors
+    /// always take precedence.
+    static func mergingBundledRecognition(
+        into resolved: ModelCatalogSnapshot,
+        bundled: ModelCatalogSnapshot
+    ) -> ModelCatalogSnapshot {
+        let resolvedIDs = Set(resolved.models.map(\.id))
+        let resolvedRepos = Set(
+            resolved.models.compactMap { $0.source.repo?.repoID.lowercased() })
+        let fallbacks = bundled.models.filter { descriptor in
+            guard !resolvedIDs.contains(descriptor.id) else { return false }
+            if let repo = descriptor.source.repo?.repoID.lowercased(),
+                resolvedRepos.contains(repo)
+            {
+                return false
+            }
+            return true
+        }
+        guard !fallbacks.isEmpty else { return resolved }
+        return ModelCatalogSnapshot(
+            schemaVersion: resolved.schemaVersion,
+            generatedAt: resolved.generatedAt,
+            origin: resolved.origin,
+            models: (resolved.models + fallbacks).sorted { $0.id.rawValue < $1.id.rawValue },
+            retained: resolved.retained)
+    }
+
     /// A bundled descriptor can recognize a scanned artifact, but cannot prove
     /// that a repository is currently published. Only the explicitly labelled
     /// DEBUG review fixture may render bundled sample rows.
     var catalogEntriesForPresentation: [CatalogEntry] {
         guard snapshot.origin != .bundled || visualReviewNotice != nil else { return [] }
-        return entriesBySize
+        if visualReviewNotice != nil { return entriesBySize }
+        return entriesBySize.filter { isResolvedCatalogEntry($0.id) }
     }
 
     /// Lightweight remote rows. Unlike `catalogEntriesForPresentation`, these
@@ -5281,14 +5591,33 @@ final class AppModel {
         return publishedModels.sorted(by: PublishedModelReference.areInCatalogOrder)
     }
 
-    /// A fully resolved entry is reusable only at the exact listed commit.
-    /// An older cached descriptor remains valid for its verified local bytes,
-    /// but it must not supply sizes for a newer remote row.
+    /// A fully resolved entry is reusable only at the exact listed commit and
+    /// only after it has been resolved from the Hub (or its live cache), never
+    /// from the bundled recognition table alone. An older cached descriptor
+    /// remains valid for its verified local bytes, but it must not supply
+    /// sizes for a newer remote row.
     func resolvedEntry(for published: PublishedModelReference) -> CatalogEntry? {
-        guard let entry = entry(published.id),
+        if let binding = qwen4, Qwen4Binding.claims(published) {
+            guard binding.descriptor?.source.repo == published.repository,
+                let entry = entry(published.id),
+                entry.descriptor.source.repo == published.repository
+            else { return nil }
+            return entry
+        }
+        guard snapshot.origin != .bundled || visualReviewNotice != nil,
+            visualReviewNotice != nil || isResolvedCatalogEntry(published.id),
+            let entry = entry(published.id),
             entry.descriptor.source.repo == published.repository
         else { return nil }
         return entry
+    }
+
+    /// Whether the registered runtime for `artifact`'s model rejects the
+    /// copy's index (e.g. a verified pre-tokenizer DeepSeek V4 Flash copy
+    /// whose `index.json` lacks `configuration` and `tokenizer`).
+    func runtimeRejects(_ artifact: DiscoveredArtifact) -> Bool {
+        guard let id = artifact.model, let runtime = runtimes.runtime(for: id) else { return false }
+        return !runtime.accepts(artifact)
     }
 
     /// The models with files on this device: the first section of Models.
@@ -5332,12 +5661,16 @@ final class AppModel {
     func refreshPublishedModels() async {
         guard allowsLiveCatalogRefresh else { return }
         guard !isRefreshingPublishedModels else { return }
+        let wasPreviouslyAttempted = didAttemptPublishedModelLoadThisLaunch
         didAttemptPublishedModelLoadThisLaunch = true
         isRefreshingPublishedModels = true
         catalogError = nil
+        var wasCancelled = false
         defer {
             isRefreshingPublishedModels = false
-            hasCompletedPublishedModelLoad = true
+            if !wasCancelled {
+                hasCompletedPublishedModelLoad = true
+            }
         }
         do {
             publishedModels = ownedListing(try await catalogService.publishedModels())
@@ -5353,6 +5686,13 @@ final class AppModel {
         } catch let error as CatalogError {
             catalogError = error
         } catch {
+            if error.isRequestCancellation {
+                wasCancelled = true
+                if publishedModelsOrigin != .live {
+                    didAttemptPublishedModelLoadThisLaunch = wasPreviouslyAttempted
+                }
+                return
+            }
             catalogError = .malformedResponse("\(error)")
         }
     }
@@ -5380,8 +5720,12 @@ final class AppModel {
                 try await Task.sleep(for: .milliseconds(25))
             }
             if let resolved = resolvedEntry(for: published) { return resolved }
-            throw publishedResolutionFailures[published]
-                ?? CatalogError.unknownModel(published.id)
+            if let failure = publishedResolutionFailures[published] {
+                throw failure
+            }
+            // The in-flight caller was cancelled without recording a failure;
+            // let this still-active caller resolve (or coalesce onto a sibling).
+            return try await resolvePublishedModel(published)
         }
 
         publishedResolutionFailures.removeValue(forKey: published)
@@ -5400,13 +5744,17 @@ final class AppModel {
                 do {
                     try await binding.bindPublication()
                 } catch {
+                    if error.isRequestCancellation { throw CancellationError() }
                     binding.noteRefusal(error)
                     throw error
                 }
-                applyCatalog(snapshot, replacingPublishedModels: false)
+                applyCatalog(
+                    snapshot, replacingPublishedModels: false, updatingResolvedIDs: false)
             } else {
                 let result = try await catalogService.resolvePublishedModel(published)
-                applyCatalog(result.snapshot, replacingPublishedModels: false)
+                applyCatalog(
+                    result.snapshot, replacingPublishedModels: false,
+                    preservingBundledRecognition: true)
                 catalogCacheWarning = result.cacheWarning
             }
             guard let resolved = resolvedEntry(for: published) else {
@@ -5414,12 +5762,13 @@ final class AppModel {
                     "resolved model \(published.repository.repoID) was not retained")
             }
             return resolved
-        } catch is CancellationError {
-            throw CancellationError()
         } catch let error as CatalogError {
             publishedResolutionFailures[published] = error
             throw error
         } catch {
+            if error.isRequestCancellation {
+                throw CancellationError()
+            }
             let failure = CatalogError.malformedResponse("\(error)")
             publishedResolutionFailures[published] = failure
             throw failure
@@ -5451,14 +5800,27 @@ final class AppModel {
     }
 
     private func applyCatalog(
-        _ fresh: ModelCatalogSnapshot, replacingPublishedModels: Bool = true
+        _ fresh: ModelCatalogSnapshot,
+        replacingPublishedModels: Bool = true,
+        preservingBundledRecognition: Bool = false,
+        updatingResolvedIDs: Bool = true
     ) {
         // Models is the live Hugging Face catalogue. A locally built model
         // carried by a bundled snapshot was not discovered by this request and
         // must not survive into a previously written cache as a visible preset.
-        // Qwen4's bound entry is added after the policy.
         let policed = ProductCatalogPolicy.applying(to: fresh)
-        let fresh = qwen4?.applying(to: policed) ?? policed
+        if updatingResolvedIDs {
+            resolvedCatalogIDs = fresh.origin == .bundled ? [] : Set(policed.models.map(\.id))
+        }
+        let withRecognition =
+            if preservingBundledRecognition, let recognitionFallback {
+                Self.mergingBundledRecognition(into: policed, bundled: recognitionFallback)
+            } else {
+                policed
+            }
+        // Qwen4's bound entry is added after the policy.
+        let fresh = qwen4?.applying(to: withRecognition) ?? withRecognition
+        let publishedSource = qwen4?.applying(to: policed) ?? policed
         preparedArtifactCensuses = preparedArtifactCensuses.filter { id, _ in
             snapshot.descriptor(id) == fresh.descriptor(id)
         }
@@ -5472,8 +5834,8 @@ final class AppModel {
         snapshot = fresh
         entries = freshEntries
         if replacingPublishedModels {
-            publishedModels = ownedListing(Self.publishedReferences(from: fresh))
-            publishedModelsOrigin = fresh.origin
+            publishedModels = ownedListing(Self.publishedReferences(from: publishedSource))
+            publishedModelsOrigin = publishedSource.origin
             hasCompletedPublishedModelLoad = true
         }
         divergences = fresh.divergence(
@@ -5630,9 +5992,22 @@ final class AppModel {
         guard let cachedRepoID = descriptor.source.repo?.repoID,
             cachedRepoID.caseInsensitiveCompare(reference.repository.repoID) == .orderedSame
         else { return true }
+        let revisionMoved =
+            descriptor.source.repo?.revision != reference.repository.revision
+            && reference.repository.isPinnedCommit
         return report.locations.flatMap(\.artifacts).contains { artifact in
-            artifact.model == reference.id
-                && !artifact.metadataOverflowed
+            guard artifact.model == reference.id else { return false }
+            if revisionMoved,
+                snapshot.retained.contains(where: {
+                    $0.model == reference.id && $0.isEarlierCommitOfListing
+                        && $0.isRepository(reference.repository.repoID)
+                        && $0.pinnedRevision != reference.repository.revision
+                        && $0.holds(artifact.index)
+                })
+            {
+                return true
+            }
+            return !artifact.metadataOverflowed
                 // A copy of a retained publication is not evidence about the
                 // listed one, so it never asks for the listing to be resolved.
                 && snapshot.retainedPublication(for: reference.id, index: artifact.index) == nil
@@ -5650,7 +6025,9 @@ final class AppModel {
             // write bundled snapshots here; accepting one would resurrect the
             // fixed four-row storefront after a network failure.
             guard cached.origin == .live || cached.origin == .cached else { return }
-            applyCatalog(cached.labelled(.cached))
+            applyCatalog(
+                cached.labelled(.cached), replacingPublishedModels: true,
+                preservingBundledRecognition: true)
             // A cache is useful continuity, not evidence that the requested
             // network refresh succeeded.
             catalogError = liveFailure

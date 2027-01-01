@@ -68,6 +68,66 @@ final class UnsuspendedVerificationWork: VerificationBackgroundWork {
     func end(success: Bool) { isRunning = false }
 }
 
+/// Tries a primary background continuation (continued processing on iOS 26+)
+/// and falls back to a shorter background grace window when the primary
+/// declines, while preserving the primary's refusal notice so the screen still
+/// tells the person to keep Minirun open.
+@MainActor
+final class FallbackVerificationBackgroundWork: VerificationBackgroundWork {
+    private let primary: any VerificationBackgroundWork
+    private let fallback: any VerificationBackgroundWork
+    private var active: (any VerificationBackgroundWork)?
+    private(set) var refusal: String?
+
+    init(
+        primary: any VerificationBackgroundWork,
+        fallback: any VerificationBackgroundWork
+    ) {
+        self.primary = primary
+        self.fallback = fallback
+    }
+
+    var isRunning: Bool { active?.isRunning ?? false }
+
+    @discardableResult
+    func begin(
+        title: String, subtitle: String, totalBytes: UInt64,
+        onExpiration: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard !isRunning else { return true }
+        refusal = nil
+        if primary.begin(
+            title: title, subtitle: subtitle, totalBytes: totalBytes,
+            onExpiration: onExpiration)
+        {
+            active = primary
+            return true
+        }
+        refusal = primary.refusal
+        if fallback.begin(
+            title: title, subtitle: subtitle, totalBytes: totalBytes,
+            onExpiration: onExpiration)
+        {
+            active = fallback
+            return true
+        }
+        active = nil
+        if refusal == nil { refusal = fallback.refusal }
+        return false
+    }
+
+    func update(subtitle: String, completedBytes: UInt64, totalBytes: UInt64) {
+        active?.update(
+            subtitle: subtitle, completedBytes: completedBytes, totalBytes: totalBytes)
+    }
+
+    func end(success: Bool) {
+        guard let current = active else { return }
+        active = nil
+        current.end(success: success)
+    }
+}
+
 #if os(iOS)
 
     /// iOS 26+ continued processing.
@@ -323,7 +383,9 @@ enum VerificationBackgroundWorkFactory {
     static func make() -> any VerificationBackgroundWork {
         #if os(iOS)
             if #available(iOS 26.0, *) {
-                return ContinuedProcessingVerificationWork()
+                return FallbackVerificationBackgroundWork(
+                    primary: ContinuedProcessingVerificationWork(),
+                    fallback: GraceWindowVerificationWork())
             }
             return GraceWindowVerificationWork()
         #else

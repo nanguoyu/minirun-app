@@ -33,6 +33,10 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
     /// pass transient, and the rows' float32 logits on the host; with the
     /// native pass, its rows buffers too (``Qwen4NativeDecodeMemory/verifyBytes(config:)``).
     public let verifyTransientBytes: UInt64
+    /// Of ``verifyTransientBytes``, the host-side float32 verify logits
+    /// (`(depth + 1) * vocabulary * 8 B`), which are CPU memory rather than
+    /// permanent Metal GPU working-set residency.
+    public let hostLogitsBytes: UInt64
     /// A prefill pass's pre-mixer streams, kept for the head's catch-up.
     public let catchUpStreamsBytes: UInt64
     /// The Gated DeltaNet rows a rollback replays (``Qwen4VerifyStep/replayBytes``).
@@ -57,12 +61,66 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
             + catchUpStreamsBytes + replayBytes + expertBytes
     }
 
+    /// CPU-only or prefill-only terms inside ``bytes`` that do not occupy
+    /// permanent Metal GPU working-set buffers during steady-state decode:
+    /// host-side float32 verify logits (``hostLogitsBytes``) and prefill-only
+    /// catch-up streams (``catchUpStreamsBytes``).
+    public var nonGPUResidencyBytes: UInt64 {
+        hostLogitsBytes + catchUpStreamsBytes
+    }
+
+    /// Permanent Metal GPU residency added by this MTP plan beside its base
+    /// plan (including `cleanMappedDenseBytes` for clean-mapped MTP dense
+    /// weights), excluding CPU-only host logits and prefill-only catch-up
+    /// streams.
+    public func gpuResidentBytes(cleanMappedDenseBytes: UInt64 = 0) -> UInt64 {
+        let dirtyGPU = bytes > nonGPUResidencyBytes ? bytes - nonGPUResidencyBytes : 0
+        return dirtyGPU + cleanMappedDenseBytes
+    }
+
+    public init(
+        depth: Int, headDenseBytes: UInt64, headCacheBytes: UInt64,
+        attentionWindowBytes: UInt64, verifyTransientBytes: UInt64,
+        hostLogitsBytes: UInt64 = 0, catchUpStreamsBytes: UInt64,
+        replayBytes: UInt64, expertBytes: UInt64, expertPoolSlots: Int,
+        gate: Qwen4MTPGate?, reason: String
+    ) {
+        self.depth = depth
+        self.headDenseBytes = headDenseBytes
+        self.headCacheBytes = headCacheBytes
+        self.attentionWindowBytes = attentionWindowBytes
+        self.verifyTransientBytes = verifyTransientBytes
+        self.hostLogitsBytes = hostLogitsBytes
+        self.catchUpStreamsBytes = catchUpStreamsBytes
+        self.replayBytes = replayBytes
+        self.expertBytes = expertBytes
+        self.expertPoolSlots = expertPoolSlots
+        self.gate = gate
+        self.reason = reason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        depth = try container.decode(Int.self, forKey: .depth)
+        headDenseBytes = try container.decode(UInt64.self, forKey: .headDenseBytes)
+        headCacheBytes = try container.decode(UInt64.self, forKey: .headCacheBytes)
+        attentionWindowBytes = try container.decode(UInt64.self, forKey: .attentionWindowBytes)
+        verifyTransientBytes = try container.decode(UInt64.self, forKey: .verifyTransientBytes)
+        hostLogitsBytes = try container.decodeIfPresent(UInt64.self, forKey: .hostLogitsBytes) ?? 0
+        catchUpStreamsBytes = try container.decode(UInt64.self, forKey: .catchUpStreamsBytes)
+        replayBytes = try container.decode(UInt64.self, forKey: .replayBytes)
+        expertBytes = try container.decode(UInt64.self, forKey: .expertBytes)
+        expertPoolSlots = try container.decode(Int.self, forKey: .expertPoolSlots)
+        gate = try container.decodeIfPresent(Qwen4MTPGate.self, forKey: .gate)
+        reason = try container.decode(String.self, forKey: .reason)
+    }
+
     /// Off, with nothing priced.
     public static func off(_ reason: String) -> Qwen4MTPPlan {
         Qwen4MTPPlan(
             depth: 0, headDenseBytes: 0, headCacheBytes: 0, attentionWindowBytes: 0,
-            verifyTransientBytes: 0, catchUpStreamsBytes: 0, replayBytes: 0, expertBytes: 0,
-            expertPoolSlots: 0, gate: nil, reason: reason)
+            verifyTransientBytes: 0, hostLogitsBytes: 0, catchUpStreamsBytes: 0,
+            replayBytes: 0, expertBytes: 0, expertPoolSlots: 0, gate: nil, reason: reason)
     }
 
     /// The deepest depth the runner drafts to.
@@ -116,10 +174,11 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
         // pass's verify rows buffers and the native MTP runner's buffers.
         let nativeRows = plan.nativeDecodeBytes == nil ? 0 : UInt64(Qwen4NativeDecodeMemory.verifyBytes(config: config))
         let nativeMTP = plan.nativeDecodeBytes == nil ? 0 : UInt64(Qwen4NativeDecodeMemory.mtpBytes(config: config))
+        let hostLogits = UInt64(rows) * vocabulary * (4 + 4)
         let verifyBytes =
             (verify.totalBytes > plan.passTransient.totalBytes
                 ? verify.totalBytes - plan.passTransient.totalBytes : 0)
-            + UInt64(rows) * vocabulary * (4 + 4) + nativeRows + nativeMTP
+            + hostLogits + nativeRows + nativeMTP
         let width = UInt64(config.hyperConnectionCount * config.hiddenSize)
         let streams = UInt64(plan.passTokens) * width * e
         // Per Gated DeltaNet layer and row: the convolution input row in the
@@ -162,6 +221,7 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
             headDenseBytes: census.mtpDenseBytes - census.cleanMapping.mtpDenseBytes,
             headCacheBytes: headCache,
             attentionWindowBytes: window, verifyTransientBytes: verifyBytes,
+            hostLogitsBytes: hostLogits,
             catchUpStreamsBytes: streams, replayBytes: replay, expertBytes: experts,
             expertPoolSlots: slots, gate: gate, reason: reason)
     }
@@ -193,24 +253,30 @@ public struct Qwen4MTPPlan: Codable, Equatable, Sendable {
                         + "(\(plan.maximumBufferBytes) B)")
             }
         }
-        // The GPU holds the mapped weights too, the head's and the plan's,
-        // which neither the plan's nor the terms' bytes count.
-        let mapped = plan.mappedResidentBytes + census.cleanMapping.mtpDenseBytes
+        guard plan.requiredBytes <= budgetBytes else { return .off("the plan fills the budget") }
+        let budgetRemainder = budgetBytes - plan.requiredBytes
         let residency = plan.policy.resolvedResidencyCeilingBytes
-        let ceiling = Swift.min(budgetBytes, residency > mapped ? residency - mapped : 0)
-        guard plan.requiredBytes <= ceiling else { return .off("the plan fills the budget") }
-        let remainder = ceiling - plan.requiredBytes
+        let baseGPU = plan.gpuResidentBytes
+        guard baseGPU <= residency else { return .off("the plan fills the GPU residency ceiling") }
+        let gpuRemainder = residency - baseGPU
         for depth in depths {
             let terms = terms(
                 depth: depth, plan: plan, census: census, config: config,
                 gate: evidence.gate(rung: plan.rung, depth: depth),
                 reason: "depth \(depth), the best the measurements give at \(plan.rung.rawValue) "
                     + "that the budget holds")
-            if terms.bytes <= remainder { return terms }
+            let mtpGPU = terms.gpuResidentBytes(cleanMappedDenseBytes: census.cleanMapping.mtpDenseBytes)
+            if terms.bytes <= budgetRemainder && mtpGPU <= gpuRemainder { return terms }
         }
         let shallowest = terms(depth: depths.last!, plan: plan, census: census, config: config)
+        let shallowestGPU = shallowest.gpuResidentBytes(
+            cleanMappedDenseBytes: census.cleanMapping.mtpDenseBytes)
+        if shallowest.bytes > budgetRemainder {
+            return .off(
+                "depth \(depths.last!) needs \(shallowest.bytes) B; the plan leaves \(budgetRemainder) B")
+        }
         return .off(
-            "depth \(depths.last!) needs \(shallowest.bytes) B; the plan leaves \(remainder) B")
+            "depth \(depths.last!) needs \(shallowestGPU) B on GPU; the plan leaves \(gpuRemainder) B")
     }
 }
 

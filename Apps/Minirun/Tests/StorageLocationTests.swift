@@ -4795,3 +4795,125 @@ private final class AutoSelectTestStorage: StorageManaging, @unchecked Sendable 
 
     func bookmarkData(for url: URL) throws -> Data { Data(url.standardizedFileURL.path.utf8) }
 }
+
+/// P1-1: Destination probing and candidate selection refuse drives without
+/// persistent file identifiers (exFAT / FAT32) with an APFS notice.
+extension StorageLocationTests {
+    func testDestinationProbeRefusesNonPersistentIDDriveAsRequiresAPFS() throws {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("minirun-exfat-probe-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let driveDir = scratch.appendingPathComponent("EXFAT", isDirectory: true)
+        try FileManager.default.createDirectory(at: driveDir, withIntermediateDirectories: true)
+
+        let key = StorageKey("artifact-location.exfat")
+        let coding = DestinationScopeCoding()
+        let roomy = FreeSpace(
+            optimisticBytes: 2_000_000_000_000, dependableBytes: 2_000_000_000_000,
+            totalBytes: 2_000_000_000_000, volumeName: "EXFAT", isReadOnly: false,
+            isRemovable: true, isInternal: false)
+        let storage = NonPersistentDestinationTestStorage(
+            remembered: [key: driveDir],
+            spaces: [driveDir.standardizedFileURL.path: roomy],
+            coding: coding)
+        let report = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: driveDir.path, displayName: "EXFAT", isMounted: true,
+                    storageKey: key, artifacts: [], unreadable: [:], scannedAt: Date())
+            ],
+            scannedAt: Date())
+        let installed = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            initialReport: report,
+            scanOperation: { _, _, _ in report })
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: ModelCatalog.bundled),
+            catalogSnapshot: ModelCatalog.bundled,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: MockDownloadManager(), stateStore: nil,
+                restoresPersistedJobs: false, setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        let probe = DestinationProbe(model: model, modelID: .deepseekV41Flash)
+        let candidate = try XCTUnwrap(probe.candidates.first)
+        let result = probe.probe(candidate)
+        XCTAssertEqual(result.verdict, .requiresAPFS)
+        XCTAssertFalse(result.canTakeDownload)
+        XCTAssertEqual(result.verdict?.line, "This drive needs APFS format to store models.")
+
+        let spaceVerdict = probe.spaceVerdict(at: driveDir)
+        guard case .refused(.persistentFileIDsUnavailable)? = spaceVerdict else {
+            return XCTFail("expected persistentFileIDsUnavailable, got \(String(describing: spaceVerdict))")
+        }
+        let destination = AuthorizedDownloadDestination(
+            directory: driveDir, scope: try storage.scope(for: driveDir))
+        defer { destination.scope.release() }
+        XCTAssertFalse(
+            DestinationCandidateSelection.canStartDownload(
+                destination: destination,
+                layout: probe.layout(for: driveDir),
+                options: DownloadSettings.options(),
+                verdict: spaceVerdict!))
+        XCTAssertEqual(
+            DestinationRefusal(startError: .persistentFileIDsUnavailable(path: driveDir.path))
+                .notice.text,
+            "This drive needs APFS format to store models.")
+    }
+}
+
+private final class NonPersistentDestinationTestStorage: StorageManaging, @unchecked Sendable {
+    private let lock = NSLock()
+    private var remembered: [StorageKey: URL]
+    private let spaces: [String: FreeSpace]
+    private let coding: any SecurityScopedURLCoding
+
+    init(
+        remembered: [StorageKey: URL],
+        spaces: [String: FreeSpace],
+        coding: any SecurityScopedURLCoding
+    ) {
+        self.remembered = remembered
+        self.spaces = spaces
+        self.coding = coding
+    }
+
+    func volumes() throws -> [VolumeDescriptor] { [] }
+    func describe(_ url: URL) -> StorageInfo { StorageInfo.describing(path: url.path) }
+    func freeSpace(at url: URL) -> FreeSpace {
+        spaces[url.standardizedFileURL.path] ?? FreeSpace(describe(url))
+    }
+    func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
+        StorageManager.verdict(
+            bytes: bytes, headroomBytes: headroomBytes, space: freeSpace(at: url), path: url.path)
+    }
+    func scope(for url: URL) throws -> StorageScope { StorageScope(url: url, coding: coding) }
+    func remember(_ url: URL, as key: StorageKey) throws -> StorageBookmark {
+        lock.withLock { remembered[key] = url.standardizedFileURL }
+        return StorageBookmark(
+            key: key, createdAt: Date(), recordedPath: url.standardizedFileURL.path, byteCount: 1)
+    }
+    func resolve(_ key: StorageKey) throws -> StorageScope {
+        guard let url = lock.withLock({ remembered[key] }) else {
+            throw StorageError.noBookmark(key)
+        }
+        return StorageScope(url: url, coding: coding)
+    }
+    func bookmark(_ key: StorageKey) -> StorageBookmark? {
+        lock.withLock({ remembered[key] }).map {
+            StorageBookmark(key: key, createdAt: Date(), recordedPath: $0.path, byteCount: 1)
+        }
+    }
+    func forget(_ key: StorageKey) { lock.withLock { _ = remembered.removeValue(forKey: key) } }
+    func knownLocations() -> [StorageKey] {
+        lock.withLock { remembered.keys.sorted { $0.rawValue < $1.rawValue } }
+    }
+    func bookmarkData(for url: URL) throws -> Data { Data(url.standardizedFileURL.path.utf8) }
+    func supportsPersistentFileIDs(at url: URL) -> Bool? { false }
+}

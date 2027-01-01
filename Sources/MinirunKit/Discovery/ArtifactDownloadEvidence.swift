@@ -64,7 +64,7 @@ public enum ArtifactDownloadEvidenceError: Error, Equatable, CustomStringConvert
 ///
 /// A file the transfer only size-checked has no entry, and the recorder refuses
 /// by name rather than writing a record that claims more than was read.
-public struct DownloadVerificationProof: Sendable, Equatable {
+public struct DownloadVerificationProof: Codable, Sendable, Equatable {
     public let model: ModelID
     public let repository: HuggingFaceRepoRef
     /// The artifact directory the transfer wrote into.

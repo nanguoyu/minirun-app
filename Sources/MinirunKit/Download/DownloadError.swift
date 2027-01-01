@@ -30,6 +30,7 @@ public enum DownloadError: Error, Equatable, CustomStringConvertible {
     case invalidOption(name: String, value: String, allowed: String)
     case destinationNotWritable(path: String, reason: String)
     case destinationIsReadOnlyVolume(path: String)
+    case persistentFileIDsUnavailable(path: String)
     case insufficientFreeSpace(
         needBytes: UInt64, headroomBytes: UInt64, availableBytes: Int64, volume: String?)
     /// The origin served a different commit than the plan pinned. A repository
@@ -61,6 +62,8 @@ public enum DownloadError: Error, Equatable, CustomStringConvertible {
             return "'\(path)' is not writable: \(reason)"
         case .destinationIsReadOnlyVolume(let path):
             return "'\(path)' is on a volume this build will not write to"
+        case .persistentFileIDsUnavailable(let path):
+            return "the volume containing '\(path)' does not report persistent file identifiers"
         case .insufficientFreeSpace(let need, let headroom, let available, let volume):
             let where_ = volume.map { " on \($0)" } ?? ""
             return
@@ -116,6 +119,7 @@ extension DownloadError: Codable {
 
     private enum Kind: String, Codable {
         case invalidOption, destinationNotWritable, destinationIsReadOnlyVolume
+        case persistentFileIDsUnavailable
         case insufficientFreeSpace, revisionMoved, rangeNotSupported, sizeMismatch, digestMismatch
         case digestUnavailable, transport, interrupted, scopeLost, cancelled, unknownJob
         case jobNotPaused, jobAlreadyRunning, statePersistenceFailed, spaceUnknown
@@ -135,6 +139,9 @@ extension DownloadError: Codable {
             try c.encode(reason, forKey: .reason)
         case .destinationIsReadOnlyVolume(let path):
             try c.encode(Kind.destinationIsReadOnlyVolume, forKey: .kind)
+            try c.encode(path, forKey: .path)
+        case .persistentFileIDsUnavailable(let path):
+            try c.encode(Kind.persistentFileIDsUnavailable, forKey: .kind)
             try c.encode(path, forKey: .path)
         case .insufficientFreeSpace(let need, let headroom, let available, let volume):
             try c.encode(Kind.insufficientFreeSpace, forKey: .kind)
@@ -208,6 +215,8 @@ extension DownloadError: Codable {
                 reason: try c.decode(String.self, forKey: .reason))
         case .destinationIsReadOnlyVolume:
             self = .destinationIsReadOnlyVolume(path: try c.decode(String.self, forKey: .path))
+        case .persistentFileIDsUnavailable:
+            self = .persistentFileIDsUnavailable(path: try c.decode(String.self, forKey: .path))
         case .insufficientFreeSpace:
             self = .insufficientFreeSpace(
                 needBytes: try c.decode(UInt64.self, forKey: .needBytes),

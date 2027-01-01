@@ -337,7 +337,7 @@ final class Qwen4DialLadderTests: XCTestCase {
             iPadPolicy.maximumBufferBytes = .max
             iPadPolicy.nativeDecode = true
 
-            // Baseline without physical-item deduction packs onGPU within < entry of 8.59 GB.
+            // Baseline without physical-item deduction packs GPU residency within < entry of 8.59 GB.
             let rawLadder = Qwen4DialLadder(
                 census: mappedCensus, config: config, policy: iPadPolicy,
                 residencyCeilingBytes: iPadWorkingSet, heldExpertRule: iPadRule)
@@ -346,15 +346,15 @@ final class Qwen4DialLadderTests: XCTestCase {
                     budgetBytes: iPadBudget, positions: iPadPositions, blockTokens: 29,
                     enabled: true, evidence: evidence))
             let rawOnGPU =
-                rawChosen.plan.requiredBytes + rawChosen.mtp.bytes
-                + rawChosen.plan.mappedResidentBytes + mappedCensus.cleanMapping.mtpDenseBytes
+                rawChosen.plan.gpuResidentBytes
+                + rawChosen.mtp.gpuResidentBytes(cleanMappedDenseBytes: mappedCensus.cleanMapping.mtpDenseBytes)
             XCTAssertLessThan(
                 iPadWorkingSet - rawOnGPU, iPadEntry,
                 "raw ceiling leaves less than entryFootprint headroom (cleanMTPDense=\(cleanMTPDense))")
 
             // Physical-item accounting leaves >= entry + 256 MiB (`~386 MB`) of
             // GPU working-set headroom below 8.59 GB while keeping mtpDepth = 3
-            // and calibrated native decode.
+            // and calibrated native decode without double-charging CPU-only reserves.
             let adjustedLadder = Qwen4DialLadder(
                 census: mappedCensus, config: config, policy: iPadPolicy,
                 residencyCeilingBytes: iPadEffectiveResidency, heldExpertRule: iPadRule)
@@ -367,12 +367,12 @@ final class Qwen4DialLadderTests: XCTestCase {
             XCTAssertEqual(chosen.mtp.gate, .calibrated)
             XCTAssertNotNil(chosen.plan.nativeDecodeBytes)
             XCTAssertTrue(
-                (67...71).contains(chosen.plan.heldExpertsPerLayer),
-                "expected held in 67...71 for 12 GB iPad profile, got \(chosen.plan.heldExpertsPerLayer)")
+                (69...73).contains(chosen.plan.heldExpertsPerLayer),
+                "expected held in 69...73 for 12 GB iPad profile, got \(chosen.plan.heldExpertsPerLayer)")
             XCTAssertLessThanOrEqual(chosen.plan.requiredBytes + chosen.mtp.bytes, iPadBudget)
             let adjustedOnGPU =
-                chosen.plan.requiredBytes + chosen.mtp.bytes + chosen.plan.mappedResidentBytes
-                + mappedCensus.cleanMapping.mtpDenseBytes
+                chosen.plan.gpuResidentBytes
+                + chosen.mtp.gpuResidentBytes(cleanMappedDenseBytes: mappedCensus.cleanMapping.mtpDenseBytes)
             XCTAssertLessThanOrEqual(adjustedOnGPU, iPadEffectiveResidency)
             XCTAssertGreaterThanOrEqual(
                 iPadWorkingSet - adjustedOnGPU, iPadRequiredHeadroom,
@@ -455,6 +455,172 @@ final class Qwen4DialLadderTests: XCTestCase {
             XCTAssertEqual(macAdjusted.plan.rung, macRaw.plan.rung)
             XCTAssertNotNil(macAdjusted.plan.nativeDecodeBytes)
             XCTAssertLessThanOrEqual(macAdjusted.plan.requiredBytes + macAdjusted.mtp.bytes, macBudget)
+        }
+    }
+
+    /// Comparing `mtpChoice`'s `onGPU` strictly against permanent Metal GPU
+    /// residency (without double-charging CPU-only `transientExecutionBytes`,
+    /// native `mlxCacheBytes`, host-side float32 verify logits, or prefill-only
+    /// `catchUpStreamsBytes`) recovers `held > 94` (up to `97`) on 12 GB iPad
+    /// mini `oQ3e-mtp` Maximum while staying strictly under
+    /// `recommendedMaxWorkingSetSize` (`8.59 GB`, keeping `>= entry + 256 MiB`
+    /// headroom) and leaving 8 GB iPhone (`held = 36`, `mlock` safe) and Macs
+    /// unchanged (`DECISIONS.md` #1/#3).
+    func testMTPChoiceOQ3EIPadMiniRecoversHeldWidthUnderWorkingSetKeepingIPhoneAndMacsIntact() throws {
+        let config = try Qwen4MemoryPlanTests.realConfig("a")
+        let evidence = Qwen4MTPEvidence.forHead(
+            sourceRevision: "1aec04a401ea582d5d6cd50a91e8b4acfe51516e", thinking: false)
+        let reserve = Qwen4GPUResidencyAccounting.nonWeightWorkingSetReserveBytes
+        let positions = 30 + 4_096 - 1
+
+        let oq3eMapped = Qwen4CleanMappingCensus(
+            layerDenseBytes: 1_570_000_000, finalMixerBytes: 2_899_968,
+            headBytes: 413_204_480, mtpDenseBytes: 31_000_000)
+        let oq3eCensus = Qwen4ByteCensus(
+            layers: 40, expertsPerToken: 8, routedExperts: 256,
+            layerDenseBytes: 1_627_389_466 - 282, largestLayerDenseBytes: 60_500_000,
+            finalMixerBytes: 2_899_968, headBytes: 413_204_480, headTileBytes: 851_968,
+            embeddingRowBytes: 2_048 + 64 + 64, ngramPageBytes: 4_096, ngramHeads: 16,
+            routedExpertBytes: 14_092_861_440, expertBytes: 1_376_256,
+            largestExpertTileBytes: 458_752, mtpDenseBytes: 32_272_000,
+            mtpExpertBytes: 452_984_832,
+            expertTiles: Array(
+                repeating: Qwen4ExpertTileBytes(packedBytes: 393_216, scaleBytes: 32_768),
+                count: 3),
+            cleanMapping: oq3eMapped,
+            mtpExpertTiles: Array(
+                repeating: Qwen4ExpertTileBytes(packedBytes: 524_288, scaleBytes: 32_768),
+                count: 3),
+            mtpSingleExpertBytes: 1_769_472,
+            mtpLargestExpertTileBytes: 589_824)
+
+        // 1. 12 GB iPad mini `oQ3e-mtp` Maximum (`11.60 GB`) and Balanced (`6.96 GB`):
+        //    both with short prompt (`blockTokens = 30`) and long prefill (`blockTokens = nil`,
+        //    33.55 MB `catchUpStreamsBytes`).
+        let iPadPhys: UInt64 = 12_380_192_768
+        let iPadLimit: UInt64 = 12_884_901_888
+        let iPadWorkingSet: UInt64 = 8_589_934_592
+        for entry: UInt64 in [117_400_000, 166_873_504] {
+            let iPadEffectiveGPU = try XCTUnwrap(
+                Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
+                    iPadWorkingSet, entryFootprintBytes: entry))
+            var iPadPolicy = Qwen4MemoryPolicy.forIOS(
+                processLimitBytes: iPadLimit, name: "iPad mini 12 GB")
+            iPadPolicy.maximumBufferBytes = .max
+            iPadPolicy.residencyCeilingBytes = iPadEffectiveGPU
+            iPadPolicy.nativeDecode = true
+            let iPadRule = Qwen4HeldExpertRule(
+                physicalMemoryBytes: iPadPhys, processLimitBytes: iPadLimit,
+                entryFootprintBytes: entry, mappedBytesStayResident: true)
+            let iPadLadder = Qwen4DialLadder(
+                census: oq3eCensus, config: config, policy: iPadPolicy,
+                residencyCeilingBytes: iPadEffectiveGPU, heldExpertRule: iPadRule)
+
+            for (budgetLabel, budget) in [
+                ("Maximum", iPadPolicy.resolvedCeilingBytes),
+                ("Balanced", UInt64(6_960_000_000)),
+            ] {
+                for blockTokens in [30 as Int?, nil] {
+                    let tag = "iPad entry=\(entry) \(budgetLabel) block=\(blockTokens.map(String.init) ?? "nil")"
+                    let chosen = try XCTUnwrap(
+                        iPadLadder.mtpChoice(
+                            budgetBytes: budget, positions: positions, blockTokens: blockTokens,
+                            enabled: true, evidence: evidence),
+                        tag)
+                    XCTAssertEqual(chosen.plan.rung, .layerDenseAndHead, tag)
+                    XCTAssertEqual(chosen.mtp.depth, 3, tag)
+                    XCTAssertEqual(chosen.mtp.gate, .calibrated, tag)
+                    XCTAssertNotNil(chosen.plan.nativeDecodeBytes, tag)
+                    XCTAssertGreaterThan(
+                        chosen.plan.heldExpertsPerLayer, 94,
+                        "\(tag): must recover held > 94, got \(chosen.plan.heldExpertsPerLayer)")
+                    XCTAssertEqual(
+                        chosen.plan.nonGPUResidencyBytes,
+                        Qwen4MemoryPolicy.nativeDecodeUnattributedBytes
+                            + Qwen4MemoryPolicy.nativeDecodeMLXCacheBytes,
+                        tag)
+                    XCTAssertEqual(
+                        chosen.mtp.hostLogitsBytes,
+                        UInt64(4 * config.vocabularySize * 8),
+                        tag)
+                    XCTAssertEqual(
+                        chosen.mtp.nonGPUResidencyBytes,
+                        chosen.mtp.hostLogitsBytes + chosen.mtp.catchUpStreamsBytes,
+                        tag)
+                    // Overall memory budget remains strictly enforced (`DECISIONS.md` #1).
+                    XCTAssertLessThanOrEqual(
+                        chosen.plan.requiredBytes + chosen.mtp.bytes, budget, tag)
+                    // Permanent Metal GPU residency stays strictly under effective working set
+                    // (`8.59 GB - entry - 256 MiB`).
+                    let onGPU =
+                        chosen.plan.gpuResidentBytes
+                        + chosen.mtp.gpuResidentBytes(
+                            cleanMappedDenseBytes: oq3eCensus.cleanMapping.mtpDenseBytes)
+                    XCTAssertLessThanOrEqual(onGPU, iPadEffectiveGPU, tag)
+                    XCTAssertGreaterThanOrEqual(
+                        iPadWorkingSet - onGPU, entry + reserve, tag)
+                }
+            }
+        }
+
+        // 2. 8 GB iPhone `oQ3e-mtp` stays strictly at `held = 36` (`mlock` safe under deviceBytes * 3/4).
+        let phonePhys: UInt64 = 8_016_297_984
+        let phoneLimit: UInt64 = 6_442_450_944
+        let phoneEntry = Qwen4HeldExpertRuleTests.entry
+        let phoneEffectiveGPU = try XCTUnwrap(
+            Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
+                5_726_633_984, entryFootprintBytes: phoneEntry))
+        var phonePolicy = Qwen4MemoryPolicy.forIOS(
+            processLimitBytes: phoneLimit, name: "iPhone 8 GB")
+        phonePolicy.maximumBufferBytes = .max
+        phonePolicy.residencyCeilingBytes = phoneEffectiveGPU
+        phonePolicy.nativeDecode = true
+        let phoneRule = Qwen4HeldExpertRule(
+            physicalMemoryBytes: phonePhys, processLimitBytes: phoneLimit,
+            entryFootprintBytes: phoneEntry, mappedBytesStayResident: true)
+        let phoneLadder = Qwen4DialLadder(
+            census: oq3eCensus, config: config, policy: phonePolicy,
+            residencyCeilingBytes: phoneEffectiveGPU, heldExpertRule: phoneRule)
+        let phoneChosen = try XCTUnwrap(
+            phoneLadder.mtpChoice(
+                budgetBytes: 5_800_000_000, positions: positions, blockTokens: 30,
+                enabled: true, evidence: evidence))
+        XCTAssertEqual(phoneChosen.mtp.depth, 3)
+        XCTAssertEqual(phoneChosen.plan.heldExpertsPerLayer, 36)
+        XCTAssertLessThanOrEqual(phoneChosen.plan.requiredBytes + phoneChosen.mtp.bytes, 5_800_000_000)
+        let phoneShortest = Qwen4MemoryPlan.plan(
+            rung: .layerDenseAndHead, census: oq3eCensus, config: config,
+            policy: phonePolicy.withContext(positions), budgetBytes: 0,
+            heldExpertsPerLayer: phoneChosen.plan.heldExpertsPerLayer)
+        XCTAssertLessThanOrEqual(
+            phoneEntry + phoneShortest.requiredBytes + phoneShortest.mappedResidentBytes,
+            phoneLimit - phoneLimit / 4)
+
+        // 3. 16 GB & 64 GB Macs stay budget-bound and unchanged.
+        for (macMem, macWS, macBudget) in [
+            (16 * Self.gib, UInt64(10_737_418_240), UInt64(6_050_000_000)),
+            (64 * Self.gib, 48 * Self.gib, UInt64(10_500_000_000)),
+        ] {
+            var macPolicy = Qwen4MemoryPolicy.forMac(memoryBytes: macMem)
+            macPolicy.maximumBufferBytes = .max
+            macPolicy.nativeDecode = true
+            let macEffective = try XCTUnwrap(
+                Qwen4DecodeRunner.effectiveResidencyCeilingBytes(
+                    macWS, entryFootprintBytes: 250_000_000))
+            let macLadder = Qwen4DialLadder(
+                census: oq3eCensus, config: config, policy: macPolicy,
+                residencyCeilingBytes: macEffective)
+            let macChosen = try XCTUnwrap(
+                macLadder.mtpChoice(
+                    budgetBytes: macBudget, positions: positions, blockTokens: 30,
+                    enabled: true, evidence: evidence))
+            XCTAssertEqual(macChosen.mtp.depth, 3)
+            XCTAssertLessThanOrEqual(macChosen.plan.requiredBytes + macChosen.mtp.bytes, macBudget)
+            XCTAssertLessThanOrEqual(
+                macChosen.plan.gpuResidentBytes
+                    + macChosen.mtp.gpuResidentBytes(
+                        cleanMappedDenseBytes: oq3eCensus.cleanMapping.mtpDenseBytes),
+                macEffective)
         }
     }
 }

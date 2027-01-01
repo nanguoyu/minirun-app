@@ -344,12 +344,20 @@ public protocol StorageManaging: Sendable {
     /// bookmark that cannot be resolved or granted is an error; callers must
     /// never fall back to its recorded path.
     func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark
+    /// Whether the volume holding `url` (or its nearest existing ancestor)
+    /// supplies persistent file object identifiers and a volume UUID required
+    /// for durable verification evidence. Nil when the volume cannot be probed.
+    func supportsPersistentFileIDs(at url: URL) -> Bool?
 }
 
 extension StorageManaging {
     public func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark {
         throw StorageError.bookmarkDataUnresolvable(
             reason: "this storage provider does not support raw bookmark resolution")
+    }
+
+    public func supportsPersistentFileIDs(at url: URL) -> Bool? {
+        ArtifactFilesystemEvidence.supportsPersistentFileIDs(at: url)
     }
 }
 

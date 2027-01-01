@@ -226,6 +226,166 @@ final class DownloadBackgroundTests: XCTestCase {
         model.transitionScene(to: .active)
     }
 
+    /// P1-4: After a download reaches `.ready`, the background continuation and
+    /// `hasActiveProcessWork` must remain active until `pendingDownloadEvidence`
+    /// finishes recording into the verification ledger.
+    func testDownloadContinuationStaysAliveWhilePendingDownloadEvidenceWritesToLedger()
+        async throws
+    {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DownloadEvidenceCont-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        roots.append(scratch)
+        let copyDir = scratch.appendingPathComponent("Kimi-K3-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+        try Data(
+            """
+            {"format":"quantized_tile_container","source_repo":"moonshotai/Kimi-K3",
+             "source_revision":"9f62e4e9fffbd0a83ddd60e1c209d828994b3569",
+             "files":1,"bytes":4}
+            """.utf8
+        ).write(to: copyDir.appendingPathComponent("index.json"))
+
+        let storage = StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
+        let manager = ScriptedTransferManager()
+        let evidenceLock = NSLock()
+        var evidenceContinuation: CheckedContinuation<Void, Never>?
+        var evidenceStarted = false
+        let installed = InstalledModels(
+            storage: storage, catalog: CatalogFixtures.snapshot,
+            ledger: InMemoryVerificationLedger(),
+            downloadEvidenceOperation: { proof, _, _ in
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    evidenceLock.withLock {
+                        evidenceStarted = true
+                        evidenceContinuation = c
+                    }
+                }
+                return ArtifactVerificationRecord(
+                    rootPath: proof.rootPath, state: .fullyVerified, checkedAt: Date(),
+                    detail: "recorded", evidence: nil)
+            })
+        installed.addLocation(scratch)
+        try await until("initial scan") { !installed.isScanning && installed.scanCount > 0 }
+
+        let model = AppModel(
+            entries: CatalogFixtures.all, catalogSnapshot: CatalogFixtures.snapshot,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: nil, restoresPersistedJobs: false,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+        let continuation = RecordingDownloadContinuation(accepts: true)
+        model.downloadContinuation = continuation
+        model.transitionScene(to: .active)
+
+        let download = try await start(.kimiK3, in: model)
+        let job = try XCTUnwrap(download.jobID)
+        manager.send(.progress(manager.progress(of: job, fraction: 1)), to: job)
+        try await until("transfer active") { Self.isActive(download.state) }
+
+        // Queue download verification proof before the download flips `.ready`,
+        // mirroring `registerDownloadedArtifact` firing inside `.finished`.
+        let repo = try XCTUnwrap(CatalogFixtures.kimiK3.descriptor.source.repo)
+        installed.recordDownloadVerification(
+            DownloadVerificationProof(
+                model: .kimiK3, repository: repo, rootPath: copyDir.path,
+                files: [], checkedAt: Date()))
+        try await until("ledger write in flight") {
+            evidenceLock.withLock { evidenceStarted }
+        }
+        manager.finish(job)
+        try await until("download is ready") { download.state.isReady }
+
+        // Even after a continuation refresh interval, the continuation and
+        // process activity MUST stay alive while the ledger write is running.
+        try await Task.sleep(for: .milliseconds(1_200))
+        XCTAssertTrue(installed.hasPendingDownloadEvidence)
+        XCTAssertTrue(model.hasActiveProcessWork)
+        XCTAssertTrue(
+            continuation.isRunning,
+            "downloadContinuation must not end while pendingDownloadEvidence is writing")
+
+        // Once the ledger write completes, the continuation ends cleanly.
+        evidenceLock.withLock { evidenceContinuation }?.resume()
+        try await until("evidence settled") { !installed.hasPendingDownloadEvidence }
+        try await until("continuation ends") { !continuation.isRunning }
+        XCTAssertEqual(continuation.endings, [true])
+    }
+
+    /// P1-4 edge case: if recording download evidence hits a transient offline
+    /// error, the proof stays queued for retry on the next refresh, while the
+    /// background continuation ends cleanly instead of hanging open indefinitely.
+    func testDownloadContinuationEndsCleanlyWhenEvidenceWriteDefersOnTransientError()
+        async throws
+    {
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DownloadEvidenceOffline-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        roots.append(scratch)
+        let copyDir = scratch.appendingPathComponent("Kimi-K3-minirun", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+        try Data(
+            """
+            {"format":"quantized_tile_container","source_repo":"moonshotai/Kimi-K3",
+             "source_revision":"9f62e4e9fffbd0a83ddd60e1c209d828994b3569",
+             "files":1,"bytes":4}
+            """.utf8
+        ).write(to: copyDir.appendingPathComponent("index.json"))
+
+        let storage = StorageManager(bookmarkLedger: InMemoryBookmarkLedger())
+        let manager = ScriptedTransferManager()
+        let attemptLock = NSLock()
+        var attempts = 0
+        let installed = InstalledModels(
+            storage: storage, catalog: CatalogFixtures.snapshot,
+            ledger: InMemoryVerificationLedger(),
+            downloadEvidenceOperation: { _, _, _ in
+                attemptLock.withLock { attempts += 1 }
+                throw URLError(.notConnectedToInternet)
+            })
+        installed.addLocation(scratch)
+        try await until("initial scan") { !installed.isScanning && installed.scanCount > 0 }
+
+        let model = AppModel(
+            entries: CatalogFixtures.all, catalogSnapshot: CatalogFixtures.snapshot,
+            store: ConversationStore(
+                directory: scratch.appendingPathComponent("Conversations", isDirectory: true)),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            storage: storage,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: nil, restoresPersistedJobs: false,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+        let continuation = RecordingDownloadContinuation(accepts: true)
+        model.downloadContinuation = continuation
+        model.transitionScene(to: .active)
+
+        let download = try await start(.kimiK3, in: model)
+        let job = try XCTUnwrap(download.jobID)
+        manager.send(.progress(manager.progress(of: job, fraction: 1)), to: job)
+        try await until("transfer active") { Self.isActive(download.state) }
+
+        let repo = try XCTUnwrap(CatalogFixtures.kimiK3.descriptor.source.repo)
+        installed.recordDownloadVerification(
+            DownloadVerificationProof(
+                model: .kimiK3, repository: repo, rootPath: copyDir.path,
+                files: [], checkedAt: Date()))
+        manager.finish(job)
+        try await until("download is ready") { download.state.isReady }
+        try await until("transient attempt ran") { attemptLock.withLock { attempts >= 1 } }
+        try await until("continuation ends after transient deferral") { !continuation.isRunning }
+        XCTAssertTrue(
+            installed.hasPendingDownloadEvidence,
+            "proof must remain queued for retry on next refresh")
+        XCTAssertFalse(installed.hasActiveDownloadEvidenceWork)
+    }
+
     // MARK: - Condition 2: expiration, the person's cancel, a refusal
 
     /// The framework reports the person's cancel in its indicator through the

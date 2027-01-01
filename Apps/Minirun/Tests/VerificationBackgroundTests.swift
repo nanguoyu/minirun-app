@@ -168,6 +168,11 @@ private final class VerificationDriver: @unchecked Sendable {
         /// few files — what an edited model card produces (ADR 0014).
         case matchedCarryingForward
         case wrongDigest
+        case unreadableSymlink
+        case unreadableHardLink
+        case unreadableGeneric
+        case driveDisconnect(String)
+        case persistentIDsUnavailable(String)
         case refused(String)
     }
 
@@ -254,6 +259,40 @@ private final class VerificationDriver: @unchecked Sendable {
                         found: String(repeating: "b", count: 64))
                 ],
                 unreadable: [:], extraneous: [])
+        case .unreadableSymlink:
+            return VerificationReport(
+                job: DownloadJobID(), model: model, depth: .digestEverything,
+                checkedAt: Date(), ok: [], missing: [], wrongSize: [],
+                wrongDigest: [],
+                unreadable: [
+                    "global/embed_tokens.bin":
+                        "cannot open 'global/embed_tokens.bin': Too many levels of symbolic links"
+                ],
+                extraneous: [])
+        case .unreadableHardLink:
+            return VerificationReport(
+                job: DownloadJobID(), model: model, depth: .digestEverything,
+                checkedAt: Date(), ok: [], missing: [], wrongSize: [],
+                wrongDigest: [],
+                unreadable: [
+                    "global/embed_tokens.bin":
+                        "'global/embed_tokens.bin' has 2 hard links; durable identity requires exactly one"
+                ],
+                extraneous: [])
+        case .unreadableGeneric:
+            return VerificationReport(
+                job: DownloadJobID(), model: model, depth: .digestEverything,
+                checkedAt: Date(), ok: [], missing: [], wrongSize: [],
+                wrongDigest: [],
+                unreadable: [
+                    "global/embed_tokens.bin": "cannot open 'global/embed_tokens.bin': Permission denied"
+                ],
+                extraneous: [])
+        case .driveDisconnect(let path):
+            throw ArtifactVerificationError.filesystemUnavailable(
+                path: path, reason: String(cString: strerror(ENXIO)))
+        case .persistentIDsUnavailable(let path):
+            throw ArtifactVerificationError.persistentFileIDsUnavailable(path: path)
         case .refused(let reason):
             throw VerificationRefusal(description: reason)
         }
@@ -629,5 +668,275 @@ final class VerificationBackgroundTests: XCTestCase {
         XCTAssertFalse(
             announcement.body.contains("carried"),
             "the notification is the model's size, not the pass's bookkeeping")
+    }
+
+    // MARK: - Error surfacing and resilience regressions
+
+    /// P0-1: Starting a fresh verification clears any stale error notice from
+    /// an earlier failed pass while the new pass is in flight.
+    func testStaleVerificationNoticeClearsWhenNewVerifyStarts() async throws {
+        let blockingDriver = VerificationDriver()
+        let isolatedStorage = BackgroundFixtureStorage()
+        let third = InstalledModels(
+            storage: isolatedStorage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            checkpoints: InMemoryVerificationCheckpointStore(),
+            backgroundWork: FakeBackgroundWork(),
+            announcer: announcer,
+            applicationIsFrontmost: { true },
+            verificationOperation: { artifact, _, _, resumption, _ in
+                if blockingDriver.startCount == 0 {
+                    blockingDriver.noteStart(resumption)
+                    throw VerificationRefusal(description: "first pass failed")
+                }
+                return try await blockingDriver.run(resumption, model: artifact.model ?? .kimiK3)
+            })
+        third.addLocation(root)
+        for _ in 0..<400 where third.isScanning || third.scanCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let thirdCopy = try XCTUnwrap(third.preferredArtifact(for: .kimiK3))
+        await third.verify(thirdCopy, .full)
+        XCTAssertNotNil(third.verificationNotices[thirdCopy.rootPath])
+
+        let pass2 = Task { await third.verify(thirdCopy, .full) }
+        try await blockingDriver.waitUntilStarted(2)
+        XCTAssertNil(
+            third.verificationNotices[thirdCopy.rootPath],
+            "starting a new verification pass must clear any prior failure notice")
+        blockingDriver.release()
+        await pass2.value
+    }
+
+    /// P1-1: `persistentFileIDsUnavailable` must surface an APFS notice with
+    /// no retry/Check Files action rather than `"Try again"`.
+    func testPersistentFileIDsUnavailableProducesAPFSNoticeWithoutTryAgain() async throws {
+        let artifact = try await registeredArtifact()
+        driver.outcome = .persistentIDsUnavailable(artifact.rootPath)
+        driver.release()
+
+        await installed.verify(artifact, .full)
+        let notice = try XCTUnwrap(installed.verificationNotices[artifact.rootPath])
+        XCTAssertEqual(notice.kind, .failure)
+        XCTAssertNil(notice.action, "non-APFS drives must not offer Check Files / Try again")
+        XCTAssertTrue(
+            notice.text.contains("APFS"),
+            "notice must explain the APFS requirement: \(notice.text)")
+        XCTAssertNotNil(notice.details)
+    }
+
+    /// P1-2: Unreadable symlinks and hard links must not be reported as
+    /// `"files didn't download correctly"` with `Download Again`.
+    func testUnreadableSymlinksAndHardLinksDoNotClaimDamagedDownload() async throws {
+        let artifact = try await registeredArtifact()
+        frontmost.value = false
+        driver.release()
+
+        for outcome in [VerificationDriver.Outcome.unreadableSymlink, .unreadableHardLink] {
+            driver.outcome = outcome
+            await installed.verify(artifact, .full)
+            let notice = try XCTUnwrap(installed.verificationNotices[artifact.rootPath])
+            XCTAssertEqual(notice.kind, .failure)
+            XCTAssertNil(notice.action, "links must not offer Download Again")
+            XCTAssertFalse(
+                notice.text.contains("download"),
+                "links must not claim files didn't download correctly: \(notice.text)")
+            XCTAssertTrue(notice.text.contains("links"), notice.text)
+            let announcement = try XCTUnwrap(announcer.announcements.last)
+            XCTAssertFalse(announcement.body.contains("download them again"), announcement.body)
+        }
+    }
+
+    /// P1-3: When background continuation is refused, `verificationNotices`
+    /// surfaces `"Keep Minirun open to finish checking."` while checking.
+    func testBackgroundRefusalSurfacesKeepOpenNoticeWhileChecking() async throws {
+        backgroundWork.accepts = false
+        let artifact = try await registeredArtifact()
+        let verification = Task { await installed.verify(artifact, .full) }
+        try await driver.waitUntilStarted()
+
+        let notice = try XCTUnwrap(installed.verificationNotices[artifact.rootPath])
+        XCTAssertEqual(notice.text, "Keep Minirun open to finish checking.")
+        XCTAssertEqual(notice.details, "the system declined")
+
+        driver.release()
+        await verification.value
+        XCTAssertNil(installed.verificationNotices[artifact.rootPath])
+    }
+
+    /// P1-3: Calling `resumePausedVerification()` while the expiring pass is
+    /// still unwinding must automatically resume as soon as teardown completes.
+    func testResumePausedVerificationSurvivesTeardownRace() async throws {
+        let isolatedStorage = BackgroundFixtureStorage()
+        let startsLock = NSLock()
+        var starts = 0
+        let racing = InstalledModels(
+            storage: isolatedStorage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            checkpoints: InMemoryVerificationCheckpointStore(),
+            backgroundWork: backgroundWork,
+            announcer: announcer,
+            applicationIsFrontmost: { true },
+            verificationOperation: { artifact, _, _, _, _ in
+                let attempt = startsLock.withLock { () -> Int in
+                    starts += 1
+                    return starts
+                }
+                if attempt == 1 {
+                    try await Task.sleep(for: .milliseconds(40))
+                    throw CancellationError()
+                }
+                return VerificationReport(
+                    job: DownloadJobID(), model: artifact.model ?? .kimiK3,
+                    depth: .digestEverything, checkedAt: Date(),
+                    ok: ["global/embed_tokens.bin"], missing: [],
+                    wrongSize: [], wrongDigest: [], unreadable: [:], extraneous: [])
+            })
+        racing.addLocation(root)
+        for _ in 0..<400 where racing.isScanning || racing.scanCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let copy = try XCTUnwrap(racing.preferredArtifact(for: .kimiK3))
+
+        let pass = Task { await racing.verify(copy, .full) }
+        for _ in 0..<400 where startsLock.withLock({ starts < 1 }) {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        // Expire the pass and immediately return to foreground BEFORE the
+        // cancelled task finishes unwinding.
+        backgroundWork.expire()
+        racing.resumePausedVerification()
+        await pass.value
+
+        for _ in 0..<400 where startsLock.withLock({ starts < 2 }) || racing.verificationInFlight != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(startsLock.withLock { starts }, 2, "teardown race must not strand pausedVerification")
+        XCTAssertNil(racing.pausedVerification)
+    }
+
+    /// P1-2: Generic unreadable files (`EACCES`) and mid-pass drive disconnects
+    /// (`ENXIO`) surface accurate notices without offering `Download Again`.
+    func testDriveDisconnectAndGenericUnreadableSurfaceAccurateNotices() async throws {
+        let artifact = try await registeredArtifact()
+        driver.release()
+
+        driver.outcome = .unreadableGeneric
+        await installed.verify(artifact, .full)
+        let unreadable = try XCTUnwrap(installed.verificationNotices[artifact.rootPath])
+        XCTAssertEqual(unreadable.text, "1 file couldn't be read.")
+        XCTAssertEqual(unreadable.action, .checkFiles)
+        XCTAssertTrue(unreadable.details?.contains("Permission denied") == true)
+
+        driver.outcome = .driveDisconnect(artifact.rootPath)
+        await installed.verify(artifact, .full)
+        let disconnect = try XCTUnwrap(installed.verificationNotices[artifact.rootPath])
+        XCTAssertTrue(
+            disconnect.text.hasPrefix("Connect ") && disconnect.text.hasSuffix(" to check these files."),
+            disconnect.text)
+        XCTAssertEqual(disconnect.action, .checkFiles)
+    }
+
+    /// P1-3: `FallbackVerificationBackgroundWork` falls back to the grace
+    /// window when continued processing declines while preserving the primary
+    /// refusal notice so the user is told to keep Minirun open.
+    func testFallbackBackgroundWorkUsesGraceWindowAndPreservesPrimaryRefusalNotice() {
+        let primary = FakeBackgroundWork()
+        primary.accepts = false
+        let fallback = FakeBackgroundWork()
+        fallback.accepts = true
+        let work = FallbackVerificationBackgroundWork(primary: primary, fallback: fallback)
+
+        var expired = false
+        let started = work.begin(title: "Checking K3", subtitle: "", totalBytes: 100) {
+            expired = true
+        }
+        XCTAssertTrue(started)
+        XCTAssertTrue(work.isRunning)
+        XCTAssertEqual(primary.beginCount, 1)
+        XCTAssertEqual(fallback.beginCount, 1)
+        XCTAssertEqual(work.refusalNotice?.text, "Keep Minirun open to finish checking.")
+        XCTAssertEqual(work.refusalNotice?.details, "the system declined")
+
+        fallback.expire()
+        XCTAssertTrue(expired)
+        XCTAssertFalse(work.isRunning)
+    }
+
+    /// P1-3: When a drive is temporarily unmounted at foreground wake, calling
+    /// `resumePausedVerification()` before `refresh()` sees the remounted drive
+    /// resumes automatically once `refresh()` brings the row back.
+    func testResumePausedVerificationSurvivesWakeRefreshRaceWhenDriveRemounts() async throws {
+        let artifact = try await registeredArtifact()
+        let key = try XCTUnwrap(storage.knownLocations().first)
+        let wakeLock = NSLock()
+        var isMounted = true
+        var starts = 0
+        let rootPath = root.path
+        let wakeInstalled = InstalledModels(
+            storage: storage, catalog: ModelCatalog.bundled,
+            ledger: InMemoryVerificationLedger(),
+            checkpoints: InMemoryVerificationCheckpointStore(),
+            backgroundWork: backgroundWork,
+            announcer: announcer,
+            applicationIsFrontmost: { true },
+            verificationOperation: { artifact, _, _, _, _ in
+                let attempt = wakeLock.withLock { () -> Int in
+                    starts += 1
+                    return starts
+                }
+                if attempt == 1 {
+                    try await Task.sleep(for: .seconds(10))
+                }
+                return VerificationReport(
+                    job: DownloadJobID(), model: artifact.model ?? .kimiK3,
+                    depth: .digestEverything, checkedAt: Date(),
+                    ok: ["global/embed_tokens.bin"], missing: [],
+                    wrongSize: [], wrongDigest: [], unreadable: [:], extraneous: [])
+            },
+            scanOperation: { _, _, _ in
+                let mounted = wakeLock.withLock { isMounted }
+                return DiscoveryReport(
+                    locations: [
+                        LocationScan(
+                            rootPath: rootPath, displayName: "K3NVME",
+                            isMounted: mounted, storageKey: key,
+                            artifacts: mounted ? [artifact] : [],
+                            unreadable: [:], scannedAt: Date())
+                    ],
+                    scannedAt: Date())
+            })
+        wakeInstalled.refresh()
+        for _ in 0..<400 where wakeInstalled.isScanning || wakeInstalled.scanCount == 0 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let row = try XCTUnwrap(wakeInstalled.preferredArtifact(for: .kimiK3))
+
+        let pass = Task { await wakeInstalled.verify(row, .full) }
+        for _ in 0..<400 where wakeLock.withLock({ starts < 1 }) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Drive disconnects while paused in background.
+        wakeLock.withLock { isMounted = false }
+        backgroundWork.expire()
+        await pass.value
+        XCTAssertNotNil(wakeInstalled.pausedVerification)
+        for _ in 0..<400 where wakeInstalled.isScanning {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertNil(wakeInstalled.preferredArtifact(for: .kimiK3))
+
+        // Foreground returns BEFORE the drive remounts: resume must latch and
+        // automatically fire as soon as the remount `refresh()` finishes.
+        wakeInstalled.resumePausedVerification()
+        XCTAssertEqual(wakeLock.withLock { starts }, 1)
+
+        wakeLock.withLock { isMounted = true }
+        wakeInstalled.refresh()
+        for _ in 0..<400 where wakeLock.withLock({ starts < 2 }) || wakeInstalled.verificationInFlight != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(wakeLock.withLock { starts }, 2, "wake refresh bringing drive back must resume paused pass")
+        XCTAssertNil(wakeInstalled.pausedVerification)
     }
 }

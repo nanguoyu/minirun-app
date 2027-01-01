@@ -27,12 +27,15 @@ enum DestinationVerdict: Equatable {
     /// together: one number.
     case tooSmall(neededBytes: UInt64)
     case readOnly
+    /// The drive lacks persistent file identifiers (such as exFAT or FAT32).
+    case requiresAPFS
     /// Something other than this model already has the model's folder name.
     case occupied
     case unknownSpace
     case unusable
 
     static func resolve(_ verdict: SpaceVerdict?, folderRefusal: String?) -> DestinationVerdict? {
+        if case .refused(.persistentFileIDsUnavailable)? = verdict { return .requiresAPFS }
         if folderRefusal != nil { return .occupied }
         switch verdict {
         case .none:
@@ -44,6 +47,8 @@ enum DestinationVerdict: Equatable {
             return .tooSmall(neededBytes: overflow ? .max : total)
         case .refused(.destinationIsReadOnlyVolume)?:
             return .readOnly
+        case .refused(.persistentFileIDsUnavailable)?:
+            return .requiresAPFS
         case .refused(.spaceUnknown)?, .unknown?:
             return .unknownSpace
         case .refused?:
@@ -62,6 +67,8 @@ enum DestinationVerdict: Equatable {
             return "Not enough space. This download needs \(MRFormat.size(needed))."
         case .readOnly:
             return "This drive is read-only."
+        case .requiresAPFS:
+            return "This drive needs APFS format to store models."
         case .occupied:
             return "This folder already has other files under the model's name. Choose another."
         case .unknownSpace:

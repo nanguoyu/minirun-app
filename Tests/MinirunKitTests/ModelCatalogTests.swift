@@ -48,13 +48,17 @@ final class ModelCatalogTests: XCTestCase {
     /// edits one without the other, this fails rather than mis-sizing a
     /// terabyte at run time.
     ///
-    /// The tree recorded for DeepSeek V4.1 is the original release's, a
-    /// retained publication's tree. The 1017 and 1214 numbers are held to
-    /// their own digest tables (`PreparedCatalogEntriesTests`).
+    /// The trees recorded for DeepSeek V4 Flash (`37bfd0311d68`) and DeepSeek
+    /// V4.1 (`fbf8d74eae86`) are retained earlier-commit / original trees. The
+    /// shipped V4 Flash (`44467e2442de`) and V4.1 1214 numbers are checked by
+    /// their own tests.
     func testBundledNumbersAgreeWithTheRecordedTrees() throws {
         let pairs: [(RecordedFixtures.Repo, ModelDescriptor?)] = [
             (RecordedFixtures.kimiK3, ModelCatalog.bundled.descriptor(.kimiK3)),
-            (RecordedFixtures.deepseekV4Flash, ModelCatalog.bundled.descriptor(.deepseekV4Flash)),
+            (
+                RecordedFixtures.deepseekV4Flash,
+                RetainedPublications.deepseekV4FlashEarlier.descriptor
+            ),
             (
                 RecordedFixtures.deepseekV41Flash,
                 RetainedPublications.deepseekV41FlashOriginal.descriptor
@@ -521,6 +525,62 @@ final class ModelCatalogTests: XCTestCase {
 
         XCTAssertEqual(Set(result.snapshot.models.map(\.id)), Set([.kimiK3, reference.id]))
         XCTAssertEqual(try cache.load(), result.snapshot)
+    }
+
+    func testBundledDeepSeekV4FlashPinsChatCapableRevision44467e2442de() throws {
+        let descriptor = try XCTUnwrap(ModelCatalog.bundled.descriptor(.deepseekV4Flash))
+        XCTAssertEqual(
+            descriptor.source.repo,
+            HuggingFaceRepoRef(
+                repoID: "nanguoyu/DeepSeek-V4-Flash-0731-minirun",
+                revision: "44467e2442de88338cc2491204573902084ef4f3"))
+        XCTAssertEqual(descriptor.payloadFileCount, 577)
+        XCTAssertEqual(descriptor.payloadBytes, 166_893_192_184)
+        XCTAssertEqual(descriptor.metadataFileCount, 53)
+        XCTAssertEqual(descriptor.metadataBytes, 6_899_052)
+        XCTAssertEqual(descriptor.totalFileCount, 630)
+        XCTAssertEqual(descriptor.totalBytes, 166_900_091_236)
+        XCTAssertEqual(descriptor.largestFileBytes, 1_140_867_072)
+    }
+
+    func testResolvingOnePublishedModelOnFreshInstallDoesNotPersistUnresolvedBundledEntries()
+        async throws
+    {
+        let cache = MemoryCatalogCache(seeded: nil)
+        let revision = String(repeating: "d", count: 40)
+        let entries = [
+            catalogGitEntry(path: "README.md", size: 12),
+            catalogGitEntry(path: "layer00/weights.bin", size: 23),
+        ]
+        let source = HuggingFaceCatalogSource(
+            endpoint: URL(string: "https://catalog.example")!,
+            transport: CatalogScriptedTransport([
+                .init(
+                    pathFragment: "/nanguoyu/Kimi-K3-minirun/tree/",
+                    body: try catalogTreeData(entries)),
+                .init(
+                    pathFragment: "/nanguoyu/Kimi-K3-minirun/revision/",
+                    body: try catalogAuthorityData(revision: revision, entries: entries)),
+            ]))
+        let catalog = ModelCatalog(
+            live: source,
+            bundled: ModelCatalog.bundled,
+            cache: cache)
+        let reference = PublishedModelReference(
+            id: .kimiK3,
+            displayName: "Kimi K3",
+            precisionTag: "4-bit",
+            repository: HuggingFaceRepoRef(
+                repoID: "nanguoyu/Kimi-K3-minirun", revision: revision))
+
+        let result = try await catalog.resolvePublishedModel(reference)
+
+        XCTAssertEqual(result.snapshot.origin, .live)
+        XCTAssertEqual(result.snapshot.models.map(\.id), [.kimiK3])
+        XCTAssertNil(result.snapshot.descriptor(.deepseekV4Flash))
+        let persisted = try XCTUnwrap(try cache.load())
+        XCTAssertEqual(persisted.models.map(\.id), [.kimiK3])
+        XCTAssertNil(persisted.descriptor(.deepseekV4Flash))
     }
 
     func testLiveCatalogueKeepsKnownIdentityAndSurfacesANewMinirunRepository() async throws {

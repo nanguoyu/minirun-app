@@ -415,11 +415,11 @@ enum CatalogFixtures {
             source: .huggingFaceRepo(
                 HuggingFaceRepoRef(
                     repoID: "nanguoyu/DeepSeek-V4-Flash-0731-minirun",
-                    revision: "37bfd0311d681018c5bb74a24625c0522c1f0883")),
+                    revision: "44467e2442de88338cc2491204573902084ef4f3")),
             payloadBytes: 166_893_192_184,
-            metadataBytes: 527_260,
+            metadataBytes: 6_899_052,
             payloadFileCount: 577,
-            metadataFileCount: 51,
+            metadataFileCount: 53,
             largestFileBytes: 1_140_867_072,
             minimumBudgetBytes: DeepSeekV4ProductMemoryBudget.minimumBudgetBytes,
             runner: .decodeRunner,
@@ -432,7 +432,7 @@ enum CatalogFixtures {
         index: ArtifactIndexSummary(
             layers: nil, globals: 1, files: 577, bytes: 166_893_192_184,
             sourceRepo: "nanguoyu/DeepSeek-V4-Flash-0731-minirun",
-            sourceRevision: "37bfd0311d681018c5bb74a24625c0522c1f0883"),
+            sourceRevision: "44467e2442de88338cc2491204573902084ef4f3"),
         memory: MemoryProfile(
             census: unknownGeometryCensus,
             expertPoolBytes: 0,

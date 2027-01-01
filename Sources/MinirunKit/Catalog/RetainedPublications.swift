@@ -36,10 +36,16 @@ public struct RetainedPublication: Sendable, Equatable {
     /// container layouts (for example Qwen4 container v1 separate tiles vs v2
     /// co-located expert bundles). Nil matches any format version.
     public let containerFormatVersion: Int?
+    /// When true, matches only containers whose `index.json` lacks both
+    /// `configuration` and `tokenizer` metadata (such as DeepSeek V4 Flash at
+    /// `37bfd0311d68`, before `44467e2442de` added `config.json` and
+    /// `tokenizer.json` for the same upstream commit).
+    public let lacksChatMetadata: Bool
 
     public init(
         descriptor: ModelDescriptor, sourceRepository: String, sourceRevision: String,
-        isEarlierCommitOfListing: Bool = false, containerFormatVersion: Int? = nil
+        isEarlierCommitOfListing: Bool = false, containerFormatVersion: Int? = nil,
+        lacksChatMetadata: Bool = false
     ) {
         precondition(
             descriptor.source.repo?.isPinnedCommit == true,
@@ -49,6 +55,7 @@ public struct RetainedPublication: Sendable, Equatable {
         self.sourceRevision = sourceRevision
         self.isEarlierCommitOfListing = isEarlierCommitOfListing
         self.containerFormatVersion = containerFormatVersion
+        self.lacksChatMetadata = lacksChatMetadata
     }
 
     public var model: ModelID { descriptor.id }
@@ -65,8 +72,11 @@ public struct RetainedPublication: Sendable, Equatable {
         guard source.repoID.caseInsensitiveCompare(sourceRepository) == .orderedSame,
             source.revision == sourceRevision
         else { return false }
-        if let expected = containerFormatVersion {
-            return index.containerFormatVersion == expected
+        if let expected = containerFormatVersion, index.containerFormatVersion != expected {
+            return false
+        }
+        if lacksChatMetadata, index.configuration != nil || index.tokenizer != nil {
+            return false
         }
         return true
     }
@@ -207,9 +217,56 @@ public enum RetainedPublications {
         sourceRepository: "deepseek-ai/DeepSeek-V4.1-Flash-1017",
         sourceRevision: "08c8657f02291e11b6f6b63e0e16014f8e748518")
 
+    /// DeepSeek V4 Flash 0731 at its initial 2026-08-11 commit `37bfd0311d68`,
+    /// before `44467e2442de` added `config.json` and `tokenizer.json`.
+    ///
+    /// A copy verified at `37bfd0311d68` keeps its complete verification
+    /// identity while the catalogue lists `44467e2442de`, so the model page
+    /// offers the 4-file (6.4 MB) incremental update that carries forward all
+    /// 577 payload files rather than treating the copy as incomplete.
+    public static let deepseekV4FlashEarlier = RetainedPublication(
+        descriptor: ModelDescriptor(
+            id: .deepseekV4Flash,
+            displayName: "DeepSeek V4 Flash 0731",
+            precisionTag: "4-bit",
+            architecture: .deepseekV4FlashMoE,
+            layout: .v4FlashUnitBundle,
+            source: .huggingFaceRepo(
+                HuggingFaceRepoRef(
+                    repoID: "nanguoyu/DeepSeek-V4-Flash-0731-minirun",
+                    revision: "37bfd0311d681018c5bb74a24625c0522c1f0883")),
+            payloadBytes: 166_893_192_184,
+            metadataBytes: 527_260,
+            payloadFileCount: 577,
+            metadataFileCount: 51,
+            largestFileBytes: 1_140_867_072,
+            minimumBudgetBytes: 2_000_000_000,
+            runner: .decodeRunner,
+            licenseName: "MIT (repository tag license:mit)",
+            licenseAcknowledgementRequired: true,
+            notes: [
+                "628 files: 577 payload, 51 metadata. The initial 2026-08-11 commit before "
+                    + "config.json and tokenizer.json were added at 44467e2442de."
+            ]),
+        sourceRepository: "deepseek-ai/DeepSeek-V4-Flash-0731",
+        sourceRevision: "7872f01b1d1fe23eabc4c98b48bffcef5a386062",
+        isEarlierCommitOfListing: true,
+        lacksChatMetadata: true)
+
+    /// Retired-repository publications this build no longer lists on the Hub.
     public static let all: [RetainedPublication] = [
         deepseekV41FlashOriginal, deepseekV41Flash1017,
     ]
+
+    /// Earlier commits of still-listed repositories retained so verified copies
+    /// can update in place to the current commit without re-downloading payload
+    /// files.
+    public static let earlierCommits: [RetainedPublication] = [
+        deepseekV4FlashEarlier,
+    ]
+
+    /// The full retained table carried by default on ``ModelCatalogSnapshot``.
+    public static let defaultRetained: [RetainedPublication] = all + earlierCommits
 
     /// Whether `repoID` names a retained publication's repository.
     public static func isRetained(repositoryID repoID: String) -> Bool {

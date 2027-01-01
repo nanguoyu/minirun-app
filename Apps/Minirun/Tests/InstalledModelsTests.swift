@@ -2461,4 +2461,838 @@ final class DeepSeekV41ReleaseHandoverTests: XCTestCase {
         await installed.verify(artifact, .full)
         try await rescan(installed)
     }
+
+    /// P1-4: A transient error (such as offline network) while applying
+    /// `DownloadVerificationProof` preserves the proof in `pendingDownloadEvidence`
+    /// so the next `refresh()` retries and records `.fullyVerified`.
+    func testPendingDownloadEvidenceSurvivesTransientErrorAndSucceedsOnNextRefresh() async throws {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let verifiedFiles = try files(.release1214).map { try verifiedFile($0.0, $0.1, in: copyPath) }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        var attempts = 0
+        var settledPaths: [String] = []
+        let installed = InstalledModels(
+            storage: storage, catalog: catalog, ledger: ledger,
+            downloadEvidenceOperation: { proof, _, _ in
+                attempts += 1
+                if attempts == 1 {
+                    throw URLError(.notConnectedToInternet)
+                }
+                return ArtifactVerificationRecord(
+                    rootPath: proof.rootPath, state: .fullyVerified, checkedAt: proof.checkedAt,
+                    detail: "recorded on retry", evidence: nil)
+            })
+        installed.onDownloadEvidenceSettled = { settledPaths.append($0) }
+
+        installed.recordDownloadVerification(proof)
+        for _ in 0..<400 where attempts < 1 || installed.isScanning {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(
+            installed.hasPendingDownloadEvidence,
+            "transient error must keep proof queued for retry")
+        XCTAssertTrue(settledPaths.isEmpty)
+
+        // Next refresh (e.g. returning to foreground online) retries and succeeds.
+        try await rescan(installed)
+        for _ in 0..<400 where installed.hasPendingDownloadEvidence || installed.isScanning {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertFalse(installed.hasPendingDownloadEvidence)
+        XCTAssertEqual(settledPaths.count, 1)
+        let settledRoot = try XCTUnwrap(settledPaths.first)
+        XCTAssertEqual(installed.verificationOutcome[settledRoot], "recorded on retry")
+        XCTAssertNil(installed.verificationNotices[settledRoot])
+    }
+
+    /// P1-4: `retireFinishedDownloads` keeps a `.finished` job whose artifact is
+    /// not yet verified in the ledger, and `restoreDownloads()` replays its
+    /// persisted `DownloadVerificationProof` into the ledger and then retires it.
+    func testRetireFinishedDownloadsKeepsUnverifiedJobAndReplaysProofOnRelaunch() async throws {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        let verifiedFiles = try files(.release1214).map { try verifiedFile($0.0, $0.1, in: copyPath) }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        let realStorage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let bookmark = try realStorage.bookmarkData(
+            for: URL(fileURLWithPath: copyPath, isDirectory: true))
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let finished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: location.path,
+            parentBookmark: try realStorage.bookmarkData(for: location),
+            artifactRootPath: URL(fileURLWithPath: copyPath).resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: proof)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(finished)
+
+        // Unverified finished job is NOT retired prematurely.
+        let unretired = AppModel.retireFinishedDownloads(
+            try store.all(), in: store, canRetire: { _ in false })
+        XCTAssertEqual(unretired.map(\.job), [jobID])
+        XCTAssertNotNil(try store.load(jobID))
+
+        // Relaunch replays the persisted proof into the ledger and retires the job.
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: realStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://proof-replay.invalid")!)
+        let installed = InstalledModels(
+            storage: realStorage, catalog: catalog, ledger: ledger, treeTransport: transport)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            runtimes: .product,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: realStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if model.installed.preferredArtifact(for: .deepseekV41Flash)?.verification
+                == .fullyVerified && (try? store.load(jobID)) == nil
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(
+            model.installed.preferredArtifact(for: .deepseekV41Flash)?.verification,
+            .fullyVerified,
+            "persisted DownloadVerificationProof must replay into the ledger on relaunch")
+        XCTAssertNil(
+            try store.load(jobID),
+            "finished download job must retire once its ledger verification is recorded")
+        XCTAssertTrue(
+            model.downloadJobs.isEmpty,
+            "relaunch proof replay must not leave a zombie paused controller in downloadJobs")
+        XCTAssertNil(model.downloadPhase(of: .deepseekV41Flash))
+        XCTAssertEqual(
+            ModelPagePresentation.state(of: .deepseekV41Flash, in: model), .ready)
+    }
+
+    /// A1: Relaunch proof replay must never attach a `.paused` DownloadController:
+    /// while offline before replay completes, the page surfaces `.needsCheck`
+    /// with `downloadPhase == nil` and empty `downloadJobs`, and once online
+    /// replay completes it transitions cleanly to `.ready` and retires the job.
+    func testRelaunchProofReplayLeavesNoZombiePausedControllerOfflineOrAfterSettling() async throws
+    {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        let verifiedFiles = try files(.release1214).map {
+            try verifiedFile($0.0, $0.1, in: copyPath)
+        }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        let realStorage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let bookmark = try realStorage.bookmarkData(
+            for: URL(fileURLWithPath: copyPath, isDirectory: true))
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let finished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: location.path,
+            parentBookmark: try realStorage.bookmarkData(for: location),
+            artifactRootPath: URL(fileURLWithPath: copyPath).resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: proof)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(finished)
+
+        var attempts = 0
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: realStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://proof-replay-offline.invalid")!)
+        let verifier = ArtifactVerifier(
+            tree: HuggingFaceTreeClient(transport: transport),
+            catalog: catalog, ledger: ledger, checkpoints: nil)
+        let installed = InstalledModels(
+            storage: realStorage, catalog: catalog, ledger: ledger,
+            downloadEvidenceOperation: { proof, index, authority in
+                attempts += 1
+                if attempts == 1 {
+                    throw URLError(.notConnectedToInternet)
+                }
+                return try await verifier.recordEvidence(
+                    fromDownload: proof, index: index, rootedAt: authority)
+            },
+            treeTransport: transport)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            runtimes: .product,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: realStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+        let offlineDeadline = Date().addingTimeInterval(10)
+        while Date() < offlineDeadline {
+            if attempts >= 1, !installed.isScanning,
+                installed.preferredArtifact(for: .deepseekV41Flash) != nil
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Offline before replay completes: no zombie `.paused` controller, page shows `.needsCheck`.
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertNil(model.downloadPhase(of: .deepseekV41Flash))
+        XCTAssertEqual(
+            ModelPagePresentation.state(of: .deepseekV41Flash, in: model), .needsCheck)
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertNil(model.downloadServiceError)
+        XCTAssertEqual(try store.load(jobID)?.runState, .finished)
+
+        // Back online: refresh retries proof replay, records `.fullyVerified`, retires job.
+        try await rescan(installed)
+        let onlineDeadline = Date().addingTimeInterval(10)
+        while Date() < onlineDeadline {
+            if installed.preferredArtifact(for: .deepseekV41Flash)?.verification == .fullyVerified,
+                (try? store.load(jobID)) == nil
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertEqual(attempts, 2)
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertNil(model.downloadPhase(of: .deepseekV41Flash))
+        XCTAssertEqual(
+            ModelPagePresentation.state(of: .deepseekV41Flash, in: model), .ready)
+        XCTAssertNil(try store.load(jobID))
+        XCTAssertNil(model.artifactRegistrationError)
+    }
+
+    /// A2(a): A legacy 0.8.7/0.8.8 `.finished` job (`verificationProof == nil`)
+    /// with an existing unverified folder retires cleanly on relaunch so the
+    /// copy surfaces `.needsCheck` instead of being converted into a stuck `.paused` job.
+    func testRestoreRetiresLegacyFinishedJobWithoutProofSoCopyShowsNeedsCheck() async throws {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+
+        let realStorage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let _ = try realStorage.remember(
+            location, as: StorageKey(InstalledModels.locationKeyPrefix + "legacy-loc"))
+        let bookmark = try realStorage.bookmarkData(
+            for: URL(fileURLWithPath: copyPath, isDirectory: true))
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let legacyFinished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: location.path,
+            parentBookmark: try realStorage.bookmarkData(for: location),
+            artifactRootPath: URL(fileURLWithPath: copyPath).resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: nil)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(legacyFinished)
+
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: realStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://legacy-retire.invalid")!)
+        let installed = InstalledModels(
+            storage: realStorage, catalog: catalog, ledger: ledger, treeTransport: transport)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: realStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+        try await rescan(installed)
+
+        XCTAssertNil(try store.load(jobID), "legacy finished job with no proof must retire cleanly")
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertNil(model.downloadPhase(of: .deepseekV41Flash))
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertNil(model.downloadServiceError)
+        XCTAssertEqual(
+            ModelPagePresentation.state(of: .deepseekV41Flash, in: model), .needsCheck)
+    }
+
+    /// A2(b): A 0.8.9 `.finished` job (`verificationProof != nil`) whose folder
+    /// was deleted outside the app retires cleanly on relaunch with zero
+    /// `downloadRecoveryIssues` and no `downloadServiceError`.
+    func testRestoreRetiresFinishedJobWithProofWhenFolderDeletedExternally() async throws {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        let verifiedFiles = try files(.release1214).map {
+            try verifiedFile($0.0, $0.1, in: copyPath)
+        }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        let realStorage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let bookmark = try realStorage.bookmarkData(
+            for: URL(fileURLWithPath: copyPath, isDirectory: true))
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let finished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: location.path,
+            parentBookmark: try realStorage.bookmarkData(for: location),
+            artifactRootPath: URL(fileURLWithPath: copyPath).resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: proof)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(finished)
+
+        // Delete the folder outside the app before relaunch.
+        try FileManager.default.removeItem(atPath: copyPath)
+
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: realStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://deleted-retire.invalid")!)
+        let installed = InstalledModels(
+            storage: realStorage, catalog: catalog, ledger: ledger, treeTransport: transport)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: realStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+
+        XCTAssertNil(
+            try store.load(jobID),
+            "finished job whose folder was deleted externally must retire cleanly")
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertNil(model.downloadServiceError)
+        XCTAssertNil(model.artifactRegistrationError)
+    }
+
+    /// Rework Round 2 (a1): Under App Sandbox, bare `FileManager.default.fileExists`
+    /// returns `false` before a security-scoped bookmark is started. Relaunch
+    /// restore must NOT retire a finished job with a verification proof before
+    /// resolving its security scope, and must replay the proof once scoped access
+    /// is open.
+    func testRestoreReplaysProofWhenUnscopedPathIsInaccessibleAndOnlyReadableUnderSecurityScope()
+        async throws
+    {
+        let gatedParent = location.appendingPathComponent("sandboxed-drive", isDirectory: true)
+        try FileManager.default.createDirectory(at: gatedParent, withIntermediateDirectories: true)
+        defer { chmod(gatedParent.path, 0o755) }
+
+        let copyDir = gatedParent.appendingPathComponent(
+            "DeepSeek-V4.1-Flash-1214-minirun", isDirectory: true)
+        for (path, data) in files(.release1214) {
+            let url = copyDir.appendingPathComponent(path)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+        let copyPath = copyDir.standardizedFileURL.path
+
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        let verifiedFiles = try files(.release1214).map {
+            try verifiedFile($0.0, $0.1, in: copyPath)
+        }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        let coding = ScopeGatedURLCoding(gatedDirectory: gatedParent)
+        let gatedStorage = StorageManager(
+            store: SecurityScopedLocationStore(
+                coding: coding, persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger(),
+            coding: coding,
+            ownContainer: nil)
+        let bookmark = try gatedStorage.bookmarkData(for: copyDir)
+        let parentBookmark = try gatedStorage.bookmarkData(for: gatedParent)
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let finished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: gatedParent.standardizedFileURL.path,
+            parentBookmark: parentBookmark,
+            artifactRootPath: copyDir.resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: proof)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(finished)
+
+        // Lock down the parent directory so unscoped fileExists returns false,
+        // matching macOS/iPadOS App Sandbox outside a security scope.
+        XCTAssertEqual(chmod(gatedParent.path, 0o000), 0)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: copyPath),
+            "precondition: unscoped fileExists must fail before bookmark scope opens")
+
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: gatedStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://scoped-replay.invalid")!)
+        let installed = InstalledModels(
+            storage: gatedStorage, catalog: catalog, ledger: ledger, treeTransport: transport)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            runtimes: .product,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: gatedStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if installed.preferredArtifact(for: .deepseekV41Flash)?.verification == .fullyVerified,
+                (try? store.load(jobID)) == nil,
+                !installed.isScanning,
+                !installed.hasPendingDownloadEvidence
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertGreaterThan(coding.startCount, 0)
+        XCTAssertEqual(coding.activeCount, 0, "every opened security scope must be released")
+        XCTAssertEqual(
+            installed.preferredArtifact(for: .deepseekV41Flash)?.verification, .fullyVerified)
+        XCTAssertNil(try store.load(jobID))
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertNil(model.downloadPhase(of: .deepseekV41Flash))
+        XCTAssertEqual(ModelPagePresentation.state(of: .deepseekV41Flash, in: model), .ready)
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertNil(model.downloadServiceError)
+    }
+
+    /// Rework Round 2 (a2): When a finished 0.8.9 job's registered covering
+    /// drive is currently unmounted (e.g. external USB SSD unplugged at launch),
+    /// relaunch restore must keep the durable job and proof instead of retiring
+    /// it or emitting a restore failure.
+    func testRestoreKeepsFinishedJobWhenRegisteredCoveringDriveIsUnmounted() async throws {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        let verifiedFiles = try files(.release1214).map {
+            try verifiedFile($0.0, $0.1, in: copyPath)
+        }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        let baseStorage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        let locKey = StorageKey(InstalledModels.locationKeyPrefix + "unmounted-usb")
+        _ = try baseStorage.remember(location, as: locKey)
+        let bookmark = try baseStorage.bookmarkData(
+            for: URL(fileURLWithPath: copyPath, isDirectory: true))
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let finished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: location.path,
+            parentBookmark: try baseStorage.bookmarkData(for: location),
+            artifactRootPath: URL(fileURLWithPath: copyPath).resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: proof)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(finished)
+
+        let unmountedStorage = UnmountedVolumeStorage(base: baseStorage)
+        let unmountedReport = DiscoveryReport(
+            locations: [
+                LocationScan(
+                    rootPath: location.path, displayName: "K3NVME", isMounted: false,
+                    storageKey: locKey, artifacts: [], unreadable: [:], scannedAt: Date())
+            ], scannedAt: Date())
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: unmountedStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://unmounted-replay.invalid")!)
+        let installed = InstalledModels(
+            storage: unmountedStorage, catalog: catalog, ledger: ledger,
+            initialReport: unmountedReport,
+            scanOperation: { _, _, _ in unmountedReport },
+            treeTransport: transport)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: unmountedStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+
+        let kept = try XCTUnwrap(
+            try store.load(jobID),
+            "finished job on an unmounted covering drive must be kept until the drive returns")
+        XCTAssertEqual(kept.runState, .finished)
+        XCTAssertEqual(kept.verificationProof, proof)
+        XCTAssertFalse(installed.hasPendingDownloadEvidence)
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertNil(model.downloadServiceError)
+        XCTAssertNil(model.artifactRegistrationError)
+    }
+
+    /// Rework Round 2 (b): When a finished 0.8.9 job's child model folder was
+    /// deleted externally inside an ALREADY-REGISTERED mounted parent folder,
+    /// relaunch restore resolves the covering location's `StorageKey`, observes
+    /// the child folder missing under that scope, and retires the job cleanly
+    /// without queuing `pendingDownloadEvidence` or reporting any error.
+    func testRestoreRetiresFinishedJobWhenChildFolderDeletedInsideRegisteredCoveringFolder()
+        async throws
+    {
+        let copyPath = try write(files(.release1214), as: "DeepSeek-V4.1-Flash-1214-minirun")
+        let catalog = try after(retaining: [])
+        let repo = publication(.release1214)
+        let repoFiles = files(.release1214).map { path, data in
+            RepoFile(
+                path: path, sizeBytes: UInt64(data.count),
+                digest: .sha256(hex: FileDigestComputer.sha256(of: data)),
+                isPayload: RepoFileClassification.isPayload(path: path))
+        }
+        let verifiedFiles = try files(.release1214).map {
+            try verifiedFile($0.0, $0.1, in: copyPath)
+        }
+        let proof = DownloadVerificationProof(
+            model: .deepseekV41Flash, repository: repo, rootPath: copyPath,
+            files: verifiedFiles, checkedAt: Date())
+
+        let realStorage = StorageManager(
+            store: SecurityScopedLocationStore(persistence: InMemoryBookmarkPersistence()),
+            bookmarkLedger: InMemoryBookmarkLedger())
+        _ = try realStorage.remember(
+            location, as: StorageKey(InstalledModels.locationKeyPrefix + "registered-parent"))
+        let bookmark = try realStorage.bookmarkData(
+            for: URL(fileURLWithPath: copyPath, isDirectory: true))
+        var st = stat()
+        XCTAssertEqual(stat(copyPath, &st), 0)
+        let plan = DownloadPlan(
+            model: .deepseekV41Flash, repo: repo, files: repoFiles, index: nil,
+            reconciliation: IndexReconciliation.between(files: repoFiles, claim: nil))
+        let jobID = DownloadJobID()
+        let finished = DownloadJobState(
+            job: jobID, plan: plan, destinationPath: copyPath,
+            destinationBookmark: bookmark,
+            parentPath: location.path,
+            parentBookmark: nil,
+            artifactRootPath: URL(fileURLWithPath: copyPath).resolvingSymlinksInPath().path,
+            artifactRootDevice: UInt64(bitPattern: Int64(st.st_dev)),
+            artifactRootInode: UInt64(st.st_ino),
+            options: DownloadOptions(),
+            fileStates: Dictionary(
+                uniqueKeysWithValues: repoFiles.map {
+                    ($0.path, FileState.verified(bytes: $0.sizeBytes, at: Date()))
+                }),
+            runState: .finished, createdAt: Date(), updatedAt: Date(),
+            verificationProof: proof)
+
+        let store = InMemoryDownloadStateStore()
+        try store.save(finished)
+
+        // Delete the child model folder outside the app while its registered parent stays mounted.
+        try FileManager.default.removeItem(atPath: copyPath)
+
+        let transport = try PublishedTreesTransport([(repo, files(.release1214))])
+        let manager = DownloadManager(
+            transport: transport, storage: realStorage, stateStore: store,
+            catalogEndpoint: URL(string: "https://deleted-inside-covering.invalid")!)
+        let installed = InstalledModels(
+            storage: realStorage, catalog: catalog, ledger: ledger, treeTransport: transport)
+        try await rescan(installed)
+        let model = AppModel(
+            entries: AppCatalogAdapter.entries(from: catalog),
+            catalogSnapshot: catalog,
+            store: .ephemeral(),
+            userDefaults: UserDefaults(suiteName: "minirun.tests.\(UUID().uuidString)")!,
+            persistsDefaults: false,
+            storage: realStorage,
+            verificationLedger: ledger,
+            downloadServices: AppDownloadServices(
+                manager: manager, stateStore: store, restoresPersistedJobs: true,
+                setupError: nil),
+            installed: installed,
+            seedRecordedRuns: false, startDiscovery: false)
+
+        await model.restoreDownloads()
+
+        XCTAssertNil(
+            try store.load(jobID),
+            "deleted child inside a registered covering folder must retire cleanly")
+        XCTAssertFalse(
+            installed.hasPendingDownloadEvidence,
+            "proof must not be queued for a child folder deleted inside a registered parent")
+        XCTAssertTrue(model.downloadJobs.isEmpty)
+        XCTAssertTrue(model.downloadRecoveryIssues.isEmpty)
+        XCTAssertNil(model.downloadServiceError)
+        XCTAssertNil(model.artifactRegistrationError)
+    }
+}
+
+/// A `SecurityScopedURLCoding` that enforces real POSIX directory traversal
+/// permissions (`0o000` outside an active scope, `0o755` while scoped) so
+/// unscoped `fileExists` fails just like App Sandbox while scoped access works.
+private final class ScopeGatedURLCoding: SecurityScopedURLCoding, @unchecked Sendable {
+    let gatedDirectory: URL
+    private let lock = NSLock()
+    private(set) var startCount = 0
+    private(set) var activeCount = 0
+
+    init(gatedDirectory: URL) {
+        self.gatedDirectory = gatedDirectory.standardizedFileURL
+    }
+
+    func bookmarkData(for url: URL) throws -> Data {
+        Data(url.standardizedFileURL.path.utf8)
+    }
+
+    func resolve(_ data: Data) throws -> ResolvedBookmark {
+        guard let path = String(data: data, encoding: .utf8), !path.isEmpty else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return ResolvedBookmark(
+            url: URL(fileURLWithPath: path, isDirectory: true), isStale: false)
+    }
+
+    func startAccessing(_ url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        startCount += 1
+        activeCount += 1
+        if activeCount == 1 {
+            chmod(gatedDirectory.path, 0o755)
+        }
+        return true
+    }
+
+    func stopAccessing(_ url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeCount = max(0, activeCount - 1)
+        if activeCount == 0 {
+            chmod(gatedDirectory.path, 0o000)
+        }
+    }
+}
+
+/// Storage wrapper that preserves remembered bookmarks while reporting the
+/// volume unavailable on bookmark/scope resolution, simulating an unplugged drive.
+private final class UnmountedVolumeStorage: StorageManaging, @unchecked Sendable {
+    private let base: StorageManager
+
+    init(base: StorageManager) { self.base = base }
+
+    func volumes() throws -> [VolumeDescriptor] { try base.volumes() }
+    func describe(_ url: URL) -> StorageInfo { base.describe(url) }
+    func freeSpace(at url: URL) -> FreeSpace { base.freeSpace(at: url) }
+    func canHold(bytes: UInt64, at url: URL, headroomBytes: UInt64) -> SpaceVerdict {
+        base.canHold(bytes: bytes, at: url, headroomBytes: headroomBytes)
+    }
+    func scope(for url: URL) throws -> StorageScope {
+        throw StorageError.volumeUnavailable(path: url.path)
+    }
+    func remember(_ url: URL, as key: StorageKey) throws -> StorageBookmark {
+        try base.remember(url, as: key)
+    }
+    func resolve(_ key: StorageKey) throws -> StorageScope {
+        throw StorageError.volumeUnavailable(
+            path: base.bookmark(key)?.recordedPath ?? key.rawValue)
+    }
+    func bookmark(_ key: StorageKey) -> StorageBookmark? { base.bookmark(key) }
+    func forget(_ key: StorageKey) { base.forget(key) }
+    func knownLocations() -> [StorageKey] { base.knownLocations() }
+    func bookmarkData(for url: URL) throws -> Data { try base.bookmarkData(for: url) }
+    func resolveBookmarkData(_ data: Data) throws -> ResolvedStorageBookmark {
+        throw StorageError.volumeUnavailable(path: "unmounted")
+    }
 }

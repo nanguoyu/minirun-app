@@ -78,6 +78,16 @@ enum Qwen4NativeLayerRowsKernels {
             default: CALL(8); break; \\
           }
 
+        #define Q4N_ROWS_GE3(CALL) \\
+          switch (FC_ROWS) { \\
+            case 3: CALL(3); break; \\
+            case 4: CALL(4); break; \\
+            case 5: CALL(5); break; \\
+            case 6: CALL(6); break; \\
+            case 7: CALL(7); break; \\
+            default: CALL(8); break; \\
+          }
+
         // Every loop that indexes a row's registers is unrolled, so those
         // arrays stay registers at every row count.
         #define Q4N_UNROLL _Pragma("clang loop unroll(full)")
@@ -434,16 +444,20 @@ enum Qwen4NativeLayerRowsKernels {
               int, int, int, XP, thread const int*, int, int, uint, thread float*) {}
         };
 
-        // q4n_rows for T rows, row t's input at x + xoff[t]: at 8 bits, passes
-        // of up to MAX_G rows; at 4 bits, where a row's 16 values a block leave
-        // too few registers for more, passes of 2 rows, plus an exact remainder
-        // pass of T % G rows when non-zero. result[t * 4 + r].
+        // q4n_rows for T rows, row t's input at x + xoff[t]: passes of up to
+        // MAX_G (4) rows for 8-element-per-lane widths (5-, 6-, 8-bit and
+        // PACKS == 1 odd-aligned 3/4-bit slices, each keeping x_thread <= 32
+        // floats in registers), so each weight pack is read and unpacked ONCE
+        // from DRAM for T = 1...4; 16-element-per-lane 3/4-bit falls back to
+        // passes of 2 rows here while dense callers with T >= 3 use the
+        // threadgroup-staged single-read helpers below. result[t * 4 + r].
         template <int BITS, int GS, int T, int MAX_G = 4, int PACKS = q4n_packs_per_thread<BITS>(), typename XP>
         inline void q4n_rows_t(
             const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
             int K, int row0, int rows, XP x, thread const int* xoff, int k0, int k1, uint lane,
             thread float* result) {
-          constexpr int limit = (BITS == 8) ? MAX_G : 2;
+          constexpr int vpt = q4n_pack_factor<BITS, 32>() * PACKS;
+          constexpr int limit = (vpt <= 8) ? MAX_G : 2;
           constexpr int G = (T <= limit) ? T : limit;
           constexpr int full = (T / G) * G;
           constexpr int rem = T - full;
@@ -454,6 +468,451 @@ enum Qwen4NativeLayerRowsKernels {
           Q4NRowsTail<BITS, GS, rem, PACKS, XP>::run(
               w, scales, biases, K, row0, rows, x, xoff + full, k0, k1, lane, result + full * 4);
         }
+
+        #if !defined(Q4N_F32) || !Q4N_F32
+        // Exact IEEE-754 bfloat16 -> float32 widening via 16-bit shift.
+        // Because bfloat16 has only 7 mantissa bits and float32 has 23,
+        // `(float(bf) / 2^s) * float(w << s) == float(bf) * float(w)` is
+        // bit-identical for all 65,536 bfloat16 bit patterns (including
+        // subnormals, signed zeros, infinities and NaNs) and all 3/4-bit
+        // weight values (s <= 12).
+        inline float q4n_bf_f32(uint16_t u) {
+          return as_type<float>(uint(u) << 16);
+        }
+
+        inline int q4n_gs_shift(int gs) {
+          return (gs == 32) ? 5 : ((gs == 64) ? 6 : 7);
+        }
+
+        // Alignment-guarded 8-byte (4 x uint16_t) load for 4-bit packs:
+        // coalesces to a single 64-bit load when 2-byte aligned (`FC_ALIGNED == 1`),
+        // with an exact byte-wise fallback for odd-byte-aligned slices.
+        inline void q4n_load_4bit_u16x4(const device uint8_t* w, thread ushort2& d0, thread ushort2& d1) {
+          if (Q4N_W_ALIGNED || (uintptr_t(w) & 1u) == 0u) {
+            const device uint16_t* w16 = (const device uint16_t*)w;
+            d0 = ushort2(w16[0], w16[1]);
+            d1 = ushort2(w16[2], w16[3]);
+          } else {
+            d0 = ushort2(
+                uint16_t(w[0]) | (uint16_t(w[1]) << 8),
+                uint16_t(w[2]) | (uint16_t(w[3]) << 8));
+            d1 = ushort2(
+                uint16_t(w[4]) | (uint16_t(w[5]) << 8),
+                uint16_t(w[6]) | (uint16_t(w[7]) << 8));
+          }
+        }
+
+        // Cooperatively stages G rows of 16 bfloat activations per lane into
+        // threadgroup `x_tg[(t * 4 + c) * 32 + lane]` (<= 4096 B) and lane
+        // sums into `sm_tg[t * 32 + lane]` (<= 512 B) in the exact rounding
+        // order of `q4n_load_vector_rows<BITS>` (4-bit: 4-tuple bfloat sums;
+        // 3-bit: float 4-tuple tree sum). Uses vectorized bfloat4 loads when
+        // 8-byte aligned (all production shapes) with scalar fallback.
+        template <int BITS, int G>
+        inline void q4n_stage_xtg_16(
+            device const q4n_act* x, thread const int* xoff, int k, uint lane,
+            int sgInGroup, int nsgInGroup, threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          for (int t = sgInGroup; t < G; t += nsgInGroup) {
+            const int base = xoff[t] + k + int(lane) * 16;
+            bfloat4 v0, v1, v2, v3;
+            if ((base & 3) == 0) {
+              const device bfloat4* xp4 = (const device bfloat4*)(x + base);
+              v0 = xp4[0]; v1 = xp4[1]; v2 = xp4[2]; v3 = xp4[3];
+            } else {
+              const device q4n_act* xp = x + base;
+              v0 = bfloat4(xp[0], xp[1], xp[2], xp[3]);
+              v1 = bfloat4(xp[4], xp[5], xp[6], xp[7]);
+              v2 = bfloat4(xp[8], xp[9], xp[10], xp[11]);
+              v3 = bfloat4(xp[12], xp[13], xp[14], xp[15]);
+            }
+            x_tg[(t * 4 + 0) * 32 + lane] = as_type<ushort4>(v0);
+            x_tg[(t * 4 + 1) * 32 + lane] = as_type<ushort4>(v1);
+            x_tg[(t * 4 + 2) * 32 + lane] = as_type<ushort4>(v2);
+            x_tg[(t * 4 + 3) * 32 + lane] = as_type<ushort4>(v3);
+            if (BITS == 4) {
+              float s = 0.0f;
+              s += v0.x + v0.y + v0.z + v0.w;
+              s += v1.x + v1.y + v1.z + v1.w;
+              s += v2.x + v2.y + v2.z + v2.w;
+              s += v3.x + v3.y + v3.z + v3.w;
+              sm_tg[t * 32 + lane] = s;
+            } else {
+              sm_tg[t * 32 + lane] = (float(v0.x) + float(v0.y) + float(v0.z) + float(v0.w))
+                  + (float(v1.x) + float(v1.y) + float(v1.z) + float(v1.w))
+                  + (float(v2.x) + float(v2.y) + float(v2.z) + float(v2.w))
+                  + (float(v3.x) + float(v3.y) + float(v3.z) + float(v3.w));
+            }
+          }
+        }
+
+        // Single-read, single-unpack dot product for G rows (G <= 4) from
+        // staged `x_tg` / `sm_tg` on 3-bit or 4-bit weights (16 values/lane).
+        // `STRIDE` is 4 for 4-row-per-SG accumulators (`result[t * 4 + r]`)
+        // and 1 for 1-row-per-SG accumulators (`result[t]`).
+        template <int BITS, int G, int STRIDE = 4>
+        inline void q4n_qdot_xtg_16(
+            const device uint8_t* w, float scale, float bias, uint lane,
+            const threadgroup ushort4* x_tg, const threadgroup float* sm_tg,
+            int r, thread float* result) {
+          float acc[G];
+          Q4N_UNROLL for (int t = 0; t < G; ++t) acc[t] = 0.0f;
+          if (BITS == 4) {
+            ushort2 d0, d1;
+            q4n_load_4bit_u16x4(w, d0, d1);
+            {
+              const float w0 = float(d0.x & 0xfu), w1 = float((d0.x >> 4) & 0xfu),
+                          w2 = float((d0.x >> 8) & 0xfu), w3 = float(d0.x >> 12);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 0) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w0 + q4n_bf_f32(u.y) * w1
+                         + q4n_bf_f32(u.z) * w2 + q4n_bf_f32(u.w) * w3);
+              }
+            }
+            {
+              const float w4 = float(d0.y & 0xfu), w5 = float((d0.y >> 4) & 0xfu),
+                          w6 = float((d0.y >> 8) & 0xfu), w7 = float(d0.y >> 12);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 1) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w4 + q4n_bf_f32(u.y) * w5
+                         + q4n_bf_f32(u.z) * w6 + q4n_bf_f32(u.w) * w7);
+              }
+            }
+            {
+              const float w8 = float(d1.x & 0xfu), w9 = float((d1.x >> 4) & 0xfu),
+                          w10 = float((d1.x >> 8) & 0xfu), w11 = float(d1.x >> 12);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 2) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w8 + q4n_bf_f32(u.y) * w9
+                         + q4n_bf_f32(u.z) * w10 + q4n_bf_f32(u.w) * w11);
+              }
+            }
+            {
+              const float w12 = float(d1.y & 0xfu), w13 = float((d1.y >> 4) & 0xfu),
+                          w14 = float((d1.y >> 8) & 0xfu), w15 = float(d1.y >> 12);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 3) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w12 + q4n_bf_f32(u.y) * w13
+                         + q4n_bf_f32(u.z) * w14 + q4n_bf_f32(u.w) * w15);
+              }
+            }
+          } else {
+            uint16_t u0, u1, u2;
+            q4n_load_u16x3(w, u0, u1, u2);
+            {
+              const float w0 = float(u0 & 0x7u), w1 = float((u0 >> 3) & 0x7u),
+                          w2 = float((u0 >> 6) & 0x7u), w3 = float((u0 >> 9) & 0x7u);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 0) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w0 + q4n_bf_f32(u.y) * w1
+                         + q4n_bf_f32(u.z) * w2 + q4n_bf_f32(u.w) * w3);
+              }
+            }
+            {
+              const float w4 = float((u0 >> 12) & 0x7u), w5 = float((u0 >> 15) | ((u1 & 0x3u) << 1)),
+                          w6 = float((u1 >> 2) & 0x7u), w7 = float((u1 >> 5) & 0x7u);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 1) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w4 + q4n_bf_f32(u.y) * w5
+                         + q4n_bf_f32(u.z) * w6 + q4n_bf_f32(u.w) * w7);
+              }
+            }
+            {
+              const float w8 = float((u1 >> 8) & 0x7u), w9 = float((u1 >> 11) & 0x7u),
+                          w10 = float((u1 >> 14) | ((u2 & 0x1u) << 2)), w11 = float((u2 >> 1) & 0x7u);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 2) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w8 + q4n_bf_f32(u.y) * w9
+                         + q4n_bf_f32(u.z) * w10 + q4n_bf_f32(u.w) * w11);
+              }
+            }
+            {
+              const float w12 = float((u2 >> 4) & 0x7u), w13 = float((u2 >> 7) & 0x7u),
+                          w14 = float((u2 >> 10) & 0x7u), w15 = float(u2 >> 13);
+              Q4N_UNROLL for (int t = 0; t < G; ++t) {
+                const ushort4 u = x_tg[(t * 4 + 3) * 32 + lane];
+                acc[t] += (q4n_bf_f32(u.x) * w12 + q4n_bf_f32(u.y) * w13
+                         + q4n_bf_f32(u.z) * w14 + q4n_bf_f32(u.w) * w15);
+              }
+            }
+          }
+          Q4N_UNROLL for (int t = 0; t < G; ++t) {
+            result[t * STRIDE + r] += scale * acc[t] + sm_tg[t * 32 + lane] * bias;
+          }
+        }
+
+        // 1-row-per-simdgroup threadgroup-staged single-read pass (`maxTG = 1024`,
+        // 8 or 16 simdgroups sharing a single 4.5 KB `x_tg`, zero inner barriers).
+        template <int BITS, int G>
+        inline void q4n_rows_xtg_1r_pass(
+            int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+            int K, int row, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+            uint lane, int sgInGroup, int nsgInGroup, bool active,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* result) {
+          constexpr int pack_factor = 8;
+          constexpr int bytes_per_pack = (BITS == 4) ? 4 : 3;
+          constexpr int block_w = 512 * bytes_per_pack / pack_factor;
+          const int clamped = max(0, min(row, rows - 1));
+          const int gsShift = q4n_gs_shift(gs);
+          const int in_w = (K >> 3) * bytes_per_pack;
+          const int in_g = K >> gsShift;
+          const int sc_step = 512 >> gsShift;
+          const device uint8_t* ws = w + clamped * in_w + (k0 >> 3) * bytes_per_pack + lane * (2 * bytes_per_pack);
+          const device bfloat* sc = scales + clamped * in_g + (k0 >> gsShift) + (int(lane) >> (gsShift - 4));
+          const device bfloat* bi = biases + clamped * in_g + (k0 >> gsShift) + (int(lane) >> (gsShift - 4));
+          for (int k = k0; k < k1; k += 512) {
+            q4n_stage_xtg_16<BITS, G>(x, xoff, k, lane, sgInGroup, nsgInGroup, x_tg, sm_tg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+              q4n_qdot_xtg_16<BITS, G, 1>(ws, float(*sc), float(*bi), lane, x_tg, sm_tg, 0, result);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ws += block_w;
+            sc += sc_step;
+            bi += sc_step;
+          }
+        }
+
+        template <int BITS, int REM>
+        struct Q4NRowsXTG1RTail {
+          static inline void run(
+              int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+              int K, int row, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+              uint lane, int sgInGroup, int nsgInGroup, bool active,
+              threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* result) {
+            q4n_rows_xtg_1r_pass<BITS, REM>(gs, w, scales, biases, K, row, rows, x, xoff, k0, k1,
+                lane, sgInGroup, nsgInGroup, active, x_tg, sm_tg, result);
+          }
+        };
+
+        template <int BITS>
+        struct Q4NRowsXTG1RTail<BITS, 0> {
+          static inline void run(
+              int, const device uint8_t*, const device bfloat*, const device bfloat*,
+              int, int, int, device const q4n_act*, thread const int*, int, int,
+              uint, int, int, bool, threadgroup ushort4*, threadgroup float*, thread float*) {}
+        };
+
+        template <int BITS, int T, int MAX_G = 4>
+        inline void q4n_rows_xtg_1r_t(
+            int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+            int K, int row, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+            uint lane, int sgInGroup, int nsgInGroup, bool active,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* result) {
+          constexpr int G = (T <= MAX_G) ? T : MAX_G;
+          constexpr int full = (T / G) * G;
+          constexpr int rem = T - full;
+          Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
+            q4n_rows_xtg_1r_pass<BITS, G>(gs, w, scales, biases, K, row, rows, x, xoff + t0, k0, k1,
+                lane, sgInGroup, nsgInGroup, active, x_tg, sm_tg, result + t0);
+          }
+          Q4NRowsXTG1RTail<BITS, rem>::run(gs, w, scales, biases, K, row, rows, x, xoff + full, k0, k1,
+              lane, sgInGroup, nsgInGroup, active, x_tg, sm_tg, result + full);
+        }
+
+        // Threadgroup-staged single-read pass for G <= 4 rows on 3/4-bit
+        // weights (512-element blocks). Every simdgroup in the threadgroup
+        // MUST enter this function with the same `(k1 - k0)` trip count so
+        // `threadgroup_barrier` stays uniform; inactive simdgroups (`!active`)
+        // still help stage `x_tg` and skip the weight dot products.
+        template <int BITS, int G>
+        inline void q4n_rows_xtg_pass(
+            int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+            int K, int row0, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+            uint lane, int sgInGroup, int nsgInGroup, bool active,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* result) {
+          constexpr int pack_factor = 8;
+          constexpr int bytes_per_pack = (BITS == 4) ? 4 : 3;
+          constexpr int block_w = 512 * bytes_per_pack / pack_factor;
+          const int gsShift = q4n_gs_shift(gs);
+          const int in_w = (K >> 3) * bytes_per_pack;
+          const int in_g = K >> gsShift;
+          const int sc_step = 512 >> gsShift;
+          const device uint8_t* ws = w + (k0 >> 3) * bytes_per_pack + lane * (2 * bytes_per_pack);
+          const device bfloat* sc = scales + (k0 >> gsShift) + (int(lane) >> (gsShift - 4));
+          const device bfloat* bi = biases + (k0 >> gsShift) + (int(lane) >> (gsShift - 4));
+          for (int k = k0; k < k1; k += 512) {
+            q4n_stage_xtg_16<BITS, G>(x, xoff, k, lane, sgInGroup, nsgInGroup, x_tg, sm_tg);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+              Q4N_UNROLL for (int r = 0; r < 4; ++r) {
+                const int row = min(row0 + r, rows - 1);
+                q4n_qdot_xtg_16<BITS, G>(
+                    ws + row * in_w, float(sc[row * in_g]), float(bi[row * in_g]), lane, x_tg, sm_tg, r, result);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+              }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ws += block_w;
+            sc += sc_step;
+            bi += sc_step;
+          }
+        }
+
+        template <int BITS, int REM>
+        struct Q4NRowsXTGTail {
+          static inline void run(
+              int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+              int K, int row0, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+              uint lane, int sgInGroup, int nsgInGroup, bool active,
+              threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* result) {
+            q4n_rows_xtg_pass<BITS, REM>(gs, w, scales, biases, K, row0, rows, x, xoff, k0, k1,
+                lane, sgInGroup, nsgInGroup, active, x_tg, sm_tg, result);
+          }
+        };
+
+        template <int BITS>
+        struct Q4NRowsXTGTail<BITS, 0> {
+          static inline void run(
+              int, const device uint8_t*, const device bfloat*, const device bfloat*,
+              int, int, int, device const q4n_act*, thread const int*, int, int,
+              uint, int, int, bool, threadgroup ushort4*, threadgroup float*, thread float*) {}
+        };
+
+        template <int BITS, int T, int MAX_G = 4>
+        inline void q4n_rows_xtg_t(
+            int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+            int K, int row0, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+            uint lane, int sgInGroup, int nsgInGroup, bool active,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* result) {
+          constexpr int G = (T <= MAX_G) ? T : MAX_G;
+          constexpr int full = (T / G) * G;
+          constexpr int rem = T - full;
+          Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
+            q4n_rows_xtg_pass<BITS, G>(gs, w, scales, biases, K, row0, rows, x, xoff + t0, k0, k1,
+                lane, sgInGroup, nsgInGroup, active, x_tg, sm_tg, result + t0 * 4);
+          }
+          Q4NRowsXTGTail<BITS, rem>::run(gs, w, scales, biases, K, row0, rows, x, xoff + full, k0, k1,
+              lane, sgInGroup, nsgInGroup, active, x_tg, sm_tg, result + full * 4);
+        }
+
+        // Per-simdgroup weight-staged single-read pass for G <= 4 rows on
+        // 3/4-bit weights (512-element blocks). Uses ONLY `simdgroup_barrier`
+        // (zero cross-simdgroup synchronization), so it is safe inside
+        // divergent branches and split-K kernels like `q4n_mixer_down_rows`.
+        template <int BITS, int G>
+        inline void q4n_rows_wtg_pass(
+            int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+            int K, int row0, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+            uint lane, threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg, thread float* result) {
+          constexpr int pack_factor = 8;
+          constexpr int bytes_per_pack = (BITS == 4) ? 4 : 3;
+          constexpr int block_w = 512 * bytes_per_pack / pack_factor;
+          const int gsShift = q4n_gs_shift(gs);
+          const int in_w = (K >> 3) * bytes_per_pack;
+          const int in_g = K >> gsShift;
+          const int sc_step = 512 >> gsShift;
+          const device uint8_t* ws = w + (k0 >> 3) * bytes_per_pack + lane * (2 * bytes_per_pack);
+          const device bfloat* sc = scales + (k0 >> gsShift) + (int(lane) >> (gsShift - 4));
+          const device bfloat* bi = biases + (k0 >> gsShift) + (int(lane) >> (gsShift - 4));
+          for (int k = k0; k < k1; k += 512) {
+            Q4N_UNROLL for (int r = 0; r < 4; ++r) {
+              const int row = min(row0 + r, rows - 1);
+              if (BITS == 4) {
+                ushort2 d0, d1;
+                q4n_load_4bit_u16x4(ws + row * in_w, d0, d1);
+                w_tg[r * 32 + lane] = ushort4(d0.x, d0.y, d1.x, d1.y);
+              } else {
+                uint16_t u0, u1, u2;
+                q4n_load_u16x3(ws + row * in_w, u0, u1, u2);
+                w_tg[r * 32 + lane] = ushort4(u0, u1, u2, 0);
+              }
+              sb_tg[r * 32 + lane] = bfloat2(sc[row * in_g], bi[row * in_g]);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            Q4N_UNROLL for (int t = 0; t < G; ++t) {
+              const device q4n_act* xp = x + xoff[t] + k + int(lane) * 16;
+              const q4n_act a0 = xp[0], a1 = xp[1], a2 = xp[2], a3 = xp[3];
+              const q4n_act a4 = xp[4], a5 = xp[5], a6 = xp[6], a7 = xp[7];
+              const q4n_act a8 = xp[8], a9 = xp[9], a10 = xp[10], a11 = xp[11];
+              const q4n_act a12 = xp[12], a13 = xp[13], a14 = xp[14], a15 = xp[15];
+              float sm;
+              if (BITS == 4) {
+                sm = 0.0f;
+                sm += a0 + a1 + a2 + a3;
+                sm += a4 + a5 + a6 + a7;
+                sm += a8 + a9 + a10 + a11;
+                sm += a12 + a13 + a14 + a15;
+              } else {
+                sm = (float(a0) + float(a1) + float(a2) + float(a3))
+                    + (float(a4) + float(a5) + float(a6) + float(a7))
+                    + (float(a8) + float(a9) + float(a10) + float(a11))
+                    + (float(a12) + float(a13) + float(a14) + float(a15));
+              }
+              const ushort4 x0 = as_type<ushort4>(bfloat4(a0, a1, a2, a3));
+              const ushort4 x1 = as_type<ushort4>(bfloat4(a4, a5, a6, a7));
+              const ushort4 x2 = as_type<ushort4>(bfloat4(a8, a9, a10, a11));
+              const ushort4 x3 = as_type<ushort4>(bfloat4(a12, a13, a14, a15));
+              Q4N_UNROLL for (int r = 0; r < 4; ++r) {
+                const ushort4 d = w_tg[r * 32 + lane];
+                const bfloat2 sb = sb_tg[r * 32 + lane];
+                float acc = 0.0f;
+                if (BITS == 4) {
+                  acc += (q4n_bf_f32(x0.x) * float(d.x & 0xfu) + q4n_bf_f32(x0.y) * float((d.x >> 4) & 0xfu)
+                        + q4n_bf_f32(x0.z) * float((d.x >> 8) & 0xfu) + q4n_bf_f32(x0.w) * float(d.x >> 12));
+                  acc += (q4n_bf_f32(x1.x) * float(d.y & 0xfu) + q4n_bf_f32(x1.y) * float((d.y >> 4) & 0xfu)
+                        + q4n_bf_f32(x1.z) * float((d.y >> 8) & 0xfu) + q4n_bf_f32(x1.w) * float(d.y >> 12));
+                  acc += (q4n_bf_f32(x2.x) * float(d.z & 0xfu) + q4n_bf_f32(x2.y) * float((d.z >> 4) & 0xfu)
+                        + q4n_bf_f32(x2.z) * float((d.z >> 8) & 0xfu) + q4n_bf_f32(x2.w) * float(d.z >> 12));
+                  acc += (q4n_bf_f32(x3.x) * float(d.w & 0xfu) + q4n_bf_f32(x3.y) * float((d.w >> 4) & 0xfu)
+                        + q4n_bf_f32(x3.z) * float((d.w >> 8) & 0xfu) + q4n_bf_f32(x3.w) * float(d.w >> 12));
+                } else {
+                  const uint16_t u0 = d.x, u1 = d.y, u2 = d.z;
+                  acc += (q4n_bf_f32(x0.x) * float(u0 & 0x7u) + q4n_bf_f32(x0.y) * float((u0 >> 3) & 0x7u)
+                        + q4n_bf_f32(x0.z) * float((u0 >> 6) & 0x7u) + q4n_bf_f32(x0.w) * float((u0 >> 9) & 0x7u));
+                  acc += (q4n_bf_f32(x1.x) * float((u0 >> 12) & 0x7u)
+                        + q4n_bf_f32(x1.y) * float((u0 >> 15) | ((u1 & 0x3u) << 1))
+                        + q4n_bf_f32(x1.z) * float((u1 >> 2) & 0x7u) + q4n_bf_f32(x1.w) * float((u1 >> 5) & 0x7u));
+                  acc += (q4n_bf_f32(x2.x) * float((u1 >> 8) & 0x7u) + q4n_bf_f32(x2.y) * float((u1 >> 11) & 0x7u)
+                        + q4n_bf_f32(x2.z) * float((u1 >> 14) | ((u2 & 0x1u) << 2))
+                        + q4n_bf_f32(x2.w) * float((u2 >> 1) & 0x7u));
+                  acc += (q4n_bf_f32(x3.x) * float((u2 >> 4) & 0x7u) + q4n_bf_f32(x3.y) * float((u2 >> 7) & 0x7u)
+                        + q4n_bf_f32(x3.z) * float((u2 >> 10) & 0x7u) + q4n_bf_f32(x3.w) * float(u2 >> 13));
+                }
+                result[t * 4 + r] += float(sb.x) * acc + sm * float(sb.y);
+              }
+              simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            ws += block_w;
+            sc += sc_step;
+            bi += sc_step;
+          }
+        }
+
+        template <int BITS, int REM>
+        struct Q4NRowsWTGTail {
+          static inline void run(
+              int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+              int K, int row0, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+              uint lane, threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg, thread float* result) {
+            q4n_rows_wtg_pass<BITS, REM>(gs, w, scales, biases, K, row0, rows, x, xoff, k0, k1,
+                lane, w_tg, sb_tg, result);
+          }
+        };
+
+        template <int BITS>
+        struct Q4NRowsWTGTail<BITS, 0> {
+          static inline void run(
+              int, const device uint8_t*, const device bfloat*, const device bfloat*,
+              int, int, int, device const q4n_act*, thread const int*, int, int,
+              uint, threadgroup ushort4*, threadgroup bfloat2*, thread float*) {}
+        };
+
+        template <int BITS, int T, int MAX_G = 4>
+        inline void q4n_rows_wtg_t(
+            int gs, const device uint8_t* w, const device bfloat* scales, const device bfloat* biases,
+            int K, int row0, int rows, device const q4n_act* x, thread const int* xoff, int k0, int k1,
+            uint lane, threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg, thread float* result) {
+          constexpr int G = (T <= MAX_G) ? T : MAX_G;
+          constexpr int full = (T / G) * G;
+          constexpr int rem = T - full;
+          Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
+            q4n_rows_wtg_pass<BITS, G>(gs, w, scales, biases, K, row0, rows, x, xoff + t0, k0, k1,
+                lane, w_tg, sb_tg, result + t0 * 4);
+          }
+          Q4NRowsWTGTail<BITS, rem>::run(gs, w, scales, biases, K, row0, rows, x, xoff + full, k0, k1,
+              lane, w_tg, sb_tg, result + full * 4);
+        }
+        #endif
 
         template <int T, int MAX_G = 4, typename XP>
         inline void q4n_rows_any_t(
@@ -516,6 +975,25 @@ enum Qwen4NativeLayerRowsKernels {
             }
           }
         }
+
+        #if !defined(Q4N_F32) || !Q4N_F32
+        template <int T, int MAX_G = 4>
+        inline void q4n_rows_wtg_any_t(
+            int bits, int gs, const device uint8_t* w, const device bfloat* scales,
+            const device bfloat* biases, int K, int row0, int rows, device const q4n_act* x,
+            thread const int* xoff, int k0, int k1, uint lane,
+            threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg, thread float* result) {
+          if (bits == 4 && ((k0 & 511) == 0) && (((k1 - k0) & 511) == 0)) {
+            q4n_rows_wtg_t<4, T, MAX_G>(gs, w, scales, biases, K, row0, rows, x, xoff, k0, k1,
+                lane, w_tg, sb_tg, result);
+          } else if (bits == 3 && ((k0 & 511) == 0) && (((k1 - k0) & 511) == 0)) {
+            q4n_rows_wtg_t<3, T, MAX_G>(gs, w, scales, biases, K, row0, rows, x, xoff, k0, k1,
+                lane, w_tg, sb_tg, result);
+          } else {
+            q4n_rows_any_t<T, MAX_G>(bits, gs, w, scales, biases, K, row0, rows, x, xoff, k0, k1, lane, result);
+          }
+        }
+        #endif
 
         #if Q4N_EXPERT_FP16 != 0
         // Multi-row Q4N_EXPERT_FP16 helpers: each packed weight word is loaded
@@ -901,6 +1379,61 @@ enum Qwen4NativeLayerRowsKernels {
           }
         }
 
+        #if !defined(Q4N_F32) || !Q4N_F32
+        // Uniform 3/4-bit 1-row-per-SG threadgroup-staged q4n_in_rows for T >= 3.
+        template <int BITS, int T>
+        inline void q4n_in_rows_xtg_1r_t(
+            constant Q4NParams& p, const device uint8_t* w0, const device bfloat* s0,
+            const device bfloat* b0, const device uint8_t* w1, const device bfloat* s1,
+            const device bfloat* b1, const device uint8_t* w2, const device bfloat* s2,
+            const device bfloat* b2, const device uint8_t* w3, const device bfloat* s3,
+            const device bfloat* b3, int row, device const q4n_act* x, thread const int* xoff,
+            uint lane, int sgInGroup, int nsgInGroup,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg, thread float* res) {
+          const device uint8_t* wp;
+          const device bfloat* sp;
+          const device bfloat* bp;
+          int localRow;
+          int localRows;
+          int gs;
+          if (row < p.inSplit1) {
+            wp = w0; sp = s0; bp = b0; localRow = row; localRows = p.inSplit1; gs = FC_A_GS;
+          } else if (row < p.inSplit2) {
+            wp = w1; sp = s1; bp = b1; localRow = row - p.inSplit1; localRows = p.inSplit2 - p.inSplit1; gs = FC_B_GS;
+          } else if (row < p.inSplit3) {
+            wp = w2; sp = s2; bp = b2; localRow = row - p.inSplit2; localRows = p.inSplit3 - p.inSplit2; gs = FC_C_GS;
+          } else {
+            wp = w3; sp = s3; bp = b3; localRow = row - p.inSplit3; localRows = p.inRows - p.inSplit3; gs = FC_D_GS;
+          }
+          q4n_rows_xtg_1r_t<BITS, T>(gs, wp, sp, bp, p.D, localRow, localRows, x, xoff, 0, p.D,
+              lane, sgInGroup, nsgInGroup, row < p.inRows, x_tg, sm_tg, res);
+        }
+
+        // Mixed-bit fallback q4n_in_rows for T >= 3 rows (per-SG w_tg for 3/4-bit parts).
+        template <int T>
+        inline void q4n_in_rows_wtg_t(
+            constant Q4NParams& p, const device uint8_t* w0, const device bfloat* s0,
+            const device bfloat* b0, const device uint8_t* w1, const device bfloat* s1,
+            const device bfloat* b1, const device uint8_t* w2, const device bfloat* s2,
+            const device bfloat* b2, const device uint8_t* w3, const device bfloat* s3,
+            const device bfloat* b3, int row0, device const q4n_act* x, thread const int* xoff,
+            uint lane, threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg, thread float* res) {
+          if (row0 < p.inSplit1) {
+            q4n_rows_wtg_any_t<T>(FC_A_BITS, FC_A_GS, w0, s0, b0, p.D, row0, p.inSplit1,
+                x, xoff, 0, p.D, lane, w_tg, sb_tg, res);
+          } else if (row0 < p.inSplit2) {
+            q4n_rows_wtg_any_t<T>(FC_B_BITS, FC_B_GS, w1, s1, b1, p.D, row0 - p.inSplit1, p.inSplit2 - p.inSplit1,
+                x, xoff, 0, p.D, lane, w_tg, sb_tg, res);
+          } else if (row0 < p.inSplit3) {
+            q4n_rows_wtg_any_t<T>(FC_C_BITS, FC_C_GS, w2, s2, b2, p.D, row0 - p.inSplit2, p.inSplit3 - p.inSplit2,
+                x, xoff, 0, p.D, lane, w_tg, sb_tg, res);
+          } else {
+            q4n_rows_wtg_any_t<T>(FC_D_BITS, FC_D_GS, w3, s3, b3, p.D, row0 - p.inSplit3, p.inRows - p.inSplit3,
+                x, xoff, 0, p.D, lane, w_tg, sb_tg, res);
+          }
+        }
+        #endif
+
         // q4n_stream_norms, threadgroup (stream, row).
         kernel void q4n_stream_norms_rows(
             device const q4n_act* H [[buffer(0)]],
@@ -943,7 +1476,8 @@ enum Qwen4NativeLayerRowsKernels {
             device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
             device const bfloat* bi, device q4n_act* low, constant Q4NParams& p,
             device const uint8_t* w2, device const bfloat* sc2, device const bfloat* bi2,
-            uint tg, uint tid, uint tgSize, uint sg, uint lane, threadgroup float* red) {
+            uint tg, uint tid, uint tgSize, uint sg, uint lane, threadgroup float* red,
+            threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg) {
           const int nsg = int(tgSize) / 32;
           const int K = p.S * p.D;
           const int kper = K / 8;
@@ -954,6 +1488,19 @@ enum Qwen4NativeLayerRowsKernels {
           float res[T * 4];
           Q4N_UNROLL for (int t = 0; t < T; ++t) xoff[t] = t * K;
           Q4N_UNROLL for (int i = 0; i < T * 4; ++i) res[i] = 0.0f;
+          #if !defined(Q4N_F32) || !Q4N_F32
+          if (w_tg != nullptr && nsg <= 8) {
+            threadgroup ushort4* wsg = w_tg + int(sg) * 128;
+            threadgroup bfloat2* sbsg = sb_tg + int(sg) * 128;
+            if (row0 < p.mixSplit) {
+              q4n_rows_wtg_any_t<T>(FC_A_BITS, FC_A_GS, w, sc, bi, K, row0, p.mixSplit, x, xoff, ks * kper,
+                  (ks + 1) * kper, lane, wsg, sbsg, res);
+            } else {
+              q4n_rows_wtg_any_t<T>(FC_B_BITS, FC_B_GS, w2, sc2, bi2, K, row0 - p.mixSplit, p.mixRows - p.mixSplit,
+                  x, xoff, ks * kper, (ks + 1) * kper, lane, wsg, sbsg, res);
+            }
+          } else
+          #endif
           if (row0 < p.mixSplit) {
             q4n_rows_any_t<T>(FC_A_BITS, FC_A_GS, w, sc, bi, K, row0, p.mixSplit, x, xoff, ks * kper,
                 (ks + 1) * kper, lane, res);
@@ -986,6 +1533,87 @@ enum Qwen4NativeLayerRowsKernels {
           }
         }
 
+        #if !defined(Q4N_F32) || !Q4N_F32
+        // 1-row-per-SG threadgroup-staged `q4n_mixer_down_rows` for uniform
+        // 3/4-bit `T >= 3` (`TG = 256`, 8 rows/TG sharing one 4.5 KB `x_tg`,
+        // `maxTG = 1024`). Reduces each of the 8 `kper` splits with `simd_sum`
+        // in exact left-to-right order (`0 bit diffs` vs 8-SG split-K).
+        template <int BITS, int T>
+        inline void q4n_mixer_down_rows_1r_t(
+            device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
+            device const bfloat* bi, device q4n_act* low, constant Q4NParams& p,
+            device const uint8_t* w2, device const bfloat* sc2, device const bfloat* bi2,
+            uint tg, uint sg, uint lane, threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          const int K = p.S * p.D;
+          const int kper = K / 8;
+          const int row = int(tg) * 8 + int(sg);
+          const bool active = row < p.mixRows;
+          const device uint8_t* wp;
+          const device bfloat* sp;
+          const device bfloat* bp;
+          int localRow;
+          int localRows;
+          int gs;
+          if (row < p.mixSplit) {
+            wp = w; sp = sc; bp = bi; localRow = row; localRows = p.mixSplit; gs = FC_A_GS;
+          } else {
+            wp = w2; sp = sc2; bp = bi2; localRow = row - p.mixSplit; localRows = p.mixRows - p.mixSplit; gs = FC_B_GS;
+          }
+          int xoff[T];
+          float total[T];
+          Q4N_UNROLL for (int t = 0; t < T; ++t) { xoff[t] = t * K; total[t] = 0.0f; }
+          for (int ks = 0; ks < 8; ++ks) {
+            float partial[T];
+            Q4N_UNROLL for (int t = 0; t < T; ++t) partial[t] = 0.0f;
+            q4n_rows_xtg_1r_t<BITS, T>(gs, wp, sp, bp, K, localRow, localRows, x, xoff,
+                ks * kper, (ks + 1) * kper, lane, int(sg), 8, active, x_tg, sm_tg, partial);
+            Q4N_UNROLL for (int t = 0; t < T; ++t) {
+              total[t] += simd_sum(partial[t]);
+            }
+          }
+          if (!active || lane != 0) return;
+          Q4N_UNROLL for (int t = 0; t < T; ++t) {
+            const float v = total[t];
+            device q4n_act* lowT = low + t * p.mixRows;
+            if (row < p.L) {
+              const q4n_act a = q4n_act(float(q4n_act(v)) / float(p.S));
+              const q4n_act sgm = q4n_act(q4n_sigmoid(float(a)));
+              lowT[row] = q4n_act(float(a) * float(sgm));
+            } else {
+              lowT[row] = q4n_act(v);
+            }
+          }
+        }
+
+        // Dedicated 1-row-per-SG entrypoint for uniform 3/4-bit `T >= 3`
+        // (`TG = 256`, 8 rows/TG, `staticTG = 4.5 KB`, `maxTG = 1024`).
+        kernel void q4n_mixer_down_rows_1r(
+            device const q4n_act* x [[buffer(0)]],
+            device const uint8_t* w [[buffer(1)]],
+            device const bfloat* sc [[buffer(2)]],
+            device const bfloat* bi [[buffer(3)]],
+            device q4n_act* low [[buffer(4)]],
+            constant Q4NParams& p [[buffer(5)]],
+            device const uint8_t* w2 [[buffer(6)]],
+            device const bfloat* sc2 [[buffer(7)]],
+            device const bfloat* bi2 [[buffer(8)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          threadgroup ushort4 x_tg[4 * 4 * 32];
+          threadgroup float sm_tg[4 * 32];
+          if (FC_A_BITS == 4) {
+            #define Q4N_CALL(T) q4n_mixer_down_rows_1r_t<4, T>(x, w, sc, bi, low, p, w2, sc2, bi2, tg, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          } else {
+            #define Q4N_CALL(T) q4n_mixer_down_rows_1r_t<3, T>(x, w, sc, bi, low, p, w2, sc2, bi2, tg, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          }
+        }
+        #endif
+
         kernel void q4n_mixer_down_rows(
             device const q4n_act* x [[buffer(0)]],
             device const uint8_t* w [[buffer(1)]],
@@ -1002,10 +1630,82 @@ enum Qwen4NativeLayerRowsKernels {
             uint sg [[simdgroup_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
           threadgroup float red[8 * 32 * 4];
-          #define Q4N_CALL(T) q4n_mixer_down_rows_t<T>(x, w, sc, bi, low, p, w2, sc2, bi2, tg, tid, tgSize, sg, lane, red)
+          #if !defined(Q4N_F32) || !Q4N_F32
+          if (FC_ROWS >= 3 && (FC_A_BITS == 3 || FC_A_BITS == 4 || FC_B_BITS == 3 || FC_B_BITS == 4)) {
+            threadgroup ushort4 w_tg[8 * 4 * 32];
+            threadgroup bfloat2 sb_tg[8 * 4 * 32];
+            #define Q4N_CALL(T) q4n_mixer_down_rows_t<T>(x, w, sc, bi, low, p, w2, sc2, bi2, tg, tid, tgSize, sg, lane, red, w_tg, sb_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+            return;
+          }
+          #endif
+          #define Q4N_CALL(T) q4n_mixer_down_rows_t<T>(x, w, sc, bi, low, p, w2, sc2, bi2, tg, tid, tgSize, sg, lane, red, nullptr, nullptr)
           Q4N_ROWS(Q4N_CALL)
           #undef Q4N_CALL
         }
+
+        #if !defined(Q4N_F32) || !Q4N_F32
+        template <int BITS, int T>
+        inline void q4n_mixer_up_rows_1r_t(
+            device const q4n_act* low, device const q4n_act* n, device const uint8_t* w,
+            device const bfloat* sc, device const bfloat* bi, device q4n_act* xOut, constant Q4NParams& p,
+            uint tg, uint tid, uint sg, uint lane, threadgroup float* prod,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          const int L = p.L, D = p.D, S = p.S;
+          const int d0 = int(tg) * 4;
+          const int s = int(sg) / 4;
+          const int r = int(sg) % 4;
+          int xoff[T];
+          float res[T];
+          Q4N_UNROLL for (int t = 0; t < T; ++t) { xoff[t] = t * p.mixRows; res[t] = 0.0f; }
+          q4n_rows_xtg_1r_t<BITS, T>(FC_A_GS, w, sc, bi, L, s * D + d0 + r, S * D, low, xoff, 0, L, lane,
+              int(sg), 4 * S, true, x_tg, sm_tg, res);
+          Q4N_UNROLL for (int t = 0; t < T; ++t) {
+            float v = simd_sum(res[t]);
+            if (lane == 0) {
+              q4n_act mix = q4n_act(q4n_sigmoid(float(q4n_act(v))));
+              prod[(t * 8 + s) * 4 + r] = float(q4n_act(float(mix) * float(n[t * S * D + s * D + d0 + r])));
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          if (int(tid) < 4 * T) {
+            const int t = int(tid) / 4;
+            const int c = int(tid) % 4;
+            q4n_act total = q4n_act(0.0f);
+            for (int k = 0; k < S; ++k) total = q4n_act(float(total) + prod[(t * 8 + k) * 4 + c]);
+            xOut[t * D + d0 + c] = q4n_act(float(total) * float(q4n_act(1.0f / float(S))));
+          }
+        }
+
+        // Dedicated 1-row-per-SG threadgroup-staged entrypoint for 3/4-bit `T >= 3`
+        // (`TG = 128 * S`, `maxTG = 1024`, zero fallback code).
+        kernel void q4n_mixer_up_rows_1r(
+            device const q4n_act* low [[buffer(0)]],
+            device const q4n_act* n [[buffer(1)]],
+            device const uint8_t* w [[buffer(2)]],
+            device const bfloat* sc [[buffer(3)]],
+            device const bfloat* bi [[buffer(4)]],
+            device q4n_act* xOut [[buffer(5)]],
+            constant Q4NParams& p [[buffer(6)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          threadgroup float prod[8 * 8 * 4];
+          threadgroup ushort4 x_tg[4 * 4 * 32];
+          threadgroup float sm_tg[4 * 32];
+          if (FC_A_BITS == 4) {
+            #define Q4N_CALL(T) q4n_mixer_up_rows_1r_t<4, T>(low, n, w, sc, bi, xOut, p, tg, tid, sg, lane, prod, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          } else {
+            #define Q4N_CALL(T) q4n_mixer_up_rows_1r_t<3, T>(low, n, w, sc, bi, xOut, p, tg, tid, sg, lane, prod, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          }
+        }
+        #endif
 
         template <int T>
         inline void q4n_mixer_up_rows_t(
@@ -1057,6 +1757,159 @@ enum Qwen4NativeLayerRowsKernels {
           #undef Q4N_CALL
         }
 
+        // Shared epilogue for one output row of `q4n_gdn_in_rows`: lane 0
+        // writes convolution outputs, z, beta, or decay for all T rows.
+        template <int T, int STRIDE>
+        inline void q4n_gdn_in_write_row(
+            int row, int r, const thread float* res,
+            device const bfloat* convW, device const q4n_act* convIn,
+            device const bfloat* aLog, device const bfloat* dtBias, device q4n_act* convOut,
+            device q4n_act* convStateOut, device q4n_act* zOut, device float* betaOut, device float* decayOut,
+            device q4n_act* rawOut, constant Q4NParams& p) {
+          if (row >= p.inRows) return;
+          const int C = p.convC;
+          if (row < C) {
+            const int c = row;
+            if (p.ck == 4) {
+              q4n_act h0 = convIn[0 * C + c];
+              q4n_act h1 = convIn[1 * C + c];
+              q4n_act h2 = convIn[2 * C + c];
+              const float w0 = float(convW[c * 4 + 0]);
+              const float w1c = float(convW[c * 4 + 1]);
+              const float w2c = float(convW[c * 4 + 2]);
+              const float w3c = float(convW[c * 4 + 3]);
+              Q4N_UNROLL for (int t = 0; t < T; ++t) {
+                const q4n_act h3 = q4n_act(res[t * STRIDE + r]);
+                rawOut[t * C + c] = h3;
+                float acc = float(h0) * w0;
+                acc = acc + float(h1) * w1c;
+                acc = acc + float(h2) * w2c;
+                acc = acc + float(h3) * w3c;
+                float rounded = float(q4n_act(acc));
+                convOut[t * C + c] = q4n_act(rounded * q4n_sigmoid_gdn(rounded));
+                h0 = h1;
+                h1 = h2;
+                h2 = h3;
+              }
+              convStateOut[0 * C + c] = h0;
+              convStateOut[1 * C + c] = h1;
+              convStateOut[2 * C + c] = h2;
+            } else {
+              const int km1 = p.ck - 1;
+              Q4N_UNROLL for (int t = 0; t < T; ++t) rawOut[t * C + c] = q4n_act(res[t * STRIDE + r]);
+              Q4N_UNROLL for (int t = 0; t < T; ++t) {
+                float acc = 0.0f;
+                for (int tap = 0; tap < p.ck; ++tap) {
+                  const int idx = t + tap;
+                  const q4n_act hv = idx < km1 ? convIn[idx * C + c] : rawOut[(idx - km1) * C + c];
+                  const float wv = float(convW[c * p.ck + tap]);
+                  acc = (tap == 0) ? (float(hv) * wv) : (acc + float(hv) * wv);
+                }
+                float rounded = float(q4n_act(acc));
+                convOut[t * C + c] = q4n_act(rounded * q4n_sigmoid_gdn(rounded));
+              }
+              for (int j = 0; j < km1; ++j) {
+                const int idx = T + j;
+                convStateOut[j * C + c] = idx < km1 ? convIn[idx * C + c] : rawOut[(idx - km1) * C + c];
+              }
+            }
+          } else if (row < C + p.vDim) {
+            Q4N_UNROLL for (int t = 0; t < T; ++t) zOut[t * p.vDim + row - C] = q4n_act(res[t * STRIDE + r]);
+          } else if (row < C + p.vDim + p.Hv) {
+            const int h = row - C - p.vDim;
+            Q4N_UNROLL for (int t = 0; t < T; ++t) {
+              const q4n_act v = q4n_act(res[t * STRIDE + r]);
+              betaOut[t * p.Hv + h] = float(q4n_act(q4n_sigmoid_gdn(float(v))));
+            }
+          } else {
+            const int h = row - C - p.vDim - p.Hv;
+            Q4N_UNROLL for (int t = 0; t < T; ++t) {
+              const q4n_act v = q4n_act(res[t * STRIDE + r]);
+              float biased = float(v) + float(dtBias[h]);
+              float sp = metal::max(biased, 0.0f) + q4n_log1p(metal::exp(-metal::abs(biased)));
+              decayOut[t * p.Hv + h] = metal::exp(-metal::exp(float(aLog[h])) * sp);
+            }
+          }
+        }
+
+        #if !defined(Q4N_F32) || !Q4N_F32
+        // 1-row-per-SG threadgroup-staged q4n_gdn_in_rows (`TG = 256`,
+        // `maxTG = 1024`, 8 SGs share a single 4.5 KB `x_tg`).
+        template <int BITS, int T>
+        inline void q4n_gdn_in_rows_1r_t(
+            device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
+            device const bfloat* bi, device const bfloat* convW, device const q4n_act* convIn,
+            device const bfloat* aLog, device const bfloat* dtBias, device q4n_act* convOut,
+            device q4n_act* convStateOut, device q4n_act* zOut, device float* betaOut, device float* decayOut,
+            constant Q4NParams& p, device const uint8_t* w1, device const bfloat* sc1,
+            device const bfloat* bi1, device const uint8_t* w2, device const bfloat* sc2,
+            device const bfloat* bi2, device const uint8_t* w3, device const bfloat* sc3,
+            device const bfloat* bi3, device q4n_act* rawOut, uint tg, uint tgSize, uint sg, uint lane,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          const int nsg = int(tgSize) / 32;
+          if (int(tg) * nsg >= p.inRows) return;
+          const int row = int(tg) * nsg + int(sg);
+          int xoff[T];
+          float res[T];
+          Q4N_UNROLL for (int t = 0; t < T; ++t) { xoff[t] = t * p.D; res[t] = 0.0f; }
+          q4n_in_rows_xtg_1r_t<BITS, T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row,
+              x, xoff, lane, int(sg), nsg, x_tg, sm_tg, res);
+          if (row >= p.inRows) return;
+          Q4N_UNROLL for (int t = 0; t < T; ++t) res[t] = simd_sum(res[t]);
+          if (lane != 0) return;
+          q4n_gdn_in_write_row<T, 1>(row, 0, res, convW, convIn, aLog, dtBias, convOut,
+              convStateOut, zOut, betaOut, decayOut, rawOut, p);
+        }
+
+        // Dedicated 1-row-per-SG threadgroup-staged entrypoint for uniform
+        // 3/4-bit `T >= 3` (`TG = 256`, `staticTG = 4.5 KB`, `maxTG = 1024`).
+        kernel void q4n_gdn_in_rows_1r(
+            device const q4n_act* x [[buffer(0)]],
+            device const uint8_t* w [[buffer(1)]],
+            device const bfloat* sc [[buffer(2)]],
+            device const bfloat* bi [[buffer(3)]],
+            device const bfloat* convW [[buffer(4)]],
+            device const q4n_act* convIn [[buffer(5)]],
+            device const bfloat* aLog [[buffer(6)]],
+            device const bfloat* dtBias [[buffer(7)]],
+            device q4n_act* convOut [[buffer(8)]],
+            device q4n_act* convStateOut [[buffer(9)]],
+            device q4n_act* zOut [[buffer(10)]],
+            device float* betaOut [[buffer(11)]],
+            device float* decayOut [[buffer(12)]],
+            constant Q4NParams& p [[buffer(13)]],
+            device const uint8_t* w1 [[buffer(14)]],
+            device const bfloat* sc1 [[buffer(15)]],
+            device const bfloat* bi1 [[buffer(16)]],
+            device const uint8_t* w2 [[buffer(17)]],
+            device const bfloat* sc2 [[buffer(18)]],
+            device const bfloat* bi2 [[buffer(19)]],
+            device const uint8_t* w3 [[buffer(20)]],
+            device const bfloat* sc3 [[buffer(21)]],
+            device const bfloat* bi3 [[buffer(22)]],
+            device q4n_act* rawOut [[buffer(23)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint tgSize [[threads_per_threadgroup]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          threadgroup ushort4 x_tg[4 * 4 * 32];
+          threadgroup float sm_tg[4 * 32];
+          if (FC_A_BITS == 4) {
+            #define Q4N_CALL(T) q4n_gdn_in_rows_1r_t<4, T>(x, w, sc, bi, convW, convIn, aLog, dtBias, convOut, \\
+                convStateOut, zOut, betaOut, decayOut, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, rawOut, tg, \\
+                tgSize, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          } else {
+            #define Q4N_CALL(T) q4n_gdn_in_rows_1r_t<3, T>(x, w, sc, bi, convW, convIn, aLog, dtBias, convOut, \\
+                convStateOut, zOut, betaOut, decayOut, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, rawOut, tg, \\
+                tgSize, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          }
+        }
+        #endif
+
         // q4n_gdn_in for T rows: the convolution of row t reads the state
         // shifted by t rows and the rows before it; the state after the
         // last row is written. Each row's convolution output, z, beta and
@@ -1070,87 +1923,32 @@ enum Qwen4NativeLayerRowsKernels {
             constant Q4NParams& p, device const uint8_t* w1, device const bfloat* sc1,
             device const bfloat* bi1, device const uint8_t* w2, device const bfloat* sc2,
             device const bfloat* bi2, device const uint8_t* w3, device const bfloat* sc3,
-            device const bfloat* bi3, device q4n_act* rawOut, uint tg, uint tgSize, uint sg, uint lane) {
-          const int row0 = (int(tg) * (int(tgSize) / 32) + int(sg)) * 4;
+            device const bfloat* bi3, device q4n_act* rawOut, uint tg, uint tgSize, uint sg, uint lane,
+            threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg) {
+          const int nsg = int(tgSize) / 32;
+          const int row0 = (int(tg) * nsg + int(sg)) * 4;
           if (row0 >= p.inRows) return;
           int xoff[T];
           float res[T * 4];
           Q4N_UNROLL for (int t = 0; t < T; ++t) xoff[t] = t * p.D;
           Q4N_UNROLL for (int i = 0; i < T * 4; ++i) res[i] = 0.0f;
-          q4n_in_rows_t<T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row0, x, xoff, lane, res);
+          #if !defined(Q4N_F32) || !Q4N_F32
+          if (w_tg != nullptr && nsg <= 2) {
+            q4n_in_rows_wtg_t<T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row0,
+                x, xoff, lane, w_tg + int(sg) * 128, sb_tg + int(sg) * 128, res);
+          } else
+          #endif
+          {
+            q4n_in_rows_t<T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row0, x, xoff, lane, res);
+          }
           // Every row's sums in place, so `res` is only indexed where unrolled.
           Q4N_UNROLL for (int r = 0; r < 4; ++r) {
             Q4N_UNROLL for (int t = 0; t < T; ++t) res[t * 4 + r] = simd_sum(res[t * 4 + r]);
           }
           if (lane != 0) return;
-          const int C = p.convC;
           for (int r = 0; r < 4; ++r) {
-            const int row = row0 + r;
-            if (row >= p.inRows) continue;
-            if (row < C) {
-              const int c = row;
-              if (p.ck == 4) {
-                // Scalar shift registers avoid a thread-private stack array for
-                // the 4-tap convolution used by Qwen4.
-                q4n_act h0 = convIn[0 * C + c];
-                q4n_act h1 = convIn[1 * C + c];
-                q4n_act h2 = convIn[2 * C + c];
-                const float w0 = float(convW[c * 4 + 0]);
-                const float w1c = float(convW[c * 4 + 1]);
-                const float w2c = float(convW[c * 4 + 2]);
-                const float w3c = float(convW[c * 4 + 3]);
-                Q4N_UNROLL for (int t = 0; t < T; ++t) {
-                  const q4n_act h3 = q4n_act(res[t * 4 + r]);
-                  rawOut[t * C + c] = h3;
-                  float acc = float(h0) * w0;
-                  acc = acc + float(h1) * w1c;
-                  acc = acc + float(h2) * w2c;
-                  acc = acc + float(h3) * w3c;
-                  float rounded = float(q4n_act(acc));
-                  convOut[t * C + c] = q4n_act(rounded * q4n_sigmoid_gdn(rounded));
-                  h0 = h1;
-                  h1 = h2;
-                  h2 = h3;
-                }
-                convStateOut[0 * C + c] = h0;
-                convStateOut[1 * C + c] = h1;
-                convStateOut[2 * C + c] = h2;
-              } else {
-                const int km1 = p.ck - 1;
-                Q4N_UNROLL for (int t = 0; t < T; ++t) rawOut[t * C + c] = q4n_act(res[t * 4 + r]);
-                Q4N_UNROLL for (int t = 0; t < T; ++t) {
-                  float acc = 0.0f;
-                  for (int tap = 0; tap < p.ck; ++tap) {
-                    const int idx = t + tap;
-                    const q4n_act hv = idx < km1 ? convIn[idx * C + c] : rawOut[(idx - km1) * C + c];
-                    const float wv = float(convW[c * p.ck + tap]);
-                    acc = (tap == 0) ? (float(hv) * wv) : (acc + float(hv) * wv);
-                  }
-                  float rounded = float(q4n_act(acc));
-                  convOut[t * C + c] = q4n_act(rounded * q4n_sigmoid_gdn(rounded));
-                }
-                for (int j = 0; j < km1; ++j) {
-                  const int idx = T + j;
-                  convStateOut[j * C + c] = idx < km1 ? convIn[idx * C + c] : rawOut[(idx - km1) * C + c];
-                }
-              }
-            } else if (row < C + p.vDim) {
-              Q4N_UNROLL for (int t = 0; t < T; ++t) zOut[t * p.vDim + row - C] = q4n_act(res[t * 4 + r]);
-            } else if (row < C + p.vDim + p.Hv) {
-              const int h = row - C - p.vDim;
-              Q4N_UNROLL for (int t = 0; t < T; ++t) {
-                const q4n_act v = q4n_act(res[t * 4 + r]);
-                betaOut[t * p.Hv + h] = float(q4n_act(q4n_sigmoid_gdn(float(v))));
-              }
-            } else {
-              const int h = row - C - p.vDim - p.Hv;
-              Q4N_UNROLL for (int t = 0; t < T; ++t) {
-                const q4n_act v = q4n_act(res[t * 4 + r]);
-                float biased = float(v) + float(dtBias[h]);
-                float sp = metal::max(biased, 0.0f) + q4n_log1p(metal::exp(-metal::abs(biased)));
-                decayOut[t * p.Hv + h] = metal::exp(-metal::exp(float(aLog[h])) * sp);
-              }
-            }
+            q4n_gdn_in_write_row<T, 4>(row0 + r, r, res, convW, convIn, aLog, dtBias, convOut,
+                convStateOut, zOut, betaOut, decayOut, rawOut, p);
           }
         }
 
@@ -1183,9 +1981,22 @@ enum Qwen4NativeLayerRowsKernels {
             uint tgSize [[threads_per_threadgroup]],
             uint sg [[simdgroup_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
+          #if !defined(Q4N_F32) || !Q4N_F32
+          if (FC_ROWS >= 3 && (FC_A_BITS == 3 || FC_A_BITS == 4 || FC_B_BITS == 3 || FC_B_BITS == 4
+              || FC_C_BITS == 3 || FC_C_BITS == 4 || FC_D_BITS == 3 || FC_D_BITS == 4)) {
+            threadgroup ushort4 w_tg[2 * 4 * 32];
+            threadgroup bfloat2 sb_tg[2 * 4 * 32];
+            #define Q4N_CALL(T) q4n_gdn_in_rows_t<T>(x, w, sc, bi, convW, convIn, aLog, dtBias, convOut, \\
+                convStateOut, zOut, betaOut, decayOut, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, rawOut, tg, \\
+                tgSize, sg, lane, w_tg, sb_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+            return;
+          }
+          #endif
           #define Q4N_CALL(T) q4n_gdn_in_rows_t<T>(x, w, sc, bi, convW, convIn, aLog, dtBias, convOut, \\
               convStateOut, zOut, betaOut, decayOut, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, rawOut, tg, \\
-              tgSize, sg, lane)
+              tgSize, sg, lane, nullptr, nullptr)
           Q4N_ROWS(Q4N_CALL)
           #undef Q4N_CALL
         }
@@ -1329,6 +2140,68 @@ enum Qwen4NativeLayerRowsKernels {
           #undef Q4N_CALL
         }
 
+        #if !defined(Q4N_F32) || !Q4N_F32
+        // 1-row-per-SG threadgroup-staged `q4n_out_update_rows` (`TG = 256`,
+        // 8 rows/TG sharing one 4.5 KB `x_tg`, `maxTG = 1024`). Reduces both
+        // `K/2` halves via `simd_sum` before summing (`0 bit diffs` vs 2-SG split-K).
+        template <int BITS, int T>
+        inline void q4n_out_update_rows_1r_t(
+            device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
+            device const bfloat* bi, device const q4n_act* H, device const q4n_act* low,
+            device q4n_act* Hout, constant Q4NParams& p, uint tg, uint sg, uint lane,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          const int K = p.vDim;
+          const int kper = K / 2;
+          const int row = int(tg) * 8 + int(sg);
+          const bool active = row < p.D;
+          int xoff[T];
+          float res[T];
+          Q4N_UNROLL for (int t = 0; t < T; ++t) { xoff[t] = t * K; res[t] = 0.0f; }
+          q4n_rows_xtg_1r_t<BITS, T>(FC_A_GS, w, sc, bi, K, row, p.D, x, xoff, 0, kper,
+              lane, int(sg), 8, active, x_tg, sm_tg, res);
+          float v0[T];
+          Q4N_UNROLL for (int t = 0; t < T; ++t) { v0[t] = simd_sum(res[t]); res[t] = 0.0f; }
+          q4n_rows_xtg_1r_t<BITS, T>(FC_A_GS, w, sc, bi, K, row, p.D, x, xoff, kper, K,
+              lane, int(sg), 8, active, x_tg, sm_tg, res);
+          if (!active) return;
+          Q4N_UNROLL for (int t = 0; t < T; ++t) {
+            const float v = v0[t] + simd_sum(res[t]);
+            if (lane == 0) {
+              const q4n_act branch = q4n_act(v);
+              const long stride = long(p.S) * p.D;
+              q4n_update(H + t * stride, low + t * p.mixRows + p.L, Hout + t * stride, row, branch, p.S, p.D);
+            }
+          }
+        }
+
+        // Dedicated 1-row-per-SG threadgroup-staged entrypoint for 3/4-bit `T >= 3`
+        // (`TG = 256`, 8 rows/TG, `staticTG = 4.5 KB`, `maxTG = 1024`).
+        kernel void q4n_out_update_rows_1r(
+            device const q4n_act* x [[buffer(0)]],
+            device const uint8_t* w [[buffer(1)]],
+            device const bfloat* sc [[buffer(2)]],
+            device const bfloat* bi [[buffer(3)]],
+            device const q4n_act* H [[buffer(4)]],
+            device const q4n_act* low [[buffer(5)]],
+            device q4n_act* Hout [[buffer(6)]],
+            constant Q4NParams& p [[buffer(7)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          threadgroup ushort4 x_tg[4 * 4 * 32];
+          threadgroup float sm_tg[4 * 32];
+          if (FC_A_BITS == 4) {
+            #define Q4N_CALL(T) q4n_out_update_rows_1r_t<4, T>(x, w, sc, bi, H, low, Hout, p, tg, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          } else {
+            #define Q4N_CALL(T) q4n_out_update_rows_1r_t<3, T>(x, w, sc, bi, H, low, Hout, p, tg, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          }
+        }
+        #endif
+
         template <int T>
         inline void q4n_out_update_rows_t(
             device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
@@ -1384,20 +2257,92 @@ enum Qwen4NativeLayerRowsKernels {
           #undef Q4N_CALL
         }
 
+        #if !defined(Q4N_F32) || !Q4N_F32
+        template <int BITS, int T>
+        inline void q4n_qsa_in_rows_1r_t(
+            device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
+            device const bfloat* bi, device q4n_act* y, constant Q4NParams& p, device const uint8_t* w1,
+            device const bfloat* sc1, device const bfloat* bi1, device const uint8_t* w2,
+            device const bfloat* sc2, device const bfloat* bi2, device const uint8_t* w3,
+            device const bfloat* sc3, device const bfloat* bi3, uint tg, uint tgSize, uint sg, uint lane,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          const int nsg = int(tgSize) / 32;
+          if (int(tg) * nsg >= p.inRows) return;
+          const int row = int(tg) * nsg + int(sg);
+          int xoff[T];
+          float res[T];
+          Q4N_UNROLL for (int t = 0; t < T; ++t) { xoff[t] = t * p.D; res[t] = 0.0f; }
+          q4n_in_rows_xtg_1r_t<BITS, T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row,
+              x, xoff, lane, int(sg), nsg, x_tg, sm_tg, res);
+          if (row >= p.inRows) return;
+          Q4N_UNROLL for (int t = 0; t < T; ++t) {
+            const float total = simd_sum(res[t]);
+            if (lane == 0) y[t * p.inRows + row] = q4n_act(total);
+          }
+        }
+
+        // Dedicated 1-row-per-SG threadgroup-staged entrypoint for uniform
+        // 3/4-bit `T >= 3` (`TG = 256`, `staticTG = 4.5 KB`, `maxTG = 1024`).
+        kernel void q4n_qsa_in_rows_1r(
+            device const q4n_act* x [[buffer(0)]],
+            device const uint8_t* w [[buffer(1)]],
+            device const bfloat* sc [[buffer(2)]],
+            device const bfloat* bi [[buffer(3)]],
+            device q4n_act* y [[buffer(4)]],
+            constant Q4NParams& p [[buffer(5)]],
+            device const uint8_t* w1 [[buffer(6)]],
+            device const bfloat* sc1 [[buffer(7)]],
+            device const bfloat* bi1 [[buffer(8)]],
+            device const uint8_t* w2 [[buffer(9)]],
+            device const bfloat* sc2 [[buffer(10)]],
+            device const bfloat* bi2 [[buffer(11)]],
+            device const uint8_t* w3 [[buffer(12)]],
+            device const bfloat* sc3 [[buffer(13)]],
+            device const bfloat* bi3 [[buffer(14)]],
+            uint tg [[threadgroup_position_in_grid]],
+            uint tgSize [[threads_per_threadgroup]],
+            uint sg [[simdgroup_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]]) {
+          threadgroup ushort4 x_tg[4 * 4 * 32];
+          threadgroup float sm_tg[4 * 32];
+          if (FC_A_BITS == 4) {
+            #define Q4N_CALL(T) q4n_qsa_in_rows_1r_t<4, T>(x, w, sc, bi, y, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, \\
+                tg, tgSize, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          } else {
+            #define Q4N_CALL(T) q4n_qsa_in_rows_1r_t<3, T>(x, w, sc, bi, y, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, \\
+                tg, tgSize, sg, lane, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+          }
+        }
+        #endif
+
         template <int T>
         inline void q4n_qsa_in_rows_t(
             device const q4n_act* x, device const uint8_t* w, device const bfloat* sc,
             device const bfloat* bi, device q4n_act* y, constant Q4NParams& p, device const uint8_t* w1,
             device const bfloat* sc1, device const bfloat* bi1, device const uint8_t* w2,
             device const bfloat* sc2, device const bfloat* bi2, device const uint8_t* w3,
-            device const bfloat* sc3, device const bfloat* bi3, uint tg, uint tgSize, uint sg, uint lane) {
-          const int row0 = (int(tg) * (int(tgSize) / 32) + int(sg)) * 4;
+            device const bfloat* sc3, device const bfloat* bi3, uint tg, uint tgSize, uint sg, uint lane,
+            threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg) {
+          const int nsg = int(tgSize) / 32;
+          const int row0 = (int(tg) * nsg + int(sg)) * 4;
           if (row0 >= p.inRows) return;
           int xoff[T];
           float res[T * 4];
           Q4N_UNROLL for (int t = 0; t < T; ++t) xoff[t] = t * p.D;
           Q4N_UNROLL for (int i = 0; i < T * 4; ++i) res[i] = 0.0f;
-          q4n_in_rows_t<T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row0, x, xoff, lane, res);
+          #if !defined(Q4N_F32) || !Q4N_F32
+          if (w_tg != nullptr && nsg <= 2) {
+            q4n_in_rows_wtg_t<T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row0,
+                x, xoff, lane, w_tg + int(sg) * 128, sb_tg + int(sg) * 128, res);
+          } else
+          #endif
+          {
+            q4n_in_rows_t<T>(p, w, sc, bi, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, row0, x, xoff, lane, res);
+          }
           Q4N_UNROLL for (int r = 0; r < 4; ++r) {
             Q4N_UNROLL for (int t = 0; t < T; ++t) {
               const float total = simd_sum(res[t * 4 + r]);
@@ -1426,8 +2371,20 @@ enum Qwen4NativeLayerRowsKernels {
             uint tgSize [[threads_per_threadgroup]],
             uint sg [[simdgroup_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
+          #if !defined(Q4N_F32) || !Q4N_F32
+          if (FC_ROWS >= 3 && (FC_A_BITS == 3 || FC_A_BITS == 4 || FC_B_BITS == 3 || FC_B_BITS == 4
+              || FC_C_BITS == 3 || FC_C_BITS == 4 || FC_D_BITS == 3 || FC_D_BITS == 4)) {
+            threadgroup ushort4 w_tg[2 * 4 * 32];
+            threadgroup bfloat2 sb_tg[2 * 4 * 32];
+            #define Q4N_CALL(T) q4n_qsa_in_rows_t<T>(x, w, sc, bi, y, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, \\
+                tg, tgSize, sg, lane, w_tg, sb_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+            return;
+          }
+          #endif
           #define Q4N_CALL(T) q4n_qsa_in_rows_t<T>(x, w, sc, bi, y, p, w1, sc1, bi1, w2, sc2, bi2, w3, sc3, bi3, \\
-              tg, tgSize, sg, lane)
+              tg, tgSize, sg, lane, nullptr, nullptr)
           Q4N_ROWS(Q4N_CALL)
           #undef Q4N_CALL
         }
@@ -1826,7 +2783,9 @@ enum Qwen4NativeLayerRowsKernels {
             device const bfloat* us, device const bfloat* ub, device const uint8_t* ew,
             device const bfloat* es, device const bfloat* eb, device q4n_act* logits,
             device q4n_act* sharedAct, device q4n_act* seg, constant Q4NParams& p, uint tg, uint tid,
-            uint sg, uint lane, threadgroup float* gu) {
+            uint sg, uint lane, threadgroup float* gu,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg,
+            threadgroup ushort4* w_tg, threadgroup bfloat2* sb_tg) {
           const int D = p.D;
           int xoff[T];
           Q4N_UNROLL for (int t = 0; t < T; ++t) xoff[t] = t * D;
@@ -1857,6 +2816,31 @@ enum Qwen4NativeLayerRowsKernels {
             const int row0 = (int(tg) - p.routerTGs) * 4;
             float res[T * 4];
             Q4N_UNROLL for (int i = 0; i < T * 4; ++i) res[i] = 0.0f;
+            #if (!defined(Q4N_F32) || !Q4N_F32) && Q4N_EXPERT_FP16 == 0
+            if (x_tg != nullptr && ((D & 511) == 0)) {
+              const device uint8_t* wp = (sg == 0) ? gw : uw;
+              const device bfloat* sp = (sg == 0) ? gs : us;
+              const device bfloat* bp = (sg == 0) ? gb : ub;
+              const int partGS = (sg == 0) ? FC_A_GS : FC_C_GS;
+              if (FC_A_BITS == 4) {
+                q4n_rows_xtg_t<4, T>(partGS, wp, sp, bp, D, row0, p.Is, x, xoff, 0, D, lane,
+                    int(sg), 2, true, x_tg, sm_tg, res);
+              } else {
+                q4n_rows_xtg_t<3, T>(partGS, wp, sp, bp, D, row0, p.Is, x, xoff, 0, D, lane,
+                    int(sg), 2, true, x_tg, sm_tg, res);
+              }
+            } else if (w_tg != nullptr) {
+              threadgroup ushort4* wsg = w_tg + int(sg) * 128;
+              threadgroup bfloat2* sbsg = sb_tg + int(sg) * 128;
+              if (sg == 0) {
+                q4n_rows_wtg_any_t<T>(FC_A_BITS, FC_A_GS, gw, gs, gb, D, row0, p.Is, x, xoff, 0, D, lane,
+                    wsg, sbsg, res);
+              } else {
+                q4n_rows_wtg_any_t<T>(FC_C_BITS, FC_C_GS, uw, us, ub, D, row0, p.Is, x, xoff, 0, D, lane,
+                    wsg, sbsg, res);
+              }
+            } else
+            #endif
             if (sg == 0) {
               #if Q4N_EXPERT_FP16 != 0
               if (FC_A_BITS == 8 && ((D & 255) == 0)) {
@@ -1931,8 +2915,27 @@ enum Qwen4NativeLayerRowsKernels {
             uint sg [[simdgroup_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
           threadgroup float gu[8 * 2 * 4];
+          #if (!defined(Q4N_F32) || !Q4N_F32) && Q4N_EXPERT_FP16 == 0
+          if (FC_ROWS >= 3 && FC_A_BITS == FC_C_BITS && (FC_A_BITS == 3 || FC_A_BITS == 4)) {
+            threadgroup ushort4 x_tg[4 * 4 * 32];
+            threadgroup float sm_tg[4 * 32];
+            #define Q4N_CALL(T) q4n_router_shared_rows_t<T>(x, router, gw, gs, gb, uw, us, ub, ew, es, eb, logits, \\
+                sharedAct, seg, p, tg, tid, sg, lane, gu, x_tg, sm_tg, nullptr, nullptr)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+            return;
+          } else if (FC_ROWS >= 3 && (FC_A_BITS == 3 || FC_A_BITS == 4 || FC_C_BITS == 3 || FC_C_BITS == 4)) {
+            threadgroup ushort4 w_tg[2 * 4 * 32];
+            threadgroup bfloat2 sb_tg[2 * 4 * 32];
+            #define Q4N_CALL(T) q4n_router_shared_rows_t<T>(x, router, gw, gs, gb, uw, us, ub, ew, es, eb, logits, \\
+                sharedAct, seg, p, tg, tid, sg, lane, gu, nullptr, nullptr, w_tg, sb_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+            return;
+          }
+          #endif
           #define Q4N_CALL(T) q4n_router_shared_rows_t<T>(x, router, gw, gs, gb, uw, us, ub, ew, es, eb, logits, \\
-              sharedAct, seg, p, tg, tid, sg, lane, gu)
+              sharedAct, seg, p, tg, tid, sg, lane, gu, nullptr, nullptr, nullptr, nullptr)
           Q4N_ROWS(Q4N_CALL)
           #undef Q4N_CALL
         }
@@ -2837,8 +3840,39 @@ enum Qwen4NativeLayerRowsKernels {
           }
         }
 
+        #if (!defined(Q4N_F32) || !Q4N_F32) && Q4N_EXPERT_FP16 == 0
+        template <int BITS, int G>
+        inline void q4n_combine_shared_512_xtg_pass(
+            device const q4n_act* sharedAct, device const uint8_t* sw, device const bfloat* ss,
+            device const bfloat* sb, int rowBase, int D, int t0, uint lane,
+            threadgroup float* red, threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
+          int xoff[G];
+          Q4N_UNROLL for (int t = 0; t < G; ++t) xoff[t] = (t0 + t) * 512;
+          q4n_stage_xtg_16<BITS, G>(sharedAct, xoff, 0, lane, 0, 1, x_tg, sm_tg);
+          simdgroup_barrier(mem_flags::mem_threadgroup);
+          constexpr int rowBytes = (BITS == 4) ? 256 : 192;
+          constexpr int laneBytes = (BITS == 4) ? 8 : 6;
+          const int in_vec_size_g = 512 / FC_B_GS;
+          const device uint8_t* ws = sw + lane * laneBytes;
+          const device bfloat* sc = ss + int(lane) / (FC_B_GS / 16);
+          const device bfloat* bi = sb + int(lane) / (FC_B_GS / 16);
+          for (int c = 0; c < 8; ++c) {
+            const int row = min(rowBase + c, D - 1);
+            float tmp[G * 4];
+            Q4N_UNROLL for (int t = 0; t < G; ++t) tmp[t * 4] = 0.0f;
+            q4n_qdot_xtg_16<BITS, G>(
+                ws + row * rowBytes, float(sc[row * in_vec_size_g]), float(bi[row * in_vec_size_g]),
+                lane, x_tg, sm_tg, 0, tmp);
+            Q4N_UNROLL for (int t = 0; t < G; ++t) {
+              float vv = simd_sum(tmp[t * 4]);
+              if (lane == 0) red[(t0 + t) * 16 + c] = vv;
+            }
+          }
+        }
+        #endif
+
         // The rest of q4n_experts_down_update for every row: the shared
-        // expert's down (hoisted across all 8 columns and read once per pair
+        // expert's down (hoisted across all 8 columns and read once per group
         // of rows at Is == 512), then each row's weighted sum of its routed
         // downs in slot order, the gated shared term and the residual update,
         // for 4 * downQuads columns.
@@ -2847,17 +3881,50 @@ enum Qwen4NativeLayerRowsKernels {
             device const float* downOut, device const q4n_act* sharedAct, device const q4n_act* seg,
             device const q4n_act* weights, device const uint8_t* sw, device const bfloat* ss,
             device const bfloat* sb, device const q4n_act* H, device const q4n_act* low, device q4n_act* Hout,
-            constant Q4NParams& p, uint tg, uint tid, uint lane, threadgroup float* red) {
+            constant Q4NParams& p, uint tg, uint tid, uint lane, threadgroup float* red,
+            threadgroup ushort4* x_tg, threadgroup float* sm_tg) {
           const int rowBase = int(tg) * 4 * p.downQuads;
           if (p.Is == 512 && p.downQuads == 2) {
-            constexpr int G = (T <= 2) ? T : 2;
-            constexpr int full = (T / G) * G;
-            constexpr int rem = T - full;
-            Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
-              q4n_combine_shared_512_pass<G>(sharedAct, sw, ss, sb, rowBase, p.D, t0, lane, red);
-            }
-            if (rem == 1) {
-              q4n_combine_shared_512_pass<1>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red);
+            #if (!defined(Q4N_F32) || !Q4N_F32) && Q4N_EXPERT_FP16 == 0
+            if (x_tg != nullptr) {
+              constexpr int G = (T <= 4) ? T : 4;
+              constexpr int full = (T / G) * G;
+              constexpr int rem = T - full;
+              if (FC_B_BITS == 4) {
+                Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
+                  q4n_combine_shared_512_xtg_pass<4, G>(sharedAct, sw, ss, sb, rowBase, p.D, t0, lane, red, x_tg, sm_tg);
+                }
+                if (rem == 1) {
+                  q4n_combine_shared_512_xtg_pass<4, 1>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red, x_tg, sm_tg);
+                } else if (rem == 2) {
+                  q4n_combine_shared_512_xtg_pass<4, 2>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red, x_tg, sm_tg);
+                } else if (rem == 3) {
+                  q4n_combine_shared_512_xtg_pass<4, 3>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red, x_tg, sm_tg);
+                }
+              } else {
+                Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
+                  q4n_combine_shared_512_xtg_pass<3, G>(sharedAct, sw, ss, sb, rowBase, p.D, t0, lane, red, x_tg, sm_tg);
+                }
+                if (rem == 1) {
+                  q4n_combine_shared_512_xtg_pass<3, 1>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red, x_tg, sm_tg);
+                } else if (rem == 2) {
+                  q4n_combine_shared_512_xtg_pass<3, 2>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red, x_tg, sm_tg);
+                } else if (rem == 3) {
+                  q4n_combine_shared_512_xtg_pass<3, 3>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red, x_tg, sm_tg);
+                }
+              }
+            } else
+            #endif
+            {
+              constexpr int G = (T <= 2) ? T : 2;
+              constexpr int full = (T / G) * G;
+              constexpr int rem = T - full;
+              Q4N_UNROLL for (int t0 = 0; t0 < full; t0 += G) {
+                q4n_combine_shared_512_pass<G>(sharedAct, sw, ss, sb, rowBase, p.D, t0, lane, red);
+              }
+              if (rem == 1) {
+                q4n_combine_shared_512_pass<1>(sharedAct, sw, ss, sb, rowBase, p.D, full, lane, red);
+              }
             }
           } else {
             int xoff[T];
@@ -2876,7 +3943,7 @@ enum Qwen4NativeLayerRowsKernels {
               } else
               #endif
               {
-                q4n_rows_any_t<T, 2>(FC_B_BITS, FC_B_GS, sw, ss, sb, p.Is, row0, p.D, sharedAct, xoff, 0, p.Is, lane, res);
+                q4n_rows_any_t<T>(FC_B_BITS, FC_B_GS, sw, ss, sb, p.Is, row0, p.D, sharedAct, xoff, 0, p.Is, lane, res);
               }
               Q4N_UNROLL for (int r = 0; r < 4; ++r) {
                 Q4N_UNROLL for (int t = 0; t < T; ++t) {
@@ -2924,8 +3991,19 @@ enum Qwen4NativeLayerRowsKernels {
             uint tid [[thread_index_in_threadgroup]],
             uint lane [[thread_index_in_simdgroup]]) {
           threadgroup float red[8 * 16];
+          #if (!defined(Q4N_F32) || !Q4N_F32) && Q4N_EXPERT_FP16 == 0
+          if (FC_ROWS >= 3 && (FC_B_BITS == 3 || FC_B_BITS == 4)) {
+            threadgroup ushort4 x_tg[4 * 4 * 32];
+            threadgroup float sm_tg[4 * 32];
+            #define Q4N_CALL(T) q4n_experts_combine_rows_t<T>(downOut, sharedAct, seg, weights, sw, ss, sb, H, low, \\
+                Hout, p, tg, tid, lane, red, x_tg, sm_tg)
+            Q4N_ROWS_GE3(Q4N_CALL)
+            #undef Q4N_CALL
+            return;
+          }
+          #endif
           #define Q4N_CALL(T) q4n_experts_combine_rows_t<T>(downOut, sharedAct, seg, weights, sw, ss, sb, H, low, \\
-              Hout, p, tg, tid, lane, red)
+              Hout, p, tg, tid, lane, red, nullptr, nullptr)
           Q4N_ROWS(Q4N_CALL)
           #undef Q4N_CALL
         }

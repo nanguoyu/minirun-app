@@ -70,32 +70,46 @@ final class Qwen4NativeHitChain {
 
     /// AIMD speculative window tracking how many consecutive layers to encode
     /// into one hit-chain command buffer without $O(L^2)$ re-encoding on
-    /// miss-heavy workloads, plus a lossless low-hit-rate bypass and periodic
-    /// single-layer probe so sustained miss-heavy workloads skip hit-chain
-    /// overhead while high-hit-rate workloads stay chained.
+    /// miss-heavy workloads, plus a lossless low-hit-rate bypass with a
+    /// leaky-bucket miss score and stepped multi-probe confirmation so
+    /// sustained miss-heavy workloads skip hit-chain overhead (>95% bypassed)
+    /// while moderate/high-hit workloads with transient high-miss bursts never
+    /// false-lock for multiple passes (`DECISIONS.md` #3).
     struct AdaptiveWindow {
-        /// Default consecutive immediate-miss threshold (`completed == 0`) before
-        /// entering bypass cooldown. Conservative (`0.65^20 ≈ 1.8e-4`, ~98.9%
-        /// chained at 35% full-hit rate) while entering within the first half of
-        /// a 40-layer pass on sustained miss-heavy workloads (~97% bypassed at
-        /// 2% full-hit rate).
-        static let defaultBypassMissThreshold = 20
-        /// Default layers skipped between single-layer hit-chain probes once
-        /// bypassed. `80 + 1 = 81` is coprime to 40 layers, so consecutive
-        /// probes rotate across layer indices instead of sticking on one layer.
-        static let defaultBypassCooldownLayers = 80
+        /// Default leaky-bucket miss score required before entering bypass
+        /// cooldown. Each immediate miss (`stopped && completed == 0`) adds
+        /// `+1`, while each hit layer (`!stopped` or `completed > 0`) subtracts
+        /// `defaultBypassHitPenalty` (clamped at `0`). At `penalty = 13`, the
+        /// expected drift per layer is `-11.6` at 10% miss, `-3.90` at 65%
+        /// miss, `-0.68` even during 88% `K = 4` bursts (resisting transient
+        /// warmup/topic shifts), and `+0.72` at 98% miss (entering within ~1.5
+        /// passes on sustained low-hit workloads).
+        static let defaultBypassMissThreshold = 44
+        /// Default leaky-bucket decay subtracted per completed hit layer.
+        static let defaultBypassHitPenalty = 13
+        /// Default maximum layers skipped between probes once sustained low-hit
+        /// bypass is confirmed (`239 + 2 = 241`, prime and coprime to 40 layers).
+        static let defaultBypassCooldownLayers = 239
+        /// Default consecutive probe misses required during tentative bypass
+        /// stages before escalating cooldown length.
+        static let defaultBypassProbeLayers = 4
 
         private(set) var size: Int
         let maxSize: Int
         let bypassMissThreshold: Int
+        let bypassHitPenalty: Int
         let bypassCooldownLayers: Int
+        let bypassProbeLayers: Int
         private(set) var consecutiveImmediateMisses = 0
+        private(set) var missScore = 0
         /// True while in the bypassed regime (counting down cooldown layers or
-        /// executing a single-layer probe). A probe miss immediately re-arms
-        /// `bypassRemaining = bypassCooldownLayers`; a probe hit exits bypass
-        /// and resumes AIMD chaining.
+        /// executing a multi-layer probe window). Any probe hit immediately
+        /// exits bypass and resumes AIMD chaining; only exhausting all probe
+        /// layers with misses escalates the cooldown stage and re-arms bypass.
         private(set) var bypassActive = false
         private(set) var bypassRemaining = 0
+        private(set) var bypassStage = 0
+        private(set) var probeRemaining = 0
 
         /// True when the next layer should bypass hit-chain encoding and run
         /// the direct non-hit-chain walk.
@@ -105,12 +119,37 @@ final class Qwen4NativeHitChain {
             initial: Int = 4,
             maxSize: Int,
             bypassMissThreshold: Int = defaultBypassMissThreshold,
-            bypassCooldownLayers: Int = defaultBypassCooldownLayers
+            bypassCooldownLayers: Int = defaultBypassCooldownLayers,
+            bypassHitPenalty: Int = defaultBypassHitPenalty,
+            bypassProbeLayers: Int = defaultBypassProbeLayers
         ) {
             self.maxSize = Swift.max(1, maxSize)
             self.size = Swift.min(self.maxSize, Swift.max(1, initial))
             self.bypassMissThreshold = Swift.max(1, bypassMissThreshold)
+            self.bypassHitPenalty = Swift.max(1, bypassHitPenalty)
             self.bypassCooldownLayers = Swift.max(0, bypassCooldownLayers)
+            self.bypassProbeLayers = Swift.max(1, bypassProbeLayers)
+        }
+
+        private func stageParameters(for stage: Int) -> (cooldown: Int, probe: Int) {
+            guard bypassCooldownLayers > 0 else { return (0, 1) }
+            // Small configured cooldowns (< 80, used in deterministic unit tests)
+            // run as a single flat stage at the requested cooldown & probe length.
+            if bypassCooldownLayers < 80 {
+                return (bypassCooldownLayers, bypassProbeLayers)
+            }
+            // Stepped tentative-to-confirmed escalation: short initial cooldowns
+            // with multi-layer probes (`19 + 4 = 23`, `39 + 4 = 43`, `78 + 3 = 81`,
+            // all coprime to 40 layers) prevent transient high-miss bursts from
+            // causing multi-pass lockouts, escalating to `bypassCooldownLayers`
+            // (`239 + 2 = 241`, prime) only after three consecutive all-miss
+            // verification probe windows.
+            switch stage {
+            case 0: return (19, bypassProbeLayers)
+            case 1: return (39, bypassProbeLayers)
+            case 2: return (78, Swift.max(1, bypassProbeLayers - 1))
+            default: return (bypassCooldownLayers, Swift.max(1, Swift.min(2, bypassProbeLayers)))
+            }
         }
 
         /// Consumes one bypassed layer from the active cooldown countdown.
@@ -120,23 +159,51 @@ final class Qwen4NativeHitChain {
         }
 
         mutating func record(encoded: Int, completed: Int, stopped: Bool) {
-            if !stopped {
-                let wasBypassed = bypassActive
-                consecutiveImmediateMisses = 0
-                bypassActive = false
-                bypassRemaining = 0
-                if wasBypassed {
+            let completedHits = stopped ? completed : encoded
+            if completedHits > 0 {
+                missScore = Swift.max(0, missScore - completedHits * bypassHitPenalty)
+            }
+            if stopped && completed == 0 {
+                missScore = Swift.min(bypassMissThreshold, missScore + 1)
+            }
+
+            if bypassActive {
+                if !stopped || completed > 0 {
+                    consecutiveImmediateMisses = 0
+                    bypassActive = false
+                    bypassRemaining = 0
+                    bypassStage = 0
+                    probeRemaining = 0
                     size = Swift.min(maxSize, 2)
-                } else if encoded >= size {
+                } else {
+                    consecutiveImmediateMisses += 1
+                    probeRemaining = Swift.max(0, probeRemaining - 1)
+                    if probeRemaining == 0 {
+                        bypassStage = Swift.min(3, bypassStage + 1)
+                        let params = stageParameters(for: bypassStage)
+                        bypassRemaining = params.cooldown
+                        probeRemaining = params.probe
+                    }
+                    size = 1
+                }
+                return
+            }
+
+            if !stopped {
+                consecutiveImmediateMisses = 0
+                if encoded >= size {
                     size = Swift.min(maxSize, Swift.max(size + 2, size * 2))
                 }
                 return
             }
             if completed == 0 {
                 consecutiveImmediateMisses += 1
-                if bypassCooldownLayers > 0 && (bypassActive || consecutiveImmediateMisses >= bypassMissThreshold) {
+                if bypassCooldownLayers > 0 && missScore >= bypassMissThreshold {
                     bypassActive = true
-                    bypassRemaining = bypassCooldownLayers
+                    bypassStage = 0
+                    let params = stageParameters(for: 0)
+                    bypassRemaining = params.cooldown
+                    probeRemaining = params.probe
                     size = 1
                 } else if consecutiveImmediateMisses >= 2 {
                     size = 1
@@ -145,8 +212,6 @@ final class Qwen4NativeHitChain {
                 }
             } else {
                 consecutiveImmediateMisses = 0
-                bypassActive = false
-                bypassRemaining = 0
                 size = Swift.min(maxSize, Swift.max(2, completed + 1))
             }
         }

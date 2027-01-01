@@ -172,6 +172,12 @@ final class InstalledModels {
         }
     }
     var onVerificationStateChanged: ((Bool) -> Void)?
+    /// Fired when `hasPendingDownloadEvidence` flips so process lifecycle and
+    /// background download continuation stay alive until the ledger write ends.
+    @ObservationIgnored var onPendingDownloadEvidenceChanged: (@MainActor (Bool) -> Void)?
+    /// Fired with the artifact's root path once a transfer's verification proof
+    /// has either been durably recorded in the ledger or permanently refused.
+    @ObservationIgnored var onDownloadEvidenceSettled: (@MainActor (String) -> Void)?
     private(set) var verificationProgress: ArtifactVerificationProgress?
     /// The last check's result per root path, as the verifier or the error
     /// stated it. A diagnostic: Copy Details and tests read it, and the
@@ -234,6 +240,16 @@ final class InstalledModels {
     /// A proof stays here until the scanner has seen the directory, because the
     /// ledger record is written through that row's registered-location grant.
     private var pendingDownloadEvidence: [String: DownloadVerificationProof] = [:]
+    private var isApplyingDownloadEvidence = false
+    /// True from `recordDownloadVerification(_:)` until the next
+    /// `applyPendingDownloadEvidence()` attempt completes, so background
+    /// download continuation stays alive across the post-download scan and
+    /// ledger write without hanging open indefinitely if a transient offline
+    /// error defers retry to a later foreground refresh.
+    private var downloadEvidenceAttemptPending = false
+    /// Set when foreground return asked to resume a paused verification while
+    /// teardown or a wake scan was still in flight.
+    private var wantsResumePausedVerification = false
     private let monitor = VolumeChangeMonitor()
     /// `StorageManaging` owns the bookmark ledger, so Observation cannot see a
     /// bookmark appear or disappear by itself. Reading `locationKeys` also
@@ -458,8 +474,16 @@ final class InstalledModels {
     /// that exact folder, never a strictly deeper child: ``ArtifactLocator``
     /// stops at depth 0 on an artifact root and would never discover a child
     /// underneath it.
-    func coveringLocationPath(of url: URL) -> String? {
-        let target = url.standardizedFileURL.pathComponents
+    struct CoveringLocation {
+        let key: StorageKey
+        let recordedPath: String
+        let isMounted: Bool?
+    }
+
+    func coveringLocation(of url: URL) -> CoveringLocation? {
+        let target = URL(
+            fileURLWithPath: Self.canonicalEvidenceKey(for: url.path), isDirectory: true
+        ).pathComponents
         let scansByKey = Dictionary(
             report.locations.compactMap { scan in
                 scan.storageKey.map { ($0, scan) }
@@ -467,21 +491,28 @@ final class InstalledModels {
             uniquingKeysWith: { first, _ in first })
         for key in locationKeys {
             guard let recorded = storage.bookmark(key)?.recordedPath else { continue }
-            let location = URL(fileURLWithPath: recorded, isDirectory: true)
-                .standardizedFileURL.pathComponents
+            let location = URL(
+                fileURLWithPath: Self.canonicalEvidenceKey(for: recorded), isDirectory: true
+            ).pathComponents
             guard target.count >= location.count,
                 Array(target.prefix(location.count)) == location
             else { continue }
-            if target.count > location.count {
-                let scan = scansByKey[key] ?? report.locations.first {
-                    URL(fileURLWithPath: $0.rootPath, isDirectory: true).standardizedFileURL
-                        .pathComponents == location
-                }
-                if scan?.isArtifactRoot == true { continue }
+            let scan = scansByKey[key] ?? report.locations.first {
+                URL(
+                    fileURLWithPath: Self.canonicalEvidenceKey(for: $0.rootPath), isDirectory: true
+                ).pathComponents == location
             }
-            return recorded
+            if target.count > location.count, scan?.isArtifactRoot == true {
+                continue
+            }
+            return CoveringLocation(
+                key: key, recordedPath: recorded, isMounted: scan?.isMounted)
         }
         return nil
+    }
+
+    func coveringLocationPath(of url: URL) -> String? {
+        coveringLocation(of: url)?.recordedPath
     }
 
     /// The picker was dismissed without a folder. Recorded rather than ignored:
@@ -552,11 +583,45 @@ final class InstalledModels {
                 self.refresh()
                 return
             }
+            if self.wantsResumePausedVerification, self.pausedVerification != nil,
+                self.applicationIsFrontmost()
+            {
+                self.resumePausedVerification()
+            }
             await self.applyPendingDownloadEvidence()
         }
     }
 
     // MARK: - Evidence a finished transfer hands over
+
+    var hasPendingDownloadEvidence: Bool { !pendingDownloadEvidence.isEmpty }
+
+    /// True while a newly handed-off download proof is waiting on its scan or
+    /// actively writing to the verification ledger.
+    var hasActiveDownloadEvidenceWork: Bool {
+        isApplyingDownloadEvidence || (downloadEvidenceAttemptPending && !pendingDownloadEvidence.isEmpty)
+    }
+
+    static func canonicalEvidenceKey(for path: String) -> String {
+        let resolved = URL(fileURLWithPath: path, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        // Under the App Sandbox, `resolvingSymlinksInPath()` fails on an
+        // unscoped leaf and leaves `/var/...` unresolved while an active
+        // security scope resolves it to `/private/var/...`. Normalize Darwin's
+        // root symlinks lexically so scoped and unscoped paths agree.
+        for prefix in ["/var", "/tmp", "/etc"] {
+            if resolved == prefix || resolved.hasPrefix(prefix + "/") {
+                return "/private" + resolved
+            }
+        }
+        return resolved
+    }
+
+    /// Whether the verification ledger already holds a full positive record
+    /// for the artifact at `rootPath`.
+    func hasPositiveVerificationRecord(at rootPath: String) -> Bool {
+        ledger.carryForwardCandidate(rootPath: rootPath)?.state == .fullyVerified
+    }
 
     /// Take a finished transfer's own per-file digest proof and have the kit
     /// file it as artifact verification evidence (ADR 0019).
@@ -571,15 +636,26 @@ final class InstalledModels {
     /// the ledger write goes through that row's registered-location grant and
     /// through nothing else.
     func recordDownloadVerification(_ proof: DownloadVerificationProof) {
-        let key = URL(fileURLWithPath: proof.rootPath, isDirectory: true)
-            .standardizedFileURL.path
+        let key = Self.canonicalEvidenceKey(for: proof.rootPath)
+        let wasActive = hasActiveDownloadEvidenceWork
         pendingDownloadEvidence[key] = proof
+        downloadEvidenceAttemptPending = true
+        if !wasActive { onPendingDownloadEvidenceChanged?(true) }
         refresh()
     }
 
     private func applyPendingDownloadEvidence() async {
-        guard !pendingDownloadEvidence.isEmpty, verificationTask == nil, removalInFlight == nil
+        guard !pendingDownloadEvidence.isEmpty, !isApplyingDownloadEvidence,
+            verificationTask == nil, removalInFlight == nil
         else { return }
+        let wasActive = hasActiveDownloadEvidenceWork
+        isApplyingDownloadEvidence = true
+        if !wasActive { onPendingDownloadEvidenceChanged?(true) }
+        defer {
+            isApplyingDownloadEvidence = false
+            downloadEvidenceAttemptPending = false
+            onPendingDownloadEvidenceChanged?(hasActiveDownloadEvidenceWork)
+        }
         let operation: InstalledDownloadEvidenceOperation
         if let downloadEvidenceOperation {
             operation = downloadEvidenceOperation
@@ -596,14 +672,12 @@ final class InstalledModels {
         var applied = false
         for (key, proof) in pendingDownloadEvidence.sorted(by: { $0.key < $1.key }) {
             guard let row = report.locations.flatMap(\.artifacts).first(where: { candidate in
-                URL(fileURLWithPath: candidate.rootPath, isDirectory: true)
-                    .standardizedFileURL.path == key
+                Self.canonicalEvidenceKey(for: candidate.rootPath) == key
             }) else {
                 // The scan has not reached this directory yet. Keep the proof;
                 // the next scan is what decides whether it can ever be spent.
                 continue
             }
-            pendingDownloadEvidence.removeValue(forKey: key)
             do {
                 let location = try owningLocation(of: row)
                 guard let storageKey = location.storageKey else {
@@ -626,23 +700,54 @@ final class InstalledModels {
                     throw InstalledArtifactAccessError.verificationEvidenceNotRecorded(
                         path: row.rootPath)
                 }
+                pendingDownloadEvidence.removeValue(forKey: key)
                 report = Self.applyingVerification(
                     record.state, checkedAt: record.checkedAt, to: row, in: report)
                 onReportChanged?(report)
                 verificationOutcome[row.rootPath] = record.detail
                 verificationNotices[row.rootPath] = nil
+                onDownloadEvidenceSettled?(row.rootPath)
                 applied = true
             } catch {
-                // Refused, and named. The copy stays exactly as the scan found
-                // it, unverified, and the row keeps offering the full pass.
-                verificationOutcome[row.rootPath] =
-                    "The transfer's own check could not be recorded: \(error)"
-                verificationNotices[row.rootPath] = UserNotice(
-                    "\(row.displayName) needs a file check.", action: .checkFiles,
-                    details: verificationOutcome[row.rootPath])
+                let detail = "The transfer's own check could not be recorded: \(error)"
+                verificationOutcome[row.rootPath] = detail
+                if Self.isPermanentDownloadEvidenceRefusal(error) {
+                    pendingDownloadEvidence.removeValue(forKey: key)
+                    if case ArtifactVerificationError.persistentFileIDsUnavailable = error {
+                        verificationNotices[row.rootPath] = checkFailureNotice(error, artifact: row)
+                    } else {
+                        verificationNotices[row.rootPath] = UserNotice(
+                            "\(row.displayName) needs a file check.", action: .checkFiles,
+                            details: detail)
+                    }
+                    onDownloadEvidenceSettled?(row.rootPath)
+                } else {
+                    // Transient error (offline, drive momentarily absent,
+                    // busy verifier, cancellation): keep the proof queued so
+                    // the next refresh or foreground return retries it without
+                    // forcing a full re-hash of the downloaded model.
+                    verificationNotices[row.rootPath] = UserNotice(
+                        "\(row.displayName) needs a file check.", action: .checkFiles,
+                        details: detail)
+                }
             }
         }
         if applied { refresh() }
+    }
+
+    private static func isPermanentDownloadEvidenceRefusal(_ error: Error) -> Bool {
+        if error is ArtifactDownloadEvidenceError { return true }
+        if let verificationError = error as? ArtifactVerificationError {
+            switch verificationError {
+            case .persistentFileIDsUnavailable, .noPublishedDigests, .publishedTreeMismatch,
+                .emptyPublishedTree, .unidentifiedArtifact, .filesystemChanged,
+                .arithmeticOverflow, .budgetTooSmall:
+                return true
+            case .verificationAlreadyInProgress, .filesystemUnavailable, .cancelled:
+                return false
+            }
+        }
+        return false
     }
 
     /// Start listening for drives arriving and leaving.
@@ -748,6 +853,11 @@ final class InstalledModels {
         var notice = notice
         notice.action = .downloadAgain
         verificationNotices[artifact.rootPath] = notice
+    }
+
+    /// Clears a copy's check notice once a Download Again transfer starts.
+    func clearVerificationNotice(for artifact: DiscoveredArtifact) {
+        verificationNotices[artifact.rootPath] = nil
     }
 
     /// The earlier release this copy holds, at the commit its record names, or
@@ -965,7 +1075,14 @@ final class InstalledModels {
 
         removalInFlight = artifact.rootPath
         removalOutcome[artifact.rootPath] = nil
-        defer { removalInFlight = nil }
+        defer {
+            removalInFlight = nil
+            if !pendingDownloadEvidence.isEmpty {
+                Task { @MainActor [weak self] in
+                    await self?.applyPendingDownloadEvidence()
+                }
+            }
+        }
 
         do {
             let location = try owningLocation(of: artifact)
@@ -1016,9 +1133,11 @@ final class InstalledModels {
             }
             if pausedVerification?.rootPath == artifact.rootPath {
                 pausedVerification = nil
+                wantsResumePausedVerification = false
             }
             removalOutcome[artifact.rootPath] =
                 "Removed \(MRFormat.measuredBytes(receipt.removedRegularFileBytes)) from this device."
+            removalInFlight = nil
             refresh()
             return receipt
         } catch {
@@ -1074,7 +1193,11 @@ final class InstalledModels {
         verificationInFlight = artifact.rootPath
         verificationProgress = nil
         verificationExpired = false
-        if pausedVerification?.rootPath == artifact.rootPath { pausedVerification = nil }
+        verificationNotices[artifact.rootPath] = nil
+        if pausedVerification?.rootPath == artifact.rootPath {
+            pausedVerification = nil
+            wantsResumePausedVerification = false
+        }
         // Asked here and nowhere else. A permission prompt at launch is a
         // question about something the operator has not done yet; this is the
         // moment they start work long enough to walk away from.
@@ -1087,6 +1210,9 @@ final class InstalledModels {
             totalBytes: artifact.bytesOnDisk
         ) { [weak self] in
             self?.expireVerification()
+        }
+        if let refusalNotice = backgroundWork.refusalNotice {
+            verificationNotices[artifact.rootPath] = refusalNotice
         }
         let operation: InstalledArtifactVerificationOperation
         if let verificationOperation {
@@ -1193,26 +1319,26 @@ final class InstalledModels {
                     selected: verificationReport.ok.count
                         + verificationReport.missing.count)
                 self.verificationOutcome[artifact.rootPath] = sentence
-                let damaged = Self.damagedFileCount(verificationReport)
-                self.verificationNotices[artifact.rootPath] =
-                    verificationReport.isComplete
-                    ? nil
-                    : UserNotice(
-                        damaged == 1
-                            ? "1 file didn't download correctly."
-                            : "\(MRFormat.grouped(damaged)) files didn't download correctly.",
-                        kind: .failure, action: .downloadAgain, details: sentence)
-                self.verificationSucceeded = verificationReport.isComplete
-                self.pendingAnnouncement = VerificationAnnouncement(
-                    rootPath: artifact.rootPath,
-                    title: verificationReport.isComplete
-                        ? "\(target.displayName) is ready"
-                        : "\(target.displayName) has damaged files",
-                    body: verificationReport.isComplete
-                        ? Self.verifiedSummary(
-                            artifact: target, progress: self.verificationProgress)
-                        : "Open Minirun to download them again.",
-                    isFailure: !verificationReport.isComplete)
+                if verificationReport.isComplete {
+                    self.verificationNotices[artifact.rootPath] = nil
+                    self.verificationSucceeded = true
+                    self.pendingAnnouncement = VerificationAnnouncement(
+                        rootPath: artifact.rootPath,
+                        title: "\(target.displayName) is ready",
+                        body: Self.verifiedSummary(
+                            artifact: target, progress: self.verificationProgress),
+                        isFailure: false)
+                } else {
+                    let result = Self.incompleteCheckPresentation(
+                        verificationReport, modelName: target.displayName, sentence: sentence)
+                    self.verificationNotices[artifact.rootPath] = result.notice
+                    self.verificationSucceeded = false
+                    self.pendingAnnouncement = VerificationAnnouncement(
+                        rootPath: artifact.rootPath,
+                        title: result.announcementTitle,
+                        body: result.announcementBody,
+                        isFailure: true)
+                }
             } catch is CancellationError {
                 guard self.verificationToken == token else { return }
                 self.finishInterrupted(artifact, request)
@@ -1250,6 +1376,11 @@ final class InstalledModels {
         if let announcement, !applicationIsFrontmost() {
             announcer?.announce(announcement)
         }
+        if wantsResumePausedVerification, pausedVerification != nil, applicationIsFrontmost() {
+            resumePausedVerification()
+        } else if !pendingDownloadEvidence.isEmpty {
+            await applyPendingDownloadEvidence()
+        }
         refresh()
     }
 
@@ -1279,6 +1410,7 @@ final class InstalledModels {
     /// boundary; every file already digested stays in the kit's checkpoint.
     private func expireVerification() {
         guard verificationTask != nil else { return }
+        wantsResumePausedVerification = false
         verificationExpired = true
         verificationTask?.cancel()
     }
@@ -1291,6 +1423,7 @@ final class InstalledModels {
     /// stopped deliberately, on a file boundary, with its checkpoint intact,
     /// rather than frozen mid-read with a progress bar that never moves again.
     func applicationWillLeaveForeground() {
+        wantsResumePausedVerification = false
         guard verificationTask != nil else { return }
         guard !backgroundWork.isRunning else { return }
         expireVerification()
@@ -1303,9 +1436,19 @@ final class InstalledModels {
     /// from the phone withdraws that. The resumed pass re-reads only what the
     /// checkpoint does not already cover.
     func resumePausedVerification() {
-        guard let paused = pausedVerification, verificationTask == nil,
-            removalInFlight == nil, currentRow(matching: paused.artifact) != nil
-        else { return }
+        if verificationTask != nil {
+            wantsResumePausedVerification = true
+            return
+        }
+        guard let paused = pausedVerification else {
+            wantsResumePausedVerification = false
+            return
+        }
+        guard removalInFlight == nil, currentRow(matching: paused.artifact) != nil else {
+            wantsResumePausedVerification = true
+            return
+        }
+        wantsResumePausedVerification = false
         pausedVerification = nil
         Task { await self.verify(paused.artifact, paused.request) }
     }
@@ -1323,6 +1466,7 @@ final class InstalledModels {
     /// decides whether those bytes may be trusted.
     private func currentRow(matching artifact: DiscoveredArtifact) -> DiscoveredArtifact? {
         report.locations
+            .filter(\.isMounted)
             .flatMap(\.artifacts)
             .first {
                 $0.rootPath == artifact.rootPath
@@ -1350,11 +1494,59 @@ final class InstalledModels {
         MRFormat.size(artifact.bytesOnDisk)
     }
 
-    /// Files a check found missing, the wrong size, with another digest or
-    /// unreadable.
-    private static func damagedFileCount(_ report: VerificationReport) -> Int {
-        report.missing.count + report.wrongSize.count + report.wrongDigest.count
-            + report.unreadable.count
+    /// Notice and background notification for a check that finished with
+    /// missing, damaged, or unreadable files. Symlinks, hard links, and other
+    /// unreadable files are never reported as a failed download with
+    /// `Download Again`.
+    private static func incompleteCheckPresentation(
+        _ report: VerificationReport, modelName: String, sentence: String
+    ) -> (notice: UserNotice, announcementTitle: String, announcementBody: String) {
+        if !report.unreadable.isEmpty {
+            let unreadableDetails = report.unreadable
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key): \($0.value)" }
+                .joined(separator: "\n")
+            let details = sentence + "\n" + unreadableDetails
+            let notice: UserNotice
+            if isLinkUnreadable(report.unreadable) {
+                notice = UserNotice(
+                    "This folder uses links instead of regular files. Copy the model as regular files.",
+                    kind: .failure, action: nil, details: details)
+            } else {
+                let count = report.unreadable.count
+                notice = UserNotice(
+                    count == 1
+                        ? "1 file couldn't be read."
+                        : "\(MRFormat.grouped(count)) files couldn't be read.",
+                    kind: .failure, action: .checkFiles, details: details)
+            }
+            return (
+                notice: notice,
+                announcementTitle: "\(modelName)'s file check didn't finish",
+                announcementBody: notice.text
+            )
+        }
+        let damaged = report.missing.count + report.wrongSize.count + report.wrongDigest.count
+        let notice = UserNotice(
+            damaged == 1
+                ? "1 file didn't download correctly."
+                : "\(MRFormat.grouped(damaged)) files didn't download correctly.",
+            kind: .failure, action: .downloadAgain, details: sentence)
+        return (
+            notice: notice,
+            announcementTitle: "\(modelName) has damaged files",
+            announcementBody: "Open Minirun to download them again."
+        )
+    }
+
+    private static func isLinkUnreadable(_ unreadable: [String: String]) -> Bool {
+        unreadable.values.contains { reason in
+            let lowered = reason.lowercased()
+            return lowered.contains("symbolic link")
+                || lowered.contains("hard link")
+                || lowered.contains("multiple links")
+                || lowered.contains("eloop")
+        }
     }
 
     /// The drive name of the folder an artifact was found in.
@@ -1368,6 +1560,18 @@ final class InstalledModels {
     ) -> UserNotice {
         if let access = error as? InstalledArtifactAccessError {
             return access.notice(modelName: artifact.displayName, drive: driveName(of: artifact))
+        }
+        if case ArtifactVerificationError.persistentFileIDsUnavailable = error {
+            return UserNotice(
+                "This drive needs APFS format to store models.", kind: .failure,
+                action: nil, details: String(describing: error))
+        }
+        if let verificationError = error as? ArtifactVerificationError,
+            verificationError.isDriveDisconnect
+        {
+            return UserNotice(
+                "Connect \(driveName(of: artifact) ?? "the drive") to check these files.",
+                kind: .attention, action: .checkFiles, details: String(describing: error))
         }
         return UserNotice(
             "The file check couldn't finish. Try again.", kind: .failure,
@@ -1615,6 +1819,19 @@ final class InstalledModels {
             : .available(bytes: plan.fetchBytes, files: plan.fetch.count)
     }
 
+    /// Records that asking the Hub for a newer commit or update plan for
+    /// `artifact` failed (for example offline), unless an update or
+    /// verification of it is already running.
+    func noteUpdateCheckFailed(for artifact: DiscoveredArtifact) {
+        let root = artifact.rootPath
+        #if DEBUG
+            if reviewHeldUpdates.contains(root) { return }
+        #endif
+        if case .updating? = updates[root] { return }
+        if case .verifying? = updates[root] { return }
+        updates[root] = .checkFailed
+    }
+
     /// Look for an update of `artifact` and record what it would fetch.
     ///
     /// `updateJobs` are the manager's (``DownloadManaging/updateJobs()``): an
@@ -1663,6 +1880,7 @@ final class InstalledModels {
             updatePlans[root] = plan
             updates[root] = offer(plan, for: artifact)
         } catch {
+            if error.isRequestCancellation { return }
             updates[root] = .checkFailed
         }
     }
