@@ -31,7 +31,7 @@ final class IOSAccessibilitySemanticsTests: XCTestCase {
     }
 
     func testSharedMemoryPresetsDoNotLayerASelectionOutlineOverANativeButton() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(

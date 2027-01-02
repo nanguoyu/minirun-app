@@ -651,7 +651,7 @@ struct GSQContainerTests {
 
     @Test("Swift readers open and verify Python-generated EXPB v3 and EngramRowPage v3 disk fixtures")
     func pythonDiskFixturesRoundTrip() throws {
-        let fixtureDir = URL(fileURLWithPath: #filePath)
+        let fixtureDir = testSourceURL()
             .deletingLastPathComponent()  // Tests/StorageCoreTests
             .deletingLastPathComponent()  // Tests
             .appendingPathComponent("Fixtures/gsq-rco")
@@ -814,7 +814,7 @@ struct GSQContainerTests {
     #if os(macOS)
     @Test("Swift StorageCore reads EXPB v3 and EngramRowPage v3 files emitted by Qwen4 GSQ builder")
     func qwen4GSQBuilderEndToEndRoundTrip() throws {
-        let repoRoot = URL(fileURLWithPath: #filePath)
+        let repoRoot = testSourceURL()
             .deletingLastPathComponent()  // Tests/StorageCoreTests
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // repo root

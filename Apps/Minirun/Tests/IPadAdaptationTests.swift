@@ -511,7 +511,7 @@ final class IPadAdaptationTests: XCTestCase {
     #endif
 
     private func projectFile(_ relativePath: String) throws -> String {
-        let projectRoot = URL(fileURLWithPath: #filePath)
+        let projectRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         return try String(

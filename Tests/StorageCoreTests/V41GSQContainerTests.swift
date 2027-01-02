@@ -12,7 +12,7 @@ struct V41GSQContainerTests {
     #if os(macOS)
     private static func repoRoot() -> URL {
         // Tests/StorageCoreTests/V41GSQContainerTests.swift -> repo root
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()

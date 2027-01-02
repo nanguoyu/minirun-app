@@ -145,7 +145,7 @@ final class CopyRulesTests: XCTestCase {
     // MARK: Files
 
     static var repositoryRoot: URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // Minirun
             .deletingLastPathComponent()  // Apps
@@ -155,7 +155,7 @@ final class CopyRulesTests: XCTestCase {
 
     /// Beside `project.yml`, outside every target's sources.
     static var baselineURL: URL {
-        URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        testSourceURL().deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("CopyRulesBaseline.tsv")
     }

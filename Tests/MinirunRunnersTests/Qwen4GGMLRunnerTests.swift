@@ -40,7 +40,7 @@ final class Qwen4GGMLRunnerTests: XCTestCase {
     // MARK: - Helpers
 
     static func repoRoot() -> URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()  // Tests/MinirunRunnersTests
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // repo root

@@ -1881,7 +1881,7 @@ final class StorageLocationTests: XCTestCase {
     }
 
     func testTheDestinationSheetShowsThePreviewAndTakesCapacityAgainstTheParent() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(
@@ -1899,7 +1899,7 @@ final class StorageLocationTests: XCTestCase {
     }
 
     func testVolumeShortcutCannotStartFromARawVolumesPath() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(
@@ -1914,7 +1914,7 @@ final class StorageLocationTests: XCTestCase {
     }
 
     func testStorageSeparatesFolderAuthorityFromMountedDriveInventory() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let addSource = try String(
@@ -2063,7 +2063,7 @@ final class StorageLocationTests: XCTestCase {
     }
 
     func testProductMemorySurfacesDoNotEmbedArchivedExperimentNarrative() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let files = [
@@ -2086,7 +2086,7 @@ final class StorageLocationTests: XCTestCase {
     }
 
     func testModelDetailDoesNotRenderBundledEngineeringNotes() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(
@@ -2361,7 +2361,7 @@ final class StorageLocationTests: XCTestCase {
     /// The model page shows the download in its own block, with Show Files
     /// and Remove Download in the More menu, and without the old record list.
     func testTheModelPageCarriesTheDownloadAndNoTransferRecords() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(

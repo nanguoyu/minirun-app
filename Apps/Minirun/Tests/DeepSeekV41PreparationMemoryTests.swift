@@ -68,7 +68,7 @@ final class DeepSeekV41PreparationMemoryTests: XCTestCase {
     /// cross-check) — for the checkpoint that ships. Not the mini checkpoint:
     /// the numbers that killed the phone are this one's.
     private static var publishedConfigurationDirectory: URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../../../Tests/Fixtures/deepseek-v41")
             .standardizedFileURL

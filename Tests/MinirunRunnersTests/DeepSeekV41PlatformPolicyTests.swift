@@ -123,7 +123,7 @@ final class DeepSeekV41PlatformPolicyTests: XCTestCase {
     /// The published container's geometry, from the committed fixture
     /// (`DeepSeekV41ArtifactTests` holds it equal to the container).
     private static func publishedConfig() throws -> DeepSeekV41Config {
-        let directory = URL(fileURLWithPath: #filePath)
+        let directory = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v41")
             .standardizedFileURL

@@ -353,7 +353,7 @@ final class MRAccentIncreasedContrastTests: XCTestCase {
 
     /// The four entries of `AccentColor.colorset`, as written.
     static func catalog() throws -> [Variant: [Double]] {
-        let url = URL(fileURLWithPath: #filePath)
+        let url = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/Assets.xcassets/AccentColor.colorset/Contents.json")
         let json = try XCTUnwrap(

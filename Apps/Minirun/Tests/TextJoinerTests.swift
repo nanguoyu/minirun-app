@@ -23,7 +23,7 @@ final class TextJoinerTests: XCTestCase {
     static let bullet: UInt32 = 0x2022
 
     static var repositoryRoot: URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // Minirun
             .deletingLastPathComponent()  // Apps

@@ -439,7 +439,7 @@ final class CatalogNamingTests: XCTestCase {
     /// Models is one list: the models on this device, then the ones available
     /// to download. There is no sheet, no summary, no Sort.
     func testModelsIsOneListWithTwoSections() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let source = try String(
@@ -799,7 +799,7 @@ final class CatalogNamingTests: XCTestCase {
     #endif
 
     func testTheModelPageCarriesNoRunHistory() throws {
-        let appRoot = URL(fileURLWithPath: #filePath)
+        let appRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         let detail = try String(
@@ -2431,7 +2431,7 @@ private struct GatedQwen4Hub: HTTPTransport {
         self.gate = gate
         self.fails = fails
         recorded = try RecordedHubTransport(
-            contentsOf: URL(fileURLWithPath: #filePath)
+            contentsOf: testSourceURL()
                 .deletingLastPathComponent().deletingLastPathComponent()
                 .appendingPathComponent("UITests/RecordedHub.json"))
     }

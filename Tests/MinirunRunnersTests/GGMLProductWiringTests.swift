@@ -23,7 +23,7 @@ final class GGMLProductWiringTests: XCTestCase {
     // MARK: - Helpers
 
     private func repoRoot() -> URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()  // Tests/MinirunRunnersTests
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // repo root

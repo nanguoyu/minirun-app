@@ -213,7 +213,7 @@ final class V41SAMVerifyIntegrationTests: XCTestCase {
     }
 
     private func loadMiniConfig() throws -> DeepSeekV41Config {
-        let jsonURL = URL(fileURLWithPath: #filePath)
+        let jsonURL = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v41/model/model.json")
             .standardizedFileURL

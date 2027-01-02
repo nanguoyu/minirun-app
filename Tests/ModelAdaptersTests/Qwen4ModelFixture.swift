@@ -18,7 +18,7 @@ import Foundation
 /// `MinirunRunnersTests`; it uses only Foundation and CryptoKit.
 enum Qwen4ModelFixture {
     static var directory: URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/qwen4-model")
             .standardizedFileURL

@@ -780,7 +780,7 @@ final class InstrumentPanelContentTests: XCTestCase {
     /// no info buttons, no capitals, no dash standing for a value, no em dash
     /// and no middle dot.
     func testThePanelSourcesCarryNoneOfTheOldDevices() throws {
-        let root = URL(fileURLWithPath: #filePath)
+        let root = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources")
         for path in [

@@ -41,36 +41,91 @@ jobs:
           echo "Using $XCODE"
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
+          XCODE_BUILD=$(xcodebuild -version | awk '/Build version/ { print $3 }')
+          echo "XCODE_BUILD=$XCODE_BUILD" >> "$GITHUB_ENV"
+
+      - name: Cache SwiftPM downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: swiftpm-${{ runner.os }}-${{ hashFiles('Package.resolved', 'Apps/Minirun/project.yml') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-
+
+      - name: Cache Xcode compilation cache (CAS)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/CompilationCache.noindex
+          key: xcode-cas-${{ runner.os }}-${{ env.XCODE_BUILD }}-${{ hashFiles('Package.resolved', 'Apps/Minirun/project.yml') }}-${{ github.sha }}
+          restore-keys: |
+            xcode-cas-${{ runner.os }}-${{ env.XCODE_BUILD }}-${{ hashFiles('Package.resolved', 'Apps/Minirun/project.yml') }}-
+            xcode-cas-${{ runner.os }}-${{ env.XCODE_BUILD }}-
 
       - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -project Apps/Minirun/Minirun.xcodeproj -scheme Minirun-macOS $XCODEBUILD_FLAGS
+        run: |
+          xcodebuild -resolvePackageDependencies -project Apps/Minirun/Minirun.xcodeproj \
+            -scheme Minirun-macOS -derivedDataPath "$GITHUB_WORKSPACE/.build/DerivedData-app-mac" \
+            $XCODEBUILD_FLAGS
 
       - name: Build the Mac app (Release)
         run: |
           set -o pipefail
+          mkdir -p "$RUNNER_TEMP/CompilationCache.noindex"
           xcodebuild build -project Apps/Minirun/Minirun.xcodeproj $XCODEBUILD_FLAGS \
             -scheme Minirun-macOS -configuration Release -destination 'platform=macOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.build/DerivedData-app-mac" \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/CompilationCache.noindex" \
+            COMPILATION_CACHE_LIMIT_SIZE=8G \
+            COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            INDEX_ENABLE_DATA_STORE=NO \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build-mac.log | tail -40
 
       - name: Build the iOS app (Simulator)
         run: |
           set -o pipefail
+          mkdir -p "$RUNNER_TEMP/CompilationCache.noindex"
           xcodebuild build -project Apps/Minirun/Minirun.xcodeproj $XCODEBUILD_FLAGS \
             -scheme Minirun-iOS -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.build/DerivedData-app-ios" \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/CompilationCache.noindex" \
+            COMPILATION_CACHE_LIMIT_SIZE=8G \
+            COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            INDEX_ENABLE_DATA_STORE=NO \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee build-ios.log | tail -40
 
       - name: App tests (macOS)
         run: |
           set -o pipefail
+          mkdir -p "$RUNNER_TEMP/CompilationCache.noindex"
           xcodebuild test -project Apps/Minirun/Minirun.xcodeproj $XCODEBUILD_FLAGS \
             -scheme Minirun-macOS -destination 'platform=macOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.build/DerivedData-app-mac" \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/CompilationCache.noindex" \
+            COMPILATION_CACHE_LIMIT_SIZE=8G \
+            COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            INDEX_ENABLE_DATA_STORE=NO \
             CODE_SIGNING_ALLOWED=NO 2>&1 | tee app-tests.log | tail -40
 
       - name: Package tests (MinirunKit)
         run: |
           set -o pipefail
-          xcodebuild test -scheme minirun-Package $XCODEBUILD_FLAGS -destination 'platform=macOS' \
-            -only-testing:MinirunKitTests 2>&1 | tee package-tests.log | tail -40
+          mkdir -p "$RUNNER_TEMP/CompilationCache.noindex"
+          xcodebuild test -scheme minirun-Package $XCODEBUILD_FLAGS \
+            -onlyUsePackageVersionsFromResolvedFile -destination 'platform=macOS' \
+            -derivedDataPath "$GITHUB_WORKSPACE/.build/DerivedData-pkg" \
+            -only-testing:MinirunKitTests \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
+            COMPILATION_CACHE_CAS_PATH="$RUNNER_TEMP/CompilationCache.noindex" \
+            COMPILATION_CACHE_LIMIT_SIZE=8G \
+            COMPILATION_CACHE_KEEP_CAS_DIRECTORY=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            INDEX_ENABLE_DATA_STORE=NO 2>&1 | tee package-tests.log | tail -40
 
       - name: Failing tests or build errors, if any
         if: failure()

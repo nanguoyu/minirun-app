@@ -68,7 +68,7 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
     }
 
     func testProductMemoryPolicyCombinesMeasuredAndExactTermsWithCheckedArithmetic() throws {
-        let configURL = URL(fileURLWithPath: #filePath)
+        let configURL = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v4/current-official-config.json")
             .standardizedFileURL
@@ -308,7 +308,7 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
     }
 
     private static func officialConfig() throws -> DeepSeekV4Config {
-        let configURL = URL(fileURLWithPath: #filePath)
+        let configURL = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v4/current-official-config.json")
             .standardizedFileURL
@@ -316,7 +316,7 @@ final class DeepSeekV4DecodeRunnerTests: XCTestCase {
     }
 
     func testDerivedMLXCacheIsAccountedForInTheDeclaredBudget() throws {
-        let configURL = URL(fileURLWithPath: #filePath)
+        let configURL = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v4/current-official-config.json")
             .standardizedFileURL

@@ -89,7 +89,7 @@ final class DeepSeekV41ReleaseTests: XCTestCase {
 
     /// The Swift table and `v41_sources.py` describe the same releases.
     func testTheToolsDescribeTheSameReleases() throws {
-        let root = URL(fileURLWithPath: #filePath)
+        let root = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         let tool = root.appendingPathComponent("Tools/v41_flash/v41_sources.py")

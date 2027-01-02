@@ -136,7 +136,7 @@ enum Qwen4MTPArm {
         guard !efforts.isEmpty else {
             throw Qwen4ModelFixture.Failure("MINIRUN_QWEN4_MTP_REASONING names no effort")
         }
-        let file = URL(fileURLWithPath: #filePath)
+        let file = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../../Tools/qwen4/reference/mtp_prompt_sets/\(name).json")
             .standardizedFileURL

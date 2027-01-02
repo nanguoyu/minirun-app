@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.10 (2027010201), 2027-01-02
+
+- **Qwen4 MTP decode regression fix**: Reverts the 1-layer GPU hit-chain in `Qwen4NativeMTP` introduced in `0.8.9` after physical iPad mini (`A20 Pro`) and iPhone 16 Pro traces showed slower `mtpDraft` timings on held slab pools due to unconditional miss retries, serialized `eval(nextCache.arrays)`, and indirect `lm_head` dispatch. Restores the faster 2-CB direct-dispatch path with overlapped `eval(nextCache.arrays)` while keeping `0.8.9`'s `held = 97` iPad dial-residency fix, leaky-bucket `AdaptiveWindow`, and single-read `K = 3, 4` dense verify kernels intact.
+- **Prefix-map safe test suite and Xcode compilation caching**: Replaces hardcoded `#filePath` assumptions across tests with `TestSourceLocation` and enables compilation caching in public CI workflows for faster clean builds.
+
 ## 0.8.9 (2027010102), 2027-01-01
 
 - **Single-read `K = 3, 4` Qwen4 verify kernels and leaky-bucket hit-chain window**: Widens 5/6/8-bit `q4n_rows_t` loads to `limit = 4` and adds threadgroup-staged `*_1r` kernels for 3/4-bit `T >= 3` (`0` bit diffs, eliminating the `1.627 GB` `layerDense` DRAM double-read on `K = 3, 4` verify passes; MacBook `oQ3e-5/6b` `T = 3, 4` `-13.0%` to `-16.3%`, M1 Max `4r` active GPU `-3.7%`, `MTP d = 3` `48.54-49.02 tok/s`). Replaces `AdaptiveWindow`'s 80-layer single-probe lockout with a leaky-bucket miss score and stepped coprime cooldowns so high-hit iPad and Mac bursts never false-lock while low-hit iPhone workloads stay >95% bypassed.

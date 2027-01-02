@@ -42,7 +42,7 @@ final class ThinkingLevelTests: XCTestCase {
     /// when there are some: no model's name stands in the composer.
     func testTheComposerNamesNoModel() throws {
         let source = try String(
-            contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            contentsOf: testSourceURL().deletingLastPathComponent()
                 .deletingLastPathComponent().appendingPathComponent(
                     "Sources/Screens/ConversationView.swift"),
             encoding: .utf8)

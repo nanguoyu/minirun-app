@@ -15,7 +15,7 @@
     enum Qwen4DialFixture {
         static func config() throws -> Qwen4Config {
             try Qwen4Config(
-                url: URL(fileURLWithPath: #filePath)
+                url: testSourceURL()
                     .deletingLastPathComponent()
                     .appendingPathComponent("../../../Tests/Fixtures/qwen4-core/config-a.json")
                     .standardizedFileURL)

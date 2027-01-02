@@ -23,7 +23,7 @@ final class DeepSeekV4RequestCeilingTests: XCTestCase {
     private static let pool: UInt64 = 89_128_960
 
     private static func officialConfig() throws -> DeepSeekV4Config {
-        let url = URL(fileURLWithPath: #filePath)
+        let url = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v4/current-official-config.json")
             .standardizedFileURL

@@ -1596,8 +1596,7 @@ public final class Qwen4Model {
                 head: pinnedHead, geometry: gatedDeltaNetGeometry,
                 attention: attentionGeometry, topK: config.expertsPerToken,
                 behaviour: container.behaviour, eps: config.rmsNormEpsilon,
-                kernels: native.kernels, workspace: native.workspace,
-                hitChain: native.hitChain)
+                kernels: native.kernels, workspace: native.workspace)
             let priced = Qwen4NativeDecodeMemory.mtpBytes(config: config)
             guard made.allocatedBytes <= priced else {
                 throw Qwen4Error.configuration(

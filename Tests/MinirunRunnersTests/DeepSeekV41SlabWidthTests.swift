@@ -22,7 +22,7 @@ final class DeepSeekV41SlabWidthTests: XCTestCase {
     }
 
     static func publishedConfig() throws -> DeepSeekV41Config {
-        let directory = URL(fileURLWithPath: #filePath)
+        let directory = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v41")
             .standardizedFileURL

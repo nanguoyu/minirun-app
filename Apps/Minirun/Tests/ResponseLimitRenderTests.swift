@@ -100,7 +100,7 @@
         /// about 5.0 GB. Attached as
         /// `response-limit-v41-<ceiling>-<light|dark>`.
         func testTheV41ResponseLimitDrawsAtItsFloorsAndItsTop() throws {
-            let directory = URL(fileURLWithPath: #filePath)
+            let directory = testSourceURL()
                 .deletingLastPathComponent()
                 .appendingPathComponent("../../../Tests/Fixtures/deepseek-v41")
                 .standardizedFileURL

@@ -328,11 +328,8 @@ final class Qwen4NativePass {
         }
         self.walkEvent = walkEvent
         added += pool.rounded(guessLayout.length)
-        // Reserve +1 slot-table/resolve-params entry at index `layers.count` so
-        // `Qwen4NativeMTP` (`mtp00`) shares the exact same GPU slot table and
-        // hit-chain control buffer without detaching/re-attaching between passes.
         let hitChain = try Qwen4NativeHitChain(
-            device: kernels.device, layerCount: layers.count + 1, expertCount: layers[0].shape.experts,
+            device: kernels.device, layerCount: layers.count, expertCount: layers[0].shape.experts,
             bufferOptions: kernels.sharedBufferOptions)
         self.hitChain = hitChain
         self.singleHitChainWindow = Qwen4NativeHitChain.AdaptiveWindow(initial: 4, maxSize: layers.count)
@@ -947,7 +944,7 @@ final class Qwen4NativePass {
         if attachedSlotTablePool !== pool || pool.attachedGPUSlotTable !== hitChain.slotTableBuffer {
             attachedSlotTablePool?.detachGPUSlotTable()
             try pool.attachGPUSlotTable(
-                hitChain.slotTableBuffer, layerCount: hitChain.layerCount, expertCount: layers[0].shape.experts)
+                hitChain.slotTableBuffer, layerCount: layers.count, expertCount: layers[0].shape.experts)
             attachedSlotTablePool = pool
             boundSlabGeneration = 0
         }
@@ -2400,7 +2397,7 @@ public enum Qwen4NativeDecodeMemory {
                 sparseAttention.map { Qwen4NativeLayer.splitBackBytes(shape: $0) } ?? 0))
         total += Qwen4NativeLayer.GuessLayout(shape: gatedDeltaNet, activationBytes: 2).length
         total += Qwen4NativeHitChain.budgetBytes(
-            layerCount: gatedDeltaNetLayers + sparseAttentionLayers + 1,
+            layerCount: gatedDeltaNetLayers + sparseAttentionLayers,
             expertCount: gatedDeltaNet.experts, page: page)
         return total + (gatedDeltaNetLayers + sparseAttentionLayers) * copyAllowanceBytesPerLayer
     }

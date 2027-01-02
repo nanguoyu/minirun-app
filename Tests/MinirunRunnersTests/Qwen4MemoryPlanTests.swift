@@ -195,7 +195,7 @@ final class Qwen4MemoryPlanTests: XCTestCase {
     }
 
     static func realConfig(_ layout: String) throws -> Qwen4Config {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let url = testSourceURL().deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/qwen4-core/config-\(layout).json").standardizedFileURL
         return try Qwen4Config(url: url)
     }

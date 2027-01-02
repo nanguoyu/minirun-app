@@ -322,10 +322,6 @@ public final class Qwen4ExpertSlabPool: @unchecked Sendable {
         try inner.slabStacks(layer: layer).asQwen4Stacks()
     }
 
-    public func layerIndex(forUnit unitID: String) -> Int? {
-        inner.layerIndex(forUnit: unitID)
-    }
-
     // MARK: - GPU slot table mirror
 
     public static func gpuSlotTableByteCount(layerCount: Int, expertCount: Int) -> Int {

@@ -60,7 +60,7 @@ enum Qwen4ReferenceCheckArm {
     }
 
     static var referenceDirectory: URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("docs/experiments/data/2026-12-05-qwen4-first-real-weight-runs/reference")
     }

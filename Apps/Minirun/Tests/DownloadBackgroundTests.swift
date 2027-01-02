@@ -579,7 +579,7 @@ final class DownloadBackgroundTests: XCTestCase {
     // MARK: - Project
 
     func testTheDownloadIdentifierIsPermitted() throws {
-        let projectRoot = URL(fileURLWithPath: #filePath)
+        let projectRoot = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
         let project = try String(
             contentsOf: projectRoot.appendingPathComponent("project.yml"), encoding: .utf8)

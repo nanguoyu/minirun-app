@@ -487,7 +487,7 @@ final class IOSProductPresentationTests: XCTestCase {
 
     /// Every `Sources/Screens` file, by name.
     private func screenSources() throws -> [(String, String)] {
-        let directory = URL(fileURLWithPath: #filePath)
+        let directory = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Sources/Screens", isDirectory: true)
@@ -521,7 +521,7 @@ final class IOSProductPresentationTests: XCTestCase {
     }
 
     private func projectFile(_ relativePath: String) throws -> String {
-        let projectRoot = URL(fileURLWithPath: #filePath)
+        let projectRoot = testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         return try String(

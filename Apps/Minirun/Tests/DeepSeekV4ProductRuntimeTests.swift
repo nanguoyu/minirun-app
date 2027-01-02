@@ -297,7 +297,7 @@ final class DeepSeekV4ProductRuntimeTests: XCTestCase {
     }
 
     private func testConfigurationData() throws -> Data {
-        let url = URL(fileURLWithPath: #filePath)
+        let url = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent(
                 "../../../Tests/Fixtures/deepseek-v4/current-official-config.json")

@@ -74,7 +74,7 @@ final class PreparedCatalogEntriesTests: XCTestCase {
     /// Path to size of one digest table under `docs/experiments/data`: a bare
     /// array, or an object whose `files` holds it.
     private static func digestTable(_ path: String) throws -> [String: UInt64] {
-        let root = URL(fileURLWithPath: #filePath)
+        let root = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
         let url = root.appendingPathComponent("docs/experiments/data/" + path)

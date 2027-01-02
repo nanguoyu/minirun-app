@@ -727,7 +727,7 @@ private enum A1MiniContainer {
     }
 
     static func build(in root: URL) throws -> Built {
-        let fixtureDir = URL(fileURLWithPath: #filePath)
+        let fixtureDir = testSourceURL()
             .deletingLastPathComponent()
             .appendingPathComponent("../Fixtures/deepseek-v41")
             .standardizedFileURL

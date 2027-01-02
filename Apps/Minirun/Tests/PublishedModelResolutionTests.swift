@@ -41,7 +41,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     ]
 
     func testEveryRecordedRowOpensItsEntryAndQwen4IsTheBindingsOwn() async throws {
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let model = Self.model(over: try RecordedHubTransport(contentsOf: recording))
@@ -76,7 +76,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     /// the repository at another commit or under another id is refused,
     /// never built into an entry.
     func testAQwen4RowThatIsNotThePinnedPublicationIsRefused() async throws {
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let model = Self.model(over: try RecordedHubTransport(contentsOf: recording))
@@ -156,7 +156,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     /// Launching with a stale cache containing retired 1017 immediately filters
     /// 1017 out of Available and triggers a live refresh so 1214 appears.
     func testLiveLaunchWithStaleRetired1017CacheRefreshesTo1214() async throws {
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let transport = try RecordedHubTransport(contentsOf: recording)
@@ -326,7 +326,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     func testResolvingOneUnrelatedModelOnFreshInstallDoesNotBypassHubForOtherBundledModels()
         async throws
     {
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let transport = try RecordedHubTransport(contentsOf: recording)
@@ -518,7 +518,7 @@ final class PublishedModelResolutionTests: XCTestCase {
             preInstalled.preferredArtifact(for: .deepseekV41Flash)?.verification, .fullyVerified)
 
         // Launch #1: fresh install (nil cache) with verified V4.1 1214 on disk.
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let recordedTransport = try RecordedHubTransport(contentsOf: recording)
@@ -812,7 +812,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     func testHTTPTransportCancelledDuringResolvePublishedModelDoesNotPoisonCoalescedCaller()
         async throws
     {
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let baseTransport = try RecordedHubTransport(contentsOf: recording)
@@ -1130,7 +1130,7 @@ final class PublishedModelResolutionTests: XCTestCase {
     func testRealDeepSeekV4Flash37bfdTo4446PlanFetchesOnly4FilesAndKeeps577PayloadFiles()
         async throws
     {
-        let repoRoot = URL(fileURLWithPath: #filePath)
+        let repoRoot = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let fixtureDir = repoRoot.appendingPathComponent(
@@ -1146,7 +1146,7 @@ final class PublishedModelResolutionTests: XCTestCase {
         }
         XCTAssertEqual(installedTree.count, 628)
 
-        let recording = URL(fileURLWithPath: #filePath)
+        let recording = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("UITests/RecordedHub.json")
         let transport = try RecordedHubTransport(contentsOf: recording)

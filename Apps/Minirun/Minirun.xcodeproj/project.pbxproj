@@ -114,6 +114,7 @@
 		5EAF1E884E307E1DB9F0CC87 /* StreamingFootprintTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72A6DCF263B81D8B39EB8F15 /* StreamingFootprintTests.swift */; };
 		5FE71D87919739B3DDD9C485 /* Conversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9928B43DAB1B47EE7EF21F34 /* Conversation.swift */; };
 		607BBF6580A975D378511177 /* IPadAdaptationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 603AAF8702F457B83CB38E35 /* IPadAdaptationTests.swift */; };
+		62C344FC5F40E7D81520DA8C /* TestSourceLocationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36400921927D79C0C3980421 /* TestSourceLocationTests.swift */; };
 		64AEE5AFD98DDE3E2BF689B6 /* InstalledModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BB1F5994A3E1F690A831B57 /* InstalledModels.swift */; };
 		64F9F472B1669C7DE215D500 /* Qwen4AppTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2DBB8E6B862ADDC5B93D5B0 /* Qwen4AppTests.swift */; };
 		6561E8BA77BF93E30BC5FA59 /* Qwen4RenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02FAA2102E09D8DBB0E35BF6 /* Qwen4RenderTests.swift */; };
@@ -146,6 +147,7 @@
 		7EF0672D9F0FB68A6065E101 /* InstrumentSummaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 827E942BA679815B1E611A32 /* InstrumentSummaryTests.swift */; };
 		7FC68C95E26DA069740FD19E /* MockCatalogSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 036C0BDBA698BA576438753F /* MockCatalogSource.swift */; };
 		80C41EAFB12C27791B1D299D /* MemoryPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6F902AF049F5C289197D9EF /* MemoryPlanView.swift */; };
+		84C51A4221F4AB893466F86C /* TestSourceLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FE669E4A31D2AF73D47DF7B /* TestSourceLocation.swift */; };
 		84DC002B3A90A3868EBB1F66 /* DevelopmentSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7714F746E3E3E8EDFBB20724 /* DevelopmentSettings.swift */; };
 		85514D923B7AA4AB54E0B3DE /* InstalledModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2BB1F5994A3E1F690A831B57 /* InstalledModels.swift */; };
 		856B3F4FCF13298748D3F8E1 /* MinirunApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0AB7887AE23375D7D3D3162C /* MinirunApp.swift */; };
@@ -208,6 +210,7 @@
 		BF2BD54DCD89A8F2AF001A03 /* VerificationAnnouncements.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDD386F255C7724A1E7C6F7D /* VerificationAnnouncements.swift */; };
 		BF4756E73C827931288142BF /* MRTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 711CD103DA8391A506294E69 /* MRTokens.swift */; };
 		BF88D2DDE0FBA7ED7F0F7EC2 /* RecordedHubTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C3D39FD21AE1D6BCFBBD69D1 /* RecordedHubTransport.swift */; };
+		C20416B5F2D03BB3027E7DAF /* TestSourceLocationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36400921927D79C0C3980421 /* TestSourceLocationTests.swift */; };
 		C74F15AE1D9A41CAD5E2E1A4 /* ReplayStateRenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FFA88F3967FFAA03AE5BC68A /* ReplayStateRenderTests.swift */; };
 		C7ACBC5899666B16C0256D5D /* ReplyBackgroundContinuation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0127C2A7FE4626D88E20254B /* ReplyBackgroundContinuation.swift */; };
 		C8E8E5B71AAB841DBDF50E48 /* StorageCore in Frameworks */ = {isa = PBXBuildFile; productRef = 5DD26BAFF02D3AA926FC3719 /* StorageCore */; };
@@ -238,6 +241,7 @@
 		DF0700C83E64BDE75A485D35 /* DownloadDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB2D2CE1AA18A176403302A4 /* DownloadDetailView.swift */; };
 		DF6E4450969764D32BA3AFEC /* ComponentGallery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E2BF7F9F5A471129C8B893A /* ComponentGallery.swift */; };
 		E08C4C7FF8E0757B07C2C8A2 /* MinirunKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6258AAF7E06818296F02D115 /* MinirunKit */; };
+		E1789B8CCB419BC5BC1B40F8 /* TestSourceLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FE669E4A31D2AF73D47DF7B /* TestSourceLocation.swift */; };
 		E1A8D6B78AA1590A00DF779B /* ConversationSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9B833079D7CD368C9491F11 /* ConversationSettingsView.swift */; };
 		E1C4C5CF805B38A1A0BB277C /* DestinationPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51BE474F9AE32C45E714938D /* DestinationPicker.swift */; };
 		E23B651C3B1311EC6BAF2D86 /* ContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B11A9EF91223059A5EFE3517 /* ContractTests.swift */; };
@@ -317,6 +321,7 @@
 		307968BBED41DE917D47936C /* DeepSeekV41PreparationMemoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeepSeekV41PreparationMemoryTests.swift; sourceTree = "<group>"; };
 		34012DB1B47A8BA43CDF840A /* BudgetPlanTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BudgetPlanTests.swift; sourceTree = "<group>"; };
 		34C3142300667C3D461599E3 /* Minirun-iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "Minirun-iOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		36400921927D79C0C3980421 /* TestSourceLocationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSourceLocationTests.swift; sourceTree = "<group>"; };
 		38E30B7578E4871024BE0168 /* DeepSeekV4ProductRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeepSeekV4ProductRuntime.swift; sourceTree = "<group>"; };
 		3D25FD6324A397C04A51855C /* ModelRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelRows.swift; sourceTree = "<group>"; };
 		3D5E1EE2E9FC9A81D8E07F8D /* UserNoticeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserNoticeTests.swift; sourceTree = "<group>"; };
@@ -369,6 +374,7 @@
 		9E2BF7F9F5A471129C8B893A /* ComponentGallery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComponentGallery.swift; sourceTree = "<group>"; };
 		9EC1C3587459DC0447DF0538 /* PromptAssembler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptAssembler.swift; sourceTree = "<group>"; };
 		9F2C99A01DEA2FB109264058 /* PanelWindowSizerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelWindowSizerTests.swift; sourceTree = "<group>"; };
+		9FE669E4A31D2AF73D47DF7B /* TestSourceLocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TestSourceLocation.swift; sourceTree = "<group>"; };
 		A276F22A621FD7847A3EE180 /* IOSProductPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSProductPresentationTests.swift; sourceTree = "<group>"; };
 		A70A5C75BA5E01D8A5329730 /* DownloadBackgroundContinuation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadBackgroundContinuation.swift; sourceTree = "<group>"; };
 		A8FD6F3D781B6891963C51C5 /* IOSAccessibilitySemanticsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSAccessibilitySemanticsTests.swift; sourceTree = "<group>"; };
@@ -541,6 +547,8 @@
 				8DA64D1C6288655AFA31B203 /* SoftwareUpdateTests.swift */,
 				448526E15DEF07D45E52731C /* StorageLocationTests.swift */,
 				72A6DCF263B81D8B39EB8F15 /* StreamingFootprintTests.swift */,
+				9FE669E4A31D2AF73D47DF7B /* TestSourceLocation.swift */,
+				36400921927D79C0C3980421 /* TestSourceLocationTests.swift */,
 				77DFC2C755FE5BD71CD668AF /* TextJoinerTests.swift */,
 				6DFDB0DA037C29FAA032F4A5 /* ThinkingApartTests.swift */,
 				5DEE65C93BB36BDEC170F620 /* ThinkingLargeTypeTests.swift */,
@@ -893,6 +901,8 @@
 				FF5C283A479063EA45AE3816 /* SoftwareUpdateTests.swift in Sources */,
 				9F042812BF33FDD5C7FD2EC6 /* StorageLocationTests.swift in Sources */,
 				18800E21A86D000878F20968 /* StreamingFootprintTests.swift in Sources */,
+				84C51A4221F4AB893466F86C /* TestSourceLocation.swift in Sources */,
+				C20416B5F2D03BB3027E7DAF /* TestSourceLocationTests.swift in Sources */,
 				69650A74C79C05BAD557495A /* TextJoinerTests.swift in Sources */,
 				D4411FBC3A10FB1694EB0F98 /* ThinkingApartTests.swift in Sources */,
 				169D7801C3D27DA89CC67522 /* ThinkingLargeTypeTests.swift in Sources */,
@@ -1108,6 +1118,8 @@
 				9C311F55E26F4C61E5956AF4 /* SoftwareUpdateTests.swift in Sources */,
 				DD705C9D81FDB53510ED69A6 /* StorageLocationTests.swift in Sources */,
 				5EAF1E884E307E1DB9F0CC87 /* StreamingFootprintTests.swift in Sources */,
+				E1789B8CCB419BC5BC1B40F8 /* TestSourceLocation.swift in Sources */,
+				62C344FC5F40E7D81520DA8C /* TestSourceLocationTests.swift in Sources */,
 				4844FF6F1CE7031F0CE0E031 /* TextJoinerTests.swift in Sources */,
 				77290781435D93529C0BD3A2 /* ThinkingApartTests.swift in Sources */,
 				4D899AAF743BB110BC519B2C /* ThinkingLargeTypeTests.swift in Sources */,
@@ -1144,7 +1156,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2027010102;
+				CURRENT_PROJECT_VERSION = 2027010201;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-iOS.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -1152,7 +1164,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.8.9;
+				MARKETING_VERSION = 0.8.10;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1232,6 +1244,8 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Info-Tests.plist";
+				INFOPLIST_KEY_MinirunRepositoryRoot = "$(SRCROOT)/../..";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -1256,7 +1270,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-macOS.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2027010102;
+				CURRENT_PROJECT_VERSION = 2027010201;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-macOS.plist";
@@ -1265,7 +1279,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.8.9;
+				MARKETING_VERSION = 0.8.10;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1284,7 +1298,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-iOS.entitlements";
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2027010102;
+				CURRENT_PROJECT_VERSION = 2027010201;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-iOS.plist";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -1292,7 +1306,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.8.9;
+				MARKETING_VERSION = 0.8.10;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1310,6 +1324,8 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Info-Tests.plist";
+				INFOPLIST_KEY_MinirunRepositoryRoot = "$(SRCROOT)/../..";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -1389,7 +1405,7 @@
 				CODE_SIGN_ENTITLEMENTS = "Minirun-macOS.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 2027010102;
+				CURRENT_PROJECT_VERSION = 2027010201;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "Info-macOS.plist";
@@ -1398,7 +1414,7 @@
 					"@executable_path/../Frameworks",
 				);
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 0.8.9;
+				MARKETING_VERSION = 0.8.10;
 				PRODUCT_BUNDLE_IDENTIFIER = wang.wangdongdong.minirun;
 				PRODUCT_MODULE_NAME = MinirunApp;
 				PRODUCT_NAME = Minirun;
@@ -1415,6 +1431,8 @@
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Info-Tests.plist";
+				INFOPLIST_KEY_MinirunRepositoryRoot = "$(SRCROOT)/../..";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
@@ -1435,6 +1453,8 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = "Info-Tests.plist";
+				INFOPLIST_KEY_MinirunRepositoryRoot = "$(SRCROOT)/../..";
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",

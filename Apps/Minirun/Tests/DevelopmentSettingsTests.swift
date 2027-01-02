@@ -20,7 +20,7 @@ import XCTest
 @MainActor
 final class DevelopmentSettingsTests: XCTestCase {
 
-    private static let appRoot = URL(fileURLWithPath: #filePath)
+    private static let appRoot = testSourceURL()
         .deletingLastPathComponent()  // Tests
         .deletingLastPathComponent()  // Minirun
 

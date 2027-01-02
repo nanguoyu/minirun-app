@@ -393,7 +393,7 @@ final class InstrumentReplyChoiceTests: XCTestCase {
     }
 
     static func source(_ path: String) throws -> String {
-        let root = URL(fileURLWithPath: #filePath)
+        let root = testSourceURL()
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources")
         return try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)

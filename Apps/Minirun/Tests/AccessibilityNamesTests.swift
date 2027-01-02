@@ -242,7 +242,7 @@ enum ControlNameAudit {
     ]
 
     static func productSourceDirectory() -> URL {
-        URL(fileURLWithPath: #filePath)
+        testSourceURL()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .appendingPathComponent("Sources")
